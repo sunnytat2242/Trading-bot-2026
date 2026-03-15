@@ -1,0 +1,22 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(tar -tzf /Users/sirichaparala/Downloads/trading-bot.tar.gz)",
+      "Bash(grep -v \"/$\")",
+      "Bash(tar -xzf /Users/sirichaparala/Downloads/trading-bot.tar.gz -C /Users/sirichaparala/Desktop/Trading-bot-2026/ --strip-components=1)",
+      "Bash(pip3 --version)",
+      "Bash(docker --version)",
+      "Bash(docker compose:*)",
+      "Bash(docker-compose --version)",
+      "Read(//usr/local/bin/**)",
+      "Read(//opt/homebrew/**)",
+      "Bash(pyenv versions:*)",
+      "Bash(conda info:*)",
+      "Bash(python3.11 -m venv .venv)",
+      "Bash(.venv/bin/pip install:*)",
+      "Bash(git init:*)",
+      "Bash(git add:*)",
+      "Bash(git commit:*)"
+    ]
+  }
+}

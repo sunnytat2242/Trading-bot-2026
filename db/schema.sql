@@ -1,0 +1,327 @@
+-- ============================================================
+-- AI Trading Bot — PostgreSQL Schema
+-- Run once to initialize: psql -U bot -d trading_bot -f schema.sql
+-- Or: docker-compose up (auto-runs via initdb.d mount)
+-- ============================================================
+
+-- ------------------------------------------------------------
+-- 1. REFERENCE DATA
+-- ------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS instruments (
+    instrument_id   SERIAL PRIMARY KEY,
+    ticker          VARCHAR(10) NOT NULL,
+    name            VARCHAR(255),
+    gics_sector     VARCHAR(100),
+    gics_industry   VARCHAR(100),
+    beta_to_spy     NUMERIC(6,4) DEFAULT 1.0,
+    avg_option_vol  INTEGER DEFAULT 0,
+    in_watchlist    BOOLEAN DEFAULT FALSE,
+    created_at      TIMESTAMPTZ DEFAULT NOW(),
+    updated_at      TIMESTAMPTZ DEFAULT NOW(),
+    UNIQUE(ticker)
+);
+
+CREATE TABLE IF NOT EXISTS corporate_actions (
+    action_id       SERIAL PRIMARY KEY,
+    instrument_id   INTEGER NOT NULL REFERENCES instruments(instrument_id),
+    action_date     DATE NOT NULL,
+    action_type     VARCHAR(20) NOT NULL,
+    factor          NUMERIC(12,6) NOT NULL,
+    raw_payload     JSONB,
+    applied         BOOLEAN DEFAULT FALSE,
+    created_at      TIMESTAMPTZ DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_corp_actions_lookup
+    ON corporate_actions(instrument_id, action_date);
+
+-- ------------------------------------------------------------
+-- 2. MARKET DATA — OHLCV BARS (partitioned by month)
+-- ------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS bars (
+    bar_id          BIGSERIAL,
+    instrument_id   INTEGER NOT NULL,
+    timeframe       VARCHAR(5) NOT NULL,
+    bar_time        TIMESTAMPTZ NOT NULL,
+    open            NUMERIC(12,4) NOT NULL,
+    high            NUMERIC(12,4) NOT NULL,
+    low             NUMERIC(12,4) NOT NULL,
+    close           NUMERIC(12,4) NOT NULL,
+    volume          BIGINT NOT NULL,
+    vwap            NUMERIC(12,4),
+    adj_factor      NUMERIC(12,6) DEFAULT 1.0,
+    source          VARCHAR(20) NOT NULL DEFAULT 'ibkr',
+    PRIMARY KEY (bar_id, bar_time)
+) PARTITION BY RANGE (bar_time);
+
+CREATE INDEX IF NOT EXISTS idx_bars_lookup
+    ON bars(instrument_id, timeframe, bar_time DESC);
+
+-- Generate monthly partitions for 2024-2027
+-- (covers 2-year historical backfill + forward)
+DO $$
+DECLARE
+    start_date DATE := '2024-01-01';
+    end_date   DATE := '2028-01-01';
+    curr       DATE := start_date;
+    next_m     DATE;
+    part_name  TEXT;
+BEGIN
+    WHILE curr < end_date LOOP
+        next_m := curr + INTERVAL '1 month';
+        part_name := 'bars_' || TO_CHAR(curr, 'YYYY_MM');
+        EXECUTE format(
+            'CREATE TABLE IF NOT EXISTS %I PARTITION OF bars
+             FOR VALUES FROM (%L) TO (%L)',
+            part_name, curr, next_m
+        );
+        curr := next_m;
+    END LOOP;
+END $$;
+
+-- ------------------------------------------------------------
+-- 3. OPTIONS DATA
+-- ------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS option_snapshots (
+    snapshot_id     BIGSERIAL,
+    instrument_id   INTEGER NOT NULL,
+    snapshot_time   TIMESTAMPTZ NOT NULL,
+    expiry          DATE NOT NULL,
+    strike          NUMERIC(10,2) NOT NULL,
+    option_type     VARCHAR(4) NOT NULL,
+    bid             NUMERIC(10,4),
+    ask             NUMERIC(10,4),
+    mid             NUMERIC(10,4),
+    last            NUMERIC(10,4),
+    volume          INTEGER DEFAULT 0,
+    open_interest   INTEGER DEFAULT 0,
+    implied_vol     NUMERIC(8,6),
+    delta           NUMERIC(8,6),
+    gamma           NUMERIC(8,6),
+    theta           NUMERIC(8,6),
+    vega            NUMERIC(8,6),
+    iv_rank         NUMERIC(5,2),
+    underlying_price NUMERIC(12,4),
+    source          VARCHAR(20) NOT NULL DEFAULT 'ibkr',
+    PRIMARY KEY (snapshot_id, snapshot_time)
+) PARTITION BY RANGE (snapshot_time);
+
+CREATE INDEX IF NOT EXISTS idx_opt_snap_lookup
+    ON option_snapshots(instrument_id, expiry, strike, option_type, snapshot_time DESC);
+
+-- Generate monthly partitions for option snapshots
+DO $$
+DECLARE
+    start_date DATE := '2024-01-01';
+    end_date   DATE := '2028-01-01';
+    curr       DATE := start_date;
+    next_m     DATE;
+    part_name  TEXT;
+BEGIN
+    WHILE curr < end_date LOOP
+        next_m := curr + INTERVAL '1 month';
+        part_name := 'option_snapshots_' || TO_CHAR(curr, 'YYYY_MM');
+        EXECUTE format(
+            'CREATE TABLE IF NOT EXISTS %I PARTITION OF option_snapshots
+             FOR VALUES FROM (%L) TO (%L)',
+            part_name, curr, next_m
+        );
+        curr := next_m;
+    END LOOP;
+END $$;
+
+CREATE TABLE IF NOT EXISTS iv_surface (
+    surface_id      BIGSERIAL PRIMARY KEY,
+    instrument_id   INTEGER NOT NULL REFERENCES instruments(instrument_id),
+    surface_date    DATE NOT NULL,
+    expiry          DATE NOT NULL,
+    strike          NUMERIC(10,2) NOT NULL,
+    option_type     VARCHAR(4) NOT NULL,
+    implied_vol     NUMERIC(8,6) NOT NULL,
+    source          VARCHAR(20) NOT NULL DEFAULT 'computed',
+    created_at      TIMESTAMPTZ DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_iv_surface_lookup
+    ON iv_surface(instrument_id, surface_date, expiry);
+
+-- ------------------------------------------------------------
+-- 4. FEATURE STORE
+-- ------------------------------------------------------------
+
+-- Normalized: one row per feature per ticker per time
+-- Used for IC monitoring (query single feature across all tickers)
+CREATE TABLE IF NOT EXISTS features (
+    feature_id      BIGSERIAL PRIMARY KEY,
+    instrument_id   INTEGER NOT NULL,
+    feature_time    TIMESTAMPTZ NOT NULL,
+    timeframe       VARCHAR(5) NOT NULL,
+    feature_name    VARCHAR(50) NOT NULL,
+    feature_value   NUMERIC(16,8) NOT NULL,
+    adj_version     INTEGER DEFAULT 1,
+    created_at      TIMESTAMPTZ DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_features_lookup
+    ON features(instrument_id, feature_name, feature_time DESC);
+CREATE INDEX IF NOT EXISTS idx_features_ic_monitor
+    ON features(feature_name, feature_time DESC);
+
+-- JSONB: one row per ticker per time with all features
+-- Used for bulk training reads (one row = one complete sample)
+CREATE TABLE IF NOT EXISTS feature_vectors (
+    vector_id       BIGSERIAL PRIMARY KEY,
+    instrument_id   INTEGER NOT NULL,
+    feature_time    TIMESTAMPTZ NOT NULL,
+    timeframe       VARCHAR(5) NOT NULL,
+    features        JSONB NOT NULL,
+    adj_version     INTEGER DEFAULT 1,
+    UNIQUE(instrument_id, timeframe, feature_time)
+);
+
+-- ------------------------------------------------------------
+-- 5. TRADING
+-- ------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS trades (
+    trade_id        SERIAL PRIMARY KEY,
+    instrument_id   INTEGER NOT NULL REFERENCES instruments(instrument_id),
+    option_contract VARCHAR(50),
+    direction       VARCHAR(5) NOT NULL,
+    option_type     VARCHAR(4),
+    strike          NUMERIC(10,2),
+    expiry          DATE,
+    dte_at_entry    INTEGER,
+    entry_time      TIMESTAMPTZ NOT NULL,
+    exit_time       TIMESTAMPTZ,
+    entry_price     NUMERIC(10,4) NOT NULL,
+    exit_price      NUMERIC(10,4),
+    contracts       INTEGER NOT NULL,
+    planned_risk    NUMERIC(10,2),
+    actual_pnl      NUMERIC(10,2),
+    slippage_entry  NUMERIC(10,4),
+    slippage_exit   NUMERIC(10,4),
+    stop_type_hit   VARCHAR(20),
+    status          VARCHAR(20) NOT NULL DEFAULT 'open',
+    -- Context at time of trade
+    regime          VARCHAR(20),
+    ml_confidence   NUMERIC(5,4),
+    ensemble_score  NUMERIC(5,4),
+    alpha_score     NUMERIC(10,6),
+    models_agreeing INTEGER,
+    fingerprint     JSONB,
+    vix_at_entry    NUMERIC(6,2),
+    iv_rank_at_entry NUMERIC(5,2),
+    signal_source   VARCHAR(20),
+    blocked_reason  VARCHAR(100),
+    created_at      TIMESTAMPTZ DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_trades_status ON trades(status);
+CREATE INDEX IF NOT EXISTS idx_trades_date ON trades(entry_time DESC);
+
+CREATE TABLE IF NOT EXISTS trade_legs (
+    leg_id          SERIAL PRIMARY KEY,
+    trade_id        INTEGER REFERENCES trades(trade_id),
+    leg_type        VARCHAR(20) NOT NULL,
+    fill_time       TIMESTAMPTZ NOT NULL,
+    fill_price      NUMERIC(10,4) NOT NULL,
+    contracts       INTEGER NOT NULL,
+    order_type      VARCHAR(20),
+    perm_id         BIGINT,
+    con_id          BIGINT,
+    is_day_trade    BOOLEAN DEFAULT FALSE,
+    created_at      TIMESTAMPTZ DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_trade_legs_trade ON trade_legs(trade_id);
+CREATE INDEX IF NOT EXISTS idx_trade_legs_perm ON trade_legs(perm_id);
+
+-- ------------------------------------------------------------
+-- 6. RISK STATE — persisted for crash recovery
+-- ------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS daily_state (
+    state_date      DATE PRIMARY KEY,
+    realized_pnl    NUMERIC(10,2) DEFAULT 0,
+    unrealized_pnl  NUMERIC(10,2) DEFAULT 0,
+    kill_switch_pnl NUMERIC(10,2) DEFAULT 0,
+    day_trade_count INTEGER DEFAULT 0,
+    streak_count    INTEGER DEFAULT 0,
+    protect_mode    BOOLEAN DEFAULT FALSE,
+    swing_only_mode BOOLEAN DEFAULT FALSE,
+    regime          VARCHAR(20),
+    account_peak    NUMERIC(12,2),
+    account_value   NUMERIC(12,2),
+    drawdown_pct    NUMERIC(5,2) DEFAULT 0,
+    updated_at      TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS pdt_trades (
+    pdt_id          SERIAL PRIMARY KEY,
+    con_id          BIGINT NOT NULL,
+    open_date       DATE NOT NULL,
+    close_date      DATE,
+    is_day_trade    BOOLEAN DEFAULT FALSE,
+    rolling_window_start DATE
+);
+CREATE INDEX IF NOT EXISTS idx_pdt_window
+    ON pdt_trades(open_date DESC);
+
+-- ------------------------------------------------------------
+-- 7. MONITORING & ATTRIBUTION
+-- ------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS attribution_model (
+    attr_id         SERIAL PRIMARY KEY,
+    week_ending     DATE NOT NULL,
+    model_name      VARCHAR(20) NOT NULL,
+    trade_count     INTEGER DEFAULT 0,
+    total_pnl       NUMERIC(10,2) DEFAULT 0,
+    win_rate        NUMERIC(5,4),
+    avg_confidence  NUMERIC(5,4)
+);
+
+CREATE TABLE IF NOT EXISTS attribution_regime (
+    attr_id         SERIAL PRIMARY KEY,
+    week_ending     DATE NOT NULL,
+    regime          VARCHAR(20) NOT NULL,
+    trade_count     INTEGER DEFAULT 0,
+    total_pnl       NUMERIC(10,2) DEFAULT 0,
+    win_rate        NUMERIC(5,4),
+    avg_position_size NUMERIC(5,2)
+);
+
+CREATE TABLE IF NOT EXISTS attribution_slippage (
+    attr_id         SERIAL PRIMARY KEY,
+    trade_id        INTEGER REFERENCES trades(trade_id),
+    expected_fill   NUMERIC(10,4),
+    actual_fill     NUMERIC(10,4),
+    slippage_bps    NUMERIC(8,4),
+    spread_at_signal NUMERIC(10,4),
+    spread_at_fill  NUMERIC(10,4)
+);
+
+CREATE TABLE IF NOT EXISTS attribution_construction (
+    attr_id         SERIAL PRIMARY KEY,
+    signal_time     TIMESTAMPTZ NOT NULL,
+    instrument_id   INTEGER REFERENCES instruments(instrument_id),
+    alpha_score     NUMERIC(10,6),
+    action          VARCHAR(20) NOT NULL,
+    blocked_reason  VARCHAR(100),
+    hypothetical_pnl NUMERIC(10,2)
+);
+
+-- ------------------------------------------------------------
+-- 8. SYSTEM LOG
+-- ------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS system_log (
+    log_id          BIGSERIAL PRIMARY KEY,
+    log_time        TIMESTAMPTZ DEFAULT NOW(),
+    level           VARCHAR(10) NOT NULL,
+    module          VARCHAR(50),
+    event_type      VARCHAR(50),
+    message         TEXT,
+    data            JSONB
+);
+CREATE INDEX IF NOT EXISTS idx_system_log_time ON system_log(log_time DESC);
+CREATE INDEX IF NOT EXISTS idx_system_log_event ON system_log(event_type, log_time DESC);
