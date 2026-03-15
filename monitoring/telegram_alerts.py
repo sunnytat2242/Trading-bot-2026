@@ -7,7 +7,8 @@ Sends Telegram messages when human intervention is needed:
     - PDT limit reached
     - Regime changed
     - Data gap detected (no bars for 15+ min during market hours)
-    - Daily EOD summary at market close
+    - Trade executed (fill received — entry/exit with P&L)
+    - Daily EOD P&L sheet at market close
     - Bot startup / shutdown notifications
 
 Usage:
@@ -100,6 +101,11 @@ class TelegramAlerter:
             event_bus.subscribe(EventType.PROTECT_MODE_ENTERED, self._on_protect_mode)
             event_bus.subscribe(EventType.DRAWDOWN_THRESHOLD_HIT, self._on_drawdown)
 
+            # Subscribe to trade events
+            event_bus.subscribe(EventType.FILL_RECEIVED, self._on_fill_received)
+            event_bus.subscribe(EventType.ORDER_PLACED, self._on_order_placed)
+            event_bus.subscribe(EventType.ORDER_CANCELLED, self._on_order_cancelled)
+
             # Start background loops
             self._health_task = asyncio.create_task(self._health_check_loop())
             self._eod_task = asyncio.create_task(self._eod_summary_loop())
@@ -138,6 +144,9 @@ class TelegramAlerter:
         event_bus.unsubscribe(EventType.REGIME_CHANGED, self._on_regime_changed)
         event_bus.unsubscribe(EventType.PROTECT_MODE_ENTERED, self._on_protect_mode)
         event_bus.unsubscribe(EventType.DRAWDOWN_THRESHOLD_HIT, self._on_drawdown)
+        event_bus.unsubscribe(EventType.FILL_RECEIVED, self._on_fill_received)
+        event_bus.unsubscribe(EventType.ORDER_PLACED, self._on_order_placed)
+        event_bus.unsubscribe(EventType.ORDER_CANCELLED, self._on_order_cancelled)
 
         logger.info("Telegram alerter stopped")
 
@@ -299,6 +308,118 @@ class TelegramAlerter:
         )
         await self.send_message(msg, "drawdown")
 
+    # ── Trade event handlers ──────────────────────────────────────
+
+    async def _on_fill_received(self, data: Any):
+        """Alert on every trade fill — entry or exit with P&L."""
+        if not isinstance(data, dict):
+            return
+
+        fill = data.get("fill")
+        trade = data.get("trade")
+
+        if not fill or not trade:
+            # Minimal fill data — still send basic alert
+            msg = (
+                f"<b>Trade Fill</b>\n"
+                f"\n"
+                f"Time: {datetime.now(ET).strftime('%H:%M:%S ET')}\n"
+                f"Details: {data}"
+            )
+            await self.send_message(msg, f"fill_{data.get('perm_id', 'unknown')}")
+            return
+
+        try:
+            contract = fill.contract
+            execution = fill.execution
+
+            symbol = contract.localSymbol or contract.symbol or "?"
+            side = execution.side  # "BOT" or "SLD"
+            qty = execution.shares
+            price = execution.price
+            perm_id = trade.order.permId
+
+            # Determine if this is an entry or exit
+            is_buy = side in ("BOT", "BUY")
+            action = "BOUGHT" if is_buy else "SOLD"
+
+            # Build contract description
+            if hasattr(contract, 'strike') and contract.strike:
+                contract_desc = (
+                    f"{contract.symbol} "
+                    f"${contract.strike:.0f} "
+                    f"{contract.right} "
+                    f"{contract.lastTradeDateOrContractMonth}"
+                )
+            else:
+                contract_desc = symbol
+
+            # Calculate cost
+            total_cost = qty * price * 100  # Options are 100 shares per contract
+
+            msg = (
+                f"<b>Trade Executed</b>\n"
+                f"\n"
+                f"{action}: {contract_desc}\n"
+                f"Qty: {qty} contract(s) @ ${price:.2f}\n"
+                f"Total: ${total_cost:,.2f}\n"
+                f"Time: {datetime.now(ET).strftime('%H:%M:%S ET')}\n"
+                f"Order ID: {perm_id}"
+            )
+
+            # Use unique alert_type per order to avoid rate limiting different fills
+            await self.send_message(msg, f"fill_{perm_id}")
+
+        except Exception as e:
+            logger.error(f"Error formatting fill alert: {e}")
+            msg = (
+                f"<b>Trade Fill</b>\n"
+                f"\n"
+                f"Time: {datetime.now(ET).strftime('%H:%M:%S ET')}\n"
+                f"(Details unavailable — check logs)"
+            )
+            await self.send_message(msg, "fill_error")
+
+    async def _on_order_placed(self, data: Any):
+        """Alert when a new order is submitted."""
+        if not isinstance(data, dict):
+            return
+
+        ticker = data.get("ticker", "?")
+        direction = data.get("direction", "?")
+        contracts = data.get("contracts", "?")
+        order_type = data.get("order_type", "?")
+        limit_price = data.get("limit_price")
+
+        price_str = f" @ ${limit_price:.2f}" if limit_price else ""
+
+        msg = (
+            f"<b>Order Placed</b>\n"
+            f"\n"
+            f"{direction.upper()} {ticker}\n"
+            f"Qty: {contracts} contract(s){price_str}\n"
+            f"Type: {order_type}\n"
+            f"Time: {datetime.now(ET).strftime('%H:%M:%S ET')}"
+        )
+        await self.send_message(msg, f"order_{data.get('order_id', 'new')}")
+
+    async def _on_order_cancelled(self, data: Any):
+        """Alert when an order is cancelled."""
+        if not isinstance(data, dict):
+            return
+
+        ticker = data.get("ticker", "?")
+        reason = data.get("reason", "manual/timeout")
+
+        msg = (
+            f"<b>Order Cancelled</b>\n"
+            f"\n"
+            f"Ticker: {ticker}\n"
+            f"Reason: {reason}\n"
+            f"Time: {datetime.now(ET).strftime('%H:%M:%S ET')}"
+        )
+        await self.send_message(msg, f"cancel_{data.get('order_id', 'unknown')}")
+
     # ── Health check loop ─────────────────────────────────────────
 
     async def _health_check_loop(self):
@@ -410,7 +531,7 @@ class TelegramAlerter:
         logger.info("EOD summary loop stopped")
 
     async def _send_eod_summary(self):
-        """Build and send the end-of-day summary message."""
+        """Build and send the end-of-day P&L sheet + summary."""
         summary = await monitoring_queries.get_daily_summary()
 
         if "error" in summary:
@@ -424,29 +545,116 @@ class TelegramAlerter:
             return
 
         now_et = datetime.now(ET)
-        total_pnl = (summary.get("realized_pnl", 0) or 0) + (summary.get("unrealized_pnl", 0) or 0)
-        pnl_emoji = "+" if total_pnl >= 0 else ""
+        realized = summary.get("realized_pnl", 0) or 0
+        unrealized = summary.get("unrealized_pnl", 0) or 0
+        total_pnl = realized + unrealized
 
         # Tomorrow info
         tomorrow = market_clock.next_trading_day()
         tomorrow_str = tomorrow.strftime("%A %Y-%m-%d")
 
+        # ── Part 1: P&L Overview ──
+        pnl_icon = "+" if total_pnl >= 0 else ""
+        realized_icon = "+" if realized >= 0 else ""
+        unrealized_icon = "+" if unrealized >= 0 else ""
+
         msg = (
-            f"<b>End-of-Day Summary</b>\n"
+            f"<b>End-of-Day P&L Report</b>\n"
             f"{now_et.strftime('%A %Y-%m-%d')}\n"
             f"\n"
-            f"<b>Data Collection:</b>\n"
-            f"  Bars: {summary['bars_today']:,}\n"
-            f"  Option snapshots: {summary['snaps_today']:,}\n"
-            f"  Features: {summary['features_today']:,}\n"
-            f"  Tickers tracked: {summary['tickers_today']}\n"
-            f"\n"
-            f"<b>Trading:</b>\n"
-            f"  Trades today: {summary['trade_count']}\n"
-            f"  P&L: {pnl_emoji}${total_pnl:,.2f}\n"
+            f"<b>P&L Summary:</b>\n"
+            f"  Realized:   {realized_icon}${realized:,.2f}\n"
+            f"  Unrealized: {unrealized_icon}${unrealized:,.2f}\n"
+            f"  <b>Total:     {pnl_icon}${total_pnl:,.2f}</b>\n"
         )
 
-        # Risk flags
+        # ── Part 2: Trade-by-Trade Breakdown ──
+        trades = await monitoring_queries.get_todays_trades()
+
+        if trades:
+            winners = [t for t in trades if (t["pnl"] or 0) > 0]
+            losers = [t for t in trades if (t["pnl"] or 0) < 0]
+            open_trades = [t for t in trades if t["status"] == "open"]
+            closed_trades = [t for t in trades if t["status"] == "closed"]
+
+            msg += (
+                f"\n<b>Trades ({len(trades)}):</b>\n"
+                f"  Closed: {len(closed_trades)} "
+                f"(W: {len(winners)} / L: {len(losers)})\n"
+                f"  Open:   {len(open_trades)}\n"
+            )
+
+            # Win rate
+            if closed_trades:
+                win_rate = len(winners) / len(closed_trades) * 100
+                msg += f"  Win rate: {win_rate:.0f}%\n"
+
+                # Avg win / avg loss
+                if winners:
+                    avg_win = sum(t["pnl"] for t in winners) / len(winners)
+                    msg += f"  Avg win:  +${avg_win:,.2f}\n"
+                if losers:
+                    avg_loss = sum(t["pnl"] for t in losers) / len(losers)
+                    msg += f"  Avg loss: ${avg_loss:,.2f}\n"
+
+                # Largest win/loss
+                best = max(closed_trades, key=lambda t: t["pnl"] or 0)
+                worst = min(closed_trades, key=lambda t: t["pnl"] or 0)
+                if (best["pnl"] or 0) > 0:
+                    msg += f"  Best:  {best['ticker']} +${best['pnl']:,.2f}\n"
+                if (worst["pnl"] or 0) < 0:
+                    msg += f"  Worst: {worst['ticker']} ${worst['pnl']:,.2f}\n"
+
+            # Individual trade lines
+            msg += f"\n<b>Trade Details:</b>\n"
+            for t in trades:
+                pnl = t["pnl"]
+                status = t["status"]
+                direction = t["direction"].upper()[:1]  # L or S
+
+                if status == "closed" and pnl is not None:
+                    pnl_str = f"+${pnl:,.2f}" if pnl >= 0 else f"${pnl:,.2f}"
+                    icon = "+" if pnl >= 0 else "-"
+                else:
+                    pnl_str = "OPEN"
+                    icon = "~"
+
+                opt = f" {t['option_type'].upper()[:1]}" if t["option_type"] else ""
+                strike = f"${t['strike']:.0f}" if t["strike"] else ""
+                entry = f"${t['entry_price']:.2f}" if t["entry_price"] else "?"
+
+                msg += (
+                    f"  {icon} {t['ticker']}{opt} {strike} "
+                    f"{direction} {t['contracts']}x@{entry} "
+                    f"→ {pnl_str}\n"
+                )
+
+        else:
+            msg += f"\n<i>No trades today (Phase 1: data collection)</i>\n"
+
+        # ── Part 3: Open Positions ──
+        open_positions = await monitoring_queries.get_open_positions()
+        if open_positions:
+            msg += f"\n<b>Open Positions ({len(open_positions)}):</b>\n"
+            for p in open_positions:
+                opt = f" {p['option_type'].upper()[:1]}" if p["option_type"] else ""
+                strike = f"${p['strike']:.0f}" if p["strike"] else ""
+                msg += (
+                    f"  {p['ticker']}{opt} {strike} "
+                    f"{p['direction'].upper()[:1]} "
+                    f"{p['contracts']}x @ ${p['entry_price']:.2f}\n"
+                )
+
+        # ── Part 4: Data Collection Stats ──
+        msg += (
+            f"\n<b>Data Collection:</b>\n"
+            f"  Bars: {summary['bars_today']:,}\n"
+            f"  Snapshots: {summary['snaps_today']:,}\n"
+            f"  Features: {summary['features_today']:,}\n"
+            f"  Tickers: {summary['tickers_today']}\n"
+        )
+
+        # ── Part 5: Risk Flags ──
         flags = []
         if summary.get("protect_mode"):
             flags.append("Protect mode ACTIVE")
@@ -455,32 +663,39 @@ class TelegramAlerter:
         if summary.get("risk_events"):
             flags.append(f"{len(summary['risk_events'])} risk event(s)")
         if summary.get("error_count", 0) > 0:
-            flags.append(f"{summary['error_count']} error(s) logged")
+            flags.append(f"{summary['error_count']} error(s)")
 
         if flags:
-            msg += f"\n<b>Flags:</b>\n"
-            for f in flags:
-                msg += f"  - {f}\n"
+            msg += f"\n<b>Flags:</b> {' | '.join(flags)}\n"
 
-        msg += f"\n<b>Next trading day:</b> {tomorrow_str}\n"
+        msg += f"\n<b>Next trading day:</b> {tomorrow_str}"
 
-        # Action items
+        # ── Part 6: Action Items ──
         actions = []
         if summary.get("bars_today", 0) == 0:
-            actions.append("No bars collected — check IBKR data subscription")
+            actions.append("No bars — check IBKR subscription")
         if summary.get("error_count", 0) > 10:
             actions.append("High error count — review logs")
         if summary.get("risk_events"):
-            actions.append("Risk events occurred — review details in EOD report")
+            actions.append("Risk events — run eod_report.py for details")
 
         if actions:
-            msg += f"\n<b>Action needed:</b>\n"
+            msg += f"\n\n<b>Action needed:</b>\n"
             for a in actions:
                 msg += f"  - {a}\n"
-        else:
-            msg += f"\nNo issues detected."
 
-        await self.send_message(msg, "eod_summary")
+        # Send — Telegram has a 4096 char limit, split if needed
+        if len(msg) > 4000:
+            # Send P&L summary first, then trade details
+            split_idx = msg.find("<b>Trade Details:</b>")
+            if split_idx > 0:
+                await self.send_message(msg[:split_idx], "eod_summary_1")
+                await self.send_message(msg[split_idx:], "eod_summary_2")
+            else:
+                await self.send_message(msg[:4000], "eod_summary_1")
+                await self.send_message(msg[4000:], "eod_summary_2")
+        else:
+            await self.send_message(msg, "eod_summary")
 
 
 # ── Singleton ─────────────────────────────────────────────────

@@ -124,6 +124,75 @@ class MonitoringQueries:
             logger.error(f"get_daily_summary failed: {e}")
             return {"error": str(e)}
 
+    # ── Trade details (for EOD P&L sheet) ───────────────────────
+
+    async def get_todays_trades(self) -> list[dict[str, Any]]:
+        """Fetch all trades from today with ticker, direction, P&L, etc."""
+        try:
+            trades = await db.fetch("""
+                SELECT t.trade_id, i.ticker, t.option_type, t.direction,
+                       t.strike, t.expiry, t.entry_price, t.exit_price,
+                       t.contracts, t.actual_pnl, t.status,
+                       t.entry_time, t.exit_time, t.regime, t.ml_confidence
+                FROM trades t
+                JOIN instruments i ON t.instrument_id = i.instrument_id
+                WHERE t.entry_time >= CURRENT_DATE
+                ORDER BY t.entry_time DESC
+            """)
+            return [
+                {
+                    "trade_id": t["trade_id"],
+                    "ticker": t["ticker"],
+                    "option_type": t["option_type"] or "",
+                    "direction": t["direction"],
+                    "strike": t["strike"] or 0,
+                    "expiry": str(t["expiry"] or ""),
+                    "entry_price": t["entry_price"],
+                    "exit_price": t["exit_price"],
+                    "contracts": t["contracts"],
+                    "pnl": t["actual_pnl"],
+                    "status": t["status"],
+                    "entry_time": t["entry_time"],
+                    "exit_time": t["exit_time"],
+                    "regime": t["regime"],
+                    "ml_confidence": t["ml_confidence"],
+                }
+                for t in trades
+            ]
+        except Exception as e:
+            logger.error(f"get_todays_trades failed: {e}")
+            return []
+
+    async def get_open_positions(self) -> list[dict[str, Any]]:
+        """Fetch currently open trades with unrealized P&L."""
+        try:
+            positions = await db.fetch("""
+                SELECT t.trade_id, i.ticker, t.option_type, t.direction,
+                       t.strike, t.expiry, t.entry_price, t.contracts,
+                       t.status, t.entry_time
+                FROM trades t
+                JOIN instruments i ON t.instrument_id = i.instrument_id
+                WHERE t.status = 'open'
+                ORDER BY t.entry_time DESC
+            """)
+            return [
+                {
+                    "trade_id": p["trade_id"],
+                    "ticker": p["ticker"],
+                    "option_type": p["option_type"] or "",
+                    "direction": p["direction"],
+                    "strike": p["strike"] or 0,
+                    "expiry": str(p["expiry"] or ""),
+                    "entry_price": p["entry_price"],
+                    "contracts": p["contracts"],
+                    "entry_time": p["entry_time"],
+                }
+                for p in positions
+            ]
+        except Exception as e:
+            logger.error(f"get_open_positions failed: {e}")
+            return []
+
     # ── System health ─────────────────────────────────────────────
 
     async def get_system_health(self) -> dict[str, Any]:
