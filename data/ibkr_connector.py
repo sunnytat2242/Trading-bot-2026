@@ -72,6 +72,8 @@ class IBKRConnector:
         Returns True if connection successful.
         """
         try:
+            # nest_asyncio.apply() in run_paper.py allows this synchronous call
+            # to work within async context without deadlocking
             self.ib.connect(
                 host=settings.ibkr.host,
                 port=settings.ibkr.port,
