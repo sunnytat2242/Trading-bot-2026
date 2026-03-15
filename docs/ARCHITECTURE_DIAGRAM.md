@@ -34,8 +34,15 @@
             ▼                       ▼                           ▼
    ┌─────────────────┐   ┌─────────────────────┐    ┌─────────────────────┐
    │  EXECUTION      │   │   MONITORING        │    │   ML LAYER          │
-   │  (Phase 3)      │   │   (Phase 4-5)       │    │   (Phase 2-2b)      │
-   └─────────────────┘   └─────────────────────┘    └─────────────────────┘
+   │  (Phase 3)      │   │   (Implemented)     │    │   (Phase 2-2b)      │
+   └─────────────────┘   └────────┬────────────┘    └─────────────────────┘
+                                  │
+                                  ▼
+                         ┌─────────────────────┐
+                         │  TELEGRAM ALERTER   │
+                         │  Health Check Loop  │──► Telegram Bot → Phone
+                         │  EOD Summary Loop   │
+                         └─────────────────────┘
 ```
 
 ---
@@ -99,18 +106,24 @@
 │                   ───►  [Phase 3] portfolio_risk                   │
 │                                                                     │
 │  KILL_SWITCH_TRIGGERED ►  [Phase 3] order_manager.cancel_all()     │
-│                        ►  [Phase 4] telegram.alert()               │
+│                        ►  telegram_alerter._on_kill_switch()       │
 │                                                                     │
-│  CONNECTION_LOST ────►  [Phase 4] telegram.alert()                 │
-│  CONNECTION_RESTORED ►  [Phase 3] order_manager.reconcile()        │
+│  CONNECTION_LOST ────►  telegram_alerter._on_connection_lost()     │
+│  CONNECTION_RESTORED ►  telegram_alerter._on_connection_restored() │
+│                      ►  [Phase 3] order_manager.reconcile()        │
 │                                                                     │
-│  REGIME_CHANGED ─────►  [Phase 3] signal_gate                     │
+│  REGIME_CHANGED ─────►  telegram_alerter._on_regime_changed()     │
+│                  ─────►  [Phase 3] signal_gate                     │
 │                  ─────►  [Phase 3] position_sizer                  │
+│                                                                     │
+│  PROTECT_MODE_ENTERED ► telegram_alerter._on_protect_mode()        │
+│  DRAWDOWN_THRESHOLD ──► telegram_alerter._on_drawdown()            │
 │                                                                     │
 │  CORPORATE_ACTION ───►  corporate_actions.adjust_bars()            │
 │                   ───►  features.regenerate()                      │
 │                                                                     │
-│  PDT_LIMIT_REACHED ──►  [Phase 3] signal_gate (swing-only)        │
+│  PDT_LIMIT_REACHED ──►  telegram_alerter._on_pdt_limit()          │
+│                   ──►  [Phase 3] signal_gate (swing-only)          │
 │  DAILY_RESET ────────►  pdt_counter.daily_reset()                  │
 │                  ────►  kill_switch.daily_reset()                   │
 │                                                                     │
@@ -367,10 +380,68 @@
 │               │  → construction     │                   │       │
 │               └──────────┬──────────┘                   │       │
 │                          ▼                              │       │
-│               ┌─────────────────────┐   ┌──────────┐   │       │
-│               │  execution/         │──►│monitoring/│───┘       │
-│               │  orders → stops     │   │dashboard +│           │
-│               │  → pyramiding       │   │telegram   │           │
-│               └─────────────────────┘   └──────────┘           │
+│               ┌─────────────────────┐   ┌──────────────┐ │       │
+│               │  execution/         │──►│ monitoring/   │─┘       │
+│               │  orders → stops     │   │ telegram_    │         │
+│               │  → pyramiding       │   │ alerts.py    │         │
+│               └─────────────────────┘   │ db_queries   │         │
+│                                          │ weekly_report│         │
+│               ┌─────────────────────┐   └──────────────┘         │
+│               │  core/events.py     │          ▲                  │
+│               │  Event Bus ─────────┼──────────┘                  │
+│               │  (7 alert events)   │  Subscribes to:             │
+│               └─────────────────────┘  CONNECTION_LOST/RESTORED   │
+│                                         KILL_SWITCH_TRIGGERED     │
+│                                         PDT_LIMIT_REACHED         │
+│                                         REGIME_CHANGED            │
+│                                         PROTECT_MODE_ENTERED      │
+│                                         DRAWDOWN_THRESHOLD_HIT    │
 └─────────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## Monitoring Agent — Telegram Alert Architecture
+
+```
+┌─────────────────────────────────────────────────────────────────┐
+│               monitoring/telegram_alerts.py                      │
+│               TelegramAlerter (singleton)                        │
+├─────────────────────────────────────────────────────────────────┤
+│                                                                  │
+│  ┌─────────────────┐   ┌───────────────────┐                   │
+│  │  Event Handlers  │   │  Background Loops  │                   │
+│  │                  │   │                    │                   │
+│  │  _on_connection_ │   │  Health Check Loop │                   │
+│  │    lost/restored │   │  (every 5 min,     │                   │
+│  │  _on_kill_switch │   │   market hours)    │                   │
+│  │  _on_pdt_limit   │   │  → data gap check  │                   │
+│  │  _on_regime_     │   │  → DB health check  │                   │
+│  │    changed       │   │                    │                   │
+│  │  _on_protect_    │   │  EOD Summary Loop  │                   │
+│  │    mode          │   │  (4:05 PM ET daily)│                   │
+│  │  _on_drawdown    │   │  → daily stats     │                   │
+│  └────────┬─────────┘   └────────┬───────────┘                   │
+│           │                      │                               │
+│           └──────────┬───────────┘                               │
+│                      ▼                                           │
+│           ┌─────────────────────┐                                │
+│           │  send_message()     │  Rate-limited: 1 msg/min       │
+│           │  parse_mode=HTML    │  per alert type                 │
+│           └────────┬────────────┘                                │
+│                    │                                              │
+└────────────────────┼──────────────────────────────────────────────┘
+                     │
+                     ▼
+            ┌─────────────────┐
+            │  Telegram Bot   │──► Your Phone
+            │  Bot API        │    (Sunny)
+            └─────────────────┘
+
+  Data flow for health checks:
+    monitoring/db_queries.py ──► PostgreSQL
+    └── get_bars_count_since()     (detect data gaps)
+    └── get_daily_summary()        (EOD report data)
+    └── get_system_health()        (DB + pool status)
+    └── get_weekly_stats()         (weekly report data)
 ```

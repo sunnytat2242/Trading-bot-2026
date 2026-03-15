@@ -266,7 +266,9 @@ python scripts/run_paper.py
 5. Wires event bus (fills → PDT counter + kill switch)
 6. Starts corporate action pipeline
 7. Starts kill switch fallback polling
-8. Enters main loop
+8. Starts Telegram monitoring agent (health checks + EOD summary)
+9. Sends "Bot Started" Telegram notification
+10. Enters main loop
 
 **Main loop behavior (Phase 1 — data collection only):**
 
@@ -283,10 +285,12 @@ python scripts/run_paper.py
 ### Stop the Bot
 
 Press `Ctrl+C` — triggers graceful shutdown:
-1. Cancels all persistent data streams
-2. Stops corporate action pipeline
-3. Disconnects from IBKR
-4. Closes database connection pool
+1. Sends "Bot Shutting Down" Telegram alert
+2. Stops Telegram monitoring agent
+3. Cancels all persistent data streams
+4. Stops corporate action pipeline
+5. Disconnects from IBKR
+6. Closes database connection pool
 
 ### Other Scripts
 
@@ -296,7 +300,39 @@ python scripts/init_db.py
 
 # Re-run historical backfill (idempotent — no duplicates)
 python scripts/seed_historical.py
+
+# Pre-market validation (run before market open to check all systems)
+python scripts/pre_market_check.py
+
+# End-of-day report (terminal-based daily summary after market close)
+python scripts/eod_report.py
+
+# Weekly report (sends summary to Telegram + prints to terminal)
+python monitoring/weekly_report.py
 ```
+
+### Telegram Monitoring
+
+The bot includes an autonomous monitoring agent that sends Telegram alerts when human intervention is needed. Configure in `config/secrets.env`:
+
+```env
+TELEGRAM_BOT_TOKEN=your_bot_token_here
+TELEGRAM_CHAT_ID=your_chat_id_here
+```
+
+**Alerts you'll receive:**
+
+| Alert | Trigger | Severity |
+|-------|---------|----------|
+| IBKR Connection Lost | TWS/Gateway disconnects | Action needed |
+| IBKR Connection Restored | Auto-reconnect succeeds | Info |
+| Kill Switch Triggered | Daily loss cap hit | Action needed |
+| PDT Limit Reached | 3 day trades in 5 days | Warning |
+| Regime Changed | Market regime shift | Info |
+| Data Gap Detected | No bars for 15+ min during market hours | Action needed |
+| Database Unreachable | DB health check fails | Action needed |
+| Daily EOD Summary | 4:05 PM ET every trading day | Info |
+| Bot Started / Shutdown | Startup and graceful shutdown | Info |
 
 ---
 
@@ -398,16 +434,19 @@ Trading-bot-2026/
 │   ├── pyramid_manager.py      # Minervini 50/30/20
 │   └── fill_tracker.py         # Slippage monitoring
 │
-├── monitoring/                 # Observability (Phase 4-5 stubs)
-│   ├── telegram_alerts.py      # Real-time Telegram notifications
-│   ├── dashboard.py            # Streamlit dashboard
-│   ├── attribution.py          # 4-table performance attribution
-│   └── weekly_report.py        # Automated weekly report
+├── monitoring/                 # Observability
+│   ├── telegram_alerts.py      # Autonomous Telegram alert engine (implemented)
+│   ├── db_queries.py           # Async query helpers for monitoring (implemented)
+│   ├── weekly_report.py        # Weekly Telegram + terminal report (implemented)
+│   ├── dashboard.py            # Streamlit dashboard (Phase 5 stub)
+│   └── attribution.py          # 4-table performance attribution (Phase 5 stub)
 │
 ├── scripts/                    # Entry points
 │   ├── init_db.py              # Database initialization + seed
 │   ├── seed_historical.py      # Historical data backfill
-│   └── run_paper.py            # Main paper trading loop
+│   ├── run_paper.py            # Main paper trading loop
+│   ├── pre_market_check.py     # Pre-market system validation (41 checks)
+│   └── eod_report.py           # End-of-day terminal report (8 sections)
 │
 ├── tests/                      # Test suite
 │   ├── test_models.py
@@ -438,8 +477,8 @@ Each module directory contains a `MODULE.md` with detailed documentation of ever
 | **Phase 2** | Single ML model | Planned | XGBoost baseline, Platt calibration, signal gate |
 | **Phase 2b** | Ensemble architecture | Planned | 4 specialist models + meta-allocator (after 150 paper trades) |
 | **Phase 3** | Signal + execution layer | Planned | Order manager, dual stops, pyramiding, position sizing, portfolio construction |
-| **Phase 4** | Paper trading + alerts | Planned | Telegram notifications, 150+ trade validation |
-| **Phase 5** | Monitoring + go-live | Planned | Streamlit dashboard, attribution tables, weekly reports |
+| **Phase 4** | Paper trading + alerts | **Partially complete** | Telegram alert engine (implemented), health check loop, EOD summary, weekly reports. Remaining: 150+ trade validation |
+| **Phase 5** | Monitoring + go-live | Planned | Streamlit dashboard, attribution tables, ML model monitoring |
 
 ---
 
