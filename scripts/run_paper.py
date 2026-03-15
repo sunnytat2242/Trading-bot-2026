@@ -37,6 +37,7 @@ from data.corporate_actions import corp_action_pipeline
 from data.market_data import market_data_pipeline
 from risk.pdt_counter import pdt_counter
 from risk.kill_switch import kill_switch
+from monitoring.telegram_alerts import telegram_alerter
 
 logger = logging.getLogger(__name__)
 
@@ -81,6 +82,14 @@ async def startup() -> bool:
 
     # 6. Start kill switch fallback polling
     await kill_switch.start_fallback_polling()
+
+    # 7. Start Telegram monitoring agent
+    tg_started = await telegram_alerter.start()
+    if tg_started:
+        await telegram_alerter.send_startup_message()
+        logger.info("Telegram alerter started — monitoring active")
+    else:
+        logger.info("Telegram alerter not started (disabled or missing credentials)")
 
     logger.info("All systems initialized")
     return True
@@ -143,6 +152,12 @@ async def main_loop():
 async def shutdown():
     """Clean shutdown of all systems."""
     logger.info("Shutting down...")
+    # Send shutdown alert before disconnecting
+    try:
+        await telegram_alerter.send_shutdown_message()
+    except Exception as e:
+        logger.warning(f"Failed to send shutdown alert: {e}")
+    await telegram_alerter.stop()
     await market_data_pipeline.cancel_all_persistent()
     await corp_action_pipeline.stop()
     await ibkr.disconnect()
