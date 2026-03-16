@@ -94,6 +94,11 @@ async def get_instrument(ticker: str) -> dict | None:
     )
 
 
+def esc(text: str) -> str:
+    """Escape HTML special characters for Telegram."""
+    return str(text).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
 def auth_check(update: Update) -> bool:
     """Only respond to our authorized chat."""
     if ALLOWED_CHAT_ID and update.effective_chat.id != ALLOWED_CHAT_ID:
@@ -143,71 +148,75 @@ async def cmd_analyze(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(f"{ticker}: only {len(bars)} bars (need 252+)")
         return
 
-    price = bars[-1].close
-    features = compute_technical_features(bars)
+    try:
+        price = bars[-1].close
+        features = compute_technical_features(bars)
 
-    # Minervini checks
-    s2_pass, s2_fail = check_stage2(bars)
-    s4_pass, s4_fail = check_stage4(bars)
+        # Minervini checks
+        s2_pass, s2_fail = check_stage2(bars)
+        s4_pass, s4_fail = check_stage4(bars)
 
-    # Build response
-    lines = [f"<b>📈 Analysis: ${ticker} @ ${price:.2f}</b>", ""]
+        # Build response
+        lines = [f"<b>Analysis: {esc(ticker)} @ {price:.2f}</b>", ""]
 
-    # Minervini
-    if s2_pass:
-        lines.append("✅ <b>Stage 2 (Bullish)</b> — PASS")
-    else:
-        lines.append(f"❌ Stage 2 (Bullish) — FAIL")
-        for f in s2_fail[:3]:
-            lines.append(f"  • {f}")
+        # Minervini
+        if s2_pass:
+            lines.append("Stage 2 (Bullish) — PASS")
+        else:
+            lines.append("Stage 2 (Bullish) — FAIL")
+            for f in s2_fail[:3]:
+                lines.append(f"  - {esc(f)}")
 
-    if s4_pass:
-        lines.append("✅ <b>Stage 4 (Bearish)</b> — PASS")
-    else:
-        lines.append(f"❌ Stage 4 (Bearish) — FAIL")
-        for f in s4_fail[:3]:
-            lines.append(f"  • {f}")
-
-    lines.append("")
-
-    # Key technicals
-    if features:
-        rsi = features.get("rsi_14", 0)
-        macd = features.get("macd", 0)
-        macd_sig = features.get("macd_signal", 0)
-        adx = features.get("adx_14", 0)
-        hurst = features.get("hurst", 0)
-        bb_pct = features.get("bb_pct_b", 0)
-        vol_surge = features.get("volume_surge", 1)
-        ema_align = features.get("ema_alignment_score", 0)
-
-        lines.append("<b>Technical Indicators:</b>")
-        lines.append(f"  RSI(14): {rsi:.1f} {'🟢' if 40 < rsi < 60 else '🔴' if rsi > 70 or rsi < 30 else '🟡'}")
-        lines.append(f"  MACD: {macd:.3f} {'🟢 above signal' if macd > macd_sig else '🔴 below signal'}")
-        lines.append(f"  ADX(14): {adx:.1f} {'🟢 trending' if adx > 25 else '⚪ no trend'}")
-        lines.append(f"  Hurst: {hurst:.3f} {'📈 trending' if hurst > 0.55 else '📉 mean-rev' if hurst < 0.45 else '⚪ random'}")
-        lines.append(f"  BB %B: {bb_pct:.2f}")
-        lines.append(f"  Vol surge: {vol_surge:.1f}x {'🔥' if vol_surge > 1.5 else ''}")
-        lines.append(f"  EMA alignment: {ema_align:.2f}")
+        if s4_pass:
+            lines.append("Stage 4 (Bearish) — PASS")
+        else:
+            lines.append("Stage 4 (Bearish) — FAIL")
+            for f in s4_fail[:3]:
+                lines.append(f"  - {esc(f)}")
 
         lines.append("")
 
-        # Suggested action
-        if s2_pass and macd > macd_sig and rsi < 70:
-            lines.append("💡 <b>Suggestion: CALL candidate</b>")
-            atm = round(price / 5) * 5
-            lines.append(f"  Strikes: ATM ${atm} | OTM ${atm + 5}")
-            lines.append(f"  DTE: 14-30 days")
-        elif s4_pass and macd < macd_sig and rsi > 30:
-            lines.append("💡 <b>Suggestion: PUT candidate</b>")
-            atm = round(price / 5) * 5
-            lines.append(f"  Strikes: ATM ${atm} | OTM ${atm - 5}")
-            lines.append(f"  DTE: 14-30 days")
-        else:
-            lines.append("⏸ <b>No clear setup — watch only</b>")
+        # Key technicals
+        if features:
+            rsi = features.get("rsi_14", 0)
+            macd = features.get("macd", 0)
+            macd_sig = features.get("macd_signal", 0)
+            adx = features.get("adx_14", 0)
+            hurst = features.get("hurst", 0)
+            bb_pct = features.get("bb_pct_b", 0)
+            vol_surge = features.get("volume_surge", 1)
+            ema_align = features.get("ema_alignment_score", 0)
 
-    lines.append("\n<i>⚠️ Based on daily close data, not real-time</i>")
-    await update.message.reply_text("\n".join(lines), parse_mode="HTML")
+            lines.append("<b>Technical Indicators:</b>")
+            lines.append(f"  RSI(14): {rsi:.1f}")
+            lines.append(f"  MACD: {macd:.3f} ({'above' if macd > macd_sig else 'below'} signal)")
+            lines.append(f"  ADX(14): {adx:.1f} ({'trending' if adx > 25 else 'no trend'})")
+            lines.append(f"  Hurst: {hurst:.3f} ({'trending' if hurst > 0.55 else 'mean-rev' if hurst < 0.45 else 'random'})")
+            lines.append(f"  BB %B: {bb_pct:.2f}")
+            lines.append(f"  Vol surge: {vol_surge:.1f}x")
+            lines.append(f"  EMA alignment: {ema_align:.2f}")
+
+            lines.append("")
+
+            # Suggested action
+            if s2_pass and macd > macd_sig and rsi < 70:
+                lines.append("<b>Suggestion: CALL candidate</b>")
+                atm = round(price / 5) * 5
+                lines.append(f"  Strikes: ATM {atm} | OTM {atm + 5}")
+                lines.append(f"  DTE: 14-30 days")
+            elif s4_pass and macd < macd_sig and rsi > 30:
+                lines.append("<b>Suggestion: PUT candidate</b>")
+                atm = round(price / 5) * 5
+                lines.append(f"  Strikes: ATM {atm} | OTM {atm - 5}")
+                lines.append(f"  DTE: 14-30 days")
+            else:
+                lines.append("<b>No clear setup — watch only</b>")
+
+        lines.append("\n<i>Based on daily close data, not real-time</i>")
+        await update.message.reply_text("\n".join(lines), parse_mode="HTML")
+    except Exception as e:
+        logger.exception(f"Error analyzing {ticker}")
+        await update.message.reply_text(f"Error analyzing {ticker}: {esc(str(e))}")
 
 
 async def cmd_scan(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -268,7 +277,7 @@ async def cmd_scan(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if bullish:
         lines.append(f"<b>🟢 BULLISH ({len(bullish)}):</b>")
         for t, p, s in bullish[:7]:
-            lines.append(f"  ${t} @ ${p:.2f} (score {s})")
+            lines.append(f"  {t} @ {p:.2f} (score {s})")
     else:
         lines.append("🟢 No bullish setups")
 
@@ -276,7 +285,7 @@ async def cmd_scan(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if bearish:
         lines.append(f"<b>🔴 BEARISH ({len(bearish)}):</b>")
         for t, p, s in bearish[:7]:
-            lines.append(f"  ${t} @ ${p:.2f} (score {s})")
+            lines.append(f"  {t} @ {p:.2f} (score {s})")
     else:
         lines.append("🔴 No bearish setups")
 
@@ -407,9 +416,9 @@ async def cmd_watchlist(update: Update, context: ContextTypes.DEFAULT_TYPE):
             s2, _ = check_stage2(bars)
             s4, _ = check_stage4(bars)
             if s2:
-                stage2_list.append(f"${inst['ticker']} @ ${bars[-1].close:.2f}")
+                stage2_list.append(f"{inst['ticker']} @ {bars[-1].close:.2f}")
             if s4:
-                stage4_list.append(f"${inst['ticker']} @ ${bars[-1].close:.2f}")
+                stage4_list.append(f"{inst['ticker']} @ {bars[-1].close:.2f}")
         except Exception:
             continue
 
@@ -427,6 +436,23 @@ async def unknown_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not auth_check(update):
         return
     await update.message.reply_text("Unknown command. Try /help")
+
+
+async def plain_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Handle plain text messages — show chat ID for debugging."""
+    chat_id = update.effective_chat.id
+    logger.info(f"Plain text from chat_id={chat_id}: {update.message.text}")
+    if ALLOWED_CHAT_ID and chat_id != ALLOWED_CHAT_ID:
+        await update.message.reply_text(
+            f"Your chat ID: {chat_id}\n"
+            f"Authorized ID: {ALLOWED_CHAT_ID}\n"
+            f"⚠️ Mismatch — update TELEGRAM_CHAT_ID in .env"
+        )
+        return
+    await update.message.reply_text(
+        f"Chat ID: {chat_id} ✅\n"
+        "I respond to commands only. Try /help"
+    )
 
 
 # ================================================================
@@ -470,6 +496,7 @@ def main():
     app.add_handler(CommandHandler("status", cmd_status))
     app.add_handler(CommandHandler("watchlist", cmd_watchlist))
     app.add_handler(MessageHandler(filters.COMMAND, unknown_command))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, plain_text))
 
     # Start polling (blocks until Ctrl+C)
     app.run_polling(allowed_updates=Update.ALL_TYPES)
