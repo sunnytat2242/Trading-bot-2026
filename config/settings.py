@@ -1,19 +1,28 @@
 """
 Configuration loader — single source of truth.
 
+Uses Pydantic v2 for runtime validation. Invalid configs are rejected
+at startup with clear error messages (e.g., negative loss cap, inverted
+DTE range). Learned from ThetaGang's battle-tested config system.
+
 Usage:
     from config.settings import settings
     print(settings.ibkr.host)
     print(settings.risk.max_risk_per_trade_pct)
 """
 
+from __future__ import annotations
+
+import logging
 import os
 import re
-from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 import yaml
+from pydantic import BaseModel, Field, model_validator
+
+logger = logging.getLogger(__name__)
 
 
 # ---- Path resolution ----
@@ -60,36 +69,38 @@ def _load_yaml() -> dict:
     return _resolve_env_vars(raw, secrets)
 
 
-# ---- Config dataclasses ----
-# These provide attribute access with type hints.
+# ---- Config models (Pydantic v2) ----
+# These provide attribute access with runtime validation.
 # Any new section in settings.yaml needs a corresponding class here.
 
-@dataclass
-class IBKRConfig:
+class IBKRConfig(BaseModel):
     host: str = "127.0.0.1"
-    port: int = 7497
-    client_id: int = 1
-    timeout_sec: int = 30
-    max_data_lines: int = 100
-    snapshot_scan_size: int = 50
-    greeks_stream_size: int = 8
-    persistent_stream_size: int = 3
-    watchdog_interval_sec: int = 5
-    reconnect_delay_sec: float = 1.5
-    max_reconnect_attempts: int = 10
-    snapshot_pacing_sec: float = 0.2
-    greeks_settle_sec: float = 1.0
+    port: int = Field(default=7497, gt=0, le=65535)
+    client_id: int = Field(default=1, ge=0)
+    timeout_sec: int = Field(default=30, gt=0)
+    max_data_lines: int = Field(default=100, gt=0, le=200)
+    snapshot_scan_size: int = Field(default=50, gt=0)
+    greeks_stream_size: int = Field(default=8, gt=0)
+    persistent_stream_size: int = Field(default=3, gt=0)
+    watchdog_interval_sec: int = Field(default=5, gt=0)
+    reconnect_delay_sec: float = Field(default=1.5, gt=0)
+    max_reconnect_attempts: int = Field(default=10, gt=0)
+    snapshot_pacing_sec: float = Field(default=0.2, ge=0)
+    greeks_settle_sec: float = Field(default=1.0, ge=0)
+
+    model_config = {"frozen": False}
 
 
-@dataclass
-class DatabaseConfig:
+class DatabaseConfig(BaseModel):
     host: str = "localhost"
-    port: int = 5432
+    port: int = Field(default=5432, gt=0, le=65535)
     name: str = "trading_bot"
     user: str = "bot"
     password: str = ""
-    pool_min: int = 2
-    pool_max: int = 10
+    pool_min: int = Field(default=2, gt=0)
+    pool_max: int = Field(default=10, gt=0)
+
+    model_config = {"frozen": False}
 
     @property
     def dsn(self) -> str:
@@ -100,113 +111,177 @@ class DatabaseConfig:
         return f"postgresql+asyncpg://{self.user}:{self.password}@{self.host}:{self.port}/{self.name}"
 
 
-@dataclass
-class PolygonConfig:
+class PolygonConfig(BaseModel):
     api_key: str = ""
     base_url: str = "https://api.polygon.io"
-    news_poll_interval_sec: int = 300
-    rate_limit_per_min: int = 5
+    news_poll_interval_sec: int = Field(default=300, gt=0)
+    rate_limit_per_min: int = Field(default=5, gt=0)
+
+    model_config = {"frozen": False}
 
 
-@dataclass
-class TelegramConfig:
+class TelegramConfig(BaseModel):
     bot_token: str = ""
     chat_id: str = ""
     enabled: bool = True
 
-
-@dataclass
-class RiskConfig:
-    max_risk_per_trade_pct: float = 0.01
-    daily_loss_cap_pct: float = 0.015
-    daily_protect_trigger_usd: float = 500
-    max_open_positions: int = 5
-    max_per_sector: int = 2
-    max_correlated_positions: int = 3
-    correlation_block_threshold: float = 0.75
-    correlation_resume_threshold: float = 0.65
-    correlation_lookback_days: int = 10
-    portfolio_beta_cap: float = 2.0
-    max_premium_at_risk_pct: float = 0.08
-    max_daily_slippage_pct: float = 0.005
-    pdt_limit: int = 3
-    account_min_for_no_pdt: int = 25000
+    model_config = {"frozen": False}
 
 
-@dataclass
-class SizingConfig:
-    streak_scale: dict = field(default_factory=lambda: {
+class RiskConfig(BaseModel):
+    max_risk_per_trade_pct: float = Field(default=0.01, gt=0, le=0.10)
+    daily_loss_cap_pct: float = Field(default=0.015, gt=0, le=0.20)
+    daily_protect_trigger_usd: float = Field(default=500, gt=0)
+    max_open_positions: int = Field(default=5, gt=0, le=50)
+    max_per_sector: int = Field(default=2, gt=0)
+    max_correlated_positions: int = Field(default=3, gt=0)
+    correlation_block_threshold: float = Field(default=0.75, gt=0, le=1.0)
+    correlation_resume_threshold: float = Field(default=0.65, gt=0, le=1.0)
+    correlation_lookback_days: int = Field(default=10, gt=0)
+    portfolio_beta_cap: float = Field(default=2.0, gt=0)
+    max_premium_at_risk_pct: float = Field(default=0.08, gt=0, le=1.0)
+    max_daily_slippage_pct: float = Field(default=0.005, ge=0, le=0.10)
+    pdt_limit: int = Field(default=3, ge=0, le=3)
+    account_min_for_no_pdt: int = Field(default=25000, gt=0)
+
+    model_config = {"frozen": False}
+
+    @model_validator(mode="after")
+    def check_correlation_thresholds(self):
+        if self.correlation_resume_threshold >= self.correlation_block_threshold:
+            raise ValueError(
+                f"correlation_resume_threshold ({self.correlation_resume_threshold}) "
+                f"must be less than correlation_block_threshold ({self.correlation_block_threshold})"
+            )
+        return self
+
+
+class SizingConfig(BaseModel):
+    streak_scale: dict = Field(default_factory=lambda: {
         "loss_2": 0.75, "loss_3": 0.50, "loss_4_plus": 0.25,
         "win_3": 1.00, "win_5_plus": 1.25
     })
-    drawdown_ladder: dict = field(default_factory=lambda: {
+    drawdown_ladder: dict = Field(default_factory=lambda: {
         "pct_5": 0.75, "pct_8": 0.50, "pct_10": 0, "pct_15": -1
     })
 
-
-@dataclass
-class OptionsConfig:
-    min_dte: int = 7
-    preferred_dte_min: int = 14
-    preferred_dte_max: int = 30
-    min_open_interest: int = 500
-    preferred_open_interest: int = 1000
-    max_spread_pct: float = 0.10
-    max_spread_abs: float = 0.15
-    min_daily_volume: int = 100
-    premium_decay_stop_pct: float = 0.40
-    premium_check_interval_min: int = 30
-    delta_min: float = 0.30
-    delta_max: float = 0.50
+    model_config = {"frozen": False}
 
 
-@dataclass
-class SignalConfig:
-    ml_confidence_threshold: float = 0.60
-    ensemble_min_models_agree: int = 2
-    min_confirming_indicators: int = 2
-    min_rr_ratio: float = 3.0
-    min_rr_ratio_swing: float = 5.0
-    min_edge_multiplier: float = 2.0
-    min_pattern_win_rate: float = 0.55
-    min_pattern_occurrences: int = 30
-    high_confidence_override: float = 0.80
+class OptionsConfig(BaseModel):
+    min_dte: int = Field(default=7, ge=0)
+    preferred_dte_min: int = Field(default=14, ge=0)
+    preferred_dte_max: int = Field(default=30, gt=0)
+    min_open_interest: int = Field(default=500, ge=0)
+    preferred_open_interest: int = Field(default=1000, ge=0)
+    max_spread_pct: float = Field(default=0.10, gt=0, le=1.0)
+    max_spread_abs: float = Field(default=0.15, gt=0)
+    min_daily_volume: int = Field(default=100, ge=0)
+    premium_decay_stop_pct: float = Field(default=0.40, gt=0, le=1.0)
+    premium_check_interval_min: int = Field(default=30, gt=0)
+    delta_min: float = Field(default=0.30, gt=0, le=1.0)
+    delta_max: float = Field(default=0.50, gt=0, le=1.0)
+
+    model_config = {"frozen": False}
+
+    @model_validator(mode="after")
+    def check_dte_range(self):
+        if self.preferred_dte_min >= self.preferred_dte_max:
+            raise ValueError(
+                f"preferred_dte_min ({self.preferred_dte_min}) "
+                f"must be less than preferred_dte_max ({self.preferred_dte_max})"
+            )
+        if self.min_dte > self.preferred_dte_min:
+            raise ValueError(
+                f"min_dte ({self.min_dte}) must be ≤ preferred_dte_min ({self.preferred_dte_min})"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def check_delta_range(self):
+        if self.delta_min >= self.delta_max:
+            raise ValueError(
+                f"delta_min ({self.delta_min}) must be less than delta_max ({self.delta_max})"
+            )
+        return self
 
 
-@dataclass
-class RegimeConfig:
-    adx_trending_threshold: int = 25
-    adx_mean_rev_threshold: int = 20
-    hurst_trending_threshold: float = 0.55
-    hurst_mean_rev_threshold: float = 0.45
-    vix_crisis_percentile: int = 90
-    vix_high_vol_percentile: int = 70
-    vix_low_vol_percentile: int = 20
-    realized_vol_high_ratio: float = 1.5
-    spy_direction_change_choppy: int = 3
-    update_interval_min: int = 30
-    hurst_lookback_days: int = 60
+class SignalConfig(BaseModel):
+    ml_confidence_threshold: float = Field(default=0.60, ge=0, le=1.0)
+    ensemble_min_models_agree: int = Field(default=2, gt=0)
+    min_confirming_indicators: int = Field(default=2, ge=0)
+    min_rr_ratio: float = Field(default=3.0, gt=0)
+    min_rr_ratio_swing: float = Field(default=5.0, gt=0)
+    min_edge_multiplier: float = Field(default=2.0, gt=0)
+    min_pattern_win_rate: float = Field(default=0.55, gt=0, le=1.0)
+    min_pattern_occurrences: int = Field(default=30, gt=0)
+    high_confidence_override: float = Field(default=0.80, ge=0, le=1.0)
+
+    model_config = {"frozen": False}
 
 
-@dataclass
-class MarketHoursConfig:
-    no_trade_open_min: int = 30
-    no_trade_close_min: int = 15
+class RegimeConfig(BaseModel):
+    adx_trending_threshold: int = Field(default=25, gt=0, le=100)
+    adx_mean_rev_threshold: int = Field(default=20, gt=0, le=100)
+    hurst_trending_threshold: float = Field(default=0.55, gt=0, le=1.0)
+    hurst_mean_rev_threshold: float = Field(default=0.45, gt=0, le=1.0)
+    vix_crisis_percentile: int = Field(default=90, gt=0, le=100)
+    vix_high_vol_percentile: int = Field(default=70, gt=0, le=100)
+    vix_low_vol_percentile: int = Field(default=20, gt=0, le=100)
+    realized_vol_high_ratio: float = Field(default=1.5, gt=0)
+    spy_direction_change_choppy: int = Field(default=3, gt=0)
+    update_interval_min: int = Field(default=30, gt=0)
+    hurst_lookback_days: int = Field(default=60, gt=0)
+
+    model_config = {"frozen": False}
+
+    @model_validator(mode="after")
+    def check_vix_percentiles(self):
+        if not (self.vix_low_vol_percentile < self.vix_high_vol_percentile < self.vix_crisis_percentile):
+            raise ValueError(
+                f"VIX percentiles must be in order: "
+                f"low ({self.vix_low_vol_percentile}) < "
+                f"high ({self.vix_high_vol_percentile}) < "
+                f"crisis ({self.vix_crisis_percentile})"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def check_hurst_thresholds(self):
+        if self.hurst_mean_rev_threshold >= self.hurst_trending_threshold:
+            raise ValueError(
+                f"hurst_mean_rev_threshold ({self.hurst_mean_rev_threshold}) "
+                f"must be less than hurst_trending_threshold ({self.hurst_trending_threshold})"
+            )
+        return self
+
+
+class MarketHoursConfig(BaseModel):
+    no_trade_open_min: int = Field(default=30, ge=0)
+    no_trade_close_min: int = Field(default=15, ge=0)
     pre_market_scan_time: str = "08:30"
     market_open: str = "09:30"
     market_close: str = "16:00"
     timezone: str = "US/Eastern"
 
+    model_config = {"frozen": False}
 
-@dataclass
-class DataConfig:
-    historical_daily_years: int = 2
-    historical_1h_months: int = 6
-    historical_5m_days: int = 30
-    iv_surface_tickers: int = 20
-    iv_surface_history_weeks: int = 52
-    bar_partition_months: int = 12
-    feature_warmup_bars: int = 252
+
+class DataConfig(BaseModel):
+    historical_daily_years: int = Field(default=2, gt=0)
+    historical_1h_months: int = Field(default=6, gt=0)
+    historical_5m_days: int = Field(default=30, gt=0)
+    iv_surface_tickers: int = Field(default=20, gt=0)
+    iv_surface_history_weeks: int = Field(default=52, gt=0)
+    bar_partition_months: int = Field(default=12, gt=0)
+    feature_warmup_bars: int = Field(default=252, gt=0)
+
+    model_config = {"frozen": False}
+
+
+# ---- Sensitive fields (redacted in log output) ----
+
+_SENSITIVE_FIELDS = {"password", "api_key", "bot_token"}
 
 
 # ---- Master settings object ----
@@ -243,6 +318,36 @@ class Settings:
     @property
     def is_paper(self) -> bool:
         return self.mode == "paper"
+
+    def log_config_summary(self) -> None:
+        """Log all active settings at startup. Redacts sensitive fields."""
+        logger.info(f"=== Configuration Summary (mode={self.mode}) ===")
+        sections = [
+            ("ibkr", self.ibkr),
+            ("database", self.database),
+            ("polygon", self.polygon),
+            ("telegram", self.telegram),
+            ("risk", self.risk),
+            ("sizing", self.sizing),
+            ("options", self.options),
+            ("signals", self.signals),
+            ("regime", self.regime),
+            ("market_hours", self.market_hours),
+            ("data", self.data),
+        ]
+        for section_name, config in sections:
+            if isinstance(config, BaseModel):
+                fields = config.model_dump()
+            else:
+                fields = vars(config)
+            parts = []
+            for key, value in fields.items():
+                if key in _SENSITIVE_FIELDS and value:
+                    parts.append(f"{key}=***REDACTED***")
+                else:
+                    parts.append(f"{key}={value}")
+            logger.info(f"  [{section_name}] {', '.join(parts)}")
+        logger.info("=== End Configuration ===")
 
     def __repr__(self):
         return f"Settings(mode={self.mode}, ibkr_port={self.ibkr.port})"

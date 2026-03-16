@@ -98,6 +98,10 @@ def compute_technical_features(bars: list[Bar]) -> dict[str, float]:
     # Stochastic oscillator
     features["stochastic_k"], features["stochastic_d"] = _stochastic(highs, lows, closes, 14, 3)
 
+    # ---- Regime classification inputs ----
+    features["adx_14"] = _adx(highs, lows, closes, 14)
+    features["hurst"] = _hurst_exponent(closes[-60:])  # 60-day lookback per settings
+
     return features
 
 
@@ -249,3 +253,148 @@ def _stochastic(
     k = k_values[0]  # current %K
     d = float(np.mean(k_values))  # %D = SMA of last d_period %K values
     return float(k), d
+
+
+def _adx(
+    highs: np.ndarray, lows: np.ndarray, closes: np.ndarray, period: int = 14,
+) -> float:
+    """
+    Average Directional Index — measures trend strength (not direction).
+
+    ADX > 25 = trending, ADX < 20 = range-bound/choppy.
+    Uses Wilder's smoothing (same as ATR/RSI).
+
+    Steps:
+        1. Compute +DM / -DM (directional movement)
+        2. Smooth +DM, -DM, and TR with Wilder's method
+        3. +DI = 100 * smoothed(+DM) / smoothed(TR)
+        4. -DI = 100 * smoothed(-DM) / smoothed(TR)
+        5. DX = 100 * abs(+DI - -DI) / (+DI + -DI)
+        6. ADX = Wilder's smooth of DX series
+    """
+    n = len(highs)
+    if n < period + 1:
+        return 0.0
+
+    # Step 1: +DM, -DM, TR for each bar
+    plus_dm = np.zeros(n - 1)
+    minus_dm = np.zeros(n - 1)
+    tr = np.zeros(n - 1)
+
+    for i in range(1, n):
+        up_move = highs[i] - highs[i - 1]
+        down_move = lows[i - 1] - lows[i]
+
+        if up_move > down_move and up_move > 0:
+            plus_dm[i - 1] = up_move
+        if down_move > up_move and down_move > 0:
+            minus_dm[i - 1] = down_move
+
+        tr[i - 1] = max(
+            highs[i] - lows[i],
+            abs(highs[i] - closes[i - 1]),
+            abs(lows[i] - closes[i - 1]),
+        )
+
+    if len(tr) < period:
+        return 0.0
+
+    # Step 2: Wilder's smoothing — seed with SMA, then exponential
+    smooth_plus_dm = np.mean(plus_dm[:period])
+    smooth_minus_dm = np.mean(minus_dm[:period])
+    smooth_tr = np.mean(tr[:period])
+
+    dx_values = []
+
+    for i in range(period, len(tr)):
+        smooth_plus_dm = (smooth_plus_dm * (period - 1) + plus_dm[i]) / period
+        smooth_minus_dm = (smooth_minus_dm * (period - 1) + minus_dm[i]) / period
+        smooth_tr = (smooth_tr * (period - 1) + tr[i]) / period
+
+        # Step 3-4: DI values
+        if smooth_tr == 0:
+            continue
+        plus_di = 100.0 * smooth_plus_dm / smooth_tr
+        minus_di = 100.0 * smooth_minus_dm / smooth_tr
+
+        # Step 5: DX
+        di_sum = plus_di + minus_di
+        if di_sum == 0:
+            dx_values.append(0.0)
+        else:
+            dx_values.append(100.0 * abs(plus_di - minus_di) / di_sum)
+
+    if len(dx_values) < period:
+        return float(np.mean(dx_values)) if dx_values else 0.0
+
+    # Step 6: ADX = Wilder's smooth of DX
+    adx = np.mean(dx_values[:period])
+    for i in range(period, len(dx_values)):
+        adx = (adx * (period - 1) + dx_values[i]) / period
+
+    return float(adx)
+
+
+def _hurst_exponent(closes: np.ndarray, max_lag: int = 20) -> float:
+    """
+    Hurst exponent via Rescaled Range (R/S) analysis.
+
+    H < 0.5 → mean-reverting
+    H = 0.5 → random walk
+    H > 0.5 → trending (persistent)
+
+    Clamped to [0, 1]. Returns 0.5 (random walk) on error.
+    """
+    n = len(closes)
+    if n < max_lag * 2:
+        return 0.5  # insufficient data
+
+    # Log returns (more stable than raw prices)
+    returns = np.diff(np.log(closes))
+    if len(returns) < max_lag * 2:
+        return 0.5
+
+    lags = range(2, max_lag + 1)
+    rs_values = []
+
+    for lag in lags:
+        # Split into non-overlapping chunks of size `lag`
+        n_chunks = len(returns) // lag
+        if n_chunks < 1:
+            continue
+
+        rs_for_lag = []
+        for chunk_idx in range(n_chunks):
+            chunk = returns[chunk_idx * lag: (chunk_idx + 1) * lag]
+            mean_chunk = np.mean(chunk)
+            cumdev = np.cumsum(chunk - mean_chunk)
+            R = np.max(cumdev) - np.min(cumdev)
+            S = np.std(chunk, ddof=1)
+            if S > 0:
+                rs_for_lag.append(R / S)
+
+        if rs_for_lag:
+            rs_values.append((lag, np.mean(rs_for_lag)))
+
+    if len(rs_values) < 3:
+        return 0.5
+
+    # Linear regression of log(R/S) vs log(lag) → slope = H
+    log_lags = np.array([np.log(x[0]) for x in rs_values])
+    log_rs = np.array([np.log(x[1]) for x in rs_values])
+
+    # Simple OLS: H = slope of best fit
+    n_pts = len(log_lags)
+    sum_x = np.sum(log_lags)
+    sum_y = np.sum(log_rs)
+    sum_xy = np.sum(log_lags * log_rs)
+    sum_x2 = np.sum(log_lags ** 2)
+
+    denom = n_pts * sum_x2 - sum_x ** 2
+    if denom == 0:
+        return 0.5
+
+    H = (n_pts * sum_xy - sum_x * sum_y) / denom
+
+    # Clamp to [0, 1]
+    return float(max(0.0, min(1.0, H)))

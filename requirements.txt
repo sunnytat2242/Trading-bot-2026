@@ -6,6 +6,7 @@
 # ---- Core ----
 python-dotenv==1.0.1
 pyyaml==6.0.2
+pydantic>=2.0,<3.0
 
 # ---- IBKR API ----
 ib_insync==0.9.86
@@ -33,6 +34,9 @@ python-telegram-bot==21.9
 # ---- HTTP Clients ----
 requests==2.32.3
 aiohttp==3.11.11
+
+# ---- Trading Calendar ----
+exchange-calendars>=4.0,<5.0
 
 # ---- Scheduling ----
 apscheduler==3.10.4

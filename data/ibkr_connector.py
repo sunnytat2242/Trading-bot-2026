@@ -23,16 +23,27 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Optional
 
-from ib_insync import IB, Trade, Position, Contract, Fill
+from ib_insync import IB, Trade, Position, Contract, Fill, Stock
 
 from config.settings import settings
 from core.events import event_bus, EventType
 from core.models import ConnectionState
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass
+class _Subscription:
+    """Tracked data subscription for replay after reconnect."""
+    contract: Contract
+    req_id: int
+    sub_type: str  # "mkt_data" | "realtime_bars" | "historical"
+    kwargs: dict = field(default_factory=dict)
+    description: str = ""
 
 
 class IBKRConnector:
@@ -60,6 +71,15 @@ class IBKRConnector:
 
         # Data line tracking (100-line IBKR limit)
         self._active_data_lines: dict[int, str] = {}  # reqId → description
+
+        # Subscription registry — tracks active streams for replay after reconnect
+        # Learned from ThetaGang/PyOptionTrader: after TWS restart, isConnected()
+        # returns True but data streams are silently dead. Must replay them.
+        self._subscriptions: dict[int, _Subscription] = {}  # reqId → Subscription
+
+        # Probe contract — verifies data actually flows after reconnect
+        self._probe_contract: Contract = Stock("SPY", "SMART", "USD")
+        self._probe_timeout_sec: float = 5.0
 
     # ================================================================
     # Connection lifecycle
@@ -201,6 +221,15 @@ class IBKRConnector:
 
                 # Reconcile offline fills
                 await self._reconcile_offline_fills()
+
+                # Replay data subscriptions and verify connection quality
+                await self._replay_subscriptions()
+                probe_ok = await self._probe_connection()
+                if not probe_ok:
+                    logger.warning(
+                        "Reconnected but probe failed — data may be stale. "
+                        "Check TWS market data subscriptions."
+                    )
 
                 self.state.connected = True
                 self.state.reconnect_count += 1
@@ -397,6 +426,85 @@ class IBKRConnector:
         self.state.data_lines_in_use = self.data_lines_used
         if removed:
             logger.debug(f"Released data line: {removed} (now using {self.data_lines_used})")
+
+    # ================================================================
+    # Subscription registry (replay after reconnect)
+    # ================================================================
+
+    def register_subscription(
+        self, req_id: int, contract: Contract,
+        sub_type: str, description: str, **kwargs,
+    ) -> None:
+        """
+        Track an active data subscription for replay after reconnect.
+
+        Call this after every reqMktData / reqRealTimeBars call.
+        """
+        self._subscriptions[req_id] = _Subscription(
+            contract=contract, req_id=req_id, sub_type=sub_type,
+            kwargs=kwargs, description=description,
+        )
+        logger.debug(f"Registered subscription: {description} (reqId={req_id})")
+
+    def unregister_subscription(self, req_id: int) -> None:
+        """Remove a subscription from the registry (when intentionally cancelled)."""
+        removed = self._subscriptions.pop(req_id, None)
+        if removed:
+            logger.debug(f"Unregistered subscription: {removed.description}")
+
+    async def _replay_subscriptions(self) -> int:
+        """
+        Re-subscribe to all tracked data streams after reconnect.
+
+        Without this, after TWS restart isConnected() is True but
+        all data streams are silently dead. Learned from ThetaGang.
+        """
+        replayed = 0
+        for req_id, sub in list(self._subscriptions.items()):
+            try:
+                if sub.sub_type == "mkt_data":
+                    self.ib.reqMktData(sub.contract, **sub.kwargs)
+                elif sub.sub_type == "realtime_bars":
+                    self.ib.reqRealTimeBars(sub.contract, **sub.kwargs)
+                # historical subs are one-shot, don't replay
+                replayed += 1
+                logger.info(f"Replayed subscription: {sub.description}")
+            except Exception as e:
+                logger.error(f"Failed to replay {sub.description}: {e}")
+        logger.info(f"Replayed {replayed}/{len(self._subscriptions)} subscriptions")
+        return replayed
+
+    # ================================================================
+    # Probe contract (verify data flows after reconnect)
+    # ================================================================
+
+    async def _probe_connection(self) -> bool:
+        """
+        Request a SPY quote to verify data streams are actually alive.
+
+        After TWS restart, TCP may be up but data dead. This catches that.
+        Only runs during market hours (off-hours SPY has no quotes).
+        """
+        try:
+            from core.clock import market_clock
+            if not market_clock.is_market_open():
+                logger.debug("Probe skipped — market closed (SPY has no quotes)")
+                return True  # Assume OK during off-hours
+
+            ticker = self.ib.reqMktData(self._probe_contract, snapshot=True)
+            checks = int(self._probe_timeout_sec / 0.1)
+            for _ in range(checks):
+                await asyncio.sleep(0.1)
+                if ticker.last is not None or ticker.close is not None:
+                    self.ib.cancelMktData(self._probe_contract)
+                    logger.info("Probe: connection verified (SPY data flowing)")
+                    return True
+            self.ib.cancelMktData(self._probe_contract)
+            logger.error("Probe: TIMEOUT — data streams may be dead despite TCP up")
+            return False
+        except Exception as e:
+            logger.error(f"Probe failed: {e}")
+            return False
 
     # ================================================================
     # Account info
