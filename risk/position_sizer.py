@@ -11,9 +11,164 @@ Usage:
     from risk.position_sizer import calculate_position_size
 """
 
-# TODO: Implement in Phase 3 (Task: Signal + Risk Layer)
-# - Formula-driven sizing with spread cost
-# - Streak scaling multiplier (Rule 1)
-# - Drawdown ladder multiplier (Rule 7, overrides streak)
-# - Regime size cap (Rule 9)
-# - Pyramiding risk constraint (Fix #2)
+from __future__ import annotations
+
+import logging
+import math
+from dataclasses import dataclass
+from typing import Optional
+
+from config.settings import settings
+from core.models import Regime
+
+logger = logging.getLogger(__name__)
+
+# Options multiplier (1 contract = 100 shares)
+OPTIONS_MULTIPLIER = 100
+
+# Pyramiding allocation (must sum to 1.0)
+PYRAMID_ALLOCATION = {
+    "entry_1": 0.50,
+    "pyramid_2": 0.30,
+    "pyramid_3": 0.20,
+}
+
+
+@dataclass
+class PositionSizeResult:
+    """Result of position sizing calculation."""
+    contracts: int
+    risk_per_contract: float
+    total_risk: float
+    risk_budget: float
+    streak_multiplier: float
+    drawdown_multiplier: float
+    regime_multiplier: float
+    combined_multiplier: float
+    reason: Optional[str] = None  # set when contracts=0
+
+
+def calculate_position_size(
+    account_value: float,
+    entry_price: float,
+    stop_price: float,
+    spread_cost: float,
+    regime_multiplier: float,
+    streak_multiplier: float = 1.0,
+    drawdown_multiplier: float = 1.0,
+    leg: str = "entry_1",
+) -> PositionSizeResult:
+    """
+    Calculate number of option contracts for a trade.
+
+    Args:
+        account_value: Current account equity.
+        entry_price: Option premium at entry (ask side).
+        stop_price: Option premium at stop level (bid side estimate).
+        spread_cost: Bid-ask spread cost per contract.
+        regime_multiplier: From regime classifier (0.0 for crisis, 1.0 for trending).
+        streak_multiplier: From RiskState.size_multiplier_streak.
+        drawdown_multiplier: From drawdown_tracker.get_size_multiplier().
+        leg: Pyramid leg — "entry_1" (50%), "pyramid_2" (30%), "pyramid_3" (20%).
+
+    Returns:
+        PositionSizeResult with contract count and breakdown.
+    """
+    # Risk budget: 1% of account (configurable)
+    max_risk_pct = settings.risk.max_risk_per_trade_pct
+    full_risk_budget = account_value * max_risk_pct
+
+    # Apply pyramid allocation
+    allocation = PYRAMID_ALLOCATION.get(leg, 1.0)
+    risk_budget = full_risk_budget * allocation
+
+    # Effective stop: how much we lose per contract if stopped out
+    # Spread cost is NEVER ignored (Rule 6, Fix #1)
+    effective_stop = abs(entry_price - stop_price) + spread_cost
+
+    # Sanity checks
+    if effective_stop <= 0:
+        return PositionSizeResult(
+            contracts=0, risk_per_contract=0, total_risk=0,
+            risk_budget=risk_budget,
+            streak_multiplier=streak_multiplier,
+            drawdown_multiplier=drawdown_multiplier,
+            regime_multiplier=regime_multiplier,
+            combined_multiplier=0,
+            reason="effective_stop <= 0 (stop too tight or invalid)",
+        )
+
+    if account_value <= 0:
+        return PositionSizeResult(
+            contracts=0, risk_per_contract=0, total_risk=0,
+            risk_budget=0,
+            streak_multiplier=streak_multiplier,
+            drawdown_multiplier=drawdown_multiplier,
+            regime_multiplier=regime_multiplier,
+            combined_multiplier=0,
+            reason="account_value <= 0",
+        )
+
+    # Risk per contract (options: multiply by 100)
+    risk_per_contract = effective_stop * OPTIONS_MULTIPLIER
+
+    # Raw contract count before multipliers
+    raw_contracts = risk_budget / risk_per_contract
+
+    # Combined multiplier: drawdown overrides streak when active (Rule 7)
+    if drawdown_multiplier <= 0:
+        combined = 0.0  # paused or stopped
+    elif drawdown_multiplier < 1.0:
+        combined = drawdown_multiplier * regime_multiplier  # drawdown active, ignore streak
+    else:
+        combined = streak_multiplier * regime_multiplier
+
+    # Apply multiplier and floor
+    final_contracts = max(0, math.floor(raw_contracts * combined))
+
+    total_risk = final_contracts * risk_per_contract
+
+    result = PositionSizeResult(
+        contracts=final_contracts,
+        risk_per_contract=round(risk_per_contract, 2),
+        total_risk=round(total_risk, 2),
+        risk_budget=round(risk_budget, 2),
+        streak_multiplier=streak_multiplier,
+        drawdown_multiplier=drawdown_multiplier,
+        regime_multiplier=regime_multiplier,
+        combined_multiplier=round(combined, 4),
+    )
+
+    if final_contracts == 0 and combined > 0:
+        result.reason = "risk_budget too small for 1 contract at this stop width"
+    elif final_contracts == 0:
+        result.reason = f"trading restricted (combined_multiplier={combined})"
+
+    logger.debug(
+        f"Position size: {final_contracts} contracts | "
+        f"budget=${risk_budget:.0f} | risk/contract=${risk_per_contract:.2f} | "
+        f"multiplier={combined:.2f} ({leg})"
+    )
+
+    return result
+
+
+def max_premium_check(
+    contracts: int,
+    entry_price: float,
+    account_value: float,
+) -> tuple[bool, str]:
+    """
+    Verify total premium at risk doesn't exceed max_premium_at_risk_pct.
+
+    Returns (passes, reason).
+    """
+    total_premium = contracts * entry_price * OPTIONS_MULTIPLIER
+    max_allowed = account_value * settings.risk.max_premium_at_risk_pct
+
+    if total_premium > max_allowed:
+        return False, (
+            f"total premium ${total_premium:.0f} exceeds "
+            f"{settings.risk.max_premium_at_risk_pct:.0%} cap (${max_allowed:.0f})"
+        )
+    return True, "ok"
