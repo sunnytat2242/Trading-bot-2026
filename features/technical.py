@@ -40,6 +40,16 @@ def compute_technical_features(bars: list[Bar]) -> dict[str, float]:
     lows = np.array([b.low for b in bars])
     volumes = np.array([b.volume for b in bars], dtype=float)
 
+    # Drop bars with NaN values (e.g. from yfinance gaps)
+    valid = ~(np.isnan(closes) | np.isnan(highs) | np.isnan(lows) | np.isnan(volumes))
+    if not valid.all():
+        closes = closes[valid]
+        highs = highs[valid]
+        lows = lows[valid]
+        volumes = volumes[valid]
+        if len(closes) < 200:
+            return {}
+
     features = {}
 
     # ---- Model A: Trend / Momentum ----
