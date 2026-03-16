@@ -38,6 +38,9 @@ from telegram.ext import (
 # Add project root to path
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
+import pandas as pd
+import yfinance as yf
+
 from config.settings import settings
 from core.models import Bar, Timeframe
 from db.connection import db
@@ -94,6 +97,33 @@ async def get_instrument(ticker: str) -> dict | None:
     )
 
 
+def fetch_bars_yfinance(ticker: str) -> list[Bar]:
+    """Fetch ~2 years of daily bars from yfinance (no DB needed)."""
+    df = yf.download(ticker, period="2y", progress=False)
+    if df.empty:
+        return []
+    bars = []
+    for dt, row in df.iterrows():
+        try:
+            # yfinance returns MultiIndex columns with ticker
+            o = float(row[("Open", ticker)] if isinstance(row.index, pd.MultiIndex) else row["Open"])
+            h = float(row[("High", ticker)] if isinstance(row.index, pd.MultiIndex) else row["High"])
+            l = float(row[("Low", ticker)] if isinstance(row.index, pd.MultiIndex) else row["Low"])
+            c = float(row[("Close", ticker)] if isinstance(row.index, pd.MultiIndex) else row["Close"])
+            v_raw = row[("Volume", ticker)] if isinstance(row.index, pd.MultiIndex) else row["Volume"]
+            v = int(v_raw) if not math.isnan(v_raw) else 0
+            if any(math.isnan(x) for x in (o, h, l, c)):
+                continue
+            bars.append(Bar(
+                instrument_id=0, ticker=ticker, timeframe=Timeframe.D1,
+                bar_time=dt.to_pydatetime().replace(tzinfo=timezone.utc),
+                open=o, high=h, low=l, close=c, volume=v,
+            ))
+        except (ValueError, TypeError, KeyError):
+            continue
+    return bars
+
+
 def esc(text: str) -> str:
     """Escape HTML special characters for Telegram."""
     return str(text).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
@@ -116,7 +146,8 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     await update.message.reply_text(
         "<b>📊 Trading Bot Commands</b>\n\n"
-        "/analyze TSLA — Minervini + technicals\n"
+        "/analyze TSLA — Minervini + technicals (any ticker)\n"
+        "/add PLTR — Add ticker to DB permanently\n"
         "/scan — Full opportunity scan\n"
         "/regime — Current market regime\n"
         "/status — DB stats & health\n"
@@ -138,15 +169,24 @@ async def cmd_analyze(update: Update, context: ContextTypes.DEFAULT_TYPE):
     ticker = context.args[0].upper()
     await update.message.reply_text(f"Analyzing {ticker}...")
 
+    # Try DB first, fall back to yfinance for any ticker
+    live_fetch = False
     inst = await get_instrument(ticker)
-    if not inst:
-        await update.message.reply_text(f"Ticker {ticker} not found in DB. We track 50 tickers.")
-        return
+    if inst:
+        bars = await load_bars(inst["instrument_id"], ticker)
+    else:
+        bars = []
 
-    bars = await load_bars(inst["instrument_id"], ticker)
     if len(bars) < 252:
-        await update.message.reply_text(f"{ticker}: only {len(bars)} bars (need 252+)")
-        return
+        await update.message.reply_text(f"{ticker} not in DB or insufficient data. Fetching from yfinance...")
+        bars = fetch_bars_yfinance(ticker)
+        live_fetch = True
+        if len(bars) < 252:
+            await update.message.reply_text(
+                f"{ticker}: only {len(bars)} bars from yfinance (need 252+). "
+                "Ticker may be invalid or too new."
+            )
+            return
 
     try:
         price = bars[-1].close
@@ -212,7 +252,8 @@ async def cmd_analyze(update: Update, context: ContextTypes.DEFAULT_TYPE):
             else:
                 lines.append("<b>No clear setup — watch only</b>")
 
-        lines.append("\n<i>Based on daily close data, not real-time</i>")
+        source = "live yfinance data" if live_fetch else "daily close from DB"
+        lines.append(f"\n<i>Based on {source}, not real-time</i>")
         await update.message.reply_text("\n".join(lines), parse_mode="HTML")
     except Exception as e:
         logger.exception(f"Error analyzing {ticker}")
@@ -432,6 +473,94 @@ async def cmd_watchlist(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("\n".join(lines), parse_mode="HTML")
 
 
+async def cmd_add(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Add a new ticker to the DB universe permanently."""
+    if not auth_check(update):
+        return
+
+    if not context.args:
+        await update.message.reply_text("Usage: /add PLTR")
+        return
+
+    ticker = context.args[0].upper()
+
+    # Check if already exists
+    inst = await get_instrument(ticker)
+    if inst:
+        await update.message.reply_text(f"{ticker} is already in the DB.")
+        return
+
+    await update.message.reply_text(f"Adding {ticker}... fetching 2 years of daily bars.")
+
+    try:
+        bars = fetch_bars_yfinance(ticker)
+        if len(bars) < 50:
+            await update.message.reply_text(
+                f"Could not fetch data for {ticker}. Ticker may be invalid."
+            )
+            return
+
+        # Insert instrument
+        await db.execute(
+            """
+            INSERT INTO instruments (ticker, name, gics_sector, gics_industry)
+            VALUES ($1, $2, 'Unknown', 'Unknown')
+            ON CONFLICT (ticker) DO NOTHING
+            """,
+            ticker, ticker,
+        )
+
+        # Get instrument_id
+        inst = await get_instrument(ticker)
+        if not inst:
+            await update.message.reply_text(f"Failed to insert {ticker} into instruments.")
+            return
+
+        iid = inst["instrument_id"]
+
+        # Insert bars
+        inserted = 0
+        for bar in bars:
+            try:
+                await db.execute(
+                    """
+                    INSERT INTO bars (instrument_id, ticker, timeframe, bar_time,
+                                      open, high, low, close, volume)
+                    VALUES ($1, $2, '1d', $3, $4, $5, $6, $7, $8)
+                    ON CONFLICT (instrument_id, timeframe, bar_time) DO NOTHING
+                    """,
+                    iid, ticker, bar.bar_time,
+                    bar.open, bar.high, bar.low, bar.close, bar.volume,
+                )
+                inserted += 1
+            except Exception:
+                continue
+
+        # Compute features if enough bars
+        if inserted >= 252:
+            db_bars = await load_bars(iid, ticker)
+            features = compute_technical_features(db_bars)
+            if features:
+                import json
+                await db.execute(
+                    """
+                    INSERT INTO feature_vectors (instrument_id, timeframe, feature_time, features)
+                    VALUES ($1, '1d', NOW(), $2)
+                    ON CONFLICT (instrument_id, timeframe, feature_time) DO UPDATE
+                    SET features = $2
+                    """,
+                    iid, json.dumps(features),
+                )
+
+        await update.message.reply_text(
+            f"{ticker} added: {inserted} bars stored.\n"
+            f"Use /analyze {ticker} to see the analysis."
+        )
+    except Exception as e:
+        logger.exception(f"Error adding {ticker}")
+        await update.message.reply_text(f"Error adding {ticker}: {esc(str(e))}")
+
+
 async def unknown_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not auth_check(update):
         return
@@ -495,6 +624,7 @@ def main():
     app.add_handler(CommandHandler("regime", cmd_regime))
     app.add_handler(CommandHandler("status", cmd_status))
     app.add_handler(CommandHandler("watchlist", cmd_watchlist))
+    app.add_handler(CommandHandler("add", cmd_add))
     app.add_handler(MessageHandler(filters.COMMAND, unknown_command))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, plain_text))
 
