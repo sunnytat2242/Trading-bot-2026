@@ -35,12 +35,26 @@ from fixtures.synthetic_data import (
 
 # ── Database fixtures ─────────────────────────────────────────
 
+def _load_test_db_password() -> str:
+    """Read DB password from secrets.env or environment."""
+    import os
+    pw = os.environ.get("DB_PASSWORD")
+    if pw:
+        return pw
+    secrets_path = Path(__file__).parent.parent / "config" / "secrets.env"
+    if secrets_path.exists():
+        for line in secrets_path.read_text().splitlines():
+            line = line.strip()
+            if line.startswith("DB_PASSWORD="):
+                return line.split("=", 1)[1].strip()
+    return ""  # will fail at connect time with clear error
+
 TEST_DB_CONFIG = {
     "host": "127.0.0.1",
     "port": 5432,
     "database": "trading_bot",
     "user": "bot",
-    "password": "trading_bot_dev_2026",
+    "password": _load_test_db_password(),
 }
 
 

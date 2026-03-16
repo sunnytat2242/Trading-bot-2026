@@ -114,14 +114,41 @@ def _ema(data: np.ndarray, period: int) -> float:
     return float(ema)
 
 
+def _ema_series(data: np.ndarray, period: int) -> np.ndarray:
+    """Exponential moving average — returns full series (same length as input)."""
+    multiplier = 2.0 / (period + 1)
+    result = np.empty_like(data, dtype=float)
+    result[0] = data[0]
+    for i in range(1, len(data)):
+        result[i] = (data[i] - result[i - 1]) * multiplier + result[i - 1]
+    return result
+
+
 def _rsi(closes: np.ndarray, period: int = 14) -> float:
-    """Relative Strength Index."""
+    """
+    Relative Strength Index using Wilder's exponential smoothing.
+
+    Step 1: Seed avg_gain / avg_loss with SMA of first `period` deltas.
+    Step 2: Apply Wilder's smoothing: avg = (prev_avg * (period-1) + current) / period
+    Step 3: RS = avg_gain / avg_loss → RSI = 100 - 100/(1+RS)
+    """
     deltas = np.diff(closes)
     gains = np.where(deltas > 0, deltas, 0.0)
     losses = np.where(deltas < 0, -deltas, 0.0)
 
-    avg_gain = np.mean(gains[-period:])
-    avg_loss = np.mean(losses[-period:])
+    if len(gains) < period:
+        # Not enough data — fall back to simple average
+        avg_gain = np.mean(gains) if len(gains) > 0 else 0.0
+        avg_loss = np.mean(losses) if len(losses) > 0 else 0.0
+    else:
+        # Seed with SMA of first `period` values
+        avg_gain = np.mean(gains[:period])
+        avg_loss = np.mean(losses[:period])
+
+        # Wilder's smoothing for the remaining values
+        for i in range(period, len(gains)):
+            avg_gain = (avg_gain * (period - 1) + gains[i]) / period
+            avg_loss = (avg_loss * (period - 1) + losses[i]) / period
 
     if avg_loss == 0:
         return 100.0
@@ -130,35 +157,55 @@ def _rsi(closes: np.ndarray, period: int = 14) -> float:
 
 
 def _macd(closes: np.ndarray, fast: int, slow: int, signal: int) -> tuple[float, float, float]:
-    """MACD line, signal line, histogram."""
-    ema_fast = _ema(closes, fast)
-    ema_slow = _ema(closes, slow)
-    macd_line = ema_fast - ema_slow
+    """
+    MACD with proper signal line.
 
-    # For signal line, we'd need full MACD history — simplified here
-    # TODO: Compute full MACD series for proper signal line
-    signal_line = macd_line * 0.9  # placeholder
+    1. Compute full EMA(fast) and EMA(slow) series.
+    2. MACD line series = EMA(fast) - EMA(slow).
+    3. Signal line = EMA(signal) of the MACD line series.
+    4. Histogram = MACD line - Signal line.
+    """
+    ema_fast_series = _ema_series(closes, fast)
+    ema_slow_series = _ema_series(closes, slow)
+    macd_series = ema_fast_series - ema_slow_series
+
+    # Signal line = EMA of the MACD series (only meaningful after `slow` bars)
+    signal_series = _ema_series(macd_series, signal)
+
+    macd_line = float(macd_series[-1])
+    signal_line = float(signal_series[-1])
     histogram = macd_line - signal_line
     return macd_line, signal_line, histogram
 
 
 def _atr(highs: np.ndarray, lows: np.ndarray, closes: np.ndarray, period: int) -> float:
-    """Average True Range."""
-    trs = []
+    """Average True Range using Wilder's smoothing."""
+    if len(highs) < 2:
+        return 0.0
+
+    trs = np.empty(len(highs) - 1)
     for i in range(1, len(highs)):
-        tr = max(
+        trs[i - 1] = max(
             highs[i] - lows[i],
             abs(highs[i] - closes[i - 1]),
             abs(lows[i] - closes[i - 1]),
         )
-        trs.append(tr)
-    return float(np.mean(trs[-period:])) if trs else 0.0
+
+    if len(trs) < period:
+        return float(np.mean(trs))
+
+    # Wilder's smoothing: seed with SMA, then exponential
+    atr = np.mean(trs[:period])
+    for i in range(period, len(trs)):
+        atr = (atr * (period - 1) + trs[i]) / period
+
+    return float(atr)
 
 
 def _bollinger_bands(closes: np.ndarray, period: int, std_mult: float) -> tuple[float, float, float]:
-    """Bollinger Bands — upper, lower, middle."""
+    """Bollinger Bands — upper, lower, middle. Uses sample std (ddof=1)."""
     sma = np.mean(closes[-period:])
-    std = np.std(closes[-period:])
+    std = np.std(closes[-period:], ddof=1)
     return float(sma + std_mult * std), float(sma - std_mult * std), float(sma)
 
 
@@ -166,17 +213,39 @@ def _stochastic(
     highs: np.ndarray, lows: np.ndarray, closes: np.ndarray,
     k_period: int = 14, d_period: int = 3,
 ) -> tuple[float, float]:
-    """Stochastic oscillator %K and %D."""
-    highest = np.max(highs[-k_period:])
-    lowest = np.min(lows[-k_period:])
-    current = closes[-1]
+    """
+    Stochastic oscillator %K and %D.
 
-    if highest == lowest:
-        k = 50.0
-    else:
+    %K = (Close - Lowest Low) / (Highest High - Lowest Low) * 100
+    %D = SMA of the last `d_period` %K values (computed over rolling windows).
+    """
+    # We need at least k_period + d_period - 1 bars for a proper %D
+    n_needed = k_period + d_period - 1
+    if len(closes) < n_needed:
+        # Fall back to simple %K = %D
+        highest = np.max(highs[-k_period:])
+        lowest = np.min(lows[-k_period:])
+        current = closes[-1]
+        if highest == lowest:
+            return 50.0, 50.0
         k = ((current - lowest) / (highest - lowest)) * 100.0
+        return float(k), float(k)
 
-    # %D is SMA of %K — simplified to just return %K for now
-    # TODO: Compute rolling %K values for proper %D
-    d = k  # placeholder
-    return float(k), float(d)
+    # Compute %K for the last d_period windows to average into %D
+    k_values = []
+    for offset in range(d_period):
+        # offset=0 is current bar, offset=1 is one bar back, etc.
+        end_idx = len(closes) - offset
+        start_idx = end_idx - k_period
+        window_high = np.max(highs[start_idx:end_idx])
+        window_low = np.min(lows[start_idx:end_idx])
+        window_close = closes[end_idx - 1]
+
+        if window_high == window_low:
+            k_values.append(50.0)
+        else:
+            k_values.append(((window_close - window_low) / (window_high - window_low)) * 100.0)
+
+    k = k_values[0]  # current %K
+    d = float(np.mean(k_values))  # %D = SMA of last d_period %K values
+    return float(k), d

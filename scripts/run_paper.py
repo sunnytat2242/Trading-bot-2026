@@ -17,9 +17,12 @@ Startup sequence:
 
 import asyncio
 import logging
+import logging.handlers
 import signal
 import sys
+from datetime import datetime, time
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 # Apply nest_asyncio to allow nested event loops (required for ib_insync)
 import nest_asyncio
@@ -41,9 +44,23 @@ from monitoring.telegram_alerts import telegram_alerter
 
 logger = logging.getLogger(__name__)
 
+ET = ZoneInfo("US/Eastern")
+
+# Track shutdown state to prevent double-shutdown
+_shutdown_called = False
+
 
 async def startup() -> bool:
     """Initialize all systems. Returns False if any critical step fails."""
+
+    # SAFETY: Refuse to start in live mode — execution modules are stubs
+    if settings.is_live:
+        logger.critical(
+            "SAFETY BLOCK: Cannot start in live mode. "
+            "Execution modules (order_manager, stop_manager, position_sizer) "
+            "are not yet implemented. Switch to mode: paper in settings.yaml."
+        )
+        return False
 
     logger.info(f"Starting trading bot (mode={settings.mode})")
     logger.info(f"Market open: {market_clock.is_market_open()}")
@@ -83,7 +100,11 @@ async def startup() -> bool:
     # 6. Start kill switch fallback polling
     await kill_switch.start_fallback_polling()
 
-    # 7. Start Telegram monitoring agent
+    # 7. Schedule daily reset at midnight ET
+    asyncio.create_task(_daily_reset_loop())
+    logger.info("Daily reset scheduler started (midnight ET)")
+
+    # 8. Start Telegram monitoring agent
     tg_started = await telegram_alerter.start()
     if tg_started:
         await telegram_alerter.send_startup_message()
@@ -151,6 +172,11 @@ async def main_loop():
 
 async def shutdown():
     """Clean shutdown of all systems."""
+    global _shutdown_called
+    if _shutdown_called:
+        return  # prevent double-shutdown race
+    _shutdown_called = True
+
     logger.info("Shutting down...")
     # Send shutdown alert before disconnecting
     try:
@@ -158,6 +184,7 @@ async def shutdown():
     except Exception as e:
         logger.warning(f"Failed to send shutdown alert: {e}")
     await telegram_alerter.stop()
+    await kill_switch.stop()
     await market_data_pipeline.cancel_all_persistent()
     await corp_action_pipeline.stop()
     await ibkr.disconnect()
@@ -184,13 +211,52 @@ async def run():
         await shutdown()
 
 
+async def _daily_reset_loop():
+    """
+    Schedule daily reset at midnight ET.
+
+    Resets: kill switch P&L, PDT window pruning, daily state.
+    Publishes DAILY_RESET event for any other subscribers.
+    """
+    while True:
+        try:
+            now_et = datetime.now(ET)
+            # Next midnight ET
+            midnight = now_et.replace(hour=0, minute=0, second=0, microsecond=0)
+            if now_et >= midnight:
+                from datetime import timedelta
+                midnight += timedelta(days=1)
+
+            wait_seconds = (midnight - now_et).total_seconds()
+            logger.debug(f"Daily reset in {wait_seconds / 3600:.1f} hours")
+            await asyncio.sleep(wait_seconds)
+
+            logger.info("Running daily reset (midnight ET)")
+            await kill_switch.daily_reset()
+            await pdt_counter.daily_reset()
+            await event_bus.publish(EventType.DAILY_RESET, {
+                "date": datetime.now(ET).date().isoformat(),
+            })
+            logger.info("Daily reset complete")
+
+        except asyncio.CancelledError:
+            break
+        except Exception as e:
+            logger.error(f"Daily reset error: {e}", exc_info=True)
+            await asyncio.sleep(3600)  # retry in 1 hour
+
+
 if __name__ == "__main__":
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
         handlers=[
             logging.StreamHandler(),
-            logging.FileHandler("trading_bot.log"),
+            logging.handlers.RotatingFileHandler(
+                "trading_bot.log",
+                maxBytes=10 * 1024 * 1024,  # 10 MB
+                backupCount=5,
+            ),
         ],
     )
     asyncio.run(run())

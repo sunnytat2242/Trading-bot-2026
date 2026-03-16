@@ -47,6 +47,7 @@ class KillSwitch:
         self.daily_unrealized_pnl: float = 0.0
         self.triggered: bool = False
         self._fallback_task = None
+        self._running: bool = False
 
     @property
     def kill_switch_pnl(self) -> float:
@@ -63,12 +64,65 @@ class KillSwitch:
     # ================================================================
 
     async def on_fill(self, fill_data: dict) -> None:
-        """Check P&L on every fill."""
+        """
+        Update realized P&L from fill data, then check kill switch.
+
+        Extracts P&L from IBKR fill/trade objects when available,
+        otherwise falls back to account-level P&L query.
+        """
+        try:
+            fill = fill_data.get("fill")
+            trade = fill_data.get("trade")
+
+            if fill and trade:
+                execution = fill.execution
+                # commissionReport has realizedPNL after a closing fill
+                if hasattr(execution, "realizedPNL") and execution.realizedPNL:
+                    self.daily_realized_pnl += execution.realizedPNL
+                    logger.debug(
+                        f"Kill switch: fill P&L += {execution.realizedPNL:.2f}, "
+                        f"daily total = {self.daily_realized_pnl:.2f}"
+                    )
+            else:
+                # Fallback: query IBKR for account-level daily P&L
+                await self._refresh_pnl_from_account()
+
+        except Exception as e:
+            logger.error(f"Kill switch on_fill error: {e}", exc_info=True)
+            # Still check even if P&L extraction failed
+            await self._refresh_pnl_from_account()
+
         await self._check_and_fire()
 
     async def on_position_update(self, position_data: dict) -> None:
-        """Check P&L on every position update."""
+        """
+        Update unrealized P&L from position data, then check kill switch.
+        """
+        try:
+            position = position_data.get("position")
+            if position and hasattr(position, "unrealizedPNL"):
+                # Accumulate unrealized P&L across all positions
+                await self._refresh_pnl_from_account()
+        except Exception as e:
+            logger.error(f"Kill switch on_position_update error: {e}", exc_info=True)
+
         await self._check_and_fire()
+
+    async def _refresh_pnl_from_account(self) -> None:
+        """Query IBKR for account-level daily P&L values."""
+        try:
+            from data.ibkr_connector import ibkr
+            if not ibkr.ib.isConnected():
+                return
+
+            account_values = ibkr.ib.accountValues()
+            for av in account_values:
+                if av.tag == "RealizedPnL" and av.currency == "USD":
+                    self.daily_realized_pnl = float(av.value)
+                elif av.tag == "UnrealizedPnL" and av.currency == "USD":
+                    self.daily_unrealized_pnl = float(av.value)
+        except Exception as e:
+            logger.debug(f"Could not refresh P&L from account: {e}")
 
     async def _check_and_fire(self) -> None:
         """Core check — runs on every event."""
@@ -92,6 +146,7 @@ class KillSwitch:
                 "pnl": self.kill_switch_pnl,
                 "cap": -cap,
                 "account_value": account_value,
+                "reason": f"daily loss cap (${cap:.0f})",
             })
 
     # ================================================================
@@ -100,13 +155,33 @@ class KillSwitch:
 
     async def start_fallback_polling(self) -> None:
         """30-second polling as backup in case event callbacks are delayed."""
-        self._fallback_task = asyncio.ensure_future(self._polling_loop())
+        self._running = True
+        self._fallback_task = asyncio.create_task(self._polling_loop())
 
     async def _polling_loop(self) -> None:
-        while True:
-            await asyncio.sleep(30)
-            if market_clock.is_market_open():
-                await self._check_and_fire()
+        while self._running:
+            try:
+                await asyncio.sleep(30)
+                if not self._running:
+                    break
+                if market_clock.is_market_open():
+                    await self._refresh_pnl_from_account()
+                    await self._check_and_fire()
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                logger.error(f"Kill switch polling error: {e}", exc_info=True)
+
+    async def stop(self) -> None:
+        """Clean shutdown — cancel fallback polling."""
+        self._running = False
+        if self._fallback_task and not self._fallback_task.done():
+            self._fallback_task.cancel()
+            try:
+                await self._fallback_task
+            except asyncio.CancelledError:
+                pass
+        logger.info("Kill switch stopped")
 
     # ================================================================
     # Daily reset

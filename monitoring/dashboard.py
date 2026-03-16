@@ -53,12 +53,18 @@ def get_db_connection():
                     k, v = line.split("=", 1)
                     secrets[k.strip()] = v.strip()
 
+        import os
+        db_password = secrets.get("DB_PASSWORD") or os.environ.get("DB_PASSWORD", "")
+        if not db_password:
+            st.error("DB_PASSWORD not found in config/secrets.env or environment")
+            return None
+
         return psycopg2.connect(
             host="127.0.0.1",
             port=5432,
             dbname="trading_bot",
             user="bot",
-            password=secrets.get("DB_PASSWORD", "trading_bot_dev_2026"),
+            password=db_password,
             cursor_factory=psycopg2.extras.RealDictCursor,
         )
     except Exception as e:

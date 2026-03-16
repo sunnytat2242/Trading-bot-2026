@@ -74,12 +74,28 @@ def section(title: str):
 
 # ── Database connection ───────────────────────────────────────
 
+def _load_db_password() -> str:
+    """Read DB password from secrets.env or environment, never hardcode."""
+    import os
+    # Try environment first
+    pw = os.environ.get("DB_PASSWORD")
+    if pw:
+        return pw
+    # Fallback to secrets.env file
+    secrets_path = ROOT / "config" / "secrets.env"
+    if secrets_path.exists():
+        for line in secrets_path.read_text().splitlines():
+            line = line.strip()
+            if line.startswith("DB_PASSWORD="):
+                return line.split("=", 1)[1].strip()
+    raise RuntimeError("DB_PASSWORD not found in environment or config/secrets.env")
+
 DB_CONFIG = {
     "host": "127.0.0.1",
     "port": 5432,
     "database": "trading_bot",
     "user": "bot",
-    "password": "trading_bot_dev_2026",
+    "password": _load_db_password(),
 }
 
 

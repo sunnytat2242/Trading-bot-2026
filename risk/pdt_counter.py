@@ -121,11 +121,11 @@ class PDTCounter:
 
             else:
                 # Different-day close — NOT a day trade
-                del self._open_legs[con_id]
+                open_date = self._open_legs.pop(con_id)
                 await self._persist_close_leg(con_id, fill_date)
                 logger.debug(
                     f"PDT: Multi-day close conId={con_id} "
-                    f"(opened {self._open_legs.get(con_id)}, closed {fill_date})"
+                    f"(opened {open_date}, closed {fill_date})"
                 )
 
         except Exception as e:
