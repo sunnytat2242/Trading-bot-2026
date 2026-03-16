@@ -1,0 +1,17 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "streamlit-dashboard",
+      "runtimeExecutable": ".venv/bin/streamlit",
+      "runtimeArgs": ["run", "monitoring/dashboard.py", "--server.port", "8501"],
+      "port": 8501
+    },
+    {
+      "name": "trading-bot-paper",
+      "runtimeExecutable": ".venv/bin/python",
+      "runtimeArgs": ["scripts/run_paper.py"],
+      "port": 7497
+    }
+  ]
+}
