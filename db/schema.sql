@@ -311,7 +311,48 @@ CREATE TABLE IF NOT EXISTS attribution_construction (
 );
 
 -- ------------------------------------------------------------
--- 8. SYSTEM LOG
+-- 8. AI TOKEN USAGE
+-- ------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS token_usage_log (
+    usage_id        BIGSERIAL PRIMARY KEY,
+    date            DATE NOT NULL DEFAULT CURRENT_DATE,
+    model           VARCHAR(50) NOT NULL,
+    input_tokens    INTEGER NOT NULL,
+    output_tokens   INTEGER NOT NULL,
+    cost_usd        NUMERIC(10,6) NOT NULL,
+    command         VARCHAR(50),
+    ticker          VARCHAR(10),
+    created_at      TIMESTAMPTZ DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_token_usage_date ON token_usage_log(date);
+
+-- ------------------------------------------------------------
+-- 9. BOT MESSAGE LOG — outgoing Telegram messages for analysis
+-- ------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS bot_message_log (
+    msg_id          BIGSERIAL PRIMARY KEY,
+    created_at      TIMESTAMPTZ DEFAULT NOW(),
+    chat_id         BIGINT NOT NULL,
+    command         VARCHAR(50),
+    ticker          VARCHAR(10),
+    direction       VARCHAR(10) NOT NULL DEFAULT 'outgoing',
+    message_text    TEXT NOT NULL,
+    ai_model        VARCHAR(50),
+    input_tokens    INTEGER,
+    output_tokens   INTEGER,
+    cost_usd        NUMERIC(10,6),
+    polygon_data    JSONB,
+    finnhub_data    JSONB,
+    technical_data  JSONB
+);
+CREATE INDEX IF NOT EXISTS idx_bot_msg_log_time ON bot_message_log(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_bot_msg_log_ticker ON bot_message_log(ticker, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_bot_msg_log_cmd ON bot_message_log(command, created_at DESC);
+
+-- ------------------------------------------------------------
+-- 10. SYSTEM LOG
 -- ------------------------------------------------------------
 
 CREATE TABLE IF NOT EXISTS system_log (

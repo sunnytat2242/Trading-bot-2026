@@ -43,6 +43,7 @@ import yfinance as yf
 
 from config.settings import settings
 from core.models import Bar, Timeframe
+from data.finnhub_client import finnhub
 from data.polygon_client import polygon
 from db.connection import db
 from features.technical import compute_technical_features
@@ -173,6 +174,9 @@ async def ai_analyze(
     fundamentals: dict,
     news_headlines: list[str],
     sentiment_score: float,
+    analyst_consensus: dict | None = None,
+    earnings_calendar: list | None = None,
+    company_profile: dict | None = None,
 ) -> str:
     """Use Claude API to synthesize all data into an actionable analysis."""
     if not settings.anthropic.enabled or not settings.anthropic.api_key:
@@ -203,14 +207,50 @@ async def ai_analyze(
             else "Neutral"
         )
 
-        prompt = f"""You are a senior equity analyst. Analyze {ticker} at ${price:.2f} using ALL the data below.
-Be concise and actionable. Use 3-5 sentences max.
+        # Build analyst consensus section
+        analyst_text = "  No analyst data available"
+        if analyst_consensus and any(v for v in analyst_consensus.values()):
+            a = analyst_consensus
+            analyst_lines = []
+            total_recs = a.get("strong_buy", 0) + a.get("buy", 0) + a.get("hold", 0) + a.get("sell", 0) + a.get("strong_sell", 0)
+            if total_recs > 0:
+                analyst_lines.append(f"  Ratings ({total_recs} analysts): Strong Buy {a.get('strong_buy', 0)} | Buy {a.get('buy', 0)} | Hold {a.get('hold', 0)} | Sell {a.get('sell', 0)} | Strong Sell {a.get('strong_sell', 0)}")
+            if a.get("target_mean", 0) > 0:
+                upside = ((a["target_mean"] - price) / price) * 100
+                analyst_lines.append(f"  Price Target: ${a['target_low']:.0f} — ${a['target_mean']:.0f} — ${a['target_high']:.0f} (upside: {upside:+.1f}%)")
+            analyst_text = "\n".join(analyst_lines) if analyst_lines else analyst_text
 
+        # Build earnings section
+        earnings_text = "  No upcoming earnings"
+        if earnings_calendar:
+            earn_lines = []
+            for e in earnings_calendar[:3]:
+                est = f"EPS est: ${e['eps_estimate']:.2f}" if e.get("eps_estimate") else "EPS est: N/A"
+                earn_lines.append(f"  {e.get('date', '?')} ({e.get('quarter', '?')}) — {est}")
+            earnings_text = "\n".join(earn_lines)
+
+        # Build company profile section
+        profile_text = ""
+        if company_profile and company_profile.get("name"):
+            p = company_profile
+            mcap = p.get("market_cap", 0)
+            mcap_str = f"${mcap / 1e9:.1f}B" if mcap >= 1e9 else f"${mcap / 1e6:.0f}M" if mcap >= 1e6 else "N/A"
+            profile_text = f"\nCOMPANY: {p.get('name', ticker)} | Sector: {p.get('sector', 'N/A')} | Market Cap: {mcap_str} | Exchange: {p.get('exchange', 'N/A')}\n"
+
+        prompt = f"""You are a senior equity/options analyst. Analyze {ticker} at ${price:.2f} using ALL the data below.
+Be concise and actionable. Use 5-8 sentences max.
+{profile_text}
 TECHNICAL ANALYSIS:
 {technical_summary}
 
 FUNDAMENTALS:
 {fund_text}
+
+ANALYST CONSENSUS:
+{analyst_text}
+
+UPCOMING EARNINGS:
+{earnings_text}
 
 NEWS SENTIMENT: {sentiment_label} ({sentiment_score:+.2f})
 Recent Headlines:
@@ -219,7 +259,7 @@ Recent Headlines:
 Provide:
 1. CONVICTION (Strong Buy / Buy / Neutral / Sell / Strong Sell) with combined score 0-100
 2. KEY INSIGHT — the single most important factor right now
-3. RISK — the biggest risk to watch
+3. RISK — the biggest risk to watch (factor in earnings proximity, analyst disagreement)
 4. ACTION — specific recommendation (e.g., "Buy 30-DTE ATM calls" or "Wait for pullback to $X")
 """
 
@@ -243,6 +283,41 @@ Provide:
     except Exception as e:
         logger.exception("AI analysis failed")
         return f"(AI analysis error: {e})"
+
+
+import json as _json
+
+
+async def log_bot_message(
+    chat_id: int,
+    message_text: str,
+    command: str = "",
+    ticker: str = "",
+    direction: str = "outgoing",
+    ai_model: str = None,
+    input_tokens: int = None,
+    output_tokens: int = None,
+    cost_usd: float = None,
+    polygon_data: dict = None,
+    finnhub_data: dict = None,
+    technical_data: dict = None,
+):
+    """Log outgoing (or incoming) bot messages to DB for analysis."""
+    try:
+        await db.execute(
+            """INSERT INTO bot_message_log
+               (chat_id, command, ticker, direction, message_text,
+                ai_model, input_tokens, output_tokens, cost_usd,
+                polygon_data, finnhub_data, technical_data)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)""",
+            chat_id, command, ticker, direction, message_text[:10000],
+            ai_model, input_tokens, output_tokens, cost_usd,
+            _json.dumps(polygon_data) if polygon_data else None,
+            _json.dumps(finnhub_data) if finnhub_data else None,
+            _json.dumps(technical_data) if technical_data else None,
+        )
+    except Exception as e:
+        logger.warning(f"Failed to log bot message: {e}")
 
 
 def split_message(text: str, max_len: int = 4000) -> list[str]:
@@ -302,7 +377,11 @@ async def cmd_analyze(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     ticker = context.args[0].upper()
+    chat_id = update.effective_chat.id
     await update.message.reply_text(f"Analyzing {ticker}...")
+
+    # Log incoming command
+    await log_bot_message(chat_id, f"/analyze {ticker}", command="/analyze", ticker=ticker, direction="incoming")
 
     # Try DB first, fall back to yfinance for any ticker
     live_fetch = False
@@ -389,7 +468,14 @@ async def cmd_analyze(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         source = "live yfinance data" if live_fetch else "daily close from DB"
         lines.append(f"\n<i>Based on {source}, not real-time</i>")
-        await update.message.reply_text("\n".join(lines), parse_mode="HTML")
+        technical_msg = "\n".join(lines)
+        await update.message.reply_text(technical_msg, parse_mode="HTML")
+
+        # Log technical analysis reply
+        await log_bot_message(
+            chat_id, technical_msg, command="/analyze", ticker=ticker,
+            technical_data=features if features else None,
+        )
 
         # ---- AI-Powered Analysis ----
         if settings.anthropic.enabled and settings.anthropic.api_key:
@@ -406,14 +492,35 @@ async def cmd_analyze(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
                 fundamentals = fetch_fundamentals(ticker)
 
-                # Fetch news + sentiment from Polygon
-                try:
-                    news_articles = await polygon.get_news(ticker, limit=5)
-                    news_headlines = [a.get("title", "") for a in news_articles if a.get("title")]
-                    sentiment_score = await polygon.get_sentiment_score(ticker)
-                except Exception:
-                    news_headlines = []
-                    sentiment_score = 0.0
+                # Fetch Polygon + Finnhub data in parallel
+                async def _fetch_polygon():
+                    try:
+                        articles = await polygon.get_news(ticker, limit=5)
+                        headlines = [a.get("title", "") for a in articles if a.get("title")]
+                        score = await polygon.get_sentiment_score(ticker)
+                        return headlines, score
+                    except Exception:
+                        return [], 0.0
+
+                async def _fetch_finnhub():
+                    result = {"analyst": {}, "earnings": [], "profile": {}}
+                    try:
+                        if settings.finnhub.api_key:
+                            a, e, p = await asyncio.gather(
+                                finnhub.get_analyst_consensus(ticker),
+                                finnhub.get_earnings_calendar(ticker),
+                                finnhub.get_company_profile(ticker),
+                            )
+                            result["analyst"] = a
+                            result["earnings"] = e
+                            result["profile"] = p
+                    except Exception:
+                        pass
+                    return result
+
+                (news_headlines, sentiment_score), finnhub_data = await asyncio.gather(
+                    _fetch_polygon(), _fetch_finnhub()
+                )
 
                 # Run AI synthesis
                 ai_result = await ai_analyze(
@@ -423,6 +530,9 @@ async def cmd_analyze(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     fundamentals=fundamentals,
                     news_headlines=news_headlines,
                     sentiment_score=sentiment_score,
+                    analyst_consensus=finnhub_data["analyst"],
+                    earnings_calendar=finnhub_data["earnings"],
+                    company_profile=finnhub_data["profile"],
                 )
 
                 ai_lines = [
@@ -430,13 +540,23 @@ async def cmd_analyze(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     "",
                     esc(ai_result),
                 ]
+                ai_msg_text = f"🤖 AI Agent Analysis: {ticker}\n\n{ai_result}"
                 try:
                     await update.message.reply_text("\n".join(ai_lines), parse_mode="HTML")
                 except Exception:
                     # Fallback to plain text if HTML parsing fails
-                    await update.message.reply_text(
-                        f"🤖 AI Agent Analysis: {ticker}\n\n{ai_result}"
-                    )
+                    await update.message.reply_text(ai_msg_text)
+
+                # Log AI analysis with all enrichment data
+                await log_bot_message(
+                    chat_id, ai_msg_text, command="/analyze_ai", ticker=ticker,
+                    ai_model=settings.anthropic.model,
+                    polygon_data={
+                        "news_headlines": news_headlines,
+                        "sentiment_score": sentiment_score,
+                    },
+                    finnhub_data=finnhub_data,
+                )
 
     except Exception as e:
         logger.exception(f"Error analyzing {ticker}")
@@ -453,6 +573,7 @@ async def cmd_deep(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     ticker = context.args[0].upper()
+    chat_id = update.effective_chat.id
 
     if not settings.anthropic.enabled or not settings.anthropic.api_key:
         await update.message.reply_text(
@@ -473,6 +594,9 @@ async def cmd_deep(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"This takes 30-60 seconds. (${spent:.2f}/${limit:.2f} today)",
         parse_mode="HTML",
     )
+
+    # Log incoming command
+    await log_bot_message(chat_id, f"/deep {ticker}", command="/deep", ticker=ticker, direction="incoming")
 
     try:
         from scripts.deep_agent import run_deep_agent
@@ -505,6 +629,12 @@ async def cmd_deep(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await update.message.reply_text(
                     f"{'Deep Research: ' + ticker + chr(10) + chr(10) if i == 0 else ''}{chunk}"
                 )
+
+        # Log deep analysis result
+        await log_bot_message(
+            chat_id, result, command="/deep", ticker=ticker,
+            ai_model=settings.anthropic.model,
+        )
 
     except Exception as e:
         logger.exception(f"Error in deep analysis of {ticker}")
