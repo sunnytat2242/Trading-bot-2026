@@ -2,12 +2,51 @@
 
 **Status:** Partially implemented (Phase 1 in progress)
 **Phase:** 1 (Foundation) — core files implemented; some TODOs remain
+**Last updated:** 2026-03-17
 
 ## Purpose
 
-Handles all data acquisition, normalization, and storage. Data flows from IBKR/Polygon/yfinance through this module, gets normalized to canonical `Bar`/`OptionQuote` format, and persists to PostgreSQL. No downstream module ever touches raw data.
+Handles all data acquisition, normalization, and storage. Data flows from Alpaca/IBKR/Polygon/yfinance through this module, gets normalized to canonical `Bar`/`OptionQuote` format, and persists to PostgreSQL. No downstream module ever touches raw data.
+
+**Active broker:** Alpaca (paper trading). IBKR connector is present for options/Greeks when needed. Switch via `settings.yaml → broker: alpaca|ibkr`.
 
 ## Files
+
+### `brokers/` — Broker Adapter Package (Implemented)
+
+**Import:** `from data.brokers import active_broker`
+
+Unified broker abstraction layer. All order, position, account, and market data calls go through the `active_broker` singleton — never directly to a connector.
+
+```
+data/brokers/
+    __init__.py   ← re-exports active_broker + all public types
+    base.py       ← BrokerBase ABC, 16 method interface, all dataclasses
+    factory.py    ← singleton creation (reads settings.yaml broker: key)
+    alpaca.py     ← AlpacaBroker adapter (Alpaca REST APIs)
+    ibkr.py       ← IBKRBroker adapter (ib_insync)
+```
+
+**Unified types:** `BrokerOrder`, `BrokerPosition`, `BrokerAccount`, `BrokerExecution`, `BrokerBar`, `BrokerQuote`, `BrokerSnapshot`, `ScannerResult`, `OptionContract`, `OptionSnapshot`, `PnLResult`
+
+**Capability gaps** are explicit: methods not supported by a broker raise `BrokerCapabilityError` so callers can fall back gracefully (e.g. `HIGH_VS_13W_HL` scanner on Alpaca).
+
+**Alpaca scanner coverage:**
+- `TOP_PERC_GAIN` → `GET /v1beta1/screener/stocks/movers` (gainers)
+- `HOT_BY_VOLUME` → `GET /v1beta1/screener/stocks/most-actives`
+- `HIGH_VS_13W_HL` → `BrokerCapabilityError` (no Alpaca equivalent)
+
+---
+
+### `alpaca_connector.py` — Alpaca REST Client (Implemented)
+
+**Import:** `from data.alpaca_connector import alpaca`
+
+Low-level async httpx client for Alpaca paper trading REST API. Used internally by `AlpacaBroker` — callers should go through `data.brokers.active_broker`.
+
+**Key methods:** `connect()`, `get_account()`, `get_snapshots(symbols)`, `get_positions()`, `place_order()`, `cancel_order()`, `wait_for_fill()`
+
+---
 
 ### `ibkr_connector.py` — IBKR Connection Manager (Implemented)
 
@@ -43,17 +82,20 @@ Foundation for everything. Manages connection lifecycle, async watchdog, reconne
 
 **Import:** `from data.market_data import market_data_pipeline`
 
-Respects the 100-line IBKR data limit with a 3-stage architecture:
+Routes through `active_broker` — no direct connector calls. Broker-agnostic 3-stage architecture:
 
-| Stage | Method | Lines Used | Coverage |
+| Stage | Method | Alpaca impl | IBKR impl |
 |---|---|---|---|
-| 1 — Snapshot | `stage1_snapshot_scan(tickers)` | 0 persistent | 40-50 underlyings |
-| 2 — Greeks Stream | `stage2_greeks_stream(candidates)` | Brief (~1s each) | Top 5-8 candidates |
-| 3 — Persistent | `stage3_persistent_stream(quotes)` | Held open | Final 3 trade candidates |
+| 0 — Scanner | `stage0_scanner_discovery()` | Screener REST API (movers + most-actives) | `reqScannerSubscription` |
+| 1 — Snapshot | `stage1_snapshot_scan(tickers)` | Batch `GET /v2/stocks/snapshots` | `reqMktData(snapshot=True)` per ticker |
+| 2 — Greeks | `stage2_greeks_stream(candidates)` | Beta options API | Brief streaming subscription |
+| 3 — Persistent | `stage3_persistent_stream(quotes)` | Polling | Held-open stream |
 
-**Critical constraint:** `snapshot=True` CANNOT return Greeks (generic tick 100). This is why Stage 2 exists — each candidate gets a brief streaming subscription to populate Greeks, then it's cancelled.
+**Stage 0 scanner:** Runs 3 scan configs in sequence. `BrokerCapabilityError` on unsupported types (e.g. `HIGH_VS_13W_HL` on Alpaca) is caught and skipped — remaining scans continue.
 
-**Full scan cycle:** `run_scan_cycle(watchlist)` runs Stage 1 → rank → Stage 2 → store snapshots to DB.
+**Stage 1 routing:** `isinstance(active_broker, AlpacaBroker)` → `_stage1_alpaca()` (batch REST) vs `_stage1_ibkr()` (per-ticker snapshot stream).
+
+**Full scan cycle:** `run_scan_cycle(watchlist)` runs Stage 0 → Stage 1 → rank → Stage 2 → store snapshots to DB.
 
 **TODOs:**
 - `_select_promising_strikes()` — Strike selection logic (Task 5b.3)
@@ -133,9 +175,10 @@ Single source of truth for bar data. Every bar from any source gets normalized t
 
 ## Dependencies
 
-- `ib_insync` — IBKR API
-- `aiohttp` — Async HTTP (Polygon)
-- `yfinance` — Historical data
+- `httpx` — Async HTTP (Alpaca REST)
+- `ib_insync` — IBKR API (options/Greeks path)
+- `aiohttp` — Async HTTP (Polygon, Finnhub)
+- `yfinance` — Historical data backfill
 - `core/models`, `core/events`, `config/settings`, `db/connection`
 
 ## Consumed By

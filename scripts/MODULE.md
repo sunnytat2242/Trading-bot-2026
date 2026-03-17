@@ -10,16 +10,23 @@ Command-line entry points for database initialization, historical data backfill,
 
 ## Files
 
-### `run_paper.py` — Main Paper Trading Entry Point (788 lines)
+### `run_paper.py` — Main Paper Trading Entry Point
 
-**Usage:** `python scripts/run_paper.py` or `./manage.sh trade-start`
+**Usage:**
+```
+python scripts/run_paper.py                  # normal (respects market hours)
+python scripts/run_paper.py --off-hours-test # one scan cycle, no orders, exits
+```
+Or `./manage.sh trade-start`
+
+**`--off-hours-test`:** Runs the full startup → one complete scan cycle (Steps 1-8) → clean shutdown. Does NOT execute orders. Useful for pre-market dry runs and validating pipeline changes outside market hours.
 
 Full bot lifecycle with 10-step scan cycle:
 
 **Startup sequence:**
 1. Init database + health check
 2. Load persisted PDT state from DB
-3. Connect to IBKR (paper account, clientId=1)
+3. Connect to active broker (Alpaca paper account, or IBKR — set via `settings.yaml → broker:`)
 4. Get account summary
 5. Wire event bus (FILL_RECEIVED → PDT counter + kill switch, POSITION_UPDATED → kill switch)
 6. Start corporate action pipeline
@@ -42,7 +49,7 @@ Full bot lifecycle with 10-step scan cycle:
 - Step 10 wired to `order_manager.execute_entry()` with live quotes
 - On fill: starts `pyramid_manager.start_pyramid()`
 
-**Shutdown:** SIGTERM/SIGINT → cancel streams → disconnect IBKR → close DB.
+**Shutdown:** SIGTERM/SIGINT → cancel streams → disconnect broker → close DB.
 
 ---
 
@@ -54,7 +61,7 @@ Full bot lifecycle with 10-step scan cycle:
 1. Check `is_trading_day()` → exit immediately on weekends/holidays
 2. Send Telegram "Scheduler starting" notification
 3. Run `pre_market_prep.run()` → send morning briefing
-4. Wait until 9:20 AM ET → verify IBKR TWS reachable (retry loop, 10 min timeout)
+4. Wait until 9:20 AM ET → verify broker reachable (retry loop, 10 min timeout)
 5. Launch `run_paper.py` as subprocess at 9:25 AM
 6. Monitor subprocess health every 60s, auto-restart on crash (max 3 attempts)
 7. After market close + 20 min buffer: SIGTERM → wait 30s → SIGKILL if needed
@@ -62,7 +69,7 @@ Full bot lifecycle with 10-step scan cycle:
 
 **Key functions:** `send_telegram()`, `wait_until_et()`, `check_ibkr_reachable()`, `launch_trading_bot()`, `get_close_time()`
 
-**IBKR note:** Pre-market uses clientId=2, trading uses clientId=1. TWS must be started manually (requires GUI authentication).
+**Broker note:** When using Alpaca (default paper mode), no TWS required — pure REST. When using IBKR, pre-market uses clientId=2, trading uses clientId=1; TWS must be started manually.
 
 ---
 
@@ -79,7 +86,7 @@ Full bot lifecycle with 10-step scan cycle:
 | 3. Earnings today | Finnhub earnings calendar per ticker | 60/min | 1 min |
 | 4. Overnight news | Polygon news + sentiment (top 20 tickers) | 5/min | 4 min |
 | 5. Analyst consensus | Finnhub analyst data (top 20 tickers) | 60/min | 30s |
-| 6. Pre-market gaps | IBKR snapshots (clientId=2) vs prev close | 50 tickers | 10s |
+| 6. Pre-market gaps | Broker snapshots vs prev close | 50 tickers | 10s |
 | 7. Watchlist readiness | DB bar counts, freshness, stale flags | — | 2s |
 | 8. Top 10 trending | Composite scoring + Claude Haiku AI take | 1 API call | 3s |
 
@@ -136,7 +143,17 @@ Manages macOS LaunchAgent for automatic daily scheduler execution:
 - **Monitoring:** `dashboard`, `alerts`, `scan`, `telegram-bot`
 - **Testing:** `test`, `test-unit`, `test-integration`
 
-`trade-start` checks IBKR TWS reachability, launches run_paper.py via nohup, manages PID file at `logs/trading_bot.pid`.
+`trade-start` launches run_paper.py via nohup, manages PID file at `logs/trading_bot.pid`. For Alpaca (default), starts immediately. For IBKR, checks TWS reachability first.
+
+---
+
+### `test_pipeline.py` — End-to-End Pipeline Smoke Test
+
+**Usage:** `python scripts/test_pipeline.py`
+
+Runs the full scan cycle (Steps 1-7: scanner → Minervini → enrich → gate → AI verdict) against live Alpaca data, bypassing the market-hours gate. Does NOT execute orders. Use to verify pipeline health before market open.
+
+Equivalent to `run_paper.py --off-hours-test` but standalone (no full startup/shutdown lifecycle).
 
 ---
 
