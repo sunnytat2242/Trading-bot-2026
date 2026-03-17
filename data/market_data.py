@@ -22,7 +22,7 @@ import logging
 from datetime import datetime, timezone
 from typing import Optional
 
-from ib_insync import Stock, Contract, Ticker, ScannerSubscription
+from ib_insync import Stock, Option, Contract, Ticker, ScannerSubscription
 
 from config.settings import settings
 from core.models import Bar, OptionQuote, Timeframe, MarketDataStage
@@ -398,12 +398,63 @@ class MarketDataPipeline:
     async def _select_promising_strikes(
         self, candidate: dict, chains: list
     ) -> list[Contract]:
-        """Select option strikes by DTE and delta range."""
-        # TODO: Implement strike selection logic
-        # - Filter chains by DTE (preferred_dte_min to preferred_dte_max)
-        # - Select strikes near the money (delta 0.30-0.50)
-        # - Prefer higher OI strikes
-        return []
+        """Select option strikes by DTE and delta range.
+
+        Picks ATM strikes in the preferred DTE window (14-30 days).
+        Returns up to 2 Option contracts for streaming.
+        """
+        from datetime import date, timedelta
+
+        price = candidate.get("snap", {}).get("last", 0)
+        if not price or not chains:
+            return []
+
+        ticker = candidate.get("ticker", candidate.get("snap", {}).get("ticker", ""))
+        direction = candidate.get("direction")
+        right = "C" if str(direction) in ("Direction.LONG", "LONG") else "P"
+
+        min_dte = settings.options.min_dte        # 7
+        max_dte = settings.options.preferred_dte_max if hasattr(settings.options, "preferred_dte_max") else 45
+        preferred_min = 14
+        preferred_max = 30
+
+        today = date.today()
+        results = []
+
+        for chain in chains:
+            exchange = chain.exchange
+            for exp_str in sorted(chain.expirations):
+                try:
+                    exp_date = datetime.strptime(exp_str, "%Y%m%d").date()
+                except ValueError:
+                    continue
+
+                dte = (exp_date - today).days
+                if dte < min_dte or dte > max_dte:
+                    continue
+
+                # Prefer 14-30 DTE window
+                in_preferred = preferred_min <= dte <= preferred_max
+
+                # Find ATM strike (closest to current price)
+                strikes = sorted(chain.strikes, key=lambda s: abs(s - price))
+                atm_strikes = strikes[:2]  # ATM and one adjacent
+
+                for strike in atm_strikes:
+                    contract = Option(
+                        symbol=ticker,
+                        lastTradeDateOrContractMonth=exp_str,
+                        strike=strike,
+                        right=right,
+                        exchange=exchange or "SMART",
+                    )
+                    results.append((contract, dte, in_preferred, abs(strike - price)))
+
+        # Sort: prefer in-window, then closest to ATM, then shortest DTE
+        results.sort(key=lambda x: (not x[2], x[3], x[1]))
+
+        # Return top 2 contracts
+        return [r[0] for r in results[:2]]
 
     def _ticker_to_option_quote(
         self, ticker: Ticker, underlying_ticker: str

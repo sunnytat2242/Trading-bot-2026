@@ -193,6 +193,124 @@ async def _enrich_candidate(ticker: str, price: float) -> dict:
         }
 
 
+async def _fetch_live_option_quote(sig: Signal, price: float) -> "OptionQuote | None":
+    """
+    Fetch a live option quote from IBKR for order execution.
+
+    Finds the best ATM contract in the 14-30 DTE window, streams briefly
+    to get bid/ask, then cancels the stream.
+    """
+    from ib_insync import Option as IBOption
+    from core.models import OptionQuote
+    from datetime import date, timedelta
+
+    try:
+        right = "C" if sig.option_type == OptionType.CALL else "P"
+
+        # Get option chain parameters
+        stock = ibkr.ib.qualifyContracts(
+            __import__("ib_insync").Stock(sig.ticker, "SMART", "USD")
+        )
+        if not stock:
+            logger.warning(f"Cannot qualify stock for {sig.ticker}")
+            return None
+
+        chains = ibkr.ib.reqSecDefOptParams(
+            stock[0].symbol, "", stock[0].secType, stock[0].conId
+        )
+        if not chains:
+            logger.warning(f"No option chains for {sig.ticker}")
+            return None
+
+        # Find best contract: ATM, 14-30 DTE preferred
+        today = date.today()
+        best = None
+        best_score = float("inf")
+
+        for chain in chains:
+            for exp_str in chain.expirations:
+                try:
+                    exp_date = datetime.strptime(exp_str, "%Y%m%d").date()
+                except ValueError:
+                    continue
+                dte = (exp_date - today).days
+                if dte < settings.options.min_dte or dte > 45:
+                    continue
+
+                # Prefer 14-30 DTE
+                dte_penalty = 0 if 14 <= dte <= 30 else abs(dte - 21)
+
+                for strike in chain.strikes:
+                    dist = abs(strike - price)
+                    if dist > price * 0.10:  # skip strikes > 10% from ATM
+                        continue
+                    score = dist + dte_penalty
+                    if score < best_score:
+                        best_score = score
+                        best = IBOption(
+                            sig.ticker, exp_str, strike, right,
+                            exchange=chain.exchange or "SMART",
+                        )
+
+        if not best:
+            logger.warning(f"No suitable option contract found for {sig.ticker}")
+            return None
+
+        # Qualify the contract
+        qualified = ibkr.ib.qualifyContracts(best)
+        if not qualified:
+            logger.warning(f"Cannot qualify option contract for {sig.ticker}")
+            return None
+        contract = qualified[0]
+
+        # Stream briefly to get bid/ask
+        ticker_data = ibkr.ib.reqMktData(contract, snapshot=False, genericTickList="100")
+        await asyncio.sleep(2)  # Wait for bid/ask to populate
+
+        bid = ticker_data.bid if ticker_data.bid and ticker_data.bid > 0 else 0
+        ask = ticker_data.ask if ticker_data.ask and ticker_data.ask > 0 else 0
+        mid = (bid + ask) / 2 if bid and ask else 0
+
+        # Cancel stream
+        ibkr.ib.cancelMktData(ticker_data)
+
+        if bid <= 0 or ask <= 0 or mid <= 0:
+            logger.warning(f"No valid bid/ask for {sig.ticker} option — bid={bid} ask={ask}")
+            return None
+
+        quote = OptionQuote(
+            instrument_id=0,
+            ticker=sig.ticker,
+            snapshot_time=datetime.now(ET),
+            expiry=contract.lastTradeDateOrContractMonth,
+            strike=contract.strike,
+            option_type=OptionType.CALL if right == "C" else OptionType.PUT,
+            bid=bid,
+            ask=ask,
+            mid=mid,
+            last=ticker_data.last if ticker_data.last else mid,
+            volume=ticker_data.volume or 0,
+            open_interest=0,
+            implied_vol=ticker_data.modelGreeks.impliedVol if ticker_data.modelGreeks else 0,
+            delta=ticker_data.modelGreeks.delta if ticker_data.modelGreeks else 0,
+            gamma=ticker_data.modelGreeks.gamma if ticker_data.modelGreeks else 0,
+            theta=ticker_data.modelGreeks.theta if ticker_data.modelGreeks else 0,
+            vega=ticker_data.modelGreeks.vega if ticker_data.modelGreeks else 0,
+            underlying_price=price,
+        )
+
+        logger.info(
+            f"  Option quote: {sig.ticker} {right} {contract.strike} "
+            f"exp={contract.lastTradeDateOrContractMonth} "
+            f"bid={bid:.2f} ask={ask:.2f} spread={quote.spread_pct:.1%}"
+        )
+        return quote
+
+    except Exception as e:
+        logger.error(f"Failed to fetch option quote for {sig.ticker}: {e}", exc_info=True)
+        return None
+
+
 async def _run_full_scan_cycle():
     """
     Full 10-step automated trading pipeline.
@@ -446,8 +564,12 @@ async def _run_full_scan_cycle():
 
     # ---- Step 10: Order Execution ----
     logger.info("Step 10: Executing trades...")
+    # Build enrichment lookup from macro_passed
+    enrichment_lookup = {sig.ticker: enrichment for sig, _, enrichment, _ in macro_passed}
+
     for alloc in allocations:
         sig = alloc.signal
+        enrichment = enrichment_lookup.get(sig.ticker, {})
         try:
             # Position sizing
             regime_mult = regime_classifier.get_position_size_multiplier(current_regime)
@@ -492,10 +614,40 @@ async def _run_full_scan_cycle():
                 "ai_conviction": alloc.ai_conviction,
             })
 
-            # Note: actual IBKR order placement requires live option_quote with
-            # contract details. For now, log the trade intent. Full execution
-            # wiring happens when IBKR Pro is activated and option chains are live.
-            logger.info(f"  TRADE LOGGED: {sig.ticker} — awaiting IBKR Pro for live execution")
+            # Fetch live option quote from IBKR for execution
+            option_quote = await _fetch_live_option_quote(sig, enrichment.get("price", 0.0) if enrichment else 0.0)
+            if not option_quote:
+                logger.warning(f"  SKIP {sig.ticker}: could not get live option quote")
+                continue
+
+            # Execute via order manager (spread-based policy)
+            order_result = await order_manager.execute_entry(
+                signal=sig,
+                contracts=size_result.contracts,
+                option_quote=option_quote,
+                leg="entry_1",
+            )
+
+            if order_result.success:
+                logger.info(
+                    f"  FILLED: {sig.ticker} x{order_result.contracts} @ ${order_result.fill_price:.2f} "
+                    f"({order_result.action_taken}) — trade_id={order_result.trade_id}"
+                )
+                # Start pyramid tracking
+                try:
+                    await pyramid_manager.start_pyramid(
+                        trade_id=order_result.trade_id,
+                        ticker=sig.ticker,
+                        direction=sig.direction.name,
+                        entry_price=order_result.fill_price,
+                        total_contracts=size_result.contracts,
+                    )
+                except Exception as pyr_err:
+                    logger.warning(f"Pyramid init failed for {sig.ticker}: {pyr_err}")
+            else:
+                logger.info(
+                    f"  NO FILL: {sig.ticker} — {order_result.action_taken}: {order_result.reason}"
+                )
 
         except Exception as e:
             logger.error(f"Execution failed for {sig.ticker}: {e}", exc_info=True)
