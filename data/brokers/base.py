@@ -4,7 +4,7 @@ Broker abstraction layer — unified interface for IBKR and Alpaca.
 Every method has an identical signature on both adapters. Callers never
 import ibkr_connector or alpaca_connector directly; they use:
 
-    from data.broker_factory import active_broker
+    from data.brokers import active_broker
 
 Capability gaps (scanner, options on Alpaca; derived P&L) are modular:
 each adapter raises BrokerCapabilityError with a clear message so callers

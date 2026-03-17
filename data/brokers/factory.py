@@ -9,7 +9,7 @@ Configuration (settings.yaml):
 The rest of the codebase imports active_broker from here and never
 imports ibkr_connector or alpaca_connector directly.
 
-    from data.broker_factory import active_broker
+    from data.brokers import active_broker
 
 Backward-compat: settings.alpaca.enabled=True is treated as broker=alpaca
 when settings.broker is absent.
@@ -20,7 +20,7 @@ from __future__ import annotations
 import logging
 
 from config.settings import settings
-from data.broker_base import BrokerBase
+from data.brokers.base import BrokerBase
 
 logger = logging.getLogger(__name__)
 
@@ -35,12 +35,12 @@ def _create_broker() -> BrokerBase:
     broker_name = broker_name.lower()
 
     if broker_name == "alpaca":
-        from data.alpaca_broker import AlpacaBroker
+        from data.brokers.alpaca import AlpacaBroker
         logger.info("Broker: Alpaca (stock-only; scanner limited; options via beta API)")
         return AlpacaBroker()
 
     if broker_name == "ibkr":
-        from data.ibkr_broker import IBKRBroker
+        from data.brokers.ibkr import IBKRBroker
         logger.info("Broker: IBKR (full capabilities: scanner, options, Greeks)")
         return IBKRBroker()
 

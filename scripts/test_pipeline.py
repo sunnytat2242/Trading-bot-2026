@@ -34,7 +34,7 @@ async def run():
     from config.settings import settings
     from core.models import Signal, Regime, Direction, OptionType, RiskState, Bar, Timeframe
     from db.connection import db
-    from data.broker_factory import active_broker
+    from data.brokers import active_broker
     from data.market_data import market_data_pipeline
     from data.polygon_client import polygon
     from data.finnhub_client import finnhub

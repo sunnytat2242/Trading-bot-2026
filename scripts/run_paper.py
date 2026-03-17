@@ -38,7 +38,7 @@ from core.clock import market_clock
 from core.models import Signal, Regime, Direction, OptionType, RiskState
 from db.connection import db
 from data.ibkr_connector import ibkr           # used only for IBKR-specific paths (options, Greeks)
-from data.broker_factory import active_broker  # single entry point for broker-agnostic calls
+from data.brokers import active_broker  # single entry point for broker-agnostic calls
 from data.corporate_actions import corp_action_pipeline
 from data.market_data import market_data_pipeline
 from data.polygon_client import polygon

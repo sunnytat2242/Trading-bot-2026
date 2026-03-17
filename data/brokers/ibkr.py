@@ -6,8 +6,8 @@ IBKRConnector singleton (ibkr) and translates ib_insync types into
 the unified broker dataclasses.
 
 Usage:
-    from data.broker_factory import active_broker
-    # do not import this directly — go through broker_factory
+    from data.brokers import active_broker
+    # do not import this directly — go through data.brokers
 """
 
 from __future__ import annotations
@@ -22,7 +22,7 @@ from ib_insync import (
     Stock, Contract, ExecutionFilter,
 )
 
-from data.broker_base import (
+from data.brokers.base import (
     BrokerBase, BrokerCapabilityError,
     BrokerOrder, BrokerPosition, BrokerAccount, BrokerExecution,
     BrokerBar, BrokerQuote, BrokerTradeTick, BrokerSnapshot,

@@ -26,8 +26,7 @@ from ib_insync import Stock, Option, Contract, Ticker
 
 from config.settings import settings
 from core.models import Bar, OptionQuote, Timeframe, MarketDataStage
-from data.broker_base import BrokerCapabilityError
-from data.broker_factory import active_broker
+from data.brokers import BrokerCapabilityError, active_broker
 from data.ibkr_connector import ibkr
 from db.connection import db
 
@@ -143,7 +142,7 @@ class MarketDataPipeline:
 
         Returns list of dicts with price, volume, spread for ranking.
         """
-        from data.alpaca_broker import AlpacaBroker
+        from data.brokers.alpaca import AlpacaBroker
         if isinstance(active_broker, AlpacaBroker):
             return await self._stage1_alpaca(tickers)
         return await self._stage1_ibkr(tickers)

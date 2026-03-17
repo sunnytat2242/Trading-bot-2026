@@ -111,7 +111,7 @@ class KillSwitch:
     async def _refresh_pnl_from_account(self) -> None:
         """Query the active broker for daily P&L values."""
         try:
-            from data.broker_factory import active_broker
+            from data.brokers import active_broker
             if not active_broker.is_connected:
                 return
 
@@ -127,7 +127,7 @@ class KillSwitch:
             return  # already fired today
 
         # Get current account value via active broker
-        from data.broker_factory import active_broker
+        from data.brokers import active_broker
         acct = await active_broker.get_account()
         account_value = acct.equity
 

@@ -15,7 +15,7 @@ P&L is derived:
   daily_unrealized_pnl ← sum(unrealized_pl) from /v2/positions
 
 Usage:
-    from data.broker_factory import active_broker
+    from data.brokers import active_broker
     # do not import this directly
 """
 
@@ -26,7 +26,7 @@ import logging
 from datetime import date, datetime, timezone, timedelta
 from typing import Optional
 
-from data.broker_base import (
+from data.brokers.base import (
     BrokerBase, BrokerCapabilityError,
     BrokerOrder, BrokerPosition, BrokerAccount, BrokerExecution,
     BrokerBar, BrokerQuote, BrokerTradeTick, BrokerSnapshot,
