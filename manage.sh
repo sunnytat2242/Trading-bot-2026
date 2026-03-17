@@ -38,6 +38,14 @@ usage() {
     echo "  spend     Show today's AI token spend from DB"
     echo "  health    Full health check (DB, bot, API key)"
     echo ""
+    echo "Trading Bot:"
+    echo "  trade-start    Start the paper trading bot (background)"
+    echo "  trade-stop     Stop the paper trading bot"
+    echo "  trade-restart  Restart the paper trading bot"
+    echo "  trade-status   Show trading bot status + IBKR + market"
+    echo "  trade-logs     Tail live trading logs"
+    echo "  trade-errors   Show recent trading errors"
+    echo ""
     echo "Scheduler:"
     echo "  scheduler-install    Install launchd scheduler (auto-start trading daily)"
     echo "  scheduler-uninstall  Remove launchd scheduler"
@@ -279,6 +287,162 @@ asyncio.run(check())
     echo ""
 }
 
+# ---- Trading bot commands ----
+
+PAPER_LOG="$LOG_DIR/run_paper.log"
+PAPER_PID="$LOG_DIR/run_paper.pid"
+
+cmd_trade_start() {
+    # Check if already running
+    if [[ -f "$PAPER_PID" ]]; then
+        local pid
+        pid=$(cat "$PAPER_PID")
+        if kill -0 "$pid" 2>/dev/null; then
+            echo -e "${YELLOW}Trading bot already running (PID: $pid)${NC}"
+            return 0
+        fi
+        rm -f "$PAPER_PID"
+    fi
+
+    # Check IBKR TWS
+    if ! nc -z 127.0.0.1 7497 2>/dev/null; then
+        echo -e "${RED}IBKR TWS not reachable on port 7497. Start TWS first.${NC}"
+        return 1
+    fi
+
+    echo -e "${CYAN}Starting trading bot (paper mode)...${NC}"
+    nohup "$VENV" "$PROJECT_DIR/scripts/run_paper.py" >> "$PAPER_LOG" 2>&1 &
+    local new_pid=$!
+    echo "$new_pid" > "$PAPER_PID"
+    sleep 3
+
+    if kill -0 "$new_pid" 2>/dev/null; then
+        echo -e "${GREEN}Trading bot started (PID: $new_pid)${NC}"
+        echo -e "Logs: $PAPER_LOG"
+        echo ""
+        echo -e "${CYAN}Monitor with:${NC}"
+        echo "  ./manage.sh trade-logs    # live log tail"
+        echo "  ./manage.sh trade-status  # process status"
+        echo "  ./manage.sh trade-stop    # stop trading"
+    else
+        echo -e "${RED}Trading bot failed to start. Check logs:${NC}"
+        tail -20 "$PAPER_LOG"
+        return 1
+    fi
+}
+
+cmd_trade_stop() {
+    if [[ ! -f "$PAPER_PID" ]]; then
+        # Try to find by process name
+        local pid
+        pid=$(pgrep -f "run_paper.py" 2>/dev/null | head -1 || true)
+        if [[ -z "$pid" ]]; then
+            echo -e "${YELLOW}Trading bot is not running${NC}"
+            return 0
+        fi
+    else
+        local pid
+        pid=$(cat "$PAPER_PID")
+    fi
+
+    if ! kill -0 "$pid" 2>/dev/null; then
+        echo -e "${YELLOW}Trading bot is not running (stale PID)${NC}"
+        rm -f "$PAPER_PID"
+        return 0
+    fi
+
+    echo -e "${CYAN}Stopping trading bot (PID: $pid)...${NC}"
+    kill "$pid" 2>/dev/null || true
+
+    for i in {1..10}; do
+        if ! kill -0 "$pid" 2>/dev/null; then
+            break
+        fi
+        sleep 1
+    done
+
+    if kill -0 "$pid" 2>/dev/null; then
+        echo -e "${YELLOW}Force killing...${NC}"
+        kill -9 "$pid" 2>/dev/null || true
+    fi
+
+    rm -f "$PAPER_PID"
+    echo -e "${GREEN}Trading bot stopped${NC}"
+}
+
+cmd_trade_restart() {
+    cmd_trade_stop
+    sleep 2
+    cmd_trade_start
+}
+
+cmd_trade_status() {
+    local pid=""
+    if [[ -f "$PAPER_PID" ]]; then
+        pid=$(cat "$PAPER_PID")
+        if ! kill -0 "$pid" 2>/dev/null; then
+            pid=""
+            rm -f "$PAPER_PID"
+        fi
+    fi
+    if [[ -z "$pid" ]]; then
+        pid=$(pgrep -f "run_paper.py" 2>/dev/null | head -1 || true)
+    fi
+
+    echo -e "${CYAN}=== Trading Bot Status ===${NC}"
+    echo ""
+
+    if [[ -n "$pid" ]]; then
+        echo -e "  Process:   ${GREEN}RUNNING (PID: $pid)${NC}"
+        ps -p "$pid" -o pid,%cpu,%mem,etime 2>/dev/null | tail -1 | sed 's/^/  /'
+    else
+        echo -e "  Process:   ${RED}STOPPED${NC}"
+    fi
+
+    # IBKR connection
+    if nc -z 127.0.0.1 7497 2>/dev/null; then
+        echo -e "  IBKR TWS:  ${GREEN}REACHABLE${NC}"
+    else
+        echo -e "  IBKR TWS:  ${RED}UNREACHABLE${NC}"
+    fi
+
+    # Market status
+    "$VENV" -c "
+import sys; sys.path.insert(0, '$PROJECT_DIR')
+from core.clock import market_clock
+print(f'  Market:    {\"OPEN\" if market_clock.is_market_open() else \"CLOSED\"} (next: {market_clock.next_market_open().strftime(\"%H:%M ET\")})')
+print(f'  Tradeable: {\"YES\" if market_clock.is_tradeable() else \"NO\"}')
+" 2>/dev/null || true
+
+    # Last log lines
+    if [[ -f "$PAPER_LOG" ]]; then
+        echo ""
+        echo -e "${CYAN}Last 5 log lines:${NC}"
+        tail -5 "$PAPER_LOG" | sed 's/^/  /'
+    fi
+    echo ""
+}
+
+cmd_trade_logs() {
+    if [[ ! -f "$PAPER_LOG" ]]; then
+        echo -e "${YELLOW}No trading log file yet. Start with: ./manage.sh trade-start${NC}"
+        return 0
+    fi
+    echo -e "${CYAN}Tailing $PAPER_LOG (Ctrl+C to stop)${NC}"
+    echo "---"
+    tail -f "$PAPER_LOG"
+}
+
+cmd_trade_errors() {
+    if [[ ! -f "$PAPER_LOG" ]]; then
+        echo -e "${YELLOW}No trading log file yet.${NC}"
+        return 0
+    fi
+    echo -e "${CYAN}Recent trading errors:${NC}"
+    echo "---"
+    grep -E "ERROR|Exception|Traceback|CRITICAL|failed" "$PAPER_LOG" | tail -30 || echo -e "${GREEN}No errors found${NC}"
+}
+
 # ---- Scheduler commands ----
 
 SCHEDULER_INSTALL="$PROJECT_DIR/scripts/install_scheduler.sh"
@@ -310,6 +474,12 @@ case "${1:-}" in
     errors)              cmd_errors  ;;
     spend)               cmd_spend   ;;
     health)              cmd_health  ;;
+    trade-start)         cmd_trade_start   ;;
+    trade-stop)          cmd_trade_stop    ;;
+    trade-restart)       cmd_trade_restart ;;
+    trade-status)        cmd_trade_status  ;;
+    trade-logs)          cmd_trade_logs    ;;
+    trade-errors)        cmd_trade_errors  ;;
     scheduler-install)   cmd_scheduler_install   ;;
     scheduler-uninstall) cmd_scheduler_uninstall ;;
     scheduler-status)    cmd_scheduler_status    ;;
