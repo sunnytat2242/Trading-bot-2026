@@ -352,6 +352,9 @@ class Settings:
         # Falls back to "alpaca" if alpaca.enabled=true (legacy compat),
         # otherwise defaults to "ibkr".
         self.broker: str = raw.get("broker", "")
+        # "stocks" → trade shares via active_broker.place_order()
+        # "options" → trade option contracts via active_broker.place_option_order()
+        self.trade_mode: str = raw.get("trade_mode", "stocks")
         self.ibkr = IBKRConfig(**raw.get("ibkr", {}))
         self.database = DatabaseConfig(**raw.get("database", {}))
         self.polygon = PolygonConfig(**raw.get("polygon", {}))

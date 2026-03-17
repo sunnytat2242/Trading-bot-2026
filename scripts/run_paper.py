@@ -221,113 +221,82 @@ async def _enrich_candidate(ticker: str, price: float) -> dict:
 
 async def _fetch_live_option_quote(sig: Signal, price: float) -> "OptionQuote | None":
     """
-    Fetch a live option quote from IBKR for order execution.
+    Fetch a live option quote via active_broker for order execution.
 
-    Finds the best ATM contract in the 14-30 DTE window, streams briefly
-    to get bid/ask, then cancels the stream.
+    Uses active_broker.get_option_chain() to find the best ATM contract
+    in the 14-30 DTE window, then returns a structured OptionQuote.
+
+    Works with both Alpaca (/v1beta1/options/snapshots) and IBKR
+    (reqSecDefOptParams + reqMktData). Broker is selected at runtime.
     """
-    from ib_insync import Option as IBOption
     from core.models import OptionQuote
-    from datetime import date, timedelta
+    from datetime import date
 
     try:
         right = "C" if sig.option_type == OptionType.CALL else "P"
-
-        # Get option chain parameters
-        stock = ibkr.ib.qualifyContracts(
-            __import__("ib_insync").Stock(sig.ticker, "SMART", "USD")
-        )
-        if not stock:
-            logger.warning(f"Cannot qualify stock for {sig.ticker}")
-            return None
-
-        chains = ibkr.ib.reqSecDefOptParams(
-            stock[0].symbol, "", stock[0].secType, stock[0].conId
-        )
-        if not chains:
-            logger.warning(f"No option chains for {sig.ticker}")
-            return None
-
-        # Find best contract: ATM, 14-30 DTE preferred
         today = date.today()
+
+        snapshots = await active_broker.get_option_chain(sig.ticker)
+        if not snapshots:
+            logger.warning(f"No option chain for {sig.ticker} from {active_broker.__class__.__name__}")
+            return None
+
+        # Select best ATM contract: prefer 14-30 DTE, closest strike to current price
         best = None
         best_score = float("inf")
 
-        for chain in chains:
-            for exp_str in chain.expirations:
-                try:
-                    exp_date = datetime.strptime(exp_str, "%Y%m%d").date()
-                except ValueError:
-                    continue
-                dte = (exp_date - today).days
-                if dte < settings.options.min_dte or dte > 45:
-                    continue
+        for snap in snapshots:
+            c = snap.contract
+            if c.right.upper() != right:
+                continue
+            dte = (c.expiry - today).days
+            if dte < settings.options.min_dte or dte > 45:
+                continue
+            if snap.bid is None or snap.ask is None or snap.bid <= 0 or snap.ask <= 0:
+                continue
 
-                # Prefer 14-30 DTE
-                dte_penalty = 0 if 14 <= dte <= 30 else abs(dte - 21)
-
-                for strike in chain.strikes:
-                    dist = abs(strike - price)
-                    if dist > price * 0.10:  # skip strikes > 10% from ATM
-                        continue
-                    score = dist + dte_penalty
-                    if score < best_score:
-                        best_score = score
-                        best = IBOption(
-                            sig.ticker, exp_str, strike, right,
-                            exchange=chain.exchange or "SMART",
-                        )
+            dte_penalty = 0 if settings.options.preferred_dte_min <= dte <= settings.options.preferred_dte_max else abs(dte - 21)
+            strike_dist = abs(c.strike - price)
+            if strike_dist > price * 0.10:
+                continue
+            score = strike_dist + dte_penalty
+            if score < best_score:
+                best_score = score
+                best = snap
 
         if not best:
-            logger.warning(f"No suitable option contract found for {sig.ticker}")
+            logger.warning(f"No suitable ATM option contract found for {sig.ticker} {right}")
             return None
 
-        # Qualify the contract
-        qualified = ibkr.ib.qualifyContracts(best)
-        if not qualified:
-            logger.warning(f"Cannot qualify option contract for {sig.ticker}")
-            return None
-        contract = qualified[0]
-
-        # Stream briefly to get bid/ask
-        ticker_data = ibkr.ib.reqMktData(contract, snapshot=False, genericTickList="100")
-        await asyncio.sleep(2)  # Wait for bid/ask to populate
-
-        bid = ticker_data.bid if ticker_data.bid and ticker_data.bid > 0 else 0
-        ask = ticker_data.ask if ticker_data.ask and ticker_data.ask > 0 else 0
-        mid = (bid + ask) / 2 if bid and ask else 0
-
-        # Cancel stream
-        ibkr.ib.cancelMktData(ticker_data)
-
-        if bid <= 0 or ask <= 0 or mid <= 0:
-            logger.warning(f"No valid bid/ask for {sig.ticker} option — bid={bid} ask={ask}")
-            return None
+        c = best.contract
+        bid = best.bid
+        ask = best.ask
+        mid = (bid + ask) / 2
 
         quote = OptionQuote(
             instrument_id=0,
             ticker=sig.ticker,
             snapshot_time=datetime.now(ET),
-            expiry=contract.lastTradeDateOrContractMonth,
-            strike=contract.strike,
+            expiry=c.expiry.strftime("%Y%m%d"),
+            strike=c.strike,
             option_type=OptionType.CALL if right == "C" else OptionType.PUT,
             bid=bid,
             ask=ask,
             mid=mid,
-            last=ticker_data.last if ticker_data.last else mid,
-            volume=ticker_data.volume or 0,
-            open_interest=0,
-            implied_vol=ticker_data.modelGreeks.impliedVol if ticker_data.modelGreeks else 0,
-            delta=ticker_data.modelGreeks.delta if ticker_data.modelGreeks else 0,
-            gamma=ticker_data.modelGreeks.gamma if ticker_data.modelGreeks else 0,
-            theta=ticker_data.modelGreeks.theta if ticker_data.modelGreeks else 0,
-            vega=ticker_data.modelGreeks.vega if ticker_data.modelGreeks else 0,
+            last=best.last or mid,
+            volume=best.volume or 0,
+            open_interest=best.open_interest or 0,
+            implied_vol=best.iv or 0.0,
+            delta=best.delta or 0.0,
+            gamma=best.gamma or 0.0,
+            theta=best.theta or 0.0,
+            vega=best.vega or 0.0,
             underlying_price=price,
         )
 
         logger.info(
-            f"  Option quote: {sig.ticker} {right} {contract.strike} "
-            f"exp={contract.lastTradeDateOrContractMonth} "
+            f"  Option quote ({active_broker.__class__.__name__}): "
+            f"{sig.ticker} {right} ${c.strike} exp={c.expiry} DTE={(c.expiry - today).days} "
             f"bid={bid:.2f} ask={ask:.2f} spread={quote.spread_pct:.1%}"
         )
         return quote
@@ -650,9 +619,8 @@ async def _run_full_scan_cycle():
         try:
             current_price = enrichment.get("price", 0.0) if enrichment else 0.0
 
-            broker_name = _BROKER_NAME
-            if broker_name == "alpaca" and current_price > 0:
-                # ── Stock mode via Alpaca ──
+            if settings.trade_mode == "stocks" and current_price > 0:
+                # ── Stock mode (any broker) ──
                 # Position size: risk budget / (price × 5% stop distance)
                 risk_budget = alloc.allocated_risk_budget
                 stop_distance = current_price * 0.05  # 5% stop
@@ -696,7 +664,7 @@ async def _run_full_scan_cycle():
                 )
 
             else:
-                # ── Options mode via IBKR (existing path) ──
+                # ── Options mode (any broker via active_broker.get_option_chain) ──
                 regime_mult = regime_classifier.get_position_size_multiplier(current_regime)
                 size_result = calculate_position_size(
                     account_value=account_value,

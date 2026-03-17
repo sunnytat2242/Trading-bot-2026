@@ -6,7 +6,9 @@
 # Valid modes: dev, paper, live
 # ============================================================
 
-mode: paper  # paper | live | dev
+mode: paper       # paper | live | dev
+broker: alpaca    # alpaca | ibkr
+trade_mode: stocks  # stocks | options — controls what instrument is traded at execution
 
 # ---- IBKR Connection ----
 ibkr:
