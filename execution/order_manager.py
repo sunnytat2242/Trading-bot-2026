@@ -14,6 +14,7 @@ Usage:
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -211,7 +212,7 @@ class OrderManager:
                 signal.regime.value,
                 signal.ml_confidence,
                 signal.alpha_score,
-                str(signal.fingerprint),
+                json.dumps(signal.fingerprint) if signal.fingerprint else "{}",
             )
             logger.info(f"Recorded trade entry: trade_id={trade_id} {signal.ticker}")
             return trade_id
@@ -785,7 +786,7 @@ class OrderManager:
                 signal.regime.value if signal.regime else "unknown",
                 signal.ml_confidence,
                 signal.alpha_score,
-                str(signal.fingerprint),
+                json.dumps(signal.fingerprint) if signal.fingerprint else "{}",
             )
             logger.info(f"Recorded stock trade: trade_id={trade_id} {signal.ticker} {shares}sh")
             return trade_id

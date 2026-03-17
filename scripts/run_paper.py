@@ -716,7 +716,7 @@ async def _run_full_scan_cycle():
                     f"({order_result.action_taken}) — trade_id={order_result.trade_id}"
                 )
                 try:
-                    await pyramid_manager.start_pyramid(
+                    pyramid_manager.start_pyramid(
                         trade_id=order_result.trade_id,
                         ticker=sig.ticker,
                         direction=sig.direction.name,
