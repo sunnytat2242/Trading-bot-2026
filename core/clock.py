@@ -192,10 +192,8 @@ class MarketClock:
         if not self.is_market_open(now):
             return False
 
-        cutoff = time(
-            MARKET_OPEN.hour,
-            MARKET_OPEN.minute + self.no_trade_open_min,
-        )
+        total_min = MARKET_OPEN.hour * 60 + MARKET_OPEN.minute + self.no_trade_open_min
+        cutoff = time(total_min // 60, total_min % 60)
         return MARKET_OPEN <= t < cutoff
 
     def is_last_n_minutes(self, now: Optional[datetime] = None) -> bool:
