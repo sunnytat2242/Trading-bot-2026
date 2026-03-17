@@ -699,13 +699,19 @@ async def _run_full_scan_cycle():
                 )
 
             else:
-                # ── Options mode (any broker via active_broker.get_option_chain) ──
-                regime_mult = regime_classifier.get_position_size_multiplier(current_regime)
+                # ── Options mode (any broker via active_broker.place_option_order) ──
+                option_quote = await _fetch_live_option_quote(sig, current_price)
+                if not option_quote:
+                    logger.warning(f"  SKIP {sig.ticker}: could not get live option quote")
+                    continue
+
+                # Position size uses real option premium from the live quote
+                regime_mult = regime_classifier.get_position_size_multiplier()
                 size_result = calculate_position_size(
                     account_value=account_value,
-                    entry_price=alloc.allocated_risk_budget / 100,
-                    stop_price=alloc.allocated_risk_budget / 100 * 0.6,
-                    spread_cost=0.02,
+                    entry_price=option_quote.ask,
+                    stop_price=option_quote.ask * (1 - settings.options.premium_decay_stop_pct),
+                    spread_cost=option_quote.ask - option_quote.bid,
                     regime_multiplier=regime_mult,
                     streak_multiplier=risk_state.size_multiplier_streak,
                     drawdown_multiplier=risk_state.size_multiplier_drawdown,
@@ -716,12 +722,7 @@ async def _run_full_scan_cycle():
                     logger.info(f"  SKIP {sig.ticker}: position sizer returned 0 contracts")
                     continue
 
-                option_quote = await _fetch_live_option_quote(sig, current_price)
-                if not option_quote:
-                    logger.warning(f"  SKIP {sig.ticker}: could not get live option quote")
-                    continue
-
-                order_result = await order_manager.execute_entry(
+                order_result = await order_manager.execute_option_entry(
                     signal=sig,
                     contracts=size_result.contracts,
                     option_quote=option_quote,

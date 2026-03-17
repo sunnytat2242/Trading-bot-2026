@@ -585,6 +585,135 @@ class OrderManager:
             return False
 
     # ================================================================
+    # Option execution via active_broker (broker-agnostic)
+    # ================================================================
+
+    async def execute_option_entry(
+        self,
+        signal: Signal,
+        contracts: int,
+        option_quote: "OptionQuote",
+        leg: str = "entry_1",
+    ) -> OrderResult:
+        """
+        Execute an option entry via active_broker.place_option_order().
+
+        Broker-agnostic replacement for execute_entry() which was IBKR-only.
+        Uses the same spread-based limit price policy as execute_entry().
+        Routes to AlpacaBroker.place_option_order() or IBKRBroker equivalent.
+        """
+        from data.brokers import active_broker
+        from data.alpaca_connector import alpaca as alpaca_conn
+        from data.brokers.alpaca import AlpacaBroker
+        from datetime import date as date_t
+
+        ticker = signal.ticker
+        spread_pct = option_quote.spread_pct
+
+        action = self._determine_action(spread_pct)
+        if action == OrderAction.CANCEL:
+            logger.warning(
+                f"Option entry blocked for {ticker}: spread {spread_pct:.1%} > "
+                f"{_PASSIVE_SPREAD_PCT:.0%} (too illiquid)"
+            )
+            return OrderResult(
+                success=False, trade_id=None, fill_price=0.0, contracts=0,
+                slippage=0.0, action_taken="cancelled",
+                reason=f"spread {spread_pct:.1%} exceeds illiquidity threshold",
+            )
+
+        limit_price = self._compute_limit_price(
+            action=action, mid=option_quote.mid,
+            ask=option_quote.ask, bid=option_quote.bid,
+            direction=signal.direction,
+        )
+
+        right = "C" if signal.option_type == OptionType.CALL else "P"
+        side = "buy" if signal.direction == Direction.LONG else "sell"
+
+        # Parse expiry from option_quote (YYYYMMDD string → date)
+        try:
+            expiry = date_t(
+                int(option_quote.expiry[:4]),
+                int(option_quote.expiry[4:6]),
+                int(option_quote.expiry[6:8]),
+            )
+        except Exception as e:
+            logger.error(f"Invalid expiry format in option_quote for {ticker}: {e}")
+            return OrderResult(
+                success=False, trade_id=None, fill_price=0.0, contracts=0,
+                slippage=0.0, action_taken="cancelled",
+                reason=f"invalid expiry: {option_quote.expiry}",
+            )
+
+        try:
+            logger.info(
+                f"Placing {action.value} option entry via {active_broker.__class__.__name__}: "
+                f"{side} {contracts}x {ticker} {right} ${option_quote.strike} "
+                f"exp={expiry} @ limit={limit_price:.2f} "
+                f"(mid={option_quote.mid:.2f} spread={spread_pct:.1%})"
+            )
+
+            broker_order = await active_broker.place_option_order(
+                symbol=ticker,
+                right=right,
+                expiry=expiry,
+                strike=option_quote.strike,
+                qty=contracts,
+                side=side,
+                order_type="limit",
+                limit_price=limit_price,
+            )
+            order_id = broker_order.order_id
+
+            await event_bus.publish(EventType.ORDER_PLACED, {
+                "ticker": ticker, "side": side.upper(), "contracts": contracts,
+                "limit_price": limit_price, "action": action.value,
+                "leg": leg, "order_id": order_id,
+            })
+
+            # Wait for fill — Alpaca path uses alpaca_conn.wait_for_fill
+            if isinstance(active_broker, AlpacaBroker):
+                filled, fill_price = await alpaca_conn.wait_for_fill(
+                    order_id, timeout_sec=30
+                )
+            else:
+                # IBKR path — delegate back to original execute_entry
+                result = await self.execute_entry(signal, contracts, option_quote, leg)
+                return result
+
+            if filled:
+                slippage = round(fill_price - limit_price, 4)
+                trade_id = await self._record_trade_entry(
+                    signal=signal, fill_price=fill_price,
+                    contracts=contracts, slippage=slippage, leg=leg,
+                )
+                logger.info(
+                    f"Option entry filled: {ticker} {contracts}x @ ${fill_price:.2f} "
+                    f"(slippage={slippage:+.4f}, trade_id={trade_id})"
+                )
+                return OrderResult(
+                    success=True, trade_id=trade_id, fill_price=fill_price,
+                    contracts=contracts, slippage=slippage,
+                    action_taken=action.value, reason="filled",
+                )
+            else:
+                await active_broker.cancel_order(order_id)
+                logger.warning(f"Option entry timeout for {ticker} — cancelled")
+                return OrderResult(
+                    success=False, trade_id=None, fill_price=0.0, contracts=0,
+                    slippage=0.0, action_taken="cancelled", reason="fill timeout",
+                )
+
+        except Exception as e:
+            logger.error(f"Option execution failed for {ticker}: {e}", exc_info=True)
+            return OrderResult(
+                success=False, trade_id=None, fill_price=0.0, contracts=0,
+                slippage=0.0, action_taken="cancelled",
+                reason=f"execution error: {e}",
+            )
+
+    # ================================================================
     # Stock execution via Alpaca (paper trading)
     # ================================================================
 
