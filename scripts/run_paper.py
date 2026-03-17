@@ -36,7 +36,8 @@ from core.events import event_bus, EventType
 from core.clock import market_clock
 from core.models import Signal, Regime, Direction, OptionType, RiskState
 from db.connection import db
-from data.ibkr_connector import ibkr
+from data.ibkr_connector import ibkr           # used only for IBKR-specific paths (options, Greeks)
+from data.broker_factory import active_broker  # single entry point for broker-agnostic calls
 from data.corporate_actions import corp_action_pipeline
 from data.market_data import market_data_pipeline
 from data.polygon_client import polygon
@@ -48,6 +49,7 @@ from strategy.signal_gate import signal_gate
 from strategy.ai_verdict import ai_verdict
 from strategy.macro_filter import macro_filter
 from strategy.portfolio_constructor import portfolio_constructor
+from risk.portfolio_risk import portfolio_risk, OpenPosition
 from risk.pdt_counter import pdt_counter
 from risk.kill_switch import kill_switch
 from risk.drawdown_tracker import drawdown_tracker
@@ -56,7 +58,6 @@ from execution.order_manager import order_manager
 from execution.pyramid_manager import pyramid_manager
 from execution.stop_manager import stop_manager
 from monitoring.telegram_alerts import telegram_alerter
-from data.alpaca_connector import alpaca
 
 logger = logging.getLogger(__name__)
 
@@ -64,6 +65,10 @@ ET = ZoneInfo("US/Eastern")
 
 # Track shutdown state to prevent double-shutdown
 _shutdown_called = False
+
+# Resolved once at startup — "ibkr" or "alpaca"
+# Reads settings.broker first; falls back to legacy alpaca.enabled flag.
+_BROKER_NAME: str = settings.broker or ("alpaca" if settings.alpaca.enabled else "ibkr")
 
 
 async def startup() -> bool:
@@ -95,33 +100,29 @@ async def startup() -> bool:
         f"swing_only={pdt_counter.swing_only_mode}"
     )
 
-    # 3. Connect to IBKR
-    connected = await ibkr.connect()
+    # 3. Connect to broker (IBKR or Alpaca — driven by settings.broker)
+    broker_name = _BROKER_NAME
+    logger.info(f"Connecting to broker: {broker_name}")
+
+    connected = await active_broker.connect()
     if not connected:
-        logger.critical("Failed to connect to IBKR")
+        logger.critical(f"Failed to connect to {broker_name}")
         return False
 
-    account = await ibkr.get_account_summary()
-    acct_ids = ibkr.ib.managedAccounts()
-    acct_id = acct_ids[0] if acct_ids else "UNKNOWN"
-    is_paper = acct_id.startswith("DU")
-    logger.info(f"IBKR connected — account: {acct_id} ({'PAPER' if is_paper else 'LIVE'}) {account}")
-    if not is_paper:
-        logger.warning(
-            "*** LIVE ACCOUNT DETECTED — IBKR order placement is BLOCKED by safety guard ***"
-        )
+    acct = await active_broker.get_account()
+    logger.info(
+        f"{broker_name.upper()} connected — account={acct.account_id[:8]}... "
+        f"equity=${acct.equity:,.0f} buying_power=${acct.buying_power:,.0f}"
+    )
 
-    # 3b. Connect Alpaca for market data + paper order execution
-    if settings.alpaca.enabled:
-        alpaca_ok = await alpaca.connect()
-        if not alpaca_ok:
-            logger.critical("Failed to connect to Alpaca")
-            return False
-        alpaca_acct = await alpaca.get_account()
-        logger.info(
-            f"Alpaca paper connected — equity=${alpaca_acct.get('equity', '?')} "
-            f"buying_power=${alpaca_acct.get('buying_power', '?')}"
-        )
+    # IBKR-specific: verify we are on a paper account
+    if broker_name == "ibkr":
+        acct_ids = ibkr.ib.managedAccounts()
+        acct_id = acct_ids[0] if acct_ids else "UNKNOWN"
+        if not acct_id.startswith("DU"):
+            logger.warning(
+                "*** LIVE ACCOUNT DETECTED — IBKR order placement is BLOCKED by safety guard ***"
+            )
 
     # 4. Wire up event bus
     event_bus.subscribe(EventType.FILL_RECEIVED, pdt_counter.on_fill)
@@ -153,13 +154,10 @@ async def startup() -> bool:
 
 async def _build_risk_state() -> RiskState:
     """Build current risk state snapshot from all risk modules."""
-    if settings.alpaca.enabled:
-        account_value = await alpaca.get_account_value()
-        positions = await alpaca.get_positions()
-        open_pos_count = len(positions)
-    else:
-        account_value = await ibkr.get_account_value()
-        open_pos_count = len(ibkr.position_map)
+    acct = await active_broker.get_account()
+    account_value = acct.equity
+    positions = await active_broker.get_positions()
+    open_pos_count = len(positions)
 
     return RiskState(
         account_value=account_value,
@@ -469,12 +467,16 @@ async def _run_full_scan_cycle():
     top_candidates = ranked[:8]
 
     # ---- Step 4: Enrich with external data ----
-    logger.info("Step 4: Enriching candidates (Polygon + Finnhub)...")
-    enrichment_tasks = [
-        _enrich_candidate(c["snap"]["ticker"], c["snap"].get("last", 0.0))
-        for c in top_candidates
-    ]
-    enrichments = await asyncio.gather(*enrichment_tasks, return_exceptions=True)
+    # Limit to max_ai_calls candidates — no point enriching more than we'll AI-score.
+    # Sequential (not parallel) to respect Polygon free-tier 5 req/min rate limit.
+    max_to_enrich = settings.ai_verdict.max_calls_per_cycle
+    enrich_candidates = top_candidates[:max_to_enrich]
+    logger.info(f"Step 4: Enriching top {len(enrich_candidates)} candidates (Polygon + Finnhub)...")
+    enrichments = []
+    for c in enrich_candidates:
+        result = await _enrich_candidate(c["snap"]["ticker"], c["snap"].get("last", 0.0))
+        enrichments.append(result)
+    top_candidates = enrich_candidates  # keep in sync for Step 5
 
     # ---- Step 5: Build Signal objects ----
     logger.info("Step 5: Building signals...")
@@ -521,19 +523,31 @@ async def _run_full_scan_cycle():
 
     # ---- Step 6: Signal Gate (9 mechanical checks) ----
     logger.info("Step 6: Running signal gate...")
+
+    # Sync portfolio_risk with live positions ONCE before the gate loop
+    # so duplicate-ticker and max-position checks use real data.
+    live_broker_positions = await active_broker.get_positions()
+
+    # Look up GICS sectors from DB so sector-limit checks use correct buckets
+    _sector_rows = await db.fetch("SELECT ticker, gics_sector FROM instruments")
+    _sector_map = {r["ticker"]: (r["gics_sector"] or "") for r in _sector_rows}
+
+    open_positions = [
+        {"ticker": p.symbol, "sector": _sector_map.get(p.symbol, "")}
+        for p in live_broker_positions
+    ]
+    portfolio_risk.update_positions([
+        OpenPosition(
+            ticker=p.symbol,
+            gics_sector=_sector_map.get(p.symbol, ""),
+            beta=1.0,
+            contracts=1,  # 1 per position — beta cap is position-count based, not share-count
+        )
+        for p in live_broker_positions
+    ])
+
     gate_passed = []
     for sig, bars, enrichment, features in signals_with_data:
-        if settings.alpaca.enabled:
-            alpaca_positions = await alpaca.get_positions()
-            open_positions = [
-                {"ticker": p.get("symbol", ""), "sector": ""}
-                for p in alpaca_positions
-            ]
-        else:
-            open_positions = [
-                {"ticker": p.contract.symbol, "sector": ""}
-                for p in ibkr.position_map.values()
-            ]
         result = await signal_gate.evaluate(sig, bars, risk_state, open_positions)
         if result.passed:
             logger.info(f"  PASS: {sig.ticker} — {result.checks_passed}")
@@ -599,9 +613,11 @@ async def _run_full_scan_cycle():
 
     # ---- Step 8: Macro Filter ----
     logger.info("Step 8: Running macro filter...")
+    # Build per-signal features lookup so we pass the right features to macro filter
+    _sig_features = {sig.ticker: feat for sig, _, _, feat in signals_with_data}
     macro_passed = []
     for sig, verdict, enrichment in ai_approved:
-        vix = features.get("vix", 20.0)  # fallback
+        vix = _sig_features.get(sig.ticker, {}).get("vix", 20.0)  # fallback 20 if no VIX in features
         macro_result = await macro_filter.check(current_regime, vix, sig.ticker)
         if macro_result.allowed:
             logger.info(f"  MACRO OK: {sig.ticker} — size_mult={macro_result.size_multiplier}")
@@ -615,10 +631,7 @@ async def _run_full_scan_cycle():
 
     # ---- Step 9: Portfolio Construction + Position Sizing ----
     logger.info("Step 9: Portfolio construction...")
-    account_value = (
-        await alpaca.get_account_value() if settings.alpaca.enabled
-        else await ibkr.get_account_value()
-    )
+    account_value = (await active_broker.get_account()).equity
     approved_for_constructor = [(sig, verdict) for sig, verdict, _, _ in macro_passed]
     allocations = await portfolio_constructor.construct(
         approved_for_constructor, risk_state, account_value,
@@ -636,7 +649,8 @@ async def _run_full_scan_cycle():
         try:
             current_price = enrichment.get("price", 0.0) if enrichment else 0.0
 
-            if settings.alpaca.enabled and current_price > 0:
+            broker_name = _BROKER_NAME
+            if broker_name == "alpaca" and current_price > 0:
                 # ── Stock mode via Alpaca ──
                 # Position size: risk budget / (price × 5% stop distance)
                 risk_budget = alloc.allocated_risk_budget
@@ -743,6 +757,8 @@ async def main_loop():
     Full pipeline: Scanner → Technicals → Enrich → Gate → AI Verdict → Execute
     """
     while True:
+        if _shutdown_called:
+            break
         try:
             if market_clock.is_market_open():
                 if market_clock.is_tradeable():
@@ -775,6 +791,8 @@ async def main_loop():
         except Exception as e:
             logger.error(f"Main loop error: {e}", exc_info=True)
             await asyncio.sleep(30)
+            if _shutdown_called:
+                break
 
 
 async def shutdown():
@@ -794,9 +812,7 @@ async def shutdown():
     await kill_switch.stop()
     await market_data_pipeline.cancel_all_persistent()
     await corp_action_pipeline.stop()
-    if settings.alpaca.enabled:
-        await alpaca.disconnect()
-    await ibkr.disconnect()
+    await active_broker.disconnect()
     await db.close()
     logger.info("Shutdown complete")
 

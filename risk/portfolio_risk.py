@@ -166,6 +166,15 @@ class PortfolioRisk:
 
         Returns PortfolioCheckResult with allowed=True/False and reason.
         """
+        # 0. Duplicate ticker — never open a second position in the same name
+        if any(p.ticker == ticker for p in self.open_positions):
+            return PortfolioCheckResult(
+                allowed=False,
+                reason=f"duplicate ticker: {ticker} already open",
+                sector_count=self.get_sector_count(gics_sector),
+                portfolio_beta=self.get_portfolio_beta(),
+            )
+
         # 1. Max open positions
         max_pos = settings.risk.max_open_positions
         if len(self.open_positions) >= max_pos:

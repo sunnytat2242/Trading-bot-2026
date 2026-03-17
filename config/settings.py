@@ -348,6 +348,10 @@ class Settings:
     def __init__(self):
         raw = _load_yaml()
         self.mode: str = raw.get("mode", "paper")
+        # "ibkr" | "alpaca" — single source of truth for broker selection.
+        # Falls back to "alpaca" if alpaca.enabled=true (legacy compat),
+        # otherwise defaults to "ibkr".
+        self.broker: str = raw.get("broker", "")
         self.ibkr = IBKRConfig(**raw.get("ibkr", {}))
         self.database = DatabaseConfig(**raw.get("database", {}))
         self.polygon = PolygonConfig(**raw.get("polygon", {}))
@@ -375,7 +379,7 @@ class Settings:
 
     def log_config_summary(self) -> None:
         """Log all active settings at startup. Redacts sensitive fields."""
-        logger.info(f"=== Configuration Summary (mode={self.mode}) ===")
+        logger.info(f"=== Configuration Summary (mode={self.mode}, broker={self.broker or 'auto'}) ===")
         sections = [
             ("ibkr", self.ibkr),
             ("database", self.database),

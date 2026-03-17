@@ -109,18 +109,15 @@ class KillSwitch:
         await self._check_and_fire()
 
     async def _refresh_pnl_from_account(self) -> None:
-        """Query IBKR for account-level daily P&L values."""
+        """Query the active broker for daily P&L values."""
         try:
-            from data.ibkr_connector import ibkr
-            if not ibkr.ib.isConnected():
+            from data.broker_factory import active_broker
+            if not active_broker.is_connected:
                 return
 
-            account_values = ibkr.ib.accountValues()
-            for av in account_values:
-                if av.tag == "RealizedPnL" and av.currency == "USD":
-                    self.daily_realized_pnl = float(av.value)
-                elif av.tag == "UnrealizedPnL" and av.currency == "USD":
-                    self.daily_unrealized_pnl = float(av.value)
+            pnl = await active_broker.get_pnl()
+            self.daily_realized_pnl = pnl.daily_realized_pnl
+            self.daily_unrealized_pnl = pnl.daily_unrealized_pnl
         except Exception as e:
             logger.debug(f"Could not refresh P&L from account: {e}")
 
@@ -129,9 +126,10 @@ class KillSwitch:
         if self.triggered:
             return  # already fired today
 
-        # Get current account value
-        from data.ibkr_connector import ibkr
-        account_value = await ibkr.get_account_value()
+        # Get current account value via active broker
+        from data.broker_factory import active_broker
+        acct = await active_broker.get_account()
+        account_value = acct.equity
 
         if self.is_breached(account_value):
             self.triggered = True

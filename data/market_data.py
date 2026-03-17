@@ -22,10 +22,12 @@ import logging
 from datetime import datetime, timezone
 from typing import Optional
 
-from ib_insync import Stock, Option, Contract, Ticker, ScannerSubscription
+from ib_insync import Stock, Option, Contract, Ticker
 
 from config.settings import settings
 from core.models import Bar, OptionQuote, Timeframe, MarketDataStage
+from data.broker_base import BrokerCapabilityError
+from data.broker_factory import active_broker
 from data.ibkr_connector import ibkr
 from db.connection import db
 
@@ -89,42 +91,32 @@ class MarketDataPipeline:
         for cfg in self._SCANNER_CONFIGS:
             scan_code = cfg["scanCode"]
             try:
-                sub = ScannerSubscription(
-                    instrument="STK",
-                    locationCode="STK.US.MAJOR",
-                    scanCode=scan_code,
-                    numberOfRows=cfg["numberOfRows"],
-                )
-
                 logger.info(
                     f"Stage 0: requesting scanner '{scan_code}' "
                     f"({cfg['description']})"
                 )
 
-                results = await ibkr.ib.reqScannerDataAsync(sub)
-
-                if results is None:
-                    logger.warning(
-                        f"Stage 0: scanner '{scan_code}' returned None "
-                        "(IBKR may not support this scan type on current plan)"
-                    )
-                    continue
+                results = await active_broker.scan(
+                    scan_type=scan_code,
+                    number_of_rows=cfg["numberOfRows"],
+                )
 
                 count = 0
-                for scan_data in results:
-                    try:
-                        symbol = scan_data.contractDetails.contract.symbol
-                        if symbol:
-                            all_tickers.add(symbol)
-                            count += 1
-                    except AttributeError:
-                        # ScanData object may have unexpected structure
-                        continue
+                for item in results:
+                    if item.symbol:
+                        all_tickers.add(item.symbol)
+                        count += 1
 
                 logger.info(
                     f"Stage 0: scanner '{scan_code}' returned {count} tickers"
                 )
 
+            except BrokerCapabilityError as e:
+                logger.warning(
+                    f"Stage 0: scanner '{scan_code}' not supported by "
+                    f"{active_broker.__class__.__name__}: {e}"
+                )
+                continue
             except Exception as e:
                 logger.error(
                     f"Stage 0: scanner '{scan_code}' failed: {e}"
@@ -151,21 +143,30 @@ class MarketDataPipeline:
 
         Returns list of dicts with price, volume, spread for ranking.
         """
-        if settings.alpaca.enabled:
+        from data.alpaca_broker import AlpacaBroker
+        if isinstance(active_broker, AlpacaBroker):
             return await self._stage1_alpaca(tickers)
         return await self._stage1_ibkr(tickers)
 
     async def _stage1_alpaca(self, tickers: list[str]) -> list[dict]:
         """Alpaca REST snapshot — single batch call, no streaming needed."""
-        from data.alpaca_connector import alpaca
-
         scan_size = settings.ibkr.snapshot_scan_size
         symbols = tickers[:scan_size]
 
         logger.info(f"Stage 1 (Alpaca): Scanning {len(symbols)} tickers via REST snapshots")
-        raw = await alpaca.get_snapshots(symbols)
+        raw = await active_broker.get_snapshots(symbols)
 
-        results = list(raw.values())
+        results = [
+            {
+                "ticker": snap.symbol,
+                "last": snap.last,
+                "bid": snap.bid,
+                "ask": snap.ask,
+                "volume": snap.volume,
+                "spread": snap.spread,
+            }
+            for snap in raw.values()
+        ]
         logger.info(f"Stage 1 complete: {len(results)}/{len(tickers)} snapshots (Alpaca)")
         return results
 
