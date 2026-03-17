@@ -143,8 +143,8 @@ class TestKillSwitchReset:
         ks.daily_realized_pnl = -700.0
         ks.daily_unrealized_pnl = 0.0
 
-        mock_ibkr = MagicMock()
-        mock_ibkr.get_account_value = AsyncMock(return_value=40_000.0)
+        mock_broker = MagicMock()
+        mock_broker.get_account = AsyncMock(return_value=MagicMock(equity=40_000.0))
 
         bus = EventBus()
         events = []
@@ -156,7 +156,7 @@ class TestKillSwitchReset:
 
         with patch("risk.kill_switch.event_bus", bus), \
              patch("risk.kill_switch.settings") as mock_settings, \
-             patch.dict("sys.modules", {"data.ibkr_connector": MagicMock(ibkr=mock_ibkr)}):
+             patch("data.brokers.active_broker", mock_broker):
             mock_settings.risk.daily_loss_cap_pct = 0.015
             await ks._check_and_fire()
 
@@ -173,7 +173,7 @@ class TestKillSwitchReset:
 
         with patch("risk.kill_switch.event_bus", bus), \
              patch("risk.kill_switch.settings") as mock_settings, \
-             patch.dict("sys.modules", {"data.ibkr_connector": MagicMock(ibkr=mock_ibkr)}):
+             patch("data.brokers.active_broker", mock_broker):
             mock_settings.risk.daily_loss_cap_pct = 0.015
             await ks._check_and_fire()
 
@@ -187,8 +187,8 @@ class TestKillSwitchReset:
 
         ks = KillSwitch()
 
-        mock_ibkr = MagicMock()
-        mock_ibkr.get_account_value = AsyncMock(return_value=40_000.0)
+        mock_broker = MagicMock()
+        mock_broker.get_account = AsyncMock(return_value=MagicMock(equity=40_000.0))
 
         bus = EventBus()
         events = []
@@ -200,7 +200,7 @@ class TestKillSwitchReset:
 
         with patch("risk.kill_switch.event_bus", bus), \
              patch("risk.kill_switch.settings") as mock_settings, \
-             patch.dict("sys.modules", {"data.ibkr_connector": MagicMock(ibkr=mock_ibkr)}):
+             patch("data.brokers.active_broker", mock_broker):
             mock_settings.risk.daily_loss_cap_pct = 0.015
             await ks.update_pnl(realized=-400.0, unrealized=-300.0)
 

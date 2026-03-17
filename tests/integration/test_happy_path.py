@@ -476,13 +476,12 @@ class TestKillSwitch:
 
         bus.subscribe(EventType.KILL_SWITCH_TRIGGERED, capture)
 
-        mock_ibkr = MagicMock()
-        mock_ibkr.get_account_value = AsyncMock(return_value=40_000.0)
+        mock_broker = MagicMock()
+        mock_broker.get_account = AsyncMock(return_value=MagicMock(equity=40_000.0))
 
         with patch("risk.kill_switch.event_bus", bus), \
              patch("risk.kill_switch.settings") as mock_settings, \
-             patch("risk.kill_switch.ibkr", mock_ibkr, create=True), \
-             patch.dict("sys.modules", {"data.ibkr_connector": MagicMock(ibkr=mock_ibkr)}):
+             patch("data.brokers.active_broker", mock_broker):
             mock_settings.risk.daily_loss_cap_pct = 0.015
             await ks._check_and_fire()
 

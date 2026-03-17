@@ -105,11 +105,13 @@ class TestBetaCap:
 
     def test_beta_exceeds_cap(self):
         pr = PortfolioRisk()
+        # Fill with 4 high-beta positions: 4 × 1.2 = 4.8; adding 1.0 → 5.8 > 5.0 cap
         pr.open_positions = [
-            OpenPosition(ticker="AAPL", gics_sector="Technology", beta=1.5, contracts=1),
+            OpenPosition(ticker=f"T{i}", gics_sector="Technology", beta=1.2, contracts=1)
+            for i in range(4)
         ]
         result = pr.check_new_entry("TSLA", "Consumer", 1.0)
-        # 1.5 + 1.0 = 2.5 > 2.0 cap
+        # 4.8 + 1.0 = 5.8 > 5.0 cap
         assert not result.allowed
         assert "beta" in result.reason.lower()
 
