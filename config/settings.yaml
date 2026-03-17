@@ -206,7 +206,7 @@ finnhub:
 
 # ---- AI Verdict (final gate before execution) ----
 ai_verdict:
-  min_conviction: 70              # 0-100, signals below this are rejected
+  min_conviction: 50              # 0-100, signals below this are rejected
   max_calls_per_cycle: 5          # max AI calls per scan cycle (cost control)
 
 # ---- Alpaca Paper Trading ----
