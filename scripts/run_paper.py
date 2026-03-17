@@ -2,7 +2,8 @@
 Main entry point — paper trading mode.
 
 Usage:
-    python scripts/run_paper.py
+    python scripts/run_paper.py                  # normal (respects market hours)
+    python scripts/run_paper.py --off-hours-test # one scan cycle, no orders, exits
 
 Startup sequence:
     1. Load config
@@ -817,7 +818,7 @@ async def shutdown():
     logger.info("Shutdown complete")
 
 
-async def run():
+async def run(off_hours_test: bool = False):
     """Full lifecycle: startup → main loop → shutdown."""
     if not await startup():
         logger.critical("Startup failed — exiting")
@@ -829,7 +830,12 @@ async def run():
         loop.add_signal_handler(sig, lambda: asyncio.ensure_future(shutdown()))
 
     try:
-        await main_loop()
+        if off_hours_test:
+            logger.info("=== OFF-HOURS TEST MODE — one scan cycle, no orders ===")
+            await _run_full_scan_cycle()
+            logger.info("=== Off-hours test complete ===")
+        else:
+            await main_loop()
     except KeyboardInterrupt:
         pass
     finally:
@@ -872,6 +878,16 @@ async def _daily_reset_loop():
 
 
 if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Paper trading bot")
+    parser.add_argument(
+        "--off-hours-test",
+        action="store_true",
+        help="Run one full scan cycle outside market hours (no orders executed) then exit",
+    )
+    args = parser.parse_args()
+
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
@@ -884,4 +900,4 @@ if __name__ == "__main__":
             ),
         ],
     )
-    asyncio.run(run())
+    asyncio.run(run(off_hours_test=args.off_hours_test))
