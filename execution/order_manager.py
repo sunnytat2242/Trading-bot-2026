@@ -773,7 +773,7 @@ class OrderManager:
                 signal.instrument_id,
                 f"STOCK:{signal.ticker}:{alpaca_order_id[:8]}",
                 signal.direction.value,
-                "stock",  # Not an option
+                "stk",  # Not an option — VARCHAR(4) limit
                 fill_price,  # Use fill_price as "strike" for stocks
                 None,  # No expiry for stocks
                 0,  # No DTE for stocks
