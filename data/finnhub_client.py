@@ -79,9 +79,9 @@ class FinnhubClient:
             {
                 "buy": int, "hold": int, "sell": int,
                 "strong_buy": int, "strong_sell": int,
-                "target_high": float, "target_low": float,
-                "target_mean": float,
             }
+
+        Note: Price targets require Finnhub premium — not available on free tier.
         """
         # Recommendation trends
         recs = await self._rate_limited_get(
@@ -91,7 +91,6 @@ class FinnhubClient:
         result = {
             "strong_buy": 0, "buy": 0, "hold": 0,
             "sell": 0, "strong_sell": 0,
-            "target_high": 0.0, "target_low": 0.0, "target_mean": 0.0,
         }
 
         if isinstance(recs, list) and recs:
@@ -101,15 +100,6 @@ class FinnhubClient:
             result["hold"] = latest.get("hold", 0)
             result["sell"] = latest.get("sell", 0)
             result["strong_sell"] = latest.get("strongSell", 0)
-
-        # Price target
-        target = await self._rate_limited_get(
-            "/stock/price-target", {"symbol": ticker}
-        )
-        if isinstance(target, dict):
-            result["target_high"] = target.get("targetHigh", 0.0)
-            result["target_low"] = target.get("targetLow", 0.0)
-            result["target_mean"] = target.get("targetMean", 0.0)
 
         return result
 

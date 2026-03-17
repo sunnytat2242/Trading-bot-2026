@@ -156,6 +156,26 @@ class PolygonClient:
         })
         return data.get("results", [])
 
+    async def get_previous_close(self, ticker: str) -> dict:
+        """
+        Get previous day's close price for a ticker.
+
+        Returns dict with: {"close": float, "open": float, "high": float, "low": float, "volume": int}
+        """
+        url = f"{settings.polygon.base_url}/v2/aggs/ticker/{ticker}/prev"
+        data = await self._rate_limited_get(url, {"adjusted": "true"})
+        results = data.get("results", [])
+        if results:
+            r = results[0]
+            return {
+                "close": r.get("c", 0.0),
+                "open": r.get("o", 0.0),
+                "high": r.get("h", 0.0),
+                "low": r.get("l", 0.0),
+                "volume": r.get("v", 0),
+            }
+        return {}
+
     async def close(self) -> None:
         if self._session and not self._session.closed:
             await self._session.close()

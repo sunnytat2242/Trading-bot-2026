@@ -1,9 +1,10 @@
 """
-Pre-Market Intelligence Gathering — 7-phase briefing before market open.
+Pre-Market Intelligence Gathering — 9-phase briefing before market open.
 
-Gathers system health, macro context, earnings, news, analyst data,
-pre-market gaps, and watchlist readiness into a structured briefing dict.
-Sends formatted HTML summary via Telegram.
+Gathers system health, macro context (with futures & key levels), earnings,
+news, analyst data, pre-market gaps, watchlist readiness, top-10 trending
+stocks with AI analysis and technical levels, then sends formatted HTML
+summary via Telegram.
 
 Usage (standalone):
     python scripts/pre_market_prep.py
@@ -22,25 +23,49 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 
 import asyncio
 import csv
+import json
 import logging
+import re as _re
 import socket
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+import anthropic
 import telegram
 
 from config.settings import settings
+from core.ai_budget import check_daily_budget, compute_cost, log_api_usage
 from core.clock import market_clock
+from core.models import Bar
 from data.finnhub_client import finnhub
 from data.polygon_client import polygon
 from db.connection import db
+from features.technical import compute_technical_features
 from strategy.macro_filter import macro_filter
+from strategy.minervini_filter import check_stage2, check_stage4
 
 logger = logging.getLogger(__name__)
 
 ET = ZoneInfo("US/Eastern")
 PROJECT_ROOT = Path(__file__).parent.parent
+
+# ── Expanded universe for Top 10 scanning ─────────────────────────
+# When watchlist is small, we scan these major tickers for trending signals.
+SCAN_UNIVERSE = [
+    # Mega-cap tech
+    "AAPL", "MSFT", "GOOGL", "AMZN", "NVDA", "META", "TSLA", "AVGO", "ORCL", "CRM",
+    # Financials
+    "JPM", "V", "MA", "BAC", "GS", "MS", "BLK", "C", "WFC", "AXP",
+    # Healthcare
+    "JNJ", "UNH", "LLY", "ABBV", "MRK", "PFE", "TMO", "ABT", "AMGN", "BMY",
+    # Consumer / Industrial
+    "HD", "COST", "WMT", "MCD", "NKE", "DIS", "BA", "CAT", "GE", "HON",
+    # Energy / Materials
+    "XOM", "CVX", "COP", "SLB", "LIN", "APD", "FCX", "NEM",
+    # Semis
+    "AMD", "INTC", "QCOM", "MU", "AMAT", "LRCX", "KLAC", "MRVL",
+]
 
 
 # ── Helpers ────────────────────────────────────────────────────────
@@ -54,11 +79,50 @@ async def _get_watchlist_tickers() -> list[str]:
     return [r["ticker"] for r in rows]
 
 
+async def _get_scan_tickers() -> list[str]:
+    """
+    Build expanded scan list: watchlist + SCAN_UNIVERSE (deduplicated).
+    This ensures Top 10 can draw from a broader pool.
+    """
+    watchlist = await _get_watchlist_tickers()
+    seen = set(watchlist)
+    expanded = list(watchlist)
+    for t in SCAN_UNIVERSE:
+        if t not in seen:
+            expanded.append(t)
+            seen.add(t)
+    return expanded
+
+
 async def _get_instrument_id(ticker: str) -> int | None:
     """Resolve ticker to instrument_id."""
     return await db.fetchval(
         "SELECT instrument_id FROM instruments WHERE ticker = $1", ticker
     )
+
+
+async def _ensure_instrument(ticker: str) -> int | None:
+    """Ensure instrument exists in DB, create if needed. Return instrument_id."""
+    inst_id = await _get_instrument_id(ticker)
+    if inst_id is not None:
+        return inst_id
+    try:
+        inst_id = await db.fetchval(
+            "INSERT INTO instruments (ticker, name, asset_type, in_watchlist) "
+            "VALUES ($1, $1, 'stock', false) "
+            "ON CONFLICT (ticker) DO UPDATE SET ticker = $1 "
+            "RETURNING instrument_id",
+            ticker,
+        )
+        return inst_id
+    except Exception as e:
+        logger.warning(f"Failed to create instrument for {ticker}: {e}")
+        return None
+
+
+def _safe_text(text: str) -> str:
+    """Remove Unicode surrogates that break Telegram's HTTP layer."""
+    return text.encode("utf-8", errors="replace").decode("utf-8")
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -109,12 +173,15 @@ async def _phase_system_health() -> dict:
 
 
 # ══════════════════════════════════════════════════════════════════
-# Phase 2: Macro Context
+# Phase 2: Macro Context + Futures
 # ══════════════════════════════════════════════════════════════════
 
 
 async def _phase_macro_context() -> dict:
-    """Check FOMC, early close, and current VIX level."""
+    """
+    Check FOMC, early close, VIX level, and fetch index futures
+    (ES, NQ, RTY) from IBKR for pre-market context.
+    """
     today = market_clock.today_et()
 
     fomc_today = macro_filter._is_fomc_day(today)
@@ -134,7 +201,50 @@ async def _phase_macro_context() -> dict:
     except Exception as e:
         logger.warning(f"Phase 2 — VIX read failed: {e}")
 
-    return {"fomc_today": fomc_today, "early_close": early_close, "vix": vix}
+    # Fetch index futures from IBKR
+    futures = {}
+    try:
+        from ib_insync import IB, Future, Index
+
+        client_id = getattr(settings.scheduler, "pre_market_client_id", 2)
+        ib = IB()
+        await ib.connectAsync("127.0.0.1", 7497, clientId=client_id, timeout=10)
+        try:
+            # Request delayed data if live isn't available
+            ib.reqMarketDataType(3)  # 3 = delayed data
+            for sym, exchange in [("ES", "CME"), ("NQ", "CME"), ("RTY", "CME")]:
+                try:
+                    contract = Future(sym, exchange=exchange)
+                    contracts = ib.reqContractDetails(contract)
+                    if contracts:
+                        front = sorted(contracts, key=lambda c: c.contract.lastTradeDateOrContractMonth)[0]
+                        ib.qualifyContracts(front.contract)
+                        tick = ib.reqMktData(front.contract, snapshot=True)
+                        await asyncio.sleep(3)
+                        price = tick.last if (tick.last and tick.last == tick.last) else (tick.close if (tick.close and tick.close == tick.close) else 0.0)
+                        prev = tick.close if (tick.close and tick.close == tick.close) else 0.0
+                        ib.cancelMktData(front.contract)
+                        if price > 0:
+                            change = (price - prev) if prev > 0 else 0.0
+                            change_pct = (change / prev * 100) if prev > 0 else 0.0
+                            futures[sym] = {
+                                "price": round(price, 2),
+                                "change": round(change, 2),
+                                "change_pct": round(change_pct, 2),
+                            }
+                except Exception as e:
+                    logger.warning(f"Phase 2 — futures {sym} failed: {e}")
+        finally:
+            ib.disconnect()
+    except Exception as e:
+        logger.warning(f"Phase 2 — IBKR futures connect failed: {e}")
+
+    return {
+        "fomc_today": fomc_today,
+        "early_close": early_close,
+        "vix": vix,
+        "futures": futures,
+    }
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -169,7 +279,6 @@ async def _phase_earnings_today(watchlist: list[str]) -> list[dict]:
                 continue
             for entry in res:
                 if entry.get("date") == today_str:
-                    # Finnhub doesn't always give BMO/AMC; default to "--"
                     earnings_today.append({
                         "ticker": ticker,
                         "time": entry.get("hour", "--") or "--",
@@ -183,13 +292,13 @@ async def _phase_earnings_today(watchlist: list[str]) -> list[dict]:
 # ══════════════════════════════════════════════════════════════════
 
 
-async def _phase_overnight_news(watchlist: list[str]) -> list[dict]:
+async def _phase_overnight_news(scan_tickers: list[str]) -> list[dict]:
     """
-    Fetch recent news and sentiment for top N watchlist tickers.
+    Fetch recent news and sentiment for top N tickers.
     Polygon rate limit: 5/min — process sequentially with 12s delay.
     """
     top_n = getattr(settings.scheduler, "news_scan_top_n", 20)
-    tickers = watchlist[:top_n]
+    tickers = scan_tickers[:top_n]
 
     # Cutoff: yesterday 4 PM ET
     now_et = datetime.now(ET)
@@ -239,15 +348,14 @@ async def _phase_overnight_news(watchlist: list[str]) -> list[dict]:
 # ══════════════════════════════════════════════════════════════════
 
 
-async def _phase_analyst_consensus(watchlist: list[str]) -> list[dict]:
+async def _phase_analyst_consensus(scan_tickers: list[str]) -> list[dict]:
     """
-    Get analyst consensus for top 20 watchlist tickers.
+    Get analyst consensus for top 20 scan tickers.
     Finnhub: 60/min — batch 30 at a time.
     """
-    tickers = watchlist[:20]
+    tickers = scan_tickers[:20]
     results: list[dict] = []
 
-    # Process in batches of 30 (here max 20, so single batch)
     batch_size = 30
     for i in range(0, len(tickers), batch_size):
         if i > 0:
@@ -267,16 +375,16 @@ async def _phase_analyst_consensus(watchlist: list[str]) -> list[dict]:
             buy = res.get("buy", 0) + res.get("strong_buy", 0)
             hold = res.get("hold", 0)
             sell = res.get("sell", 0) + res.get("strong_sell", 0)
+            total = buy + hold + sell
 
-            if buy + hold + sell > 0:
+            if total > 0:
+                buy_pct = round(buy / total * 100)
                 results.append({
                     "ticker": ticker,
                     "buy": buy,
                     "hold": hold,
                     "sell": sell,
-                    "target_high": res.get("target_high", 0.0),
-                    "target_low": res.get("target_low", 0.0),
-                    "target_mean": res.get("target_mean", 0.0),
+                    "buy_pct": buy_pct,
                 })
 
     return results
@@ -287,16 +395,18 @@ async def _phase_analyst_consensus(watchlist: list[str]) -> list[dict]:
 # ══════════════════════════════════════════════════════════════════
 
 
-async def _phase_pre_market_gaps(watchlist: list[str]) -> list[dict]:
+async def _phase_pre_market_gaps(scan_tickers: list[str]) -> list[dict]:
     """
     Connect to IBKR, get pre-market prices, compare to last close.
     Flag gaps > threshold. Disconnects IBKR when done.
+    Also returns current prices for all scanned tickers.
     """
     from ib_insync import IB, Stock
 
     gap_threshold = getattr(settings.scheduler, "gap_threshold_pct", 2.0)
     client_id = getattr(settings.scheduler, "pre_market_client_id", 2)
     gaps: list[dict] = []
+    prices: dict[str, float] = {}  # ticker -> current price
 
     ib = IB()
     try:
@@ -306,20 +416,17 @@ async def _phase_pre_market_gaps(watchlist: list[str]) -> list[dict]:
         return gaps
 
     try:
-        for ticker in watchlist:
+        for ticker in scan_tickers[:30]:  # limit to 30 for speed
             try:
                 # Get last close from DB
                 inst_id = await _get_instrument_id(ticker)
-                if inst_id is None:
-                    continue
-
-                prev_close = await db.fetchval(
-                    "SELECT close FROM bars WHERE instrument_id = $1 "
-                    "ORDER BY bar_time DESC LIMIT 1",
-                    inst_id,
-                )
-                if prev_close is None or prev_close <= 0:
-                    continue
+                prev_close = None
+                if inst_id is not None:
+                    prev_close = await db.fetchval(
+                        "SELECT close FROM bars WHERE instrument_id = $1 "
+                        "ORDER BY bar_time DESC LIMIT 1",
+                        inst_id,
+                    )
 
                 # Request pre-market snapshot
                 contract = Stock(ticker, "SMART", "USD")
@@ -333,15 +440,18 @@ async def _phase_pre_market_gaps(watchlist: list[str]) -> list[dict]:
                 if pre_price <= 0:
                     continue
 
-                gap_pct = ((pre_price - float(prev_close)) / float(prev_close)) * 100
+                prices[ticker] = round(pre_price, 2)
 
-                if abs(gap_pct) >= gap_threshold:
-                    gaps.append({
-                        "ticker": ticker,
-                        "pre_market_price": round(pre_price, 2),
-                        "prev_close": round(float(prev_close), 2),
-                        "gap_pct": round(gap_pct, 1),
-                    })
+                if prev_close is not None and float(prev_close) > 0:
+                    gap_pct = ((pre_price - float(prev_close)) / float(prev_close)) * 100
+
+                    if abs(gap_pct) >= gap_threshold:
+                        gaps.append({
+                            "ticker": ticker,
+                            "pre_market_price": round(pre_price, 2),
+                            "prev_close": round(float(prev_close), 2),
+                            "gap_pct": round(gap_pct, 1),
+                        })
 
             except Exception as e:
                 logger.warning(f"Phase 6 — gap check failed for {ticker}: {e}")
@@ -362,11 +472,14 @@ async def _phase_pre_market_gaps(watchlist: list[str]) -> list[dict]:
 async def _phase_watchlist_readiness(watchlist: list[str]) -> dict:
     """
     Check each watchlist ticker for sufficient bars and freshness.
-    Stale = last bar > 2 trading days ago.  Insufficient = < 252 bars.
+    Stale = last bar > 2 trading days ago.  Insufficient = < 50 daily bars.
+    Note: 252 bars needed for full Minervini, but 50 is enough for basic
+    technical analysis (RSI, EMA, etc.)
     """
     stale: list[str] = []
     insufficient: list[str] = []
     ready_count = 0
+    bar_counts: dict[str, int] = {}
 
     # Compute stale cutoff: 2 trading days ago
     today = market_clock.today_et()
@@ -377,25 +490,26 @@ async def _phase_watchlist_readiness(watchlist: list[str]) -> dict:
             inst_id = await _get_instrument_id(ticker)
             if inst_id is None:
                 insufficient.append(ticker)
+                bar_counts[ticker] = 0
                 continue
 
             row = await db.fetchrow(
                 "SELECT COUNT(*) AS cnt, MAX(bar_time) AS last_bar "
-                "FROM bars WHERE instrument_id = $1",
+                "FROM bars WHERE instrument_id = $1 AND timeframe = '1d'",
                 inst_id,
             )
 
             cnt = row["cnt"] if row else 0
             last_bar = row["last_bar"] if row else None
+            bar_counts[ticker] = cnt
 
             is_ready = True
 
-            if cnt < 252:
+            if cnt < 50:  # Lowered from 252 — enough for basic TA
                 insufficient.append(ticker)
                 is_ready = False
 
             if last_bar is not None:
-                # last_bar might be datetime or date
                 last_date = (
                     last_bar.date() if hasattr(last_bar, "date") else last_bar
                 )
@@ -403,7 +517,6 @@ async def _phase_watchlist_readiness(watchlist: list[str]) -> dict:
                     stale.append(ticker)
                     is_ready = False
             elif cnt > 0:
-                # Has bars but MAX returned None — shouldn't happen, flag stale
                 stale.append(ticker)
                 is_ready = False
 
@@ -413,13 +526,439 @@ async def _phase_watchlist_readiness(watchlist: list[str]) -> dict:
         except Exception as e:
             logger.warning(f"Phase 7 — readiness check failed for {ticker}: {e}")
             insufficient.append(ticker)
+            bar_counts[ticker] = 0
 
     return {
         "total": len(watchlist),
         "ready": ready_count,
         "stale": stale,
         "insufficient": insufficient,
+        "bar_counts": bar_counts,
     }
+
+
+# ══════════════════════════════════════════════════════════════════
+# Phase 8: Top 10 Trending Stocks
+# ══════════════════════════════════════════════════════════════════
+
+
+def _compute_trending_score(
+    ticker: str,
+    briefing: dict,
+    technicals: dict,
+    stage2_pass: bool,
+    stage4_pass: bool,
+) -> tuple[float, dict]:
+    """
+    Composite trending score (0–100) from pre-market data + technicals.
+    Returns (score, breakdown_dict) for transparency.
+
+    Scoring breakdown:
+        Pre-market gap magnitude:   0–20 pts
+        News sentiment:             0–20 pts
+        Analyst buy ratio:          0–15 pts
+        RSI momentum:               0–15 pts
+        EMA alignment:              0–10 pts
+        Minervini stage:            0–10 pts
+        Volume surge:               0–10 pts
+    """
+    score = 0.0
+    breakdown = {}
+
+    # 1. Pre-market gap (0-20): bigger absolute gap = more interesting
+    gap_score = 0.0
+    for g in briefing.get("gaps", []):
+        if g["ticker"] == ticker:
+            gap = min(abs(g["gap_pct"]), 10.0)
+            gap_score = gap * 2.0
+            break
+    score += gap_score
+    if gap_score > 0:
+        breakdown["gap"] = round(gap_score, 1)
+
+    # 2. News sentiment (0-20): strong positive or negative = trending
+    news_score = 0.0
+    for n in briefing.get("news", []):
+        if n["ticker"] == ticker:
+            sent = n["sentiment"]
+            if sent > 0:
+                news_score = min(sent, 1.0) * 20.0
+            else:
+                news_score = min(abs(sent), 1.0) * 10.0
+            if n["headline_count"] >= 3:
+                news_score += 3.0
+            break
+    score += news_score
+    if news_score > 0:
+        breakdown["news"] = round(news_score, 1)
+
+    # 3. Analyst consensus (0-15): high buy ratio
+    analyst_score = 0.0
+    for a in briefing.get("analysts", []):
+        if a["ticker"] == ticker:
+            total = a["buy"] + a["hold"] + a["sell"]
+            if total > 0:
+                buy_ratio = a["buy"] / total
+                analyst_score = buy_ratio * 15.0
+            break
+    score += analyst_score
+    if analyst_score > 0:
+        breakdown["analyst"] = round(analyst_score, 1)
+
+    # 4. RSI momentum (0-15): extremes are interesting
+    rsi_score = 0.0
+    rsi = technicals.get("rsi_14", 50.0)
+    if rsi >= 60:
+        rsi_score = min((rsi - 50) / 30, 1.0) * 15.0
+    elif rsi <= 40:
+        rsi_score = min((50 - rsi) / 30, 1.0) * 10.0
+    score += rsi_score
+    if rsi_score > 0:
+        breakdown["rsi"] = round(rsi_score, 1)
+
+    # 5. EMA alignment (0-10): strong trend = interesting
+    ema_score = abs(technicals.get("ema_alignment", 0.0)) * 10.0
+    score += ema_score
+    if ema_score > 0:
+        breakdown["ema"] = round(ema_score, 1)
+
+    # 6. Minervini stage (0-10): stage 2 or 4 = confirmed trend
+    stage_score = 10.0 if (stage2_pass or stage4_pass) else 0.0
+    score += stage_score
+    if stage_score > 0:
+        breakdown["stage"] = round(stage_score, 1)
+
+    # 7. Volume surge (0-10): unusual volume = attention
+    vol_score = 0.0
+    vol_surge = technicals.get("volume_surge_ratio", 1.0)
+    if vol_surge > 1.0:
+        vol_score = min((vol_surge - 1.0), 3.0) * 3.33
+    score += vol_score
+    if vol_score > 0:
+        breakdown["volume"] = round(vol_score, 1)
+
+    return round(min(score, 100.0), 1), breakdown
+
+
+def _compute_technical_levels(bars: list[Bar]) -> dict:
+    """
+    Compute key support/resistance levels and price context from daily bars.
+    Returns dict with levels for display.
+    """
+    if len(bars) < 20:
+        return {}
+
+    closes = [b.close for b in bars]
+    highs = [b.high for b in bars]
+    lows = [b.low for b in bars]
+    current = closes[-1]
+
+    # Recent high/low (20-day)
+    high_20 = max(highs[-20:])
+    low_20 = min(lows[-20:])
+
+    # 50-day high/low if available
+    high_50 = max(highs[-50:]) if len(bars) >= 50 else high_20
+    low_50 = min(lows[-50:]) if len(bars) >= 50 else low_20
+
+    # Simple support/resistance from pivot points
+    recent_high = max(highs[-5:])
+    recent_low = min(lows[-5:])
+    pivot = (recent_high + recent_low + current) / 3
+    r1 = 2 * pivot - recent_low
+    s1 = 2 * pivot - recent_high
+
+    # EMAs
+    ema_9 = closes[-1]  # fallback
+    ema_21 = closes[-1]
+    if len(closes) >= 9:
+        ema_9 = sum(closes[-9:]) / 9
+    if len(closes) >= 21:
+        ema_21 = sum(closes[-21:]) / 21
+
+    # Distance from 52w high (if we have enough data)
+    if len(bars) >= 252:
+        high_52w = max(highs[-252:])
+        pct_from_high = round((current - high_52w) / high_52w * 100, 1)
+    else:
+        high_52w = high_50
+        pct_from_high = round((current - high_50) / high_50 * 100, 1) if high_50 else 0
+
+    return {
+        "price": round(current, 2),
+        "support": round(s1, 2),
+        "resistance": round(r1, 2),
+        "range_20d": f"${low_20:.2f}-${high_20:.2f}",
+        "ema_9": round(ema_9, 2),
+        "ema_21": round(ema_21, 2),
+        "pct_from_high": pct_from_high,
+    }
+
+
+async def _load_bars_for_ticker(ticker: str) -> list[Bar]:
+    """Load daily bars from DB for technical analysis."""
+    inst_id = await _get_instrument_id(ticker)
+    if inst_id is None:
+        return []
+
+    rows = await db.fetch(
+        "SELECT bar_time, open, high, low, close, volume "
+        "FROM bars WHERE instrument_id = $1 AND timeframe = '1d' "
+        "ORDER BY bar_time ASC LIMIT 300",
+        inst_id,
+    )
+
+    return [
+        Bar(
+            instrument_id=inst_id,
+            ticker=ticker,
+            timeframe="1d",
+            bar_time=r["bar_time"],
+            open=float(r["open"]),
+            high=float(r["high"]),
+            low=float(r["low"]),
+            close=float(r["close"]),
+            volume=int(r["volume"]),
+        )
+        for r in rows
+    ]
+
+
+async def _ai_top10_summary(ranked: list[dict]) -> list[dict]:
+    """
+    Run a single lightweight Claude call to get brief analysis
+    for each of the top trending stocks.
+
+    Returns the same list with an 'ai_take' field added to each entry.
+    """
+    ok, spent, limit = await check_daily_budget()
+    if not ok:
+        logger.warning(f"Phase 8 — AI budget exceeded (${spent:.2f}/${limit:.2f}), skipping AI summaries")
+        for item in ranked:
+            item["ai_take"] = "Budget limit reached"
+        return ranked
+
+    # Build compact context for Claude
+    stocks_text = []
+    for i, item in enumerate(ranked, 1):
+        parts = [f"{i}. {item['ticker']} (score: {item['score']})"]
+
+        if item.get("gap_pct"):
+            parts.append(f"gap: {item['gap_pct']:+.1f}%")
+        if item.get("sentiment") is not None:
+            parts.append(f"sentiment: {item['sentiment']:+.2f}")
+        if item.get("rsi"):
+            parts.append(f"RSI: {item['rsi']:.0f}")
+        if item.get("ema_alignment") is not None:
+            parts.append(f"EMA align: {item['ema_alignment']:+.2f}")
+        if item.get("stage"):
+            parts.append(f"stage: {item['stage']}")
+        if item.get("analyst_buy_pct") is not None:
+            parts.append(f"analyst buy%: {item['analyst_buy_pct']:.0f}%")
+        if item.get("headline"):
+            parts.append(f"news: {item['headline']}")
+        if item.get("levels"):
+            lvl = item["levels"]
+            parts.append(f"price: ${lvl.get('price', 0)}")
+            parts.append(f"S: ${lvl.get('support', 0)} R: ${lvl.get('resistance', 0)}")
+
+        stocks_text.append(" | ".join(parts))
+
+    prompt = (
+        "You are a pre-market trading analyst. For each stock below, "
+        "give a ONE-LINE actionable take (max 20 words). Include: "
+        "bullish/bearish/neutral lean, key driver, and a specific level to watch.\n\n"
+        + "\n".join(stocks_text)
+        + "\n\nReturn ONLY a valid JSON array of strings, one per stock in order. "
+        "Example: [\"Bullish above $150, earnings beat driving gap up\", ...]\n"
+        "No markdown, no code fences, just the raw JSON array."
+    )
+
+    model = "claude-sonnet-4-20250514"
+    try:
+        api_key = settings.anthropic.api_key
+        # Resolve env var if needed
+        if api_key.startswith("${"):
+            env_var = api_key.strip("${}")
+            api_key = os.environ.get(env_var, "")
+        if not api_key:
+            # Try secrets.env
+            secrets_path = PROJECT_ROOT / "config" / "secrets.env"
+            if secrets_path.exists():
+                for line in secrets_path.read_text().splitlines():
+                    if line.startswith("ANTHROPIC_API_KEY="):
+                        api_key = line.split("=", 1)[1].strip()
+                        break
+
+        if not api_key:
+            logger.warning("Phase 8 — No Anthropic API key found, skipping AI summaries")
+            for item in ranked:
+                item["ai_take"] = "API key missing"
+            return ranked
+
+        client = anthropic.AsyncAnthropic(api_key=api_key)
+        message = await client.messages.create(
+            model=model,
+            max_tokens=800,
+            messages=[{"role": "user", "content": prompt}],
+        )
+
+        raw_text = message.content[0].text.strip()
+        # Strip markdown code fences if present
+        cleaned = _re.sub(r"^```(?:json)?\s*", "", raw_text)
+        cleaned = _re.sub(r"\s*```$", "", cleaned).strip()
+        takes = json.loads(cleaned)
+
+        input_tokens = message.usage.input_tokens
+        output_tokens = message.usage.output_tokens
+
+        await log_api_usage(
+            model=model,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            command="pre_market_top10",
+            ticker="TOP10",
+        )
+
+        cost = compute_cost(model, input_tokens, output_tokens)
+        logger.info(f"Phase 8 — AI top10 cost: ${cost:.4f} ({input_tokens}+{output_tokens} tokens)")
+
+        for i, item in enumerate(ranked):
+            if i < len(takes):
+                item["ai_take"] = _safe_text(str(takes[i]))
+            else:
+                item["ai_take"] = "—"
+
+    except json.JSONDecodeError as e:
+        logger.warning(f"Phase 8 — AI JSON parse failed: {e}. Raw: {raw_text[:200]}")
+        # Fallback: try to split by newlines
+        try:
+            lines = [l.strip().strip('"').strip("- ") for l in raw_text.split("\n") if l.strip()]
+            for i, item in enumerate(ranked):
+                if i < len(lines):
+                    item["ai_take"] = _safe_text(lines[i])
+                else:
+                    item["ai_take"] = "—"
+        except Exception:
+            for item in ranked:
+                item["ai_take"] = "AI parse error"
+
+    except Exception as e:
+        logger.warning(f"Phase 8 — AI summary failed: {e}")
+        for item in ranked:
+            item["ai_take"] = "AI unavailable"
+
+    return ranked
+
+
+async def _phase_top10_trending(
+    scan_tickers: list[str],
+    briefing: dict,
+) -> list[dict]:
+    """
+    Score all scan tickers, rank by composite trending score,
+    return top 10 with AI analysis and technical levels.
+
+    Uses data already gathered in Phases 3-7 plus DB technicals.
+    """
+    scored: list[dict] = []
+
+    # Skip tickers reporting earnings today (they're risky to trade)
+    earnings_tickers = {e["ticker"] for e in briefing.get("earnings", [])}
+
+    for ticker in scan_tickers:
+        if ticker in earnings_tickers:
+            continue
+
+        try:
+            # Load bars and compute technicals
+            bars = await _load_bars_for_ticker(ticker)
+            technicals = compute_technical_features(bars) if len(bars) >= 20 else {}
+
+            # Minervini stage
+            stage2_pass, _ = check_stage2(bars) if len(bars) >= 252 else (False, [])
+            stage4_pass, _ = check_stage4(bars) if len(bars) >= 252 else (False, [])
+
+            # Compute composite score with transparency
+            score, breakdown = _compute_trending_score(
+                ticker, briefing, technicals, stage2_pass, stage4_pass
+            )
+
+            if score < 3.0:
+                continue  # skip very low-interest tickers
+
+            # Technical levels
+            levels = _compute_technical_levels(bars) if len(bars) >= 20 else {}
+
+            # Determine stage label
+            if stage2_pass:
+                stage = "Stage 2"
+            elif stage4_pass:
+                stage = "Stage 4"
+            else:
+                stage = ""
+
+            entry = {
+                "ticker": ticker,
+                "score": score,
+                "breakdown": breakdown,
+                "stage": stage,
+                "rsi": technicals.get("rsi_14"),
+                "ema_alignment": technicals.get("ema_alignment"),
+                "volume_surge": technicals.get("volume_surge_ratio"),
+                "gap_pct": None,
+                "sentiment": None,
+                "headline": None,
+                "analyst_buy_pct": None,
+                "levels": levels,
+                "price": levels.get("price") or (bars[-1].close if bars else None),
+                "bar_count": len(bars),
+            }
+
+            # Fill in gap data
+            for g in briefing.get("gaps", []):
+                if g["ticker"] == ticker:
+                    entry["gap_pct"] = g["gap_pct"]
+                    break
+
+            # Fill in news data
+            for n in briefing.get("news", []):
+                if n["ticker"] == ticker:
+                    entry["sentiment"] = n["sentiment"]
+                    entry["headline"] = n.get("top_headline", "")
+                    break
+
+            # Fill in analyst data
+            for a in briefing.get("analysts", []):
+                if a["ticker"] == ticker:
+                    entry["analyst_buy_pct"] = a.get("buy_pct")
+                    break
+
+            scored.append(entry)
+
+        except Exception as e:
+            logger.warning(f"Phase 8 — scoring failed for {ticker}: {e}")
+
+    # Sort by score descending, take top 10
+    scored.sort(key=lambda x: x["score"], reverse=True)
+    top10 = scored[:10]
+
+    # Fill in missing prices from Polygon for top 10
+    for item in top10:
+        if item.get("price") is None:
+            try:
+                await asyncio.sleep(12)  # Polygon rate limit
+                prev = await polygon.get_previous_close(item["ticker"])
+                if prev and isinstance(prev, dict) and prev.get("close"):
+                    item["price"] = round(float(prev["close"]), 2)
+            except Exception as e:
+                logger.warning(f"Phase 8 — Polygon price failed for {item['ticker']}: {e}")
+
+    # Run AI analysis on top 10
+    if top10:
+        top10 = await _ai_top10_summary(top10)
+
+    return top10
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -429,7 +968,7 @@ async def _phase_watchlist_readiness(watchlist: list[str]) -> dict:
 
 async def run() -> dict:
     """
-    Run all 7 phases of pre-market intelligence gathering.
+    Run all phases of pre-market intelligence gathering.
     Returns a structured briefing dict. Each phase is independent —
     partial failures are logged and do not block other phases.
     """
@@ -446,22 +985,24 @@ async def run() -> dict:
         logger.warning(f"Phase 1 (System Health) failed: {e}")
         briefing["health"] = {"db": "fail", "ibkr": "fail", "polygon": "fail", "finnhub": "fail"}
 
-    # Phase 2: Macro Context
+    # Phase 2: Macro Context + Futures
     try:
         briefing["macro"] = await _phase_macro_context()
         logger.info("Phase 2 (Macro Context) complete")
     except Exception as e:
         logger.warning(f"Phase 2 (Macro Context) failed: {e}")
-        briefing["macro"] = {"fomc_today": False, "early_close": False, "vix": 0.0}
+        briefing["macro"] = {"fomc_today": False, "early_close": False, "vix": 0.0, "futures": {}}
 
-    # Get watchlist for remaining phases
+    # Get scan tickers (watchlist + expanded universe)
     try:
         watchlist = await _get_watchlist_tickers()
+        scan_tickers = await _get_scan_tickers()
     except Exception as e:
-        logger.warning(f"Failed to fetch watchlist: {e}")
+        logger.warning(f"Failed to fetch tickers: {e}")
         watchlist = []
+        scan_tickers = SCAN_UNIVERSE[:20]
 
-    # Phase 3: Earnings Today
+    # Phase 3: Earnings Today (watchlist only)
     try:
         briefing["earnings"] = await _phase_earnings_today(watchlist)
         logger.info(f"Phase 3 (Earnings) complete — {len(briefing['earnings'])} tickers reporting")
@@ -469,37 +1010,45 @@ async def run() -> dict:
         logger.warning(f"Phase 3 (Earnings) failed: {e}")
         briefing["earnings"] = []
 
-    # Phase 4: Overnight News
+    # Phase 4: Overnight News (expanded scan)
     try:
-        briefing["news"] = await _phase_overnight_news(watchlist)
+        briefing["news"] = await _phase_overnight_news(scan_tickers)
         logger.info(f"Phase 4 (News) complete — {len(briefing['news'])} tickers with news")
     except Exception as e:
         logger.warning(f"Phase 4 (News) failed: {e}")
         briefing["news"] = []
 
-    # Phase 5: Analyst Consensus
+    # Phase 5: Analyst Consensus (expanded scan)
     try:
-        briefing["analysts"] = await _phase_analyst_consensus(watchlist)
+        briefing["analysts"] = await _phase_analyst_consensus(scan_tickers)
         logger.info(f"Phase 5 (Analysts) complete — {len(briefing['analysts'])} tickers")
     except Exception as e:
         logger.warning(f"Phase 5 (Analysts) failed: {e}")
         briefing["analysts"] = []
 
-    # Phase 6: Pre-Market Gaps
+    # Phase 6: Pre-Market Gaps (expanded scan)
     try:
-        briefing["gaps"] = await _phase_pre_market_gaps(watchlist)
+        briefing["gaps"] = await _phase_pre_market_gaps(scan_tickers)
         logger.info(f"Phase 6 (Gaps) complete — {len(briefing['gaps'])} significant gaps")
     except Exception as e:
         logger.warning(f"Phase 6 (Gaps) failed: {e}")
         briefing["gaps"] = []
 
-    # Phase 7: Watchlist Readiness
+    # Phase 7: Watchlist Readiness (watchlist only)
     try:
         briefing["readiness"] = await _phase_watchlist_readiness(watchlist)
         logger.info(f"Phase 7 (Readiness) complete — {briefing['readiness']['ready']}/{briefing['readiness']['total']} ready")
     except Exception as e:
         logger.warning(f"Phase 7 (Readiness) failed: {e}")
-        briefing["readiness"] = {"total": len(watchlist), "ready": 0, "stale": [], "insufficient": []}
+        briefing["readiness"] = {"total": len(watchlist), "ready": 0, "stale": [], "insufficient": [], "bar_counts": {}}
+
+    # Phase 8: Top 10 Trending Stocks (expanded scan)
+    try:
+        briefing["top10"] = await _phase_top10_trending(scan_tickers, briefing)
+        logger.info(f"Phase 8 (Top 10) complete — {len(briefing['top10'])} trending stocks ranked")
+    except Exception as e:
+        logger.warning(f"Phase 8 (Top 10) failed: {e}")
+        briefing["top10"] = []
 
     return briefing
 
@@ -508,35 +1057,53 @@ async def format_briefing(briefing: dict) -> str:
     """Format briefing dict into HTML Telegram message."""
     lines: list[str] = []
 
-    # Header
-    lines.append(f"\u2600\ufe0f <b>MORNING BRIEFING \u2014 {briefing.get('date', 'Unknown')}</b>")
+    # ── Header ──
+    lines.append(f"<b>MORNING BRIEFING</b>")
+    lines.append(f"{briefing.get('date', 'Unknown')}")
     lines.append("")
 
-    # System Status
+    # ── System Status (compact) ──
     h = briefing.get("health", {})
-    status_map = lambda s: "\u2705" if s == "ok" else "\u274c"
-    lines.append("<b>SYSTEM STATUS</b>")
-    lines.append(
-        f"  DB: {status_map(h.get('db'))} | "
-        f"IBKR: {status_map(h.get('ibkr'))} | "
-        f"Polygon: {status_map(h.get('polygon'))} | "
-        f"Finnhub: {status_map(h.get('finnhub'))}"
-    )
+    ok = lambda s: "OK" if s == "ok" else "FAIL"
+    lines.append(f"<b>STATUS</b> DB:{ok(h.get('db'))} IBKR:{ok(h.get('ibkr'))} Poly:{ok(h.get('polygon'))} Finn:{ok(h.get('finnhub'))}")
     lines.append("")
 
-    # Market Context
+    # ── Market Pulse (NEW: futures + VIX + events) ──
     m = briefing.get("macro", {})
-    fomc = "Yes" if m.get("fomc_today") else "No"
-    early = "Yes" if m.get("early_close") else "No"
     vix = m.get("vix", 0.0)
-    lines.append("<b>MARKET CONTEXT</b>")
-    lines.append(f"  VIX: {vix:.1f} | FOMC: {fomc} | Early Close: {early}")
+    futures = m.get("futures", {})
+
+    lines.append("<b>MARKET PULSE</b>")
+    vix_emoji = "🟢" if vix < 18 else ("🟡" if vix < 25 else "🔴")
+    lines.append(f"  VIX: {vix_emoji} {vix:.1f}")
+
+    if futures:
+        fut_parts = []
+        for sym in ["ES", "NQ", "RTY"]:
+            if sym in futures:
+                f = futures[sym]
+                arrow = "+" if f["change"] >= 0 else ""
+                fut_parts.append(f"{sym} {f['price']} ({arrow}{f['change_pct']:.1f}%)")
+        if fut_parts:
+            lines.append(f"  Futures: {' | '.join(fut_parts)}")
+        else:
+            lines.append("  Futures: no data (subscription required)")
+    else:
+        lines.append("  Futures: unavailable")
+
+    events = []
+    if m.get("fomc_today"):
+        events.append("FOMC DAY")
+    if m.get("early_close"):
+        events.append("EARLY CLOSE")
+    if events:
+        lines.append(f"  Events: {', '.join(events)}")
     lines.append("")
 
-    # Earnings Today
+    # ── Earnings Today ──
     earnings = briefing.get("earnings", [])
     if earnings:
-        lines.append("<b>\u26a0\ufe0f EARNINGS TODAY (AVOID)</b>")
+        lines.append("<b>EARNINGS TODAY (AVOID)</b>")
         parts = []
         for e in earnings:
             t = e.get("time", "--").upper()
@@ -550,24 +1117,12 @@ async def format_briefing(briefing: dict) -> str:
         lines.append(f"  {' | '.join(parts)}")
         lines.append("")
 
-    # Overnight News
-    news = briefing.get("news", [])
-    if news:
-        lines.append("<b>\ud83d\udcf0 OVERNIGHT NEWS</b>")
-        for n in news:
-            sign = "+" if n["sentiment"] >= 0 else ""
-            lines.append(
-                f"  {n['ticker']}: {sign}{n['sentiment']:.1f} sentiment "
-                f"({n['headline_count']} article{'s' if n['headline_count'] != 1 else ''})"
-            )
-        lines.append("")
-
-    # Pre-Market Gaps
+    # ── Pre-Market Gaps ──
     gaps = briefing.get("gaps", [])
     if gaps:
-        lines.append(f"<b>\ud83d\udcca PRE-MARKET GAPS (>{settings.scheduler.gap_threshold_pct:.0f}%)</b>")
-        for g in gaps:
-            icon = "\ud83d\udfe2" if g["gap_pct"] > 0 else "\ud83d\udd34"
+        lines.append(f"<b>PRE-MARKET GAPS (>{settings.scheduler.gap_threshold_pct:.0f}%)</b>")
+        for g in gaps[:5]:
+            icon = "🟢" if g["gap_pct"] > 0 else "🔴"
             sign = "+" if g["gap_pct"] > 0 else ""
             lines.append(
                 f"  {icon} {g['ticker']}: {sign}{g['gap_pct']:.1f}% "
@@ -575,36 +1130,84 @@ async def format_briefing(briefing: dict) -> str:
             )
         lines.append("")
 
-    # Analyst Consensus
-    analysts = briefing.get("analysts", [])
-    if analysts:
-        # Sort by buy count descending, show top 5
-        top = sorted(analysts, key=lambda a: a["buy"], reverse=True)[:5]
-        lines.append("<b>\ud83c\udfe6 ANALYST CONSENSUS (top movers)</b>")
-        for a in top:
-            lines.append(
-                f"  {a['ticker']}: {a['buy']} Buy / {a['hold']} Hold / {a['sell']} Sell "
-                f"\u2014 Target ${a['target_mean']:.2f}"
-            )
+    # ── Top 10 Trending (Main Feature) ──
+    top10 = briefing.get("top10", [])
+    if top10:
+        lines.append("<b>TOP 10 STOCKS TO WATCH</b>")
+        for i, t in enumerate(top10, 1):
+            ticker = t["ticker"]
+            score = t["score"]
+            price = t.get("price")
+
+            # Score breakdown for transparency
+            bd = t.get("breakdown", {})
+            bd_parts = [f"{k}:{v}" for k, v in sorted(bd.items(), key=lambda x: -x[1])]
+            bd_str = " ".join(bd_parts[:3]) if bd_parts else ""
+
+            # Price and levels
+            levels = t.get("levels", {})
+            price_str = f"${price:.2f}" if price else "n/a"
+
+            # Header line: rank, ticker, score, price
+            lines.append(f"  <b>{i}. {ticker}</b> ({score:.0f}pts) {price_str}")
+
+            # Levels line
+            if levels:
+                s = levels.get("support", 0)
+                r = levels.get("resistance", 0)
+                pct = levels.get("pct_from_high", 0)
+                lines.append(f"     S:${s:.0f} R:${r:.0f} | {pct:+.0f}% from high | {bd_str}")
+            elif bd_str:
+                lines.append(f"     Signals: {bd_str}")
+
+            # AI take
+            ai_take = t.get("ai_take", "")
+            if ai_take and ai_take not in ("—", "AI unavailable", "AI parse error", "API key missing"):
+                lines.append(f"     {ai_take}")
+
         lines.append("")
 
-    # Watchlist Readiness
+    # ── Overnight News (compact) ──
+    news = briefing.get("news", [])
+    if news:
+        lines.append("<b>NEWS SENTIMENT</b>")
+        for n in news[:8]:
+            sign = "+" if n["sentiment"] >= 0 else ""
+            emoji = "🟢" if n["sentiment"] > 0.1 else ("🔴" if n["sentiment"] < -0.1 else "⚪")
+            headline = n.get("top_headline", "")[:60]
+            lines.append(f"  {emoji} {n['ticker']} ({sign}{n['sentiment']:.1f}) {headline}")
+        lines.append("")
+
+    # ── Analyst Consensus (compact) ──
+    analysts = briefing.get("analysts", [])
+    if analysts:
+        top = sorted(analysts, key=lambda a: a["buy"], reverse=True)[:5]
+        lines.append("<b>ANALYST CONSENSUS</b>")
+        for a in top:
+            bar_len = a["buy_pct"] // 10  # visual bar
+            bar = "█" * int(bar_len) + "░" * (10 - int(bar_len))
+            lines.append(f"  {a['ticker']}: {bar} {a['buy_pct']}% Buy ({a['buy']}B/{a['hold']}H/{a['sell']}S)")
+        lines.append("")
+
+    # ── Watchlist Status (compact) ──
     r = briefing.get("readiness", {})
     total = r.get("total", 0)
     ready = r.get("ready", 0)
     stale = r.get("stale", [])
     insufficient = r.get("insufficient", [])
-    lines.append("<b>\ud83d\udccb WATCHLIST</b>")
-    line = f"  {ready}/{total} tickers ready"
-    if stale:
-        line += f" | Stale: {', '.join(stale)}"
+    bar_counts = r.get("bar_counts", {})
+
+    lines.append("<b>DATA STATUS</b>")
+    line = f"  {ready}/{total} watchlist tickers ready"
     if insufficient:
-        line += f" | Insufficient: {', '.join(insufficient[:5])}"
-        if len(insufficient) > 5:
-            line += f" (+{len(insufficient) - 5} more)"
+        details = [f"{t}({bar_counts.get(t, 0)}d)" for t in insufficient[:5]]
+        line += f" | Need data: {', '.join(details)}"
+    if stale:
+        line += f" | Stale: {', '.join(stale[:3])}"
     lines.append(line)
 
-    return "\n".join(lines)
+    text = "\n".join(lines)
+    return _safe_text(text)
 
 
 async def send_briefing(briefing: dict):
@@ -663,12 +1266,19 @@ async def main():
 
     logger.info("Pre-market prep starting...")
 
+    # Load secrets.env into environment
+    secrets_path = PROJECT_ROOT / "config" / "secrets.env"
+    if secrets_path.exists():
+        for line in secrets_path.read_text().splitlines():
+            if "=" in line and not line.startswith("#"):
+                key, val = line.split("=", 1)
+                os.environ.setdefault(key.strip(), val.strip())
+
     # Init DB
     try:
         await db.init()
     except Exception as e:
         logger.error(f"DB init failed: {e}")
-        # Continue — Phase 1 will report DB as failed
 
     try:
         briefing = await run()
@@ -676,7 +1286,7 @@ async def main():
         # Print to stdout
         text = await format_briefing(briefing)
         print()
-        print(text.encode("utf-8", errors="replace").decode("utf-8"))
+        print(text)
         print()
 
         # Send to Telegram if configured

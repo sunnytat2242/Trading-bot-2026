@@ -1,8 +1,7 @@
 # AI Trading Bot — Project Design Document
 **Session date:** March 15, 2026  
-**Last updated:** March 15, 2026 (Session 9 — Grok production review applied)  
-**Status:** Design complete — ready for Phase 1 implementation  
-**Status:** Trading rulebook added — design phase complete
+**Last updated:** March 17, 2026 (Operations layer: scheduler, pre-market intelligence, manage.sh)
+**Status:** Phase 1 complete, Phase 2 foundation, operations layer live
 
 ---
 
@@ -855,6 +854,66 @@ Enable TWS setting: API → "Maintain and resubmit orders when connection is res
   - **Slippage vs expected** — actual fill price vs expected mid price per trade, cumulative slippage cost
   - **Raw signal vs portfolio construction decision** — signals that qualified but were blocked by portfolio construction, with reason logged. This tells you whether the optimizer is adding value or just blocking good trades.
 - [ ] Weekly review cadence: P&L by regime, feature IC table, slippage report, PSI status, model weight trends, portfolio construction block rate
+
+---
+
+## Operations Layer (Implemented 2026-03-17)
+
+### Daily Scheduler (`scripts/scheduler.py`)
+
+Automated daily lifecycle orchestrator launched by macOS launchd at 7:45 AM weekdays:
+
+```
+7:45 AM  launchd → scheduler.py
+         ├── is_trading_day()? No → exit
+         ├── Telegram: "Scheduler starting"
+7:50 AM  ├── pre_market_prep.py (8 phases, ~8 min)
+~8:15 AM ├── Send morning briefing to Telegram
+9:20 AM  ├── Verify TWS on port 7497 (retry 10 min)
+9:25 AM  ├── Launch run_paper.py (clientId=1)
+         ├── Monitor health every 60s (restart up to 3x)
+4:20 PM  ├── SIGTERM → run_paper.py
+         └── Exit
+```
+
+**Key design decisions:**
+- Subprocess isolation: run_paper.py runs as child process, scheduler can restart on crash
+- IBKR clientId separation: pre-market=2 (disconnects before trading), trading=1
+- TWS dependency: cannot auto-start TWS (requires GUI auth); Telegram alert if unreachable
+- Early close handling: via `clock.is_early_close()` (close at 1:00 PM instead of 4:00 PM)
+
+### Pre-Market Intelligence (`scripts/pre_market_prep.py`)
+
+8-phase intelligence gathering system:
+
+| Phase | Source | What it gathers |
+|-------|--------|----------------|
+| 1. System health | DB, IBKR, Polygon, Finnhub | Connectivity status |
+| 2. Macro context | Clock, VIX CSV | FOMC day, early close, VIX level |
+| 3. Earnings today | Finnhub earnings calendar | Tickers reporting (to avoid) |
+| 4. Overnight news | Polygon news + sentiment | Headlines, sentiment scores (top 20) |
+| 5. Analyst consensus | Finnhub analyst data | Buy/hold/sell counts, price targets |
+| 6. Pre-market gaps | IBKR snapshots (clientId=2) | Gaps > 2% vs previous close |
+| 7. Watchlist readiness | DB bar counts, freshness | Stale data, insufficient bars |
+| 8. Top 10 trending | Composite scoring + Claude AI | Ranked watchlist with AI analysis |
+
+**Phase 8 scoring (0-100 pts):** gap magnitude (0-20) + news sentiment (0-20) + analyst buy ratio (0-15) + RSI momentum (0-15) + EMA alignment (0-10) + Minervini stage (0-10) + volume surge (0-10). Single Claude Haiku call (~$0.001) for one-line AI take per stock.
+
+Each phase is independent — partial failures don't block other phases.
+
+### Management CLI (`manage.sh`)
+
+18-command master CLI covering environment, database, trading, scheduler, monitoring, and testing. Key commands:
+- `trade-start` / `trade-stop` / `trade-status` — manual bot management with PID tracking
+- `scheduler-install` / `scheduler-run` — launchd agent management
+
+### Telegram Message Logging
+
+All outgoing Telegram messages logged to `bot_message_log` table with direction, command, ticker, AI model/tokens/cost, and enrichment data (Polygon news, Finnhub analyst, technical summary) as JSONB for analysis.
+
+### AI Budget Tracking (`core/ai_budget.py`)
+
+Shared cost tracking across all Claude API usage (pre-market briefing, /analyze, /deep, ai_verdict). Daily spend limit enforced via `settings.anthropic.daily_cost_limit_usd`. Usage logged to `token_usage_log` table.
 
 ---
 
