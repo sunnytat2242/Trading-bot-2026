@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ============================================================
 # Trading Bot Service Manager
-# Usage: ./manage.sh {start|stop|restart|status|logs|errors|spend}
+# Usage: ./manage.sh {start|stop|restart|status|logs|errors|spend|scheduler-*}
 # ============================================================
 
 set -euo pipefail
@@ -37,6 +37,13 @@ usage() {
     echo "  errors    Show recent errors from logs"
     echo "  spend     Show today's AI token spend from DB"
     echo "  health    Full health check (DB, bot, API key)"
+    echo ""
+    echo "Scheduler:"
+    echo "  scheduler-install    Install launchd scheduler (auto-start trading daily)"
+    echo "  scheduler-uninstall  Remove launchd scheduler"
+    echo "  scheduler-status     Show scheduler status"
+    echo "  scheduler-logs       Tail scheduler logs"
+    echo "  scheduler-run        Manually trigger scheduler (for testing)"
     echo ""
 }
 
@@ -272,15 +279,41 @@ asyncio.run(check())
     echo ""
 }
 
+# ---- Scheduler commands ----
+
+SCHEDULER_INSTALL="$PROJECT_DIR/scripts/install_scheduler.sh"
+SCHEDULER_LOG="$LOG_DIR/scheduler.log"
+
+cmd_scheduler_install()   { bash "$SCHEDULER_INSTALL" install; }
+cmd_scheduler_uninstall() { bash "$SCHEDULER_INSTALL" uninstall; }
+cmd_scheduler_status()    { bash "$SCHEDULER_INSTALL" status; }
+
+cmd_scheduler_logs() {
+    if [[ ! -f "$SCHEDULER_LOG" ]]; then
+        echo -e "${YELLOW}No scheduler log file yet.${NC}"
+        return 0
+    fi
+    echo -e "${CYAN}Tailing $SCHEDULER_LOG (Ctrl+C to stop)${NC}"
+    echo "---"
+    tail -f "$SCHEDULER_LOG"
+}
+
+cmd_scheduler_run() { bash "$SCHEDULER_INSTALL" run-now; }
+
 # ---- Main ----
 case "${1:-}" in
-    start)   cmd_start   ;;
-    stop)    cmd_stop    ;;
-    restart) cmd_restart ;;
-    status)  cmd_status  ;;
-    logs)    cmd_logs    ;;
-    errors)  cmd_errors  ;;
-    spend)   cmd_spend   ;;
-    health)  cmd_health  ;;
-    *)       usage       ;;
+    start)               cmd_start   ;;
+    stop)                cmd_stop    ;;
+    restart)             cmd_restart ;;
+    status)              cmd_status  ;;
+    logs)                cmd_logs    ;;
+    errors)              cmd_errors  ;;
+    spend)               cmd_spend   ;;
+    health)              cmd_health  ;;
+    scheduler-install)   cmd_scheduler_install   ;;
+    scheduler-uninstall) cmd_scheduler_uninstall ;;
+    scheduler-status)    cmd_scheduler_status    ;;
+    scheduler-logs)      cmd_scheduler_logs      ;;
+    scheduler-run)       cmd_scheduler_run       ;;
+    *)                   usage       ;;
 esac

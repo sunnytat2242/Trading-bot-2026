@@ -209,6 +209,16 @@ ai_verdict:
   min_conviction: 70              # 0-100, signals below this are rejected
   max_calls_per_cycle: 5          # max AI calls per scan cycle (cost control)
 
+# ---- Scheduler ----
+scheduler:
+  pre_market_start: "07:50"       # ET — when to start gathering intelligence
+  trading_start_buffer_min: 5     # launch run_paper N min before market open
+  post_close_buffer_min: 20       # wait N min after close for EOD summary
+  max_restart_attempts: 3         # restart run_paper.py on crash (max N times)
+  pre_market_client_id: 2         # separate IBKR clientId for pre-market scans
+  news_scan_top_n: 20             # Polygon news scan — top N tickers (rate limit)
+  gap_threshold_pct: 2.0          # flag pre-market gaps above this %
+
 # ---- Data Collection ----
 data:
   historical_daily_years: 2

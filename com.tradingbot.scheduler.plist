@@ -1,0 +1,70 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.tradingbot.scheduler</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Users/sirichaparala/Desktop/Trading-bot-2026/.venv/bin/python</string>
+        <string>/Users/sirichaparala/Desktop/Trading-bot-2026/scripts/scheduler.py</string>
+    </array>
+
+    <key>WorkingDirectory</key>
+    <string>/Users/sirichaparala/Desktop/Trading-bot-2026</string>
+
+    <!-- Run at 7:45 AM local time, Monday-Friday -->
+    <key>StartCalendarInterval</key>
+    <array>
+        <dict>
+            <key>Weekday</key><integer>1</integer>
+            <key>Hour</key><integer>7</integer>
+            <key>Minute</key><integer>45</integer>
+        </dict>
+        <dict>
+            <key>Weekday</key><integer>2</integer>
+            <key>Hour</key><integer>7</integer>
+            <key>Minute</key><integer>45</integer>
+        </dict>
+        <dict>
+            <key>Weekday</key><integer>3</integer>
+            <key>Hour</key><integer>7</integer>
+            <key>Minute</key><integer>45</integer>
+        </dict>
+        <dict>
+            <key>Weekday</key><integer>4</integer>
+            <key>Hour</key><integer>7</integer>
+            <key>Minute</key><integer>45</integer>
+        </dict>
+        <dict>
+            <key>Weekday</key><integer>5</integer>
+            <key>Hour</key><integer>7</integer>
+            <key>Minute</key><integer>45</integer>
+        </dict>
+    </array>
+
+    <key>StandardOutPath</key>
+    <string>/Users/sirichaparala/Desktop/Trading-bot-2026/logs/scheduler.log</string>
+
+    <key>StandardErrorPath</key>
+    <string>/Users/sirichaparala/Desktop/Trading-bot-2026/logs/scheduler_err.log</string>
+
+    <!-- Don't restart automatically — scheduler manages its own lifecycle -->
+    <key>KeepAlive</key>
+    <false/>
+
+    <!-- Allow up to 12 hours (market day + buffer) -->
+    <key>TimeOut</key>
+    <integer>43200</integer>
+
+    <!-- Environment variables -->
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/usr/local/bin:/usr/bin:/bin:/Users/sirichaparala/Desktop/Trading-bot-2026/.venv/bin</string>
+        <key>PYTHONPATH</key>
+        <string>/Users/sirichaparala/Desktop/Trading-bot-2026</string>
+    </dict>
+</dict>
+</plist>

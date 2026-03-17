@@ -1,0 +1,348 @@
+"""
+Master scheduler — daily lifecycle orchestrator for the trading bot.
+
+Launched by macOS launchd at 7:45 AM local time on weekdays.
+Manages: pre-market prep → launch trading bot → monitor → shutdown.
+
+Usage (standalone):
+    python scripts/scheduler.py
+
+Usage (launchd):
+    Configured in ~/Library/LaunchAgents/com.tradingbot.scheduler.plist
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import signal
+import subprocess
+import sys
+from datetime import datetime, time, timedelta
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
+
+# ---- Path setup ----
+PROJECT_DIR = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(PROJECT_DIR))
+
+from config.settings import settings
+from core.clock import market_clock, ET
+
+logger = logging.getLogger("scheduler")
+
+# ---- Global state for signal handling ----
+_shutdown_requested = False
+_trading_proc: subprocess.Popen | None = None
+
+
+# ---------------------------------------------------------------------------
+# Signal handling
+# ---------------------------------------------------------------------------
+
+def handle_sigterm(signum, frame):
+    """Handle SIGTERM from launchd for graceful shutdown."""
+    global _shutdown_requested
+    logger.info("SIGTERM received — requesting shutdown")
+    _shutdown_requested = True
+    if _trading_proc is not None and _trading_proc.poll() is None:
+        logger.info("Terminating trading bot subprocess...")
+        _trading_proc.terminate()
+
+
+signal.signal(signal.SIGTERM, handle_sigterm)
+
+
+# ---------------------------------------------------------------------------
+# Helper functions
+# ---------------------------------------------------------------------------
+
+async def send_telegram(text: str) -> None:
+    """Send a message to Telegram. Fire-and-forget, don't crash on failure."""
+    if not settings.telegram.enabled or not settings.telegram.bot_token:
+        logger.info(f"[telegram-skip] {text}")
+        return
+    try:
+        import telegram as tg
+        bot = tg.Bot(token=settings.telegram.bot_token)
+        await bot.send_message(chat_id=settings.telegram.chat_id, text=text)
+        logger.debug(f"Telegram sent: {text[:80]}")
+    except Exception as e:
+        logger.warning(f"Telegram send failed: {e}")
+
+
+async def wait_until_et(time_str: str) -> None:
+    """Sleep until the given ET time (e.g., '07:50'). If already past, return immediately."""
+    hour, minute = map(int, time_str.split(":"))
+    target_time = time(hour, minute)
+
+    while True:
+        now = market_clock.now_et()
+        if now.time() >= target_time:
+            return
+        # Compute seconds until target
+        target_dt = now.replace(
+            hour=hour, minute=minute, second=0, microsecond=0,
+        )
+        remaining = (target_dt - now).total_seconds()
+        if remaining <= 0:
+            return
+        # Sleep in chunks so we can respond to shutdown signals
+        sleep_sec = min(remaining, 30)
+        logger.debug(f"Waiting until {time_str} ET — {remaining:.0f}s remaining")
+        await asyncio.sleep(sleep_sec)
+        if _shutdown_requested:
+            return
+
+
+async def wait_until(dt: datetime) -> None:
+    """Sleep until the given datetime. If already past, return immediately."""
+    while True:
+        now = market_clock.now_et()
+        remaining = (dt - now).total_seconds()
+        if remaining <= 0:
+            return
+        sleep_sec = min(remaining, 30)
+        logger.debug(f"Waiting until {dt.strftime('%H:%M')} ET — {remaining:.0f}s remaining")
+        await asyncio.sleep(sleep_sec)
+        if _shutdown_requested:
+            return
+
+
+async def check_ibkr_reachable() -> bool:
+    """TCP socket test to IBKR TWS. Returns True if connectable."""
+    host = settings.ibkr.host
+    port = settings.ibkr.port
+    try:
+        reader, writer = await asyncio.wait_for(
+            asyncio.open_connection(host, port),
+            timeout=5,
+        )
+        writer.close()
+        await writer.wait_closed()
+        return True
+    except (OSError, asyncio.TimeoutError):
+        return False
+
+
+async def launch_trading_bot() -> subprocess.Popen:
+    """Launch run_paper.py as a subprocess, logging stdout/stderr to file."""
+    global _trading_proc
+
+    python = PROJECT_DIR / ".venv" / "bin" / "python"
+    script = PROJECT_DIR / "scripts" / "run_paper.py"
+    log_dir = PROJECT_DIR / "logs"
+    log_dir.mkdir(exist_ok=True)
+    log_file = log_dir / "run_paper.log"
+
+    logger.info(f"Launching: {python} {script}")
+    logger.info(f"Log file: {log_file}")
+
+    fh = open(log_file, "a")
+    proc = subprocess.Popen(
+        [str(python), str(script)],
+        stdout=fh,
+        stderr=subprocess.STDOUT,
+        cwd=str(PROJECT_DIR),
+    )
+    _trading_proc = proc
+    logger.info(f"Trading bot started — PID {proc.pid}")
+    return proc
+
+
+def get_close_time() -> datetime:
+    """Get today's market close time as a datetime in ET.
+
+    Returns 13:00 ET on early-close days, 16:00 ET otherwise.
+    """
+    now = market_clock.now_et()
+    if market_clock.is_early_close():
+        close_t = time(13, 0)
+    else:
+        close_t = time(16, 0)
+    return now.replace(hour=close_t.hour, minute=close_t.minute, second=0, microsecond=0)
+
+
+# ---------------------------------------------------------------------------
+# Main orchestration
+# ---------------------------------------------------------------------------
+
+async def main() -> None:
+    """Full daily lifecycle: check → prep → launch → monitor → shutdown."""
+
+    # 1. Check if trading day
+    if not market_clock.is_trading_day():
+        logger.info("Not a trading day — exiting")
+        return
+
+    # 2. Startup alert
+    await send_telegram("\u2600\ufe0f Scheduler starting...")
+    logger.info("Scheduler starting for trading day %s", market_clock.today_et())
+
+    # 3. Wait until pre_market_start time
+    pre_market_time = settings.scheduler.pre_market_start
+    logger.info(f"Waiting until {pre_market_time} ET for pre-market prep")
+    await wait_until_et(pre_market_time)
+    if _shutdown_requested:
+        return
+
+    # 4. Run pre-market prep
+    await send_telegram("\ud83d\udcca Running pre-market intelligence...")
+    logger.info("Starting pre-market prep")
+    try:
+        from scripts.pre_market_prep import run as pre_market_run, send_briefing
+        from db.connection import db
+
+        await db.init()
+        briefing = await pre_market_run()
+        await send_briefing(briefing)
+        await db.close()
+        logger.info("Pre-market prep complete")
+    except Exception as e:
+        logger.exception(f"Pre-market prep failed: {e}")
+        await send_telegram(f"\u26a0\ufe0f Pre-market prep failed: {e}")
+        # Continue — the trading bot can still run without the briefing
+
+    if _shutdown_requested:
+        return
+
+    # 5. Wait until trading_start_buffer_min before market open
+    open_time = market_clock.next_market_open()
+    launch_time = open_time - timedelta(minutes=settings.scheduler.trading_start_buffer_min)
+    logger.info(
+        f"Market opens at {open_time.strftime('%H:%M')} ET — "
+        f"launching bot at {launch_time.strftime('%H:%M')} ET"
+    )
+    await wait_until(launch_time)
+    if _shutdown_requested:
+        return
+
+    # 6. Verify IBKR TWS is reachable
+    logger.info(f"Checking IBKR TWS at {settings.ibkr.host}:{settings.ibkr.port}")
+    if not await check_ibkr_reachable():
+        await send_telegram(
+            "\ud83d\udea8 IBKR TWS not reachable! Start TWS manually."
+        )
+        logger.warning("IBKR TWS not reachable — retrying for 10 minutes")
+        connected = False
+        for i in range(10):
+            if _shutdown_requested:
+                return
+            await asyncio.sleep(60)
+            if await check_ibkr_reachable():
+                await send_telegram("\u2705 IBKR TWS connected")
+                logger.info("IBKR TWS connected after retry")
+                connected = True
+                break
+        if not connected:
+            await send_telegram(
+                "\u274c IBKR TWS unreachable after 10 min. Aborting."
+            )
+            logger.error("IBKR TWS unreachable — aborting")
+            return
+    else:
+        logger.info("IBKR TWS reachable")
+
+    if _shutdown_requested:
+        return
+
+    # 7. Launch trading bot
+    await send_telegram("\ud83d\ude80 Launching trading bot...")
+    proc = await launch_trading_bot()
+
+    # 8. Monitor subprocess during market hours
+    restart_count = 0
+    while not _shutdown_requested:
+        close_time = get_close_time()
+        buffer_end = close_time + timedelta(minutes=settings.scheduler.post_close_buffer_min)
+
+        if market_clock.now_et() > buffer_end:
+            logger.info("Post-close buffer elapsed — ending monitoring loop")
+            break
+
+        # Check subprocess health
+        if proc.poll() is not None:
+            exit_code = proc.returncode
+            logger.warning(f"Trading bot exited with code {exit_code}")
+            if restart_count < settings.scheduler.max_restart_attempts:
+                restart_count += 1
+                await send_telegram(
+                    f"\u26a0\ufe0f Trading bot crashed (exit {exit_code}). "
+                    f"Restarting ({restart_count}/{settings.scheduler.max_restart_attempts})..."
+                )
+                logger.info(f"Restarting trading bot (attempt {restart_count})")
+                await asyncio.sleep(30)
+                if _shutdown_requested:
+                    break
+                proc = await launch_trading_bot()
+            else:
+                await send_telegram(
+                    f"\ud83d\udea8 Trading bot crashed {restart_count} times. Giving up."
+                )
+                logger.error(f"Trading bot crashed {restart_count} times — giving up")
+                break
+
+        await asyncio.sleep(60)
+
+    # 9. Graceful shutdown of trading bot
+    if proc.poll() is None:
+        await send_telegram("\ud83d\udd04 Market closed. Shutting down trading bot...")
+        logger.info("Terminating trading bot subprocess")
+        proc.terminate()
+        try:
+            proc.wait(timeout=30)
+            logger.info(f"Trading bot exited cleanly (code {proc.returncode})")
+        except subprocess.TimeoutExpired:
+            logger.warning("Trading bot did not exit within 30s — killing")
+            proc.kill()
+            proc.wait()
+
+    # 10. Day complete
+    await send_telegram("\u2705 Day complete. Scheduler shutting down.")
+    logger.info("Scheduler shutting down — day complete")
+
+
+# ---------------------------------------------------------------------------
+# Logging setup
+# ---------------------------------------------------------------------------
+
+def setup_logging() -> None:
+    """Configure logging with rotating file handler and stdout."""
+    log_dir = PROJECT_DIR / "logs"
+    log_dir.mkdir(exist_ok=True)
+    log_file = log_dir / "scheduler.log"
+
+    formatter = logging.Formatter(
+        "%(asctime)s | %(levelname)-8s | %(name)s | %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    )
+
+    # Rotating file handler: 5 MB, 3 backups
+    file_handler = RotatingFileHandler(
+        log_file, maxBytes=5 * 1024 * 1024, backupCount=3,
+    )
+    file_handler.setFormatter(formatter)
+    file_handler.setLevel(logging.DEBUG)
+
+    # Stdout handler for manual testing / launchd stdout capture
+    stream_handler = logging.StreamHandler(sys.stdout)
+    stream_handler.setFormatter(formatter)
+    stream_handler.setLevel(logging.INFO)
+
+    root_logger = logging.getLogger()
+    root_logger.setLevel(logging.DEBUG)
+    root_logger.addHandler(file_handler)
+    root_logger.addHandler(stream_handler)
+
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+
+if __name__ == "__main__":
+    setup_logging()
+    logger.info("=" * 60)
+    logger.info("Scheduler entry point")
+    logger.info("=" * 60)
+    asyncio.run(main())

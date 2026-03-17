@@ -306,6 +306,18 @@ class AIVerdictConfig(BaseModel):
     model_config = {"frozen": False}
 
 
+class SchedulerConfig(BaseModel):
+    pre_market_start: str = "07:50"
+    trading_start_buffer_min: int = Field(default=5, ge=1)
+    post_close_buffer_min: int = Field(default=20, ge=5)
+    max_restart_attempts: int = Field(default=3, ge=1)
+    pre_market_client_id: int = Field(default=2, ge=0)
+    news_scan_top_n: int = Field(default=20, ge=5)
+    gap_threshold_pct: float = Field(default=2.0, ge=0.5)
+
+    model_config = {"frozen": False}
+
+
 # ---- Sensitive fields (redacted in log output) ----
 
 _SENSITIVE_FIELDS = {"password", "api_key", "bot_token"}
@@ -340,6 +352,7 @@ class Settings:
         self.anthropic = AnthropicConfig(**raw.get("anthropic", {}))
         self.finnhub = FinnhubConfig(**raw.get("finnhub", {}))
         self.ai_verdict = AIVerdictConfig(**raw.get("ai_verdict", {}))
+        self.scheduler = SchedulerConfig(**raw.get("scheduler", {}))
 
     @property
     def is_live(self) -> bool:
@@ -367,6 +380,7 @@ class Settings:
             ("anthropic", self.anthropic),
             ("finnhub", self.finnhub),
             ("ai_verdict", self.ai_verdict),
+            ("scheduler", self.scheduler),
         ]
         for section_name, config in sections:
             if isinstance(config, BaseModel):
