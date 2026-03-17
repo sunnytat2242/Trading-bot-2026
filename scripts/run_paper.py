@@ -56,6 +56,7 @@ from execution.order_manager import order_manager
 from execution.pyramid_manager import pyramid_manager
 from execution.stop_manager import stop_manager
 from monitoring.telegram_alerts import telegram_alerter
+from data.alpaca_connector import alpaca
 
 logger = logging.getLogger(__name__)
 
@@ -101,7 +102,26 @@ async def startup() -> bool:
         return False
 
     account = await ibkr.get_account_summary()
-    logger.info(f"IBKR connected — account: {account}")
+    acct_ids = ibkr.ib.managedAccounts()
+    acct_id = acct_ids[0] if acct_ids else "UNKNOWN"
+    is_paper = acct_id.startswith("DU")
+    logger.info(f"IBKR connected — account: {acct_id} ({'PAPER' if is_paper else 'LIVE'}) {account}")
+    if not is_paper:
+        logger.warning(
+            "*** LIVE ACCOUNT DETECTED — IBKR order placement is BLOCKED by safety guard ***"
+        )
+
+    # 3b. Connect Alpaca for market data + paper order execution
+    if settings.alpaca.enabled:
+        alpaca_ok = await alpaca.connect()
+        if not alpaca_ok:
+            logger.critical("Failed to connect to Alpaca")
+            return False
+        alpaca_acct = await alpaca.get_account()
+        logger.info(
+            f"Alpaca paper connected — equity=${alpaca_acct.get('equity', '?')} "
+            f"buying_power=${alpaca_acct.get('buying_power', '?')}"
+        )
 
     # 4. Wire up event bus
     event_bus.subscribe(EventType.FILL_RECEIVED, pdt_counter.on_fill)
@@ -133,17 +153,24 @@ async def startup() -> bool:
 
 async def _build_risk_state() -> RiskState:
     """Build current risk state snapshot from all risk modules."""
-    account_value = await ibkr.get_account_value()
+    if settings.alpaca.enabled:
+        account_value = await alpaca.get_account_value()
+        positions = await alpaca.get_positions()
+        open_pos_count = len(positions)
+    else:
+        account_value = await ibkr.get_account_value()
+        open_pos_count = len(ibkr.position_map)
+
     return RiskState(
         account_value=account_value,
-        account_peak=drawdown_tracker.peak,
+        account_peak=drawdown_tracker.account_peak,
         drawdown_pct=drawdown_tracker.current_drawdown_pct,
         daily_realized_pnl=kill_switch.daily_realized_pnl,
         daily_unrealized_pnl=kill_switch.daily_unrealized_pnl,
         kill_switch_pnl=kill_switch.kill_switch_pnl,
         day_trade_count=pdt_counter.day_trade_count,
         swing_only_mode=pdt_counter.swing_only_mode,
-        open_positions=len(ibkr.position_map),
+        open_positions=open_pos_count,
     )
 
 
@@ -332,39 +359,64 @@ async def _run_full_scan_cycle():
         scanner_tickers = await market_data_pipeline.stage0_scanner_discovery()
         logger.info(f"Scanner found {len(scanner_tickers)} candidates")
     except Exception as e:
-        logger.warning(f"Scanner failed, falling back to watchlist: {e}")
-        rows = await db.fetch(
-            "SELECT ticker FROM instruments WHERE in_watchlist = true"
-        )
-        scanner_tickers = [r["ticker"] for r in rows]
+        logger.warning(f"Scanner failed: {e}")
+        scanner_tickers = []
+
+    # Always merge with DB instruments — prioritize DB tickers first
+    # (scanner returns random small caps without historical data for Minervini)
+    db_rows = await db.fetch("SELECT ticker FROM instruments")
+    db_tickers = [r["ticker"] for r in db_rows]
+    # DB instruments first, then scanner tickers (deduplicated)
+    merged = list(dict.fromkeys(db_tickers + scanner_tickers))
+    logger.info(f"Merged candidates: {len(db_tickers)} DB (priority) + {len(scanner_tickers)} scanner = {len(merged)} unique")
+    scanner_tickers = merged
 
     if not scanner_tickers:
-        logger.info("No candidates from scanner — skipping cycle")
+        logger.info("No candidates at all — skipping cycle")
         return
 
-    # ---- Step 2: Snapshot + Technicals + Minervini ----
-    logger.info(f"Step 2: Snapshot scan for {len(scanner_tickers)} tickers...")
-    snapshots = await market_data_pipeline.stage1_snapshot_scan(scanner_tickers)
-    logger.info(f"Snapshots: {len(snapshots)} tickers with data")
+    # ---- Step 2: Price + Technicals + Minervini ----
+    # Alpaca: single REST batch call for real-time prices
+    # IBKR fallback: brief-streaming, then DB bar fallback
+    logger.info(f"Step 2: Price scan for {len(scanner_tickers)} tickers...")
+
+    # Only snapshot DB tickers (we need historical bars for Minervini anyway)
+    db_instruments = await db.fetch("SELECT instrument_id, ticker FROM instruments")
+    db_ticker_set = {r["ticker"] for r in db_instruments}
+    db_tickers_for_scan = [t for t in scanner_tickers if t in db_ticker_set]
+
+    snapshots = await market_data_pipeline.stage1_snapshot_scan(db_tickers_for_scan)
+    snap_prices = {s["ticker"]: s for s in snapshots if s.get("last") and s["last"] > 0}
+    logger.info(f"Snapshots with valid price: {len(snap_prices)}")
 
     # Compute technicals and filter by Minervini
+    from core.models import Bar, Timeframe
+
     qualified = []
-    for snap in snapshots:
-        ticker = snap.get("ticker", "")
+    for ticker, snap in snap_prices.items():
         price = snap.get("last", 0.0)
-        if price <= 0:
+        if not price or price <= 0:
             continue
+
+        # Look up instrument_id for this ticker
+        inst_row = await db.fetchrow(
+            "SELECT instrument_id FROM instruments WHERE ticker = $1", ticker
+        )
+        if not inst_row:
+            continue  # Ticker not in instruments table
+
+        inst_id = inst_row["instrument_id"]
 
         # Fetch bars for Minervini check
         bars = await db.fetch(
-            "SELECT * FROM bars WHERE ticker = $1 AND timeframe = 'D1' "
+            "SELECT * FROM bars WHERE instrument_id = $1 AND timeframe = '1d' "
             "ORDER BY bar_time DESC LIMIT 260",
-            ticker,
+            inst_id,
         )
         if len(bars) < 252:
-            continue  # Not enough history
+            logger.info(f"  {ticker}: skip — only {len(bars)} bars (need 252)")
+            continue
 
-        from core.models import Bar, Timeframe
         bar_list = [
             Bar(
                 instrument_id=b["instrument_id"], ticker=ticker,
@@ -381,6 +433,7 @@ async def _run_full_scan_cycle():
         s4_pass, s4_fails = check_stage4(bar_list)
 
         if not s2_pass and not s4_pass:
+            logger.info(f"  {ticker}: Minervini fail — S2: {s2_fails[:2]}, S4: {s4_fails[:2]}")
             continue
 
         # Compute technical features
@@ -401,6 +454,7 @@ async def _run_full_scan_cycle():
             "option_type": option_type,
             "stage2": s2_pass,
             "stage4": s4_pass,
+            "instrument_id": inst_id,
         })
 
     logger.info(f"Step 2: {len(qualified)} pass Minervini template")
@@ -439,7 +493,7 @@ async def _run_full_scan_cycle():
 
         # Build Signal with passthrough ml_confidence (AI will score later)
         sig = Signal(
-            instrument_id=0,
+            instrument_id=candidate.get("instrument_id", 0),
             ticker=ticker,
             direction=candidate["direction"],
             option_type=candidate["option_type"],
@@ -469,10 +523,17 @@ async def _run_full_scan_cycle():
     logger.info("Step 6: Running signal gate...")
     gate_passed = []
     for sig, bars, enrichment, features in signals_with_data:
-        open_positions = [
-            {"ticker": p.contract.symbol, "sector": ""}
-            for p in ibkr.position_map.values()
-        ]
+        if settings.alpaca.enabled:
+            alpaca_positions = await alpaca.get_positions()
+            open_positions = [
+                {"ticker": p.get("symbol", ""), "sector": ""}
+                for p in alpaca_positions
+            ]
+        else:
+            open_positions = [
+                {"ticker": p.contract.symbol, "sector": ""}
+                for p in ibkr.position_map.values()
+            ]
         result = await signal_gate.evaluate(sig, bars, risk_state, open_positions)
         if result.passed:
             logger.info(f"  PASS: {sig.ticker} — {result.checks_passed}")
@@ -554,7 +615,10 @@ async def _run_full_scan_cycle():
 
     # ---- Step 9: Portfolio Construction + Position Sizing ----
     logger.info("Step 9: Portfolio construction...")
-    account_value = await ibkr.get_account_value()
+    account_value = (
+        await alpaca.get_account_value() if settings.alpaca.enabled
+        else await ibkr.get_account_value()
+    )
     approved_for_constructor = [(sig, verdict) for sig, verdict, _, _ in macro_passed]
     allocations = await portfolio_constructor.construct(
         approved_for_constructor, risk_state, account_value,
@@ -564,83 +628,100 @@ async def _run_full_scan_cycle():
 
     # ---- Step 10: Order Execution ----
     logger.info("Step 10: Executing trades...")
-    # Build enrichment lookup from macro_passed
     enrichment_lookup = {sig.ticker: enrichment for sig, _, enrichment, _ in macro_passed}
 
     for alloc in allocations:
         sig = alloc.signal
         enrichment = enrichment_lookup.get(sig.ticker, {})
         try:
-            # Position sizing
-            regime_mult = regime_classifier.get_position_size_multiplier(current_regime)
-            size_result = calculate_position_size(
-                account_value=account_value,
-                entry_price=alloc.allocated_risk_budget / 100,  # approximate premium
-                stop_price=alloc.allocated_risk_budget / 100 * 0.6,  # 40% decay
-                spread_cost=0.02,
-                regime_multiplier=regime_mult,
-                streak_multiplier=risk_state.size_multiplier_streak,
-                drawdown_multiplier=risk_state.size_multiplier_drawdown,
-                leg="entry_1",
-            )
+            current_price = enrichment.get("price", 0.0) if enrichment else 0.0
 
-            if size_result.contracts <= 0:
-                logger.info(f"  SKIP {sig.ticker}: position sizer returned 0 contracts — {size_result.reason}")
-                continue
+            if settings.alpaca.enabled and current_price > 0:
+                # ── Stock mode via Alpaca ──
+                # Position size: risk budget / (price × 5% stop distance)
+                risk_budget = alloc.allocated_risk_budget
+                stop_distance = current_price * 0.05  # 5% stop
+                shares = max(1, int(risk_budget / stop_distance))
 
-            logger.info(
-                f"  ORDER: {sig.ticker} {sig.direction.name} {sig.option_type.name} "
-                f"x{size_result.contracts} — risk ${size_result.total_risk:.0f}"
-            )
+                # Cap at max 10% of account per position
+                max_shares = int((account_value * 0.10) / current_price)
+                shares = min(shares, max_shares)
 
-            # Send Telegram alert before execution
-            try:
-                await telegram_alerter.send_message(
-                    f"🚀 TRADE: {sig.ticker} {sig.direction.name} {sig.option_type.name}\n"
-                    f"Contracts: {size_result.contracts}\n"
-                    f"AI Conviction: {alloc.ai_conviction}%\n"
-                    f"Risk: ${size_result.total_risk:.0f}\n"
-                    f"Reason: {alloc.reason}"
+                logger.info(
+                    f"  ORDER: {sig.ticker} {sig.direction.name} STOCK "
+                    f"x{shares}sh @ ~${current_price:.2f} — risk ${risk_budget:.0f} "
+                    f"AI={alloc.ai_conviction}%"
                 )
-            except Exception:
-                pass
 
-            await event_bus.publish(EventType.TRADE_EXECUTED, {
-                "ticker": sig.ticker,
-                "direction": sig.direction.name,
-                "option_type": sig.option_type.name,
-                "contracts": size_result.contracts,
-                "total_risk": size_result.total_risk,
-                "ai_conviction": alloc.ai_conviction,
-            })
+                # Telegram alert
+                try:
+                    await telegram_alerter.send_message(
+                        f"TRADE: {sig.ticker} {sig.direction.name} STOCK\n"
+                        f"Shares: {shares} @ ~${current_price:.2f}\n"
+                        f"AI Conviction: {alloc.ai_conviction}%\n"
+                        f"Risk: ${risk_budget:.0f}\n"
+                        f"Reason: {alloc.reason}"
+                    )
+                except Exception:
+                    pass
 
-            # Fetch live option quote from IBKR for execution
-            option_quote = await _fetch_live_option_quote(sig, enrichment.get("price", 0.0) if enrichment else 0.0)
-            if not option_quote:
-                logger.warning(f"  SKIP {sig.ticker}: could not get live option quote")
-                continue
+                await event_bus.publish(EventType.TRADE_EXECUTED, {
+                    "ticker": sig.ticker,
+                    "direction": sig.direction.name,
+                    "option_type": "stock",
+                    "contracts": shares,
+                    "total_risk": risk_budget,
+                    "ai_conviction": alloc.ai_conviction,
+                })
 
-            # Execute via order manager (spread-based policy)
-            order_result = await order_manager.execute_entry(
-                signal=sig,
-                contracts=size_result.contracts,
-                option_quote=option_quote,
-                leg="entry_1",
-            )
+                order_result = await order_manager.execute_stock_entry(
+                    signal=sig,
+                    shares=shares,
+                    current_price=current_price,
+                )
+
+            else:
+                # ── Options mode via IBKR (existing path) ──
+                regime_mult = regime_classifier.get_position_size_multiplier(current_regime)
+                size_result = calculate_position_size(
+                    account_value=account_value,
+                    entry_price=alloc.allocated_risk_budget / 100,
+                    stop_price=alloc.allocated_risk_budget / 100 * 0.6,
+                    spread_cost=0.02,
+                    regime_multiplier=regime_mult,
+                    streak_multiplier=risk_state.size_multiplier_streak,
+                    drawdown_multiplier=risk_state.size_multiplier_drawdown,
+                    leg="entry_1",
+                )
+
+                if size_result.contracts <= 0:
+                    logger.info(f"  SKIP {sig.ticker}: position sizer returned 0 contracts")
+                    continue
+
+                option_quote = await _fetch_live_option_quote(sig, current_price)
+                if not option_quote:
+                    logger.warning(f"  SKIP {sig.ticker}: could not get live option quote")
+                    continue
+
+                order_result = await order_manager.execute_entry(
+                    signal=sig,
+                    contracts=size_result.contracts,
+                    option_quote=option_quote,
+                    leg="entry_1",
+                )
 
             if order_result.success:
                 logger.info(
                     f"  FILLED: {sig.ticker} x{order_result.contracts} @ ${order_result.fill_price:.2f} "
                     f"({order_result.action_taken}) — trade_id={order_result.trade_id}"
                 )
-                # Start pyramid tracking
                 try:
                     await pyramid_manager.start_pyramid(
                         trade_id=order_result.trade_id,
                         ticker=sig.ticker,
                         direction=sig.direction.name,
                         entry_price=order_result.fill_price,
-                        total_contracts=size_result.contracts,
+                        total_contracts=order_result.contracts,
                     )
                 except Exception as pyr_err:
                     logger.warning(f"Pyramid init failed for {sig.ticker}: {pyr_err}")
@@ -713,6 +794,8 @@ async def shutdown():
     await kill_switch.stop()
     await market_data_pipeline.cancel_all_persistent()
     await corp_action_pipeline.stop()
+    if settings.alpaca.enabled:
+        await alpaca.disconnect()
     await ibkr.disconnect()
     await db.close()
     logger.info("Shutdown complete")

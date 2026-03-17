@@ -31,6 +31,27 @@ from db.connection import db
 
 logger = logging.getLogger(__name__)
 
+# ── SAFETY: Paper-only guard ──
+# Live accounts start with 'U', paper accounts start with 'DU'.
+# This prevents accidental real-money trades when connected to a live TWS
+# session for market data access.
+PAPER_ACCOUNT_PREFIX = "DU"
+
+
+def _assert_paper_account() -> None:
+    """Raise RuntimeError if connected to a live (non-paper) account."""
+    accounts = ibkr.ib.managedAccounts()
+    if not accounts:
+        raise RuntimeError("No IBKR accounts found — cannot place orders")
+    acct = accounts[0]
+    if not acct.startswith(PAPER_ACCOUNT_PREFIX):
+        raise RuntimeError(
+            f"SAFETY BLOCK: Refusing to place order on live account {acct}. "
+            f"Only paper accounts (prefix '{PAPER_ACCOUNT_PREFIX}') are allowed. "
+            f"Connect to paper trading TWS or set account to paper mode."
+        )
+
+
 # Execution policy thresholds
 _MARKETABLE_SPREAD_PCT = 0.05   # <= 5%: marketable limit
 _PASSIVE_SPREAD_PCT = 0.10      # 5-10%: passive limit with timeout
@@ -283,6 +304,9 @@ class OrderManager:
         order = LimitOrder(side, contracts, limit_price)
 
         try:
+            # SAFETY: Block orders on live accounts
+            _assert_paper_account()
+
             # Place order via IBKR
             logger.info(
                 f"Placing {action.value} entry: {side} {contracts}x "
@@ -462,6 +486,9 @@ class OrderManager:
 
             order = LimitOrder(side, contracts, limit_price)
 
+            # SAFETY: Block orders on live accounts
+            _assert_paper_account()
+
             logger.info(
                 f"Placing exit: {side} {contracts}x {ticker} @ {limit_price:.2f} "
                 f"(reason={reason}, trade_id={trade_id})"
@@ -555,6 +582,216 @@ class OrderManager:
         except Exception as e:
             logger.error(f"Failed to cancel order permId={perm_id}: {e}")
             return False
+
+    # ================================================================
+    # Stock execution via Alpaca (paper trading)
+    # ================================================================
+
+    async def execute_stock_entry(
+        self,
+        signal: Signal,
+        shares: int,
+        current_price: float,
+    ) -> OrderResult:
+        """
+        Execute a stock entry via Alpaca paper trading.
+
+        Uses market orders for simplicity — paper trading has no real slippage.
+        Records trade in DB with option_contract set to "STOCK".
+        """
+        from data.alpaca_connector import alpaca
+
+        ticker = signal.ticker
+        side = "buy" if signal.direction == Direction.LONG else "sell"
+
+        try:
+            logger.info(
+                f"Placing Alpaca stock entry: {side} {shares} {ticker} "
+                f"@ market (est ${current_price:.2f})"
+            )
+
+            order = await alpaca.place_order(
+                symbol=ticker,
+                qty=shares,
+                side=side,
+                order_type="market",
+                time_in_force="day",
+            )
+
+            order_id = order["id"]
+
+            await event_bus.publish(EventType.ORDER_PLACED, {
+                "ticker": ticker,
+                "side": side.upper(),
+                "contracts": shares,
+                "limit_price": current_price,
+                "action": "market",
+                "leg": "stock_entry",
+                "order_id": order_id,
+            })
+
+            filled, fill_price = await alpaca.wait_for_fill(order_id, timeout_sec=30)
+
+            if filled:
+                slippage = round(fill_price - current_price, 4)
+
+                # Record in DB — use "STOCK" as option_contract for stock trades
+                trade_id = await self._record_stock_trade(
+                    signal=signal,
+                    fill_price=fill_price,
+                    shares=shares,
+                    slippage=slippage,
+                    alpaca_order_id=order_id,
+                )
+
+                logger.info(
+                    f"Stock entry filled: {ticker} {shares}sh @ ${fill_price:.2f} "
+                    f"(slippage={slippage:+.4f}, trade_id={trade_id})"
+                )
+                return OrderResult(
+                    success=True,
+                    trade_id=trade_id,
+                    fill_price=fill_price,
+                    contracts=shares,
+                    slippage=slippage,
+                    action_taken="market",
+                    reason="filled",
+                )
+            else:
+                await alpaca.cancel_order(order_id)
+                logger.warning(f"Stock entry timeout for {ticker} — cancelled")
+                return OrderResult(
+                    success=False,
+                    trade_id=None,
+                    fill_price=0.0,
+                    contracts=0,
+                    slippage=0.0,
+                    action_taken="cancelled",
+                    reason="fill timeout",
+                )
+
+        except Exception as e:
+            logger.error(f"Alpaca stock entry failed for {ticker}: {e}", exc_info=True)
+            return OrderResult(
+                success=False,
+                trade_id=None,
+                fill_price=0.0,
+                contracts=0,
+                slippage=0.0,
+                action_taken="cancelled",
+                reason=f"execution error: {e}",
+            )
+
+    async def execute_stock_exit(
+        self,
+        trade_id: int,
+    ) -> OrderResult:
+        """Exit a stock position via Alpaca paper trading."""
+        from data.alpaca_connector import alpaca
+
+        try:
+            row = await db.fetchrow(
+                """
+                SELECT t.instrument_id, i.ticker, t.direction, t.entry_price,
+                       t.contracts as shares
+                FROM trades t
+                JOIN instruments i ON t.instrument_id = i.instrument_id
+                WHERE t.trade_id = $1 AND t.status = 'open'
+                """,
+                trade_id,
+            )
+
+            if not row:
+                return OrderResult(
+                    success=False, trade_id=trade_id, fill_price=0.0,
+                    contracts=0, slippage=0.0, action_taken="cancelled",
+                    reason="trade not found or not open",
+                )
+
+            ticker = row["ticker"]
+            shares = row["shares"]
+            # Exit is opposite side
+            side = "sell" if row["direction"] == "long" else "buy"
+
+            order = await alpaca.place_order(
+                symbol=ticker, qty=shares, side=side,
+                order_type="market", time_in_force="day",
+            )
+
+            filled, fill_price = await alpaca.wait_for_fill(order["id"], timeout_sec=30)
+
+            if filled:
+                slippage = round(fill_price - float(row["entry_price"]), 4)
+                await self._record_trade_exit(trade_id, fill_price, shares, "stock_exit")
+
+                logger.info(f"Stock exit filled: {ticker} {shares}sh @ ${fill_price:.2f}")
+                return OrderResult(
+                    success=True, trade_id=trade_id, fill_price=fill_price,
+                    contracts=shares, slippage=slippage,
+                    action_taken="market", reason="exit filled",
+                )
+            else:
+                await alpaca.cancel_order(order["id"])
+                return OrderResult(
+                    success=False, trade_id=trade_id, fill_price=0.0,
+                    contracts=shares, slippage=0.0,
+                    action_taken="cancelled", reason="exit timeout",
+                )
+
+        except Exception as e:
+            logger.error(f"Alpaca stock exit failed for trade_id={trade_id}: {e}", exc_info=True)
+            return OrderResult(
+                success=False, trade_id=trade_id, fill_price=0.0,
+                contracts=0, slippage=0.0,
+                action_taken="cancelled", reason=f"exit error: {e}",
+            )
+
+    async def _record_stock_trade(
+        self,
+        signal: Signal,
+        fill_price: float,
+        shares: int,
+        slippage: float,
+        alpaca_order_id: str = "",
+    ) -> Optional[int]:
+        """Record a stock trade in the trades table."""
+        try:
+            trade_id = await db.fetchval(
+                """
+                INSERT INTO trades (
+                    instrument_id, option_contract, direction, option_type,
+                    strike, expiry, dte_at_entry, entry_time, entry_price,
+                    contracts, planned_risk, slippage_entry, status,
+                    regime, ml_confidence, alpha_score, fingerprint
+                ) VALUES (
+                    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13,
+                    $14, $15, $16, $17
+                )
+                RETURNING trade_id
+                """,
+                signal.instrument_id,
+                f"STOCK:{signal.ticker}:{alpaca_order_id[:8]}",
+                signal.direction.value,
+                "stock",  # Not an option
+                fill_price,  # Use fill_price as "strike" for stocks
+                None,  # No expiry for stocks
+                0,  # No DTE for stocks
+                datetime.now(timezone.utc),
+                fill_price,
+                shares,
+                signal.risk_score,
+                slippage,
+                TradeStatus.OPEN.value,
+                signal.regime.value if signal.regime else "unknown",
+                signal.ml_confidence,
+                signal.alpha_score,
+                str(signal.fingerprint),
+            )
+            logger.info(f"Recorded stock trade: trade_id={trade_id} {signal.ticker} {shares}sh")
+            return trade_id
+        except Exception as e:
+            logger.error(f"Failed to record stock trade for {signal.ticker}: {e}")
+            return None
 
     @property
     def pending_count(self) -> int:

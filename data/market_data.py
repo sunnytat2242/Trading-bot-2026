@@ -144,44 +144,87 @@ class MarketDataPipeline:
 
     async def stage1_snapshot_scan(self, tickers: list[str]) -> list[dict]:
         """
-        Snapshot scan up to 50 underlyings. Consumes 0 persistent data lines.
+        Snapshot scan for up to 50 underlyings.
+
+        Routes to Alpaca REST (single batch call) when enabled,
+        otherwise falls back to IBKR brief-streaming.
 
         Returns list of dicts with price, volume, spread for ranking.
         """
+        if settings.alpaca.enabled:
+            return await self._stage1_alpaca(tickers)
+        return await self._stage1_ibkr(tickers)
+
+    async def _stage1_alpaca(self, tickers: list[str]) -> list[dict]:
+        """Alpaca REST snapshot — single batch call, no streaming needed."""
+        from data.alpaca_connector import alpaca
+
+        scan_size = settings.ibkr.snapshot_scan_size
+        symbols = tickers[:scan_size]
+
+        logger.info(f"Stage 1 (Alpaca): Scanning {len(symbols)} tickers via REST snapshots")
+        raw = await alpaca.get_snapshots(symbols)
+
+        results = list(raw.values())
+        logger.info(f"Stage 1 complete: {len(results)}/{len(tickers)} snapshots (Alpaca)")
+        return results
+
+    async def _stage1_ibkr(self, tickers: list[str]) -> list[dict]:
+        """IBKR brief-streaming fallback for Stage 1."""
+        import math
         results = []
-        pacing = settings.ibkr.snapshot_pacing_sec
+        scan_size = settings.ibkr.snapshot_scan_size
+        settle_sec = 2.0
 
-        logger.info(f"Stage 1: Scanning {len(tickers)} tickers via snapshot")
+        logger.info(f"Stage 1 (IBKR): Scanning {min(len(tickers), scan_size)} tickers via brief-stream")
 
-        for ticker_str in tickers[:settings.ibkr.snapshot_scan_size]:
-            try:
-                contract = Stock(ticker_str, "SMART", "USD")
-                ibkr.ib.qualifyContracts(contract)
+        def _safe(v: float) -> float | None:
+            if v is None or (isinstance(v, float) and (math.isnan(v) or math.isinf(v))):
+                return None
+            return v
 
-                # Snapshot — no persistent line consumed
-                ticker = ibkr.ib.reqMktData(contract, snapshot=True)
-                await asyncio.sleep(pacing)
+        batch_size = 10
+        for batch_start in range(0, min(len(tickers), scan_size), batch_size):
+            batch = tickers[batch_start:batch_start + batch_size]
+            streams = []
 
-                # Extract data
-                result = {
-                    "ticker": ticker_str,
-                    "contract": contract,
-                    "last": ticker.last if ticker.last else ticker.close,
-                    "bid": ticker.bid,
-                    "ask": ticker.ask,
-                    "volume": ticker.volume,
-                    "spread": (ticker.ask - ticker.bid) if (ticker.ask and ticker.bid) else None,
-                }
-                results.append(result)
+            for ticker_str in batch:
+                try:
+                    contract = Stock(ticker_str, "SMART", "USD")
+                    ibkr.ib.qualifyContracts(contract)
+                    tick = ibkr.ib.reqMktData(contract, snapshot=False)
+                    streams.append((ticker_str, contract, tick))
+                except Exception as e:
+                    logger.debug(f"Stream start failed for {ticker_str}: {e}")
 
-                # Cancel immediately — release any resources
-                ibkr.ib.cancelMktData(ticker)
+            await asyncio.sleep(settle_sec)
 
-            except Exception as e:
-                logger.error(f"Snapshot failed for {ticker_str}: {e}")
-                continue
+            for ticker_str, contract, tick in streams:
+                try:
+                    last = _safe(tick.last) or _safe(tick.close)
+                    bid = _safe(tick.bid)
+                    ask = _safe(tick.ask)
+                    vol = _safe(tick.volume)
+                    ibkr.ib.cancelMktData(tick)
 
-        logger.info(f"Stage 1 complete: {len(results)}/{len(tickers)} snapshots")
+                    if last and last > 0:
+                        results.append({
+                            "ticker": ticker_str,
+                            "contract": contract,
+                            "last": last,
+                            "bid": bid,
+                            "ask": ask,
+                            "volume": vol,
+                            "spread": (ask - bid) if (ask is not None and bid is not None) else None,
+                        })
+                except Exception as e:
+                    logger.debug(f"Stream harvest failed for {ticker_str}: {e}")
+                    try:
+                        ibkr.ib.cancelMktData(tick)
+                    except Exception:
+                        pass
+
+        logger.info(f"Stage 1 complete: {len(results)}/{len(tickers)} snapshots (IBKR)")
         return results
 
     # ================================================================

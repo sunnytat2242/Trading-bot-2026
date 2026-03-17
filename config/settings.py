@@ -306,6 +306,16 @@ class AIVerdictConfig(BaseModel):
     model_config = {"frozen": False}
 
 
+class AlpacaConfig(BaseModel):
+    api_key: str = ""
+    api_secret: str = ""
+    base_url: str = "https://paper-api.alpaca.markets/v2"
+    data_url: str = "https://data.alpaca.markets"
+    enabled: bool = False
+
+    model_config = {"frozen": False}
+
+
 class SchedulerConfig(BaseModel):
     pre_market_start: str = "07:50"
     trading_start_buffer_min: int = Field(default=5, ge=1)
@@ -320,7 +330,7 @@ class SchedulerConfig(BaseModel):
 
 # ---- Sensitive fields (redacted in log output) ----
 
-_SENSITIVE_FIELDS = {"password", "api_key", "bot_token"}
+_SENSITIVE_FIELDS = {"password", "api_key", "api_secret", "bot_token"}
 
 
 # ---- Master settings object ----
@@ -352,6 +362,7 @@ class Settings:
         self.anthropic = AnthropicConfig(**raw.get("anthropic", {}))
         self.finnhub = FinnhubConfig(**raw.get("finnhub", {}))
         self.ai_verdict = AIVerdictConfig(**raw.get("ai_verdict", {}))
+        self.alpaca = AlpacaConfig(**raw.get("alpaca", {}))
         self.scheduler = SchedulerConfig(**raw.get("scheduler", {}))
 
     @property
@@ -380,6 +391,7 @@ class Settings:
             ("anthropic", self.anthropic),
             ("finnhub", self.finnhub),
             ("ai_verdict", self.ai_verdict),
+            ("alpaca", self.alpaca),
             ("scheduler", self.scheduler),
         ]
         for section_name, config in sections:

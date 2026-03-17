@@ -110,6 +110,10 @@ class IBKRConnector:
             self.ib.execDetailsEvent += self._on_fill
             self.ib.positionEvent += self._on_position
 
+            # Enable delayed market data when live is not subscribed
+            # Type 3 = delayed data (15-min), avoids Error 10089
+            self.ib.reqMarketDataType(3)
+
             # Build initial state
             await self._rebuild_state()
 

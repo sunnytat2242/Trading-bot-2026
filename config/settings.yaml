@@ -12,7 +12,7 @@ mode: paper  # paper | live | dev
 ibkr:
   host: "127.0.0.1"
   port: 7497            # 7497=paper TWS, 7496=live TWS, 4002=paper gateway, 4001=live gateway
-  client_id: 1
+  client_id: 10
   timeout_sec: 30
   max_data_lines: 100   # IBKR hard limit — shared between TWS GUI and all API clients
   snapshot_scan_size: 50
@@ -208,6 +208,14 @@ finnhub:
 ai_verdict:
   min_conviction: 70              # 0-100, signals below this are rejected
   max_calls_per_cycle: 5          # max AI calls per scan cycle (cost control)
+
+# ---- Alpaca Paper Trading ----
+alpaca:
+  api_key: "${ALPACA_API_KEY}"
+  api_secret: "${ALPACA_API_SECRET}"
+  base_url: "${ALPACA_BASE_URL}"
+  data_url: "${ALPACA_DATA_URL}"
+  enabled: true
 
 # ---- Scheduler ----
 scheduler:
