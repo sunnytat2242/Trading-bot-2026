@@ -22,7 +22,7 @@ import logging
 from datetime import datetime, timezone
 from typing import Optional
 
-from ib_insync import Stock, Contract, Ticker
+from ib_insync import Stock, Contract, Ticker, ScannerSubscription
 
 from config.settings import settings
 from core.models import Bar, OptionQuote, Timeframe, MarketDataStage
@@ -45,6 +45,98 @@ class MarketDataPipeline:
     def __init__(self):
         self._persistent_streams: dict[int, Ticker] = {}  # conId → Ticker
         self._bar_aggregators: dict[str, _BarAggregator] = {}
+
+    # ================================================================
+    # Stage 0 — Scanner discovery (replaces static watchlist)
+    # ================================================================
+
+    _SCANNER_CONFIGS: list[dict] = [
+        {
+            "scanCode": "TOP_PERC_GAIN",
+            "description": "top % gainers (momentum)",
+            "numberOfRows": 50,
+        },
+        {
+            "scanCode": "HIGH_VS_13W_HL",
+            "description": "unusual volume vs 13-week range",
+            "numberOfRows": 50,
+        },
+        {
+            "scanCode": "HOT_BY_VOLUME",
+            "description": "high relative volume",
+            "numberOfRows": 50,
+        },
+    ]
+
+    async def stage0_scanner_discovery(self) -> list[str]:
+        """
+        Use IBKR reqScannerSubscription() to discover candidates.
+
+        Runs 3 scanner types:
+          1. TOP_PERC_GAIN  -- top % gainers (momentum)
+          2. HIGH_VS_13W_HL -- unusual volume vs 13-week range
+          3. HOT_BY_VOLUME  -- high relative volume
+
+        Returns deduplicated ticker list (up to ~150 tickers).
+        Each scanner subscription is cancelled after results (0 persistent
+        data lines consumed).
+
+        Falls back to empty list on failure so the caller can use a static
+        watchlist instead.
+        """
+        all_tickers: set[str] = set()
+
+        for cfg in self._SCANNER_CONFIGS:
+            scan_code = cfg["scanCode"]
+            try:
+                sub = ScannerSubscription(
+                    instrument="STK",
+                    locationCode="STK.US.MAJOR",
+                    scanCode=scan_code,
+                    numberOfRows=cfg["numberOfRows"],
+                )
+
+                logger.info(
+                    f"Stage 0: requesting scanner '{scan_code}' "
+                    f"({cfg['description']})"
+                )
+
+                results = await ibkr.ib.reqScannerDataAsync(sub)
+
+                if results is None:
+                    logger.warning(
+                        f"Stage 0: scanner '{scan_code}' returned None "
+                        "(IBKR may not support this scan type on current plan)"
+                    )
+                    continue
+
+                count = 0
+                for scan_data in results:
+                    try:
+                        symbol = scan_data.contractDetails.contract.symbol
+                        if symbol:
+                            all_tickers.add(symbol)
+                            count += 1
+                    except AttributeError:
+                        # ScanData object may have unexpected structure
+                        continue
+
+                logger.info(
+                    f"Stage 0: scanner '{scan_code}' returned {count} tickers"
+                )
+
+            except Exception as e:
+                logger.error(
+                    f"Stage 0: scanner '{scan_code}' failed: {e}"
+                )
+                continue
+
+        ticker_list = sorted(all_tickers)
+        logger.info(
+            f"Stage 0 complete: {len(ticker_list)} unique tickers "
+            f"from {len(self._SCANNER_CONFIGS)} scanners"
+        )
+        return ticker_list
 
     # ================================================================
     # Stage 1 — Snapshot scan
@@ -246,18 +338,47 @@ class MarketDataPipeline:
     # Full scan cycle
     # ================================================================
 
-    async def run_scan_cycle(self, watchlist: list[str]) -> list[OptionQuote]:
+    async def run_scan_cycle(
+        self,
+        watchlist: list[str],
+        use_scanner: bool = True,
+    ) -> list[OptionQuote]:
         """
-        Run complete 3-stage scan:
-        1. Snapshot all watchlist tickers
+        Run complete scan pipeline:
+        0. (optional) Discover tickers via IBKR scanner
+        1. Snapshot all tickers
         2. Rank and stream Greeks for top candidates
         3. Return qualified options for signal evaluation
 
         Stage 3 persistent streaming is started separately when
         a trade is actually being considered.
+
+        Args:
+            watchlist: Static fallback ticker list.
+            use_scanner: If True, run Stage 0 scanner discovery first.
+                Scanner results are merged with the static watchlist.
+                If scanner returns nothing, falls back to watchlist alone.
         """
+        # Stage 0: Scanner discovery (optional)
+        tickers = list(watchlist)  # defensive copy
+        if use_scanner:
+            try:
+                discovered = await self.stage0_scanner_discovery()
+                if discovered:
+                    # Merge: scanner results + static watchlist, deduplicated
+                    merged = set(discovered) | set(watchlist)
+                    tickers = sorted(merged)
+                    logger.info(
+                        f"Merged {len(discovered)} scanner tickers with "
+                        f"{len(watchlist)} watchlist tickers → {len(tickers)} total"
+                    )
+            except Exception as e:
+                logger.error(
+                    f"Scanner discovery failed, falling back to static watchlist: {e}"
+                )
+
         # Stage 1: Snapshot
-        snapshots = await self.stage1_snapshot_scan(watchlist)
+        snapshots = await self.stage1_snapshot_scan(tickers)
 
         # Rank by signal potential (basic ranking — enhanced in Phase 2 with features)
         ranked = self._rank_candidates(snapshots)

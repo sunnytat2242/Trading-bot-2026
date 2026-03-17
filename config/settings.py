@@ -279,6 +279,33 @@ class DataConfig(BaseModel):
     model_config = {"frozen": False}
 
 
+class AnthropicConfig(BaseModel):
+    api_key: str = ""
+    model: str = "claude-haiku-4-5-20251001"
+    max_tokens: int = Field(default=1024, gt=0)
+    enabled: bool = True
+    deep_model: str = ""  # empty = same as model; e.g. "claude-sonnet-4-20250514"
+    deep_max_tokens: int = Field(default=4096, gt=0)
+    daily_cost_limit_usd: float = Field(default=5.0, ge=0)
+
+    model_config = {"frozen": False}
+
+
+class FinnhubConfig(BaseModel):
+    api_key: str = ""
+    base_url: str = "https://finnhub.io"
+    rate_limit_per_min: int = Field(default=60, gt=0)
+
+    model_config = {"frozen": False}
+
+
+class AIVerdictConfig(BaseModel):
+    min_conviction: int = Field(default=70, ge=0, le=100)
+    max_calls_per_cycle: int = Field(default=5, gt=0)
+
+    model_config = {"frozen": False}
+
+
 # ---- Sensitive fields (redacted in log output) ----
 
 _SENSITIVE_FIELDS = {"password", "api_key", "bot_token"}
@@ -310,6 +337,9 @@ class Settings:
         self.regime = RegimeConfig(**raw.get("regime", {}))
         self.market_hours = MarketHoursConfig(**raw.get("market_hours", {}))
         self.data = DataConfig(**raw.get("data", {}))
+        self.anthropic = AnthropicConfig(**raw.get("anthropic", {}))
+        self.finnhub = FinnhubConfig(**raw.get("finnhub", {}))
+        self.ai_verdict = AIVerdictConfig(**raw.get("ai_verdict", {}))
 
     @property
     def is_live(self) -> bool:
@@ -334,6 +364,9 @@ class Settings:
             ("regime", self.regime),
             ("market_hours", self.market_hours),
             ("data", self.data),
+            ("anthropic", self.anthropic),
+            ("finnhub", self.finnhub),
+            ("ai_verdict", self.ai_verdict),
         ]
         for section_name, config in sections:
             if isinstance(config, BaseModel):

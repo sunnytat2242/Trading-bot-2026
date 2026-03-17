@@ -65,10 +65,18 @@ class EventType(Enum):
     SIGNAL_GENERATED = auto()
     SIGNAL_BLOCKED = auto()
 
+    # ---- AI Verdict ----
+    AI_VERDICT_APPROVED = auto()
+    AI_VERDICT_REJECTED = auto()
+
     # ---- Orders ----
     ORDER_PLACED = auto()
     ORDER_CANCELLED = auto()
     ORDER_TIMEOUT = auto()
+
+    # ---- Execution ----
+    TRADE_EXECUTED = auto()
+    PYRAMID_ADD = auto()
 
     # ---- Monitoring ----
     ALERT_SENT = auto()

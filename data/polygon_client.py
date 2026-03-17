@@ -100,7 +100,35 @@ class PolygonClient:
         if scores:
             return sum(scores) / len(scores)
 
-        # Fallback: keyword-based (basic, upgrade later)
+        # Fallback: keyword-based sentiment from titles/descriptions
+        POSITIVE = {
+            "surge", "soar", "rally", "gain", "beat", "upgrade", "bullish",
+            "growth", "record", "profit", "strong", "outperform", "buy",
+            "breakout", "momentum", "raise", "exceed", "optimism", "boom",
+            "upside", "positive", "recovery", "high", "jump", "advance",
+        }
+        NEGATIVE = {
+            "drop", "fall", "crash", "loss", "miss", "downgrade", "bearish",
+            "decline", "weak", "underperform", "sell", "warning", "cut",
+            "plunge", "risk", "fear", "concern", "slump", "lawsuit", "recall",
+            "downside", "negative", "recession", "low", "tumble", "retreat",
+        }
+
+        keyword_scores = []
+        for article in news:
+            text = (
+                (article.get("title", "") + " " + article.get("description", ""))
+                .lower()
+            )
+            words = set(text.split())
+            pos = len(words & POSITIVE)
+            neg = len(words & NEGATIVE)
+            total = pos + neg
+            if total > 0:
+                keyword_scores.append((pos - neg) / total)
+
+        if keyword_scores:
+            return sum(keyword_scores) / len(keyword_scores)
         return 0.0
 
     async def get_historical_bars(

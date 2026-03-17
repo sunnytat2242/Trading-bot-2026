@@ -188,6 +188,27 @@ ml:
   ic_retirement_threshold: 0.01       # IC < 0.01 for 60 days → retire feature
   ic_retirement_days: 60
 
+# ---- Anthropic (AI Analysis Agent) ----
+anthropic:
+  api_key: "${ANTHROPIC_API_KEY}"
+  model: "claude-haiku-4-5-20251001"
+  max_tokens: 1024
+  deep_model: ""             # empty = same as model; set "claude-sonnet-4-20250514" for deeper analysis
+  deep_max_tokens: 4096      # more tokens for comprehensive deep analysis
+  daily_cost_limit_usd: 5.00  # max $/day across all AI commands
+  enabled: true
+
+# ---- Finnhub (Free: analyst consensus, earnings, SEC) ----
+finnhub:
+  api_key: "${FINNHUB_API_KEY}"
+  base_url: "https://finnhub.io"
+  rate_limit_per_min: 60
+
+# ---- AI Verdict (final gate before execution) ----
+ai_verdict:
+  min_conviction: 70              # 0-100, signals below this are rejected
+  max_calls_per_cycle: 5          # max AI calls per scan cycle (cost control)
+
 # ---- Data Collection ----
 data:
   historical_daily_years: 2

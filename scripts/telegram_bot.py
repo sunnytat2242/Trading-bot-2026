@@ -43,6 +43,7 @@ import yfinance as yf
 
 from config.settings import settings
 from core.models import Bar, Timeframe
+from data.polygon_client import polygon
 from db.connection import db
 from features.technical import compute_technical_features
 from strategy.minervini_filter import check_stage2, check_stage4
@@ -129,6 +130,138 @@ def esc(text: str) -> str:
     return str(text).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
+# ================================================================
+# Cost tracking — $5/day default cap
+# ================================================================
+
+# Pricing per 1M tokens (USD) — updated March 2026
+# AI cost tracking — shared module
+from core.ai_budget import MODEL_PRICING, compute_cost, get_daily_cost, check_daily_budget, log_api_usage
+
+
+def fetch_fundamentals(ticker: str) -> dict:
+    """Fetch fundamental data from yfinance (P/E, market cap, earnings, etc.)."""
+    try:
+        info = yf.Ticker(ticker).info
+        return {
+            "market_cap": info.get("marketCap"),
+            "pe_ratio": info.get("trailingPE"),
+            "forward_pe": info.get("forwardPE"),
+            "eps": info.get("trailingEps"),
+            "revenue_growth": info.get("revenueGrowth"),
+            "profit_margin": info.get("profitMargins"),
+            "debt_to_equity": info.get("debtToEquity"),
+            "free_cash_flow": info.get("freeCashflow"),
+            "dividend_yield": info.get("dividendYield"),
+            "beta": info.get("beta"),
+            "52w_high": info.get("fiftyTwoWeekHigh"),
+            "52w_low": info.get("fiftyTwoWeekLow"),
+            "avg_volume": info.get("averageVolume"),
+            "short_ratio": info.get("shortRatio"),
+            "sector": info.get("sector", "Unknown"),
+            "industry": info.get("industry", "Unknown"),
+        }
+    except Exception as e:
+        logger.warning(f"Could not fetch fundamentals for {ticker}: {e}")
+        return {}
+
+
+async def ai_analyze(
+    ticker: str,
+    price: float,
+    technical_summary: str,
+    fundamentals: dict,
+    news_headlines: list[str],
+    sentiment_score: float,
+) -> str:
+    """Use Claude API to synthesize all data into an actionable analysis."""
+    if not settings.anthropic.enabled or not settings.anthropic.api_key:
+        return "(AI analysis disabled — set ANTHROPIC_API_KEY in secrets.env)"
+
+    try:
+        import anthropic
+
+        client = anthropic.Anthropic(api_key=settings.anthropic.api_key)
+
+        # Build the context prompt
+        fund_lines = []
+        for k, v in fundamentals.items():
+            if v is not None:
+                if isinstance(v, float) and abs(v) < 1:
+                    fund_lines.append(f"  {k}: {v:.2%}")
+                elif isinstance(v, (int, float)):
+                    fund_lines.append(f"  {k}: {v:,.2f}")
+                else:
+                    fund_lines.append(f"  {k}: {v}")
+        fund_text = "\n".join(fund_lines) if fund_lines else "  No fundamentals available"
+
+        news_text = "\n".join(f"  - {h}" for h in news_headlines[:5]) if news_headlines else "  No recent news"
+
+        sentiment_label = (
+            "Bullish" if sentiment_score > 0.3
+            else "Bearish" if sentiment_score < -0.3
+            else "Neutral"
+        )
+
+        prompt = f"""You are a senior equity analyst. Analyze {ticker} at ${price:.2f} using ALL the data below.
+Be concise and actionable. Use 3-5 sentences max.
+
+TECHNICAL ANALYSIS:
+{technical_summary}
+
+FUNDAMENTALS:
+{fund_text}
+
+NEWS SENTIMENT: {sentiment_label} ({sentiment_score:+.2f})
+Recent Headlines:
+{news_text}
+
+Provide:
+1. CONVICTION (Strong Buy / Buy / Neutral / Sell / Strong Sell) with combined score 0-100
+2. KEY INSIGHT — the single most important factor right now
+3. RISK — the biggest risk to watch
+4. ACTION — specific recommendation (e.g., "Buy 30-DTE ATM calls" or "Wait for pullback to $X")
+"""
+
+        message = client.messages.create(
+            model=settings.anthropic.model,
+            max_tokens=settings.anthropic.max_tokens,
+            messages=[{"role": "user", "content": prompt}],
+        )
+
+        # Log token usage
+        await log_api_usage(
+            model=settings.anthropic.model,
+            input_tokens=message.usage.input_tokens,
+            output_tokens=message.usage.output_tokens,
+            command="/analyze",
+            ticker=ticker,
+        )
+
+        return message.content[0].text
+
+    except Exception as e:
+        logger.exception("AI analysis failed")
+        return f"(AI analysis error: {e})"
+
+
+def split_message(text: str, max_len: int = 4000) -> list[str]:
+    """Split text into chunks that fit Telegram's 4096-char limit, breaking at newlines."""
+    if len(text) <= max_len:
+        return [text]
+    chunks = []
+    while text:
+        if len(text) <= max_len:
+            chunks.append(text)
+            break
+        split_at = text.rfind("\n", 0, max_len)
+        if split_at == -1:
+            split_at = max_len
+        chunks.append(text[:split_at])
+        text = text[split_at:].lstrip("\n")
+    return chunks
+
+
 def auth_check(update: Update) -> bool:
     """Only respond to our authorized chat."""
     if ALLOWED_CHAT_ID and update.effective_chat.id != ALLOWED_CHAT_ID:
@@ -147,11 +280,13 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "<b>📊 Trading Bot Commands</b>\n\n"
         "/analyze TSLA — Minervini + technicals (any ticker)\n"
+        "/deep TSLA — Deep AI research agent (30-60s)\n"
         "/add PLTR — Add ticker to DB permanently\n"
         "/scan — Full opportunity scan\n"
         "/regime — Current market regime\n"
         "/status — DB stats & health\n"
         "/watchlist — Stage 2/4 tickers\n"
+        "/spend — Today's AI cost usage\n"
         "/help — This message",
         parse_mode="HTML",
     )
@@ -255,9 +390,125 @@ async def cmd_analyze(update: Update, context: ContextTypes.DEFAULT_TYPE):
         source = "live yfinance data" if live_fetch else "daily close from DB"
         lines.append(f"\n<i>Based on {source}, not real-time</i>")
         await update.message.reply_text("\n".join(lines), parse_mode="HTML")
+
+        # ---- AI-Powered Analysis ----
+        if settings.anthropic.enabled and settings.anthropic.api_key:
+            ok, spent, limit = await check_daily_budget()
+            if not ok:
+                await update.message.reply_text(
+                    f"⚠️ Daily AI budget reached (${spent:.2f}/${limit:.2f}). Resets at midnight."
+                )
+            else:
+                await update.message.reply_text(f"🤖 Running AI analysis... (${spent:.2f}/${limit:.2f} today)")
+
+                # Gather all data in parallel
+                technical_summary = "\n".join(lines[1:])  # skip title line
+
+                fundamentals = fetch_fundamentals(ticker)
+
+                # Fetch news + sentiment from Polygon
+                try:
+                    news_articles = await polygon.get_news(ticker, limit=5)
+                    news_headlines = [a.get("title", "") for a in news_articles if a.get("title")]
+                    sentiment_score = await polygon.get_sentiment_score(ticker)
+                except Exception:
+                    news_headlines = []
+                    sentiment_score = 0.0
+
+                # Run AI synthesis
+                ai_result = await ai_analyze(
+                    ticker=ticker,
+                    price=price,
+                    technical_summary=technical_summary,
+                    fundamentals=fundamentals,
+                    news_headlines=news_headlines,
+                    sentiment_score=sentiment_score,
+                )
+
+                ai_lines = [
+                    f"<b>🤖 AI Agent Analysis: {esc(ticker)}</b>",
+                    "",
+                    esc(ai_result),
+                ]
+                try:
+                    await update.message.reply_text("\n".join(ai_lines), parse_mode="HTML")
+                except Exception:
+                    # Fallback to plain text if HTML parsing fails
+                    await update.message.reply_text(
+                        f"🤖 AI Agent Analysis: {ticker}\n\n{ai_result}"
+                    )
+
     except Exception as e:
         logger.exception(f"Error analyzing {ticker}")
         await update.message.reply_text(f"Error analyzing {ticker}: {esc(str(e))}")
+
+
+async def cmd_deep(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Run deep AI research agent on a ticker."""
+    if not auth_check(update):
+        return
+
+    if not context.args:
+        await update.message.reply_text("Usage: /deep TSLA")
+        return
+
+    ticker = context.args[0].upper()
+
+    if not settings.anthropic.enabled or not settings.anthropic.api_key:
+        await update.message.reply_text(
+            "Deep analysis requires an Anthropic API key.\n"
+            "Set ANTHROPIC_API_KEY in secrets.env and enabled: true in settings.yaml"
+        )
+        return
+
+    ok, spent, limit = await check_daily_budget()
+    if not ok:
+        await update.message.reply_text(
+            f"⚠️ Daily AI budget reached (${spent:.2f}/${limit:.2f}). Resets at midnight."
+        )
+        return
+
+    await update.message.reply_text(
+        f"🔬 Starting deep research on {esc(ticker)}...\n"
+        f"This takes 30-60 seconds. (${spent:.2f}/${limit:.2f} today)",
+        parse_mode="HTML",
+    )
+
+    try:
+        from scripts.deep_agent import run_deep_agent
+
+        loop = asyncio.get_running_loop()
+
+        def progress_callback(msg: str):
+            """Send progress updates from the agent thread to Telegram."""
+            try:
+                asyncio.run_coroutine_threadsafe(
+                    update.message.reply_text(f"  {msg}"),
+                    loop,
+                )
+            except Exception:
+                pass
+
+        result = await asyncio.to_thread(
+            run_deep_agent, ticker, progress_callback, loop
+        )
+
+        # Send the result, splitting if needed
+        chunks = split_message(result)
+        for i, chunk in enumerate(chunks):
+            header = f"<b>🔬 Deep Research: {esc(ticker)}</b>\n\n" if i == 0 else ""
+            try:
+                await update.message.reply_text(
+                    f"{header}{esc(chunk)}", parse_mode="HTML"
+                )
+            except Exception:
+                await update.message.reply_text(
+                    f"{'Deep Research: ' + ticker + chr(10) + chr(10) if i == 0 else ''}{chunk}"
+                )
+
+    except Exception as e:
+        logger.exception(f"Error in deep analysis of {ticker}")
+        await update.message.reply_text(f"Deep analysis error: {esc(str(e))}")
 
 
 async def cmd_scan(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -561,6 +812,45 @@ async def cmd_add(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(f"Error adding {ticker}: {esc(str(e))}")
 
 
+async def cmd_spend(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Show today's AI spending."""
+    if not auth_check(update):
+        return
+
+    spent = await get_daily_cost()
+    limit = settings.anthropic.daily_cost_limit_usd
+    pct = (spent / limit * 100) if limit > 0 else 0
+
+    # Get breakdown by command
+    rows = await db.fetch(
+        """SELECT command, COUNT(*) as calls,
+                  SUM(input_tokens) as inp, SUM(output_tokens) as outp,
+                  SUM(cost_usd) as cost
+           FROM token_usage_log WHERE date = CURRENT_DATE
+           GROUP BY command ORDER BY cost DESC"""
+    )
+
+    lines = [
+        f"<b>💰 AI Spend Today</b>",
+        "",
+        f"Spent: ${spent:.4f} / ${limit:.2f} ({pct:.1f}%)",
+        f"Remaining: ${max(0, limit - spent):.2f}",
+        "",
+    ]
+
+    if rows:
+        lines.append("<b>Breakdown:</b>")
+        for r in rows:
+            lines.append(
+                f"  {r['command']}: {r['calls']} calls, "
+                f"{int(r['inp']):,}+{int(r['outp']):,} tokens, ${float(r['cost']):.4f}"
+            )
+    else:
+        lines.append("No AI calls today yet.")
+
+    await update.message.reply_text("\n".join(lines), parse_mode="HTML")
+
+
 async def unknown_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not auth_check(update):
         return
@@ -620,13 +910,30 @@ def main():
     app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CommandHandler("start", cmd_help))
     app.add_handler(CommandHandler("analyze", cmd_analyze))
+    app.add_handler(CommandHandler("deep", cmd_deep))
     app.add_handler(CommandHandler("scan", cmd_scan))
     app.add_handler(CommandHandler("regime", cmd_regime))
     app.add_handler(CommandHandler("status", cmd_status))
     app.add_handler(CommandHandler("watchlist", cmd_watchlist))
     app.add_handler(CommandHandler("add", cmd_add))
+    app.add_handler(CommandHandler("spend", cmd_spend))
     app.add_handler(MessageHandler(filters.COMMAND, unknown_command))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, plain_text))
+
+    # Global error handler
+    async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
+        logger.error(f"Unhandled exception: {context.error}", exc_info=context.error)
+        if update and hasattr(update, "effective_message") and update.effective_message:
+            try:
+                await update.effective_message.reply_text(
+                    f"⚠️ Internal error: {esc(str(context.error))}", parse_mode="HTML"
+                )
+            except Exception:
+                await update.effective_message.reply_text(
+                    f"Internal error: {str(context.error)[:200]}"
+                )
+
+    app.add_error_handler(error_handler)
 
     # Start polling (blocks until Ctrl+C)
     app.run_polling(allowed_updates=Update.ALL_TYPES)

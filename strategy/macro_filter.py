@@ -1,11 +1,254 @@
 """
 Macro context filter (Rule 5) — market-level checks before trading.
 
-Hard sit-out: VIX 90th percentile, FOMC day, earnings, circuit breaker
-Reduced size: VIX 70-89th percentile, sector weakness, Fed speech
+Enforces hard blocks and size reductions based on macro conditions.
+This runs AFTER regime classification and BEFORE signal evaluation.
+
+Hard blocks (size_multiplier = 0.0):
+    - Regime is CRISIS
+    - FOMC meeting day
+    - Ticker reports earnings today
+    - Circuit breaker triggered (SPY down > 7% intraday)
+
+Size reductions:
+    - Regime HIGH_VOL → 0.5
 
 Usage:
     from strategy.macro_filter import macro_filter
+
+    result = await macro_filter.check(regime, vix, "AAPL")
+    if not result.allowed:
+        logger.info(f"Blocked: {result.reason}")
 """
 
-# TODO: Implement in Phase 3
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass, field
+from datetime import date, datetime, timezone
+from typing import Optional
+
+from config.settings import settings
+from core.models import Regime
+from data.finnhub_client import finnhub
+
+logger = logging.getLogger(__name__)
+
+
+# ---- FOMC meeting dates for 2026 ----
+# Source: Federal Reserve Board — announced well in advance.
+# Each entry is the *second* day of a two-day meeting (statement release day).
+# Update annually or load from a calendar API.
+
+_FOMC_DATES_2026: set[date] = {
+    date(2026, 1, 28),
+    date(2026, 3, 18),
+    date(2026, 4, 29),
+    date(2026, 6, 17),
+    date(2026, 7, 29),
+    date(2026, 9, 16),
+    date(2026, 10, 28),
+    date(2026, 12, 16),
+}
+
+# Circuit breaker threshold — SPY intraday drop that triggers a hard block.
+# NYSE Level 1 halt is 7%; we use the same threshold.
+_CIRCUIT_BREAKER_PCT = -0.07
+
+
+@dataclass
+class MacroFilterResult:
+    """Result of macro-level pre-trade checks."""
+
+    allowed: bool
+    size_multiplier: float  # 1.0 = full, 0.5 = half, 0.0 = blocked
+    reason: str
+    checks: dict[str, bool] = field(default_factory=dict)
+
+    def __repr__(self) -> str:
+        status = "ALLOWED" if self.allowed else "BLOCKED"
+        return (
+            f"MacroFilterResult({status}, size={self.size_multiplier:.2f}, "
+            f"reason='{self.reason}')"
+        )
+
+
+class MacroFilter:
+    """
+    Market-level gate that runs before any trade is placed.
+
+    Checks macro conditions and returns whether trading is allowed,
+    along with a position size multiplier. A multiplier of 0.0 means
+    the trade is fully blocked.
+
+    Designed to be stateless — each call evaluates current conditions
+    independently. Caches earnings lookups per ticker per day to avoid
+    redundant Finnhub API calls.
+    """
+
+    def __init__(self):
+        # Cache: (ticker, date_str) → bool (has earnings today)
+        self._earnings_cache: dict[tuple[str, str], bool] = {}
+
+    async def check(
+        self,
+        regime: Regime,
+        vix: float,
+        ticker: str,
+        spy_intraday_return: Optional[float] = None,
+    ) -> MacroFilterResult:
+        """
+        Run all macro-level checks before allowing a trade.
+
+        Args:
+            regime: Current market regime from RegimeClassifier.
+            vix: Current VIX level.
+            ticker: The ticker symbol being evaluated.
+            spy_intraday_return: SPY return from today's open (e.g. -0.05 = -5%).
+                If None, circuit breaker check is skipped.
+
+        Returns:
+            MacroFilterResult with allowed flag, size multiplier, and reason.
+        """
+        today = datetime.now(timezone.utc).date()
+        checks: dict[str, bool] = {}
+
+        # ---- Hard block 1: CRISIS regime ----
+        crisis_blocked = regime == Regime.CRISIS
+        checks["regime_crisis"] = not crisis_blocked
+
+        if crisis_blocked:
+            logger.warning(
+                f"Macro filter BLOCKED {ticker}: regime is CRISIS (VIX={vix:.1f})"
+            )
+            return MacroFilterResult(
+                allowed=False,
+                size_multiplier=0.0,
+                reason=f"Regime is CRISIS (VIX={vix:.1f})",
+                checks=checks,
+            )
+
+        # ---- Hard block 2: FOMC meeting day ----
+        is_fomc = self._is_fomc_day(today)
+        checks["fomc_clear"] = not is_fomc
+
+        if is_fomc:
+            logger.warning(
+                f"Macro filter BLOCKED {ticker}: FOMC meeting day ({today})"
+            )
+            return MacroFilterResult(
+                allowed=False,
+                size_multiplier=0.0,
+                reason=f"FOMC meeting day ({today})",
+                checks=checks,
+            )
+
+        # ---- Hard block 3: Earnings day for this ticker ----
+        has_earnings = await self._has_earnings_today(ticker, today)
+        checks["earnings_clear"] = not has_earnings
+
+        if has_earnings:
+            logger.warning(
+                f"Macro filter BLOCKED {ticker}: earnings report today ({today})"
+            )
+            return MacroFilterResult(
+                allowed=False,
+                size_multiplier=0.0,
+                reason=f"{ticker} reports earnings today ({today})",
+                checks=checks,
+            )
+
+        # ---- Hard block 4: Circuit breaker (SPY down > 7% intraday) ----
+        circuit_breaker = False
+        if spy_intraday_return is not None:
+            circuit_breaker = spy_intraday_return <= _CIRCUIT_BREAKER_PCT
+        checks["circuit_breaker_clear"] = not circuit_breaker
+
+        if circuit_breaker:
+            logger.critical(
+                f"Macro filter BLOCKED {ticker}: circuit breaker triggered "
+                f"(SPY intraday {spy_intraday_return:+.2%})"
+            )
+            return MacroFilterResult(
+                allowed=False,
+                size_multiplier=0.0,
+                reason=(
+                    f"Circuit breaker: SPY down {spy_intraday_return:.2%} intraday"
+                ),
+                checks=checks,
+            )
+
+        # ---- Size reduction: HIGH_VOL regime ----
+        size_multiplier = 1.0
+        reason = "All macro checks passed"
+
+        if regime == Regime.HIGH_VOL:
+            size_multiplier = 0.5
+            reason = f"HIGH_VOL regime — size reduced to 50% (VIX={vix:.1f})"
+            logger.info(f"Macro filter: {ticker} — {reason}")
+
+        checks["all_passed"] = True
+
+        return MacroFilterResult(
+            allowed=True,
+            size_multiplier=size_multiplier,
+            reason=reason,
+            checks=checks,
+        )
+
+    # ================================================================
+    # Internal checks
+    # ================================================================
+
+    def _is_fomc_day(self, today: date) -> bool:
+        """Check if today is an FOMC meeting day (statement release day)."""
+        return today in _FOMC_DATES_2026
+
+    async def _has_earnings_today(self, ticker: str, today: date) -> bool:
+        """
+        Check if the ticker has an earnings report scheduled for today.
+
+        Uses Finnhub earnings calendar with a per-day cache to avoid
+        redundant API calls for the same ticker within a scan cycle.
+        """
+        today_str = today.isoformat()
+        cache_key = (ticker, today_str)
+
+        if cache_key in self._earnings_cache:
+            return self._earnings_cache[cache_key]
+
+        try:
+            earnings = await finnhub.get_earnings_calendar(ticker)
+            has_earnings = any(
+                entry.get("date") == today_str for entry in earnings
+            )
+            self._earnings_cache[cache_key] = has_earnings
+            return has_earnings
+
+        except Exception as e:
+            logger.error(
+                f"Failed to check earnings calendar for {ticker}: {e}. "
+                "Assuming no earnings (fail-open to avoid blocking trades "
+                "due to API errors)."
+            )
+            self._earnings_cache[cache_key] = False
+            return False
+
+    def clear_cache(self) -> None:
+        """Clear the earnings cache. Call at start of each trading day."""
+        self._earnings_cache.clear()
+        logger.debug("Macro filter earnings cache cleared")
+
+    def get_status(self) -> dict:
+        """Return current filter status for dashboard/monitoring."""
+        today = datetime.now(timezone.utc).date()
+        return {
+            "fomc_today": self._is_fomc_day(today),
+            "earnings_cache_size": len(self._earnings_cache),
+            "circuit_breaker_threshold": f"{_CIRCUIT_BREAKER_PCT:.0%}",
+            "fomc_dates_loaded": len(_FOMC_DATES_2026),
+        }
+
+
+# ---- Singleton ----
+macro_filter = MacroFilter()
