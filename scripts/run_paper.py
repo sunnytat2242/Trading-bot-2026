@@ -35,7 +35,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 from config.settings import settings
 from core.events import event_bus, EventType
 from core.clock import market_clock
-from core.models import Signal, Regime, Direction, OptionType, RiskState
+from core.models import Signal, Regime, Direction, OptionType, RiskState, Bar, Timeframe
 from db.connection import db
 from data.ibkr_connector import ibkr           # used only for IBKR-specific paths (options, Greeks)
 from data.brokers import active_broker  # single entry point for broker-agnostic calls
@@ -343,6 +343,41 @@ async def _run_full_scan_cycle():
         logger.info("No candidates at all — skipping cycle")
         return
 
+    # ---- Step 1b: Classify Market Regime (SPY as proxy) ----
+    # Run before any Minervini/feature work so regime is set for gate + sizing.
+    # Uses SPY ADX + Hurst; VIX falls back to 20.0 (no VIX ticker in DB).
+    try:
+        from core.models import Bar, Timeframe
+        spy_row = await db.fetchrow("SELECT instrument_id FROM instruments WHERE ticker = 'SPY'")
+        if spy_row:
+            spy_bars_raw = await db.fetch(
+                "SELECT * FROM bars WHERE instrument_id = $1 AND timeframe = '1d' "
+                "ORDER BY bar_time DESC LIMIT 260",
+                spy_row["instrument_id"],
+            )
+            if len(spy_bars_raw) >= 60:
+                spy_bar_list = [
+                    Bar(
+                        instrument_id=b["instrument_id"], ticker="SPY",
+                        timeframe=Timeframe.D1, bar_time=b["bar_time"],
+                        open=float(b["open"]), high=float(b["high"]),
+                        low=float(b["low"]), close=float(b["close"]),
+                        volume=int(b["volume"]),
+                    )
+                    for b in reversed(spy_bars_raw)
+                ]
+                spy_feat = compute_technical_features(spy_bar_list)
+                await regime_classifier.classify(
+                    adx=spy_feat.get("adx_14", 25.0),
+                    hurst=spy_feat.get("hurst_exp", 0.5),
+                    vix=20.0,  # fallback — no ^VIX bars in DB
+                )
+                logger.info(f"Regime classified: {regime_classifier.current_regime.value}")
+            else:
+                logger.warning("Regime: insufficient SPY bars — stays UNKNOWN")
+    except Exception as e:
+        logger.warning(f"Regime classification failed: {e}")
+
     # ---- Step 2: Price + Technicals + Minervini ----
     # Alpaca: single REST batch call for real-time prices
     # IBKR fallback: brief-streaming, then DB bar fallback
@@ -358,8 +393,6 @@ async def _run_full_scan_cycle():
     logger.info(f"Snapshots with valid price: {len(snap_prices)}")
 
     # Compute technicals and filter by Minervini
-    from core.models import Bar, Timeframe
-
     qualified = []
     for ticker, snap in snap_prices.items():
         price = snap.get("last", 0.0)
@@ -585,6 +618,8 @@ async def _run_full_scan_cycle():
     logger.info("Step 8: Running macro filter...")
     # Build per-signal features lookup so we pass the right features to macro filter
     _sig_features = {sig.ticker: feat for sig, _, _, feat in signals_with_data}
+    # Keep features available through Step 10 for ATR stops
+    _features_lookup = _sig_features
     macro_passed = []
     for sig, verdict, enrichment in ai_approved:
         vix = _sig_features.get(sig.ticker, {}).get("vix", 20.0)  # fallback 20 if no VIX in features
@@ -698,16 +733,40 @@ async def _run_full_scan_cycle():
                     f"  FILLED: {sig.ticker} x{order_result.contracts} @ ${order_result.fill_price:.2f} "
                     f"({order_result.action_taken}) — trade_id={order_result.trade_id}"
                 )
-                try:
-                    pyramid_manager.start_pyramid(
-                        trade_id=order_result.trade_id,
-                        ticker=sig.ticker,
-                        direction=sig.direction.name,
-                        entry_price=order_result.fill_price,
-                        total_contracts=order_result.contracts,
+                if order_result.trade_id is None:
+                    logger.warning(
+                        f"  DB record failed for {sig.ticker} — skipping pyramid/stop registration"
                     )
-                except Exception as pyr_err:
-                    logger.warning(f"Pyramid init failed for {sig.ticker}: {pyr_err}")
+                else:
+                    # Register ATR stop immediately after fill
+                    try:
+                        feat = _features_lookup.get(sig.ticker, {})
+                        atr = feat.get("atr_14") or (order_result.fill_price * 0.02)
+                        stop_manager.register_stop(
+                            trade_id=order_result.trade_id,
+                            direction=sig.direction,
+                            entry_underlying=order_result.fill_price,
+                            atr=atr,
+                            entry_premium=order_result.fill_price,
+                        )
+                        logger.info(
+                            f"  Stop registered: {sig.ticker} ATR={atr:.2f} "
+                            f"stop={stop_manager.get_stop(order_result.trade_id).atr_stop_price:.2f}"
+                        )
+                    except Exception as stop_err:
+                        logger.warning(f"Stop registration failed for {sig.ticker}: {stop_err}")
+
+                    # Start pyramid tracking
+                    try:
+                        pyramid_manager.start_pyramid(
+                            trade_id=order_result.trade_id,
+                            ticker=sig.ticker,
+                            direction=sig.direction.name,
+                            entry_price=order_result.fill_price,
+                            total_contracts=order_result.contracts,
+                        )
+                    except Exception as pyr_err:
+                        logger.warning(f"Pyramid init failed for {sig.ticker}: {pyr_err}")
             else:
                 logger.info(
                     f"  NO FILL: {sig.ticker} — {order_result.action_taken}: {order_result.reason}"
