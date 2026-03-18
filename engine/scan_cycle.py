@@ -11,6 +11,8 @@ from core.models import Bar, Direction, OptionType, Regime, Signal, Timeframe
 from data.execution import execution_broker
 from data.market import market_data_provider
 from db.connection import db
+from execution.models import ExecutionIntent
+from execution.service import execution_service
 from execution.order_manager import order_manager
 from execution.pyramid_manager import pyramid_manager
 from execution.stop_manager import stop_manager
@@ -539,10 +541,17 @@ async def run_full_scan_cycle(deps: ScanCycleDependencies) -> None:
                     "ai_conviction": alloc.ai_conviction,
                 })
 
-                order_result = await order_manager.execute_stock_entry(
-                    signal=sig,
-                    shares=shares,
-                    current_price=current_price,
+                order_result = await execution_service.execute(
+                    ExecutionIntent(
+                        signal=sig,
+                        asset_class="stock",
+                        quantity=shares,
+                        current_price=current_price,
+                        risk_budget=risk_budget,
+                        ai_conviction=alloc.ai_conviction,
+                        allocation_reason=alloc.reason,
+                        leg="stock_entry",
+                    )
                 )
 
             else:
@@ -567,11 +576,18 @@ async def run_full_scan_cycle(deps: ScanCycleDependencies) -> None:
                     logger.info(f"  SKIP {sig.ticker}: position sizer returned 0 contracts")
                     continue
 
-                order_result = await order_manager.execute_option_entry(
-                    signal=sig,
-                    contracts=size_result.contracts,
-                    option_quote=option_quote,
-                    leg="entry_1",
+                order_result = await execution_service.execute(
+                    ExecutionIntent(
+                        signal=sig,
+                        asset_class="option",
+                        quantity=size_result.contracts,
+                        current_price=current_price,
+                        option_quote=option_quote,
+                        risk_budget=alloc.allocated_risk_budget,
+                        ai_conviction=alloc.ai_conviction,
+                        allocation_reason=alloc.reason,
+                        leg="entry_1",
+                    )
                 )
 
             if order_result.success:

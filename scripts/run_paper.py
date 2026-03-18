@@ -60,6 +60,7 @@ from risk.pdt_counter import pdt_counter
 from risk.kill_switch import kill_switch
 from risk.drawdown_tracker import drawdown_tracker
 from risk.position_sizer import calculate_position_size
+from execution.service import execution_service
 from execution.order_manager import order_manager
 from execution.pyramid_manager import pyramid_manager
 from execution.stop_manager import stop_manager
@@ -687,6 +688,7 @@ async def startup() -> bool:
             logger.critical("Database health check failed during startup")
             append_bootstrap_log("startup: database health check failed")
             return False
+        await execution_service.ensure_schema()
         logger.info("Database connected")
         append_bootstrap_log("startup: database connected")
 

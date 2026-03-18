@@ -238,6 +238,27 @@ CREATE TABLE IF NOT EXISTS trade_legs (
 CREATE INDEX IF NOT EXISTS idx_trade_legs_trade ON trade_legs(trade_id);
 CREATE INDEX IF NOT EXISTS idx_trade_legs_perm ON trade_legs(perm_id);
 
+CREATE TABLE IF NOT EXISTS order_attempts (
+    attempt_id       BIGSERIAL PRIMARY KEY,
+    trade_id         INTEGER REFERENCES trades(trade_id),
+    ticker           TEXT NOT NULL,
+    broker_order_id  TEXT,
+    action           TEXT NOT NULL,
+    asset_class      TEXT NOT NULL,
+    status           TEXT NOT NULL,
+    requested_qty    INTEGER NOT NULL DEFAULT 0,
+    filled_qty       INTEGER NOT NULL DEFAULT 0,
+    limit_price      NUMERIC(12,4),
+    fill_price       NUMERIC(12,4),
+    reason           TEXT,
+    payload          JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at       TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_order_attempts_trade ON order_attempts(trade_id);
+CREATE INDEX IF NOT EXISTS idx_order_attempts_ticker_created
+    ON order_attempts(ticker, created_at DESC);
+
 -- ------------------------------------------------------------
 -- 6. RISK STATE — persisted for crash recovery
 -- ------------------------------------------------------------

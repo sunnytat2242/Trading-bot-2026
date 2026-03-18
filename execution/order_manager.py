@@ -73,6 +73,9 @@ class OrderResult:
     slippage: float              # fill_price - expected_price
     action_taken: str            # "marketable_limit", "passive_limit", "cancelled"
     reason: str
+    broker_order_id: Optional[str] = None
+    requested_qty: int = 0
+    filled_qty: int = 0
 
 
 class OrderManager:
@@ -635,6 +638,7 @@ class OrderManager:
                 success=False, trade_id=None, fill_price=0.0, contracts=0,
                 slippage=0.0, action_taken="cancelled",
                 reason=f"spread {spread_pct:.1%} exceeds illiquidity threshold",
+                requested_qty=contracts,
             )
 
         limit_price = self._compute_limit_price(
@@ -693,6 +697,7 @@ class OrderManager:
                     success=True, trade_id=trade_id, fill_price=fill_price,
                     contracts=contracts, slippage=slippage,
                     action_taken=action.value, reason="filled",
+                    broker_order_id=order_id, requested_qty=contracts, filled_qty=contracts,
                 )
             else:
                 await execution_broker.cancel_order(order_id)
@@ -700,6 +705,7 @@ class OrderManager:
                 return OrderResult(
                     success=False, trade_id=None, fill_price=0.0, contracts=0,
                     slippage=0.0, action_taken="cancelled", reason="fill timeout",
+                    broker_order_id=order_id, requested_qty=contracts,
                 )
 
         except Exception as e:
@@ -708,6 +714,7 @@ class OrderManager:
                 success=False, trade_id=None, fill_price=0.0, contracts=0,
                 slippage=0.0, action_taken="cancelled",
                 reason=f"execution error: {e}",
+                requested_qty=contracts,
             )
 
     async def execute_option_exit(
@@ -805,6 +812,7 @@ class OrderManager:
                     success=True, trade_id=trade_id, fill_price=fill_price,
                     contracts=contracts, slippage=slippage,
                     action_taken="market", reason=f"exit filled ({reason})",
+                    broker_order_id=order_id, requested_qty=contracts, filled_qty=contracts,
                 )
             else:
                 await execution_broker.cancel_order(order_id)
@@ -813,6 +821,7 @@ class OrderManager:
                     success=False, trade_id=trade_id, fill_price=0.0,
                     contracts=contracts, slippage=0.0,
                     action_taken="cancelled", reason=f"exit timeout ({reason})",
+                    broker_order_id=order_id, requested_qty=contracts,
                 )
 
         except Exception as e:
@@ -821,6 +830,7 @@ class OrderManager:
                 success=False, trade_id=trade_id, fill_price=0.0,
                 contracts=0, slippage=0.0, action_taken="cancelled",
                 reason=f"exit error: {e}",
+                requested_qty=contracts,
             )
 
     async def _record_partial_exit(
@@ -962,6 +972,9 @@ class OrderManager:
                     slippage=slippage,
                     action_taken="market",
                     reason="filled",
+                    broker_order_id=order_id,
+                    requested_qty=shares,
+                    filled_qty=shares,
                 )
             else:
                 await execution_broker.cancel_order(order_id)
@@ -974,6 +987,8 @@ class OrderManager:
                     slippage=0.0,
                     action_taken="cancelled",
                     reason="fill timeout",
+                    broker_order_id=order_id,
+                    requested_qty=shares,
                 )
 
         except Exception as e:
@@ -986,6 +1001,7 @@ class OrderManager:
                 slippage=0.0,
                 action_taken="cancelled",
                 reason=f"execution error: {e}",
+                requested_qty=shares,
             )
 
     async def execute_stock_exit(
@@ -1036,6 +1052,7 @@ class OrderManager:
                     success=True, trade_id=trade_id, fill_price=fill_price,
                     contracts=shares, slippage=slippage,
                     action_taken="market", reason="exit filled",
+                    broker_order_id=order_id, requested_qty=shares, filled_qty=shares,
                 )
             else:
                 await execution_broker.cancel_order(order_id)
@@ -1043,6 +1060,7 @@ class OrderManager:
                     success=False, trade_id=trade_id, fill_price=0.0,
                     contracts=shares, slippage=0.0,
                     action_taken="cancelled", reason="exit timeout",
+                    broker_order_id=order_id, requested_qty=shares,
                 )
 
         except Exception as e:
@@ -1051,6 +1069,7 @@ class OrderManager:
                 success=False, trade_id=trade_id, fill_price=0.0,
                 contracts=0, slippage=0.0,
                 action_taken="cancelled", reason=f"exit error: {e}",
+                requested_qty=0,
             )
 
     async def _record_stock_trade(
