@@ -17,14 +17,8 @@ Startup sequence:
 """
 
 import asyncio
-import atexit
-import fcntl
-import faulthandler
-import json
 import logging
-import logging.handlers
 import math
-import os
 import signal
 import sys
 import traceback
@@ -41,6 +35,9 @@ nest_asyncio.apply()
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from config.settings import settings
+from app.process_bootstrap import configure_process_logging, install_process_guards
+from app.runtime_state import append_bootstrap_log, clear_runtime_state, write_runtime_state
+from app.service_lock import acquire_instance_lock, release_instance_lock
 from core.events import event_bus, EventType
 from core.clock import market_clock
 from core.models import Signal, Regime, Direction, OptionType, RiskState, Bar, Timeframe
@@ -74,11 +71,6 @@ ET = ZoneInfo("US/Eastern")
 
 # Track shutdown state to prevent double-shutdown
 _shutdown_called = False
-_instance_lock_fd = None
-
-_INSTANCE_LOCK_PATH = Path(__file__).parent.parent / "logs" / "run_paper.lock"
-_RUNTIME_STATE_PATH = Path(__file__).parent.parent / "logs" / "run_paper.state"
-_BOOTSTRAP_LOG_PATH = Path(__file__).parent.parent / "logs" / "run_paper.bootstrap.log"
 
 # Resolved once at startup — "ibkr" or "alpaca"
 # Reads settings.broker first; falls back to legacy alpaca.enabled flag.
@@ -95,80 +87,6 @@ _EARNINGS_CACHE_TTL = timedelta(hours=4)
 
 # Current monitor sleep interval in seconds — updated each loop based on open DTEs.
 _current_monitor_interval: int = 60
-
-
-def _write_runtime_state(status: str, **extra: object) -> None:
-    """Persist a tiny lifecycle marker for service supervision."""
-    payload = {
-        "status": status,
-        "pid": os.getpid(),
-        "updated_at": datetime.now(ET).isoformat(),
-    }
-    payload.update(extra)
-    _RUNTIME_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
-    _RUNTIME_STATE_PATH.write_text(json.dumps(payload, sort_keys=True))
-
-
-def _clear_runtime_state() -> None:
-    """Remove lifecycle marker on clean shutdown."""
-    try:
-        _RUNTIME_STATE_PATH.unlink()
-    except FileNotFoundError:
-        pass
-
-
-def _append_bootstrap_log(message: str) -> None:
-    """Write crash/startup breadcrumbs outside the normal logging stack."""
-    _BOOTSTRAP_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
-    timestamp = datetime.now(ET).isoformat()
-    with _BOOTSTRAP_LOG_PATH.open("a") as fh:
-        fh.write(f"{timestamp} pid={os.getpid()} {message}\n")
-
-
-def _release_instance_lock() -> None:
-    """Release the singleton process lock, if held."""
-    global _instance_lock_fd
-    if _instance_lock_fd is None:
-        return
-
-    try:
-        fcntl.flock(_instance_lock_fd.fileno(), fcntl.LOCK_UN)
-    except OSError:
-        pass
-
-    try:
-        _instance_lock_fd.close()
-    finally:
-        _instance_lock_fd = None
-
-
-def _acquire_instance_lock() -> bool:
-    """Ensure only one run_paper.py process is active at a time."""
-    global _instance_lock_fd
-    if _instance_lock_fd is not None:
-        return True
-
-    _INSTANCE_LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
-    lock_fd = open(_INSTANCE_LOCK_PATH, "a+")
-
-    try:
-        fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        lock_fd.seek(0)
-        existing_pid = lock_fd.read().strip() or "unknown"
-        lock_fd.close()
-        logger.critical(
-            "Another run_paper.py instance is already active "
-            f"(lock: {_INSTANCE_LOCK_PATH}, pid={existing_pid}). Refusing duplicate startup."
-        )
-        return False
-
-    lock_fd.seek(0)
-    lock_fd.truncate()
-    lock_fd.write(str(os.getpid()))
-    lock_fd.flush()
-    _instance_lock_fd = lock_fd
-    return True
 
 
 async def _ensure_db_ready(context: str) -> bool:
@@ -739,8 +657,8 @@ async def _position_monitor_loop() -> None:
 
 async def startup() -> bool:
     """Initialize all systems. Returns False if any critical step fails."""
-    _append_bootstrap_log("startup: begin")
-    _write_runtime_state("starting")
+    append_bootstrap_log("startup: begin")
+    write_runtime_state("starting")
 
     # SAFETY: Refuse to start in live mode — execution modules are stubs
     if settings.is_live:
@@ -754,7 +672,12 @@ async def startup() -> bool:
     logger.info(f"Starting trading bot (mode={settings.mode})")
     logger.info(f"Market open: {market_clock.is_market_open()}")
 
-    if not _acquire_instance_lock():
+    lock_acquired, lock_pid = acquire_instance_lock()
+    if not lock_acquired:
+        logger.critical(
+            "Another run_paper.py instance is already active "
+            f"(lock pid={lock_pid}). Refusing duplicate startup."
+        )
         return False
 
     started = False
@@ -762,10 +685,10 @@ async def startup() -> bool:
         # 1. Database
         if not await _ensure_db_ready("startup"):
             logger.critical("Database health check failed during startup")
-            _append_bootstrap_log("startup: database health check failed")
+            append_bootstrap_log("startup: database health check failed")
             return False
         logger.info("Database connected")
-        _append_bootstrap_log("startup: database connected")
+        append_bootstrap_log("startup: database connected")
 
         # 2. Load persisted state
         await pdt_counter.load_state()
@@ -781,7 +704,7 @@ async def startup() -> bool:
         connected = await active_broker.connect()
         if not connected:
             logger.critical(f"Failed to connect to {broker_name}")
-            _append_bootstrap_log(f"startup: broker connect failed ({broker_name})")
+            append_bootstrap_log(f"startup: broker connect failed ({broker_name})")
             return False
 
         acct = await active_broker.get_account()
@@ -830,20 +753,20 @@ async def startup() -> bool:
             logger.info("Telegram alerter not started (disabled or missing credentials)")
 
         logger.info("All systems initialized")
-        _append_bootstrap_log("startup: ready")
-        _write_runtime_state("ready", broker=_BROKER_NAME, market_open=market_clock.is_market_open())
+        append_bootstrap_log("startup: ready")
+        write_runtime_state("ready", broker=_BROKER_NAME, market_open=market_clock.is_market_open())
         started = True
         return True
     except Exception:
-        _append_bootstrap_log(f"startup: exception\n{traceback.format_exc()}")
-        _write_runtime_state("failed")
-        _release_instance_lock()
+        append_bootstrap_log(f"startup: exception\n{traceback.format_exc()}")
+        write_runtime_state("failed")
+        release_instance_lock()
         raise
     finally:
         if not started:
-            _append_bootstrap_log("startup: failed before ready")
-            _write_runtime_state("failed")
-            _release_instance_lock()
+            append_bootstrap_log("startup: failed before ready")
+            write_runtime_state("failed")
+            release_instance_lock()
 
 
 async def _build_risk_state() -> RiskState:
@@ -869,17 +792,17 @@ async def _build_risk_state() -> RiskState:
 async def _enrich_candidate(ticker: str, price: float) -> dict:
     """Enrich a single candidate with external data (Polygon + Finnhub)."""
     try:
-        _append_bootstrap_log(f"enrich:{ticker}: begin")
+        append_bootstrap_log(f"enrich:{ticker}: begin")
         news_task = polygon.get_news(ticker, limit=5)
         analyst_task = finnhub.get_analyst_consensus(ticker)
         earnings_task = finnhub.get_earnings_calendar(ticker)
 
-        _append_bootstrap_log(f"enrich:{ticker}: awaiting gather")
+        append_bootstrap_log(f"enrich:{ticker}: awaiting gather")
         news, analyst, earnings = await asyncio.gather(
             news_task, analyst_task, earnings_task,
             return_exceptions=True,
         )
-        _append_bootstrap_log(f"enrich:{ticker}: gather complete")
+        append_bootstrap_log(f"enrich:{ticker}: gather complete")
 
         # Handle exceptions from gather
         if isinstance(news, Exception):
@@ -894,7 +817,7 @@ async def _enrich_candidate(ticker: str, price: float) -> dict:
 
         sentiment = polygon._sentiment_from_news(ticker, news)
         headlines = [a.get("title", "") for a in news if isinstance(a, dict)]
-        _append_bootstrap_log(
+        append_bootstrap_log(
             f"enrich:{ticker}: complete news={len(news)} analyst={'dict' if isinstance(analyst, dict) else type(analyst).__name__} earnings={len(earnings) if isinstance(earnings, list) else 'n/a'}"
         )
 
@@ -908,7 +831,7 @@ async def _enrich_candidate(ticker: str, price: float) -> dict:
         }
     except Exception as e:
         logger.warning(f"Enrichment failed for {ticker}: {e}")
-        _append_bootstrap_log(f"enrich:{ticker}: exception\n{traceback.format_exc()}")
+        append_bootstrap_log(f"enrich:{ticker}: exception\n{traceback.format_exc()}")
         return {
             "ticker": ticker, "price": price,
             "news_headlines": [], "sentiment_score": 0.0,
@@ -1702,12 +1625,12 @@ async def main_loop():
         if _shutdown_called:
             break
         try:
-            _append_bootstrap_log("main_loop: tick")
+            append_bootstrap_log("main_loop: tick")
             if market_clock.is_market_open():
                 if market_clock.is_tradeable():
-                    _append_bootstrap_log("main_loop: entering full scan cycle")
+                    append_bootstrap_log("main_loop: entering full scan cycle")
                     await _run_full_scan_cycle()
-                    _append_bootstrap_log("main_loop: full scan cycle completed")
+                    append_bootstrap_log("main_loop: full scan cycle completed")
 
                 elif market_clock.is_first_n_minutes():
                     logger.debug("In first 30 min — no trades (Rule 7)")
@@ -1738,7 +1661,7 @@ async def main_loop():
             break
         except Exception as e:
             logger.error(f"Main loop error: {e}", exc_info=True)
-            _append_bootstrap_log(f"main_loop: exception\n{traceback.format_exc()}")
+            append_bootstrap_log(f"main_loop: exception\n{traceback.format_exc()}")
             await asyncio.sleep(30)
             if _shutdown_called:
                 break
@@ -1752,7 +1675,7 @@ async def shutdown():
     _shutdown_called = True
 
     logger.info("Shutting down...")
-    _append_bootstrap_log("shutdown: begin")
+    append_bootstrap_log("shutdown: begin")
     # Send shutdown alert before disconnecting
     try:
         await telegram_alerter.send_shutdown_message()
@@ -1766,10 +1689,10 @@ async def shutdown():
         await active_broker.disconnect()
         await db.close()
         logger.info("Shutdown complete")
-        _append_bootstrap_log("shutdown: complete")
+        append_bootstrap_log("shutdown: complete")
     finally:
-        _clear_runtime_state()
-        _release_instance_lock()
+        clear_runtime_state()
+        release_instance_lock()
 
 
 async def run(off_hours_test: bool = False):
@@ -1837,8 +1760,6 @@ async def _daily_reset_loop():
 if __name__ == "__main__":
     import argparse
 
-    atexit.register(lambda: _append_bootstrap_log("process: atexit"))
-
     parser = argparse.ArgumentParser(description="Paper trading bot")
     parser.add_argument(
         "--off-hours-test",
@@ -1852,41 +1773,7 @@ if __name__ == "__main__":
     log_dir.mkdir(parents=True, exist_ok=True)
     log_file = log_dir / "run_paper.log"
 
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-        handlers=(
-            ([logging.StreamHandler()] if sys.stdout.isatty() else [])
-            + [
-                logging.handlers.RotatingFileHandler(
-                    log_file,
-                    maxBytes=10 * 1024 * 1024,  # 10 MB
-                    backupCount=5,
-                ),
-            ]
-        ),
-    )
-
-    _append_bootstrap_log("process: logging configured")
-    faulthandler.enable()
-
-    def _bootstrap_signal_handler(signum, _frame):
-        try:
-            signame = signal.Signals(signum).name
-        except Exception:
-            signame = str(signum)
-        _append_bootstrap_log(f"process: received signal {signame}")
-        raise SystemExit(128 + signum)
-
-    for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
-        signal.signal(sig, _bootstrap_signal_handler)
-
-    def _bootstrap_excepthook(exc_type, exc_value, exc_tb):
-        _append_bootstrap_log(
-            "process: unhandled exception\n" + "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
-        )
-        sys.__excepthook__(exc_type, exc_value, exc_tb)
-
-    sys.excepthook = _bootstrap_excepthook
+    configure_process_logging(log_file)
+    install_process_guards()
 
     asyncio.run(run(off_hours_test=args.off_hours_test))
