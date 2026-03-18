@@ -34,6 +34,8 @@ import telegram
 from config.settings import settings
 from core.events import event_bus, EventType
 from core.clock import market_clock
+from data.brokers import active_broker
+from risk.kill_switch import kill_switch
 from monitoring.db_queries import monitoring_queries
 
 logger = logging.getLogger(__name__)
@@ -45,6 +47,9 @@ RATE_LIMIT_SECONDS = 60
 
 # Health check interval during market hours (seconds)
 HEALTH_CHECK_INTERVAL = 300  # 5 minutes
+
+# Position heartbeat interval during market hours (seconds)
+POSITION_HEARTBEAT_INTERVAL = 900  # 15 minutes
 
 # Data gap threshold: alert if no bars collected for this many minutes
 DATA_GAP_THRESHOLD_MIN = 15
@@ -64,6 +69,7 @@ class TelegramAlerter:
         self._chat_id: str = ""
         self._enabled: bool = False
         self._health_task: Optional[asyncio.Task] = None
+        self._position_task: Optional[asyncio.Task] = None
         self._eod_task: Optional[asyncio.Task] = None
         self._last_alert_times: dict[str, datetime] = {}
         self._running: bool = False
@@ -108,6 +114,7 @@ class TelegramAlerter:
 
             # Start background loops
             self._health_task = asyncio.create_task(self._health_check_loop())
+            self._position_task = asyncio.create_task(self._position_heartbeat_loop())
             self._eod_task = asyncio.create_task(self._eod_summary_loop())
 
             logger.info("Telegram alerter started")
@@ -126,6 +133,13 @@ class TelegramAlerter:
             self._health_task.cancel()
             try:
                 await self._health_task
+            except asyncio.CancelledError:
+                pass
+
+        if self._position_task and not self._position_task.done():
+            self._position_task.cancel()
+            try:
+                await self._position_task
             except asyncio.CancelledError:
                 pass
 
@@ -214,6 +228,127 @@ class TelegramAlerter:
             f"<b>Action needed:</b> Restart the bot before next market open."
         )
         await self.send_message(msg, "shutdown")
+
+    async def send_scan_summary(
+        self,
+        *,
+        scanner_count: int,
+        merged_count: int,
+        minervini_passed: int,
+        gate_passed: list[dict[str, Any]],
+        gate_blocked: list[dict[str, Any]],
+        ai_approved: list[dict[str, Any]],
+        ai_rejected: list[dict[str, Any]],
+        macro_blocked: list[dict[str, Any]],
+        trades_allocated: int,
+        skipped_reason: str | None = None,
+    ) -> bool:
+        """Send a concise post-scan status update to Telegram."""
+        now_et = datetime.now(ET)
+
+        msg = (
+            f"<b>Scan Update</b>\n"
+            f"{now_et.strftime('%Y-%m-%d %H:%M ET')}\n"
+            f"\n"
+            f"Scanner: {scanner_count} found, {merged_count} merged\n"
+            f"Minervini: {minervini_passed} passed\n"
+            f"Gate: {len(gate_passed)} passed / {len(gate_blocked)} blocked\n"
+            f"AI: {len(ai_approved)} approved / {len(ai_rejected)} rejected\n"
+            f"Trades allocated: {trades_allocated}\n"
+        )
+
+        if gate_passed:
+            msg += "\n<b>Passed Gate:</b>\n"
+            for item in gate_passed[:4]:
+                msg += f"  - {item['ticker']}: {item['summary']}\n"
+
+        if ai_approved:
+            msg += "\n<b>AI Approved:</b>\n"
+            for item in ai_approved[:4]:
+                msg += (
+                    f"  - {item['ticker']}: {item['conviction']}% "
+                    f"({item['recommendation']})\n"
+                )
+
+        if ai_rejected:
+            msg += "\n<b>AI Rejected:</b>\n"
+            for item in ai_rejected[:3]:
+                msg += f"  - {item['ticker']}: {item['reason']}\n"
+
+        if macro_blocked:
+            msg += "\n<b>Why Not Trading:</b>\n"
+            for item in macro_blocked[:4]:
+                msg += f"  - {item['ticker']}: {item['reason']}\n"
+        elif skipped_reason:
+            msg += f"\n<b>Why Not Trading:</b>\n  - {skipped_reason}\n"
+
+        positions_summary = await self._build_positions_summary()
+        if positions_summary:
+            msg += f"\n{positions_summary}"
+
+        return await self.send_message(msg[:4000], "scan_summary")
+
+    def _get_field(self, obj: Any, key: str, default: Any = None) -> Any:
+        """Support dict-like and attribute-style broker payloads."""
+        if isinstance(obj, dict):
+            return obj.get(key, default)
+        return getattr(obj, key, default)
+
+    async def _build_positions_summary(self) -> str:
+        """Build a concise open-positions + P&L block from live broker state."""
+        try:
+            account = await active_broker.get_account()
+            positions = await active_broker.get_positions()
+        except Exception as e:
+            logger.warning("Telegram position summary fetch failed: %s", e)
+            return ""
+
+        equity = self._get_field(account, "equity", 0) or 0
+        buying_power = self._get_field(account, "buying_power", 0) or 0
+        try:
+            equity = float(equity)
+        except Exception:
+            equity = 0.0
+        try:
+            buying_power = float(buying_power)
+        except Exception:
+            buying_power = 0.0
+
+        lines = [
+            "<b>Account:</b>",
+            f"  Equity: ${equity:,.2f}",
+            f"  Buying power: ${buying_power:,.2f}",
+            (
+                f"  Day P&amp;L: ${kill_switch.daily_realized_pnl + kill_switch.daily_unrealized_pnl:,.2f} "
+                f"(realized ${kill_switch.daily_realized_pnl:,.2f}, "
+                f"unrealized ${kill_switch.daily_unrealized_pnl:,.2f})"
+            ),
+        ]
+
+        if positions:
+            lines.append(f"<b>Open Positions ({len(positions)}):</b>")
+            for pos in positions[:5]:
+                symbol = self._get_field(pos, "symbol", "?")
+                qty = self._get_field(pos, "qty", "?")
+                current_price = self._get_field(pos, "current_price", 0) or 0
+                avg_entry = self._get_field(pos, "avg_entry_price", 0) or 0
+                unrealized = self._get_field(pos, "unrealized_pl", 0) or 0
+                unrealized_pct = self._get_field(pos, "unrealized_plpc", 0) or 0
+                try:
+                    current_price = float(current_price)
+                    avg_entry = float(avg_entry)
+                    unrealized = float(unrealized)
+                    unrealized_pct = float(unrealized_pct) * 100
+                except Exception:
+                    pass
+                lines.append(
+                    f"  - {symbol}: {qty} @ ${avg_entry:.2f} -> ${current_price:.2f} | "
+                    f"P&amp;L ${unrealized:,.2f} ({unrealized_pct:.2f}%)"
+                )
+        else:
+            lines.append("<b>Open Positions:</b>\n  - none")
+
+        return "\n".join(lines)
 
     # ── Event handlers ────────────────────────────────────────────
 
@@ -483,6 +618,40 @@ class TelegramAlerter:
                 await asyncio.sleep(60)  # Back off on error
 
         logger.info("Health check loop stopped")
+
+    async def _position_heartbeat_loop(self):
+        """Send a periodic in-session status heartbeat with positions and P&L."""
+        logger.info("Position heartbeat loop started")
+
+        while self._running:
+            try:
+                await asyncio.sleep(POSITION_HEARTBEAT_INTERVAL)
+
+                if not self._running:
+                    break
+
+                if not market_clock.is_market_open():
+                    continue
+
+                summary = await self._build_positions_summary()
+                if not summary:
+                    continue
+
+                now_et = datetime.now(ET)
+                msg = (
+                    f"<b>Position Heartbeat</b>\n"
+                    f"{now_et.strftime('%Y-%m-%d %H:%M ET')}\n\n"
+                    f"{summary}"
+                )
+                await self.send_message(msg[:4000], "position_heartbeat")
+
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                logger.error(f"Position heartbeat error: {e}", exc_info=True)
+                await asyncio.sleep(60)
+
+        logger.info("Position heartbeat loop stopped")
 
     # ── EOD summary loop ──────────────────────────────────────────
 

@@ -49,41 +49,24 @@ class PolygonClient:
 
         session = await self._get_session()
         self._last_call_time = time.time()
+        logger.info(f"Polygon request start: {url} params={{{', '.join(sorted(k for k in params.keys() if k != 'apiKey'))}}}")
 
         async with session.get(url, params=params) as resp:
             if resp.status == 200:
+                logger.info(f"Polygon request ok: {url}")
                 return await resp.json()
             elif resp.status == 429:
-                logger.warning("Polygon rate limit hit — backing off 60s")
-                await asyncio.sleep(60)
-                return await self._rate_limited_get(url, params)
+                logger.warning("Polygon rate limit hit — skipping request for now")
+                return {}
             else:
                 logger.error(f"Polygon API error {resp.status}: {await resp.text()}")
                 return {}
 
-    async def get_news(self, ticker: str, limit: int = 10) -> list[dict]:
-        """Fetch recent news articles for a ticker."""
-        url = f"{settings.polygon.base_url}/v2/reference/news"
-        data = await self._rate_limited_get(url, {
-            "ticker": ticker,
-            "limit": limit,
-            "order": "desc",
-            "sort": "published_utc",
-        })
-        return data.get("results", [])
-
-    async def get_sentiment_score(self, ticker: str) -> float:
-        """
-        Simple sentiment score from recent news (-1.0 to 1.0).
-
-        Uses Polygon's sentiment field if available,
-        otherwise falls back to keyword-based scoring.
-        """
-        news = await self.get_news(ticker, limit=5)
+    def _sentiment_from_news(self, ticker: str, news: list[dict]) -> float:
+        """Compute a simple sentiment score from already-fetched Polygon news."""
         if not news:
             return 0.0
 
-        # Polygon provides sentiment in some plans
         scores = []
         for article in news:
             if "insights" in article:
@@ -130,6 +113,27 @@ class PolygonClient:
         if keyword_scores:
             return sum(keyword_scores) / len(keyword_scores)
         return 0.0
+
+    async def get_news(self, ticker: str, limit: int = 10) -> list[dict]:
+        """Fetch recent news articles for a ticker."""
+        url = f"{settings.polygon.base_url}/v2/reference/news"
+        data = await self._rate_limited_get(url, {
+            "ticker": ticker,
+            "limit": limit,
+            "order": "desc",
+            "sort": "published_utc",
+        })
+        return data.get("results", [])
+
+    async def get_sentiment_score(self, ticker: str) -> float:
+        """
+        Simple sentiment score from recent news (-1.0 to 1.0).
+
+        Uses Polygon's sentiment field if available,
+        otherwise falls back to keyword-based scoring.
+        """
+        news = await self.get_news(ticker, limit=5)
+        return self._sentiment_from_news(ticker, news)
 
     async def get_historical_bars(
         self,

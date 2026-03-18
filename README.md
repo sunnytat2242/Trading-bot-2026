@@ -280,7 +280,7 @@ python scripts/run_paper.py
 | Last 15 min (3:45-4:00 PM ET) | Log only — no trades (Rule 7) |
 | Market closed | Sleep, log next open time |
 
-**Logs:** Console output + `trading_bot.log` file in project root.
+**Logs:** Console output + `logs/run_paper.log`.
 
 ### Stop the Bot
 

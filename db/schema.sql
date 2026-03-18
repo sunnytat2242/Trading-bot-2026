@@ -55,6 +55,9 @@ CREATE TABLE IF NOT EXISTS bars (
     PRIMARY KEY (bar_id, bar_time)
 ) PARTITION BY RANGE (bar_time);
 
+CREATE UNIQUE INDEX IF NOT EXISTS uq_bars_instrument_timeframe_bar_time
+    ON bars(instrument_id, timeframe, bar_time);
+
 CREATE INDEX IF NOT EXISTS idx_bars_lookup
     ON bars(instrument_id, timeframe, bar_time DESC);
 

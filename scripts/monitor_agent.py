@@ -139,7 +139,6 @@ class MonitorAgent:
         self.queries = MonitoringQueries()
         self.log_tails = [
             LogTail(LOG_DIR / "run_paper.log"),
-            LogTail(PROJECT_ROOT / "trading_bot.log"),
             LogTail(LOG_DIR / "scheduler.log"),
         ]
         self.traded = Counter()

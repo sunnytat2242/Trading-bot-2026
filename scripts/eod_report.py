@@ -40,7 +40,7 @@ BOLD = "\033[1m"
 DIM = "\033[2m"
 RESET = "\033[0m"
 
-LOG_FILE = Path(__file__).parent.parent / "trading_bot.log"
+LOG_FILE = Path(__file__).parent.parent / "logs" / "run_paper.log"
 
 
 def section(title: str):

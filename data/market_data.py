@@ -81,6 +81,12 @@ class MarketDataPipeline:
         if not self._is_alpaca_execution_broker():
             return None
 
+        # In the current Alpaca + stocks workflow, IBKR analysis is optional
+        # and can create noisy subscription/contract errors. Keep the scan path
+        # fully on Alpaca unless we actually need IBKR-specific capabilities.
+        if settings.trade_mode == "stocks":
+            return None
+
         now = datetime.now(timezone.utc)
         if (
             self._last_ibkr_analysis_connect_attempt is not None

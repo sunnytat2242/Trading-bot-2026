@@ -47,7 +47,7 @@ SEED_INSTRUMENTS = [
     ("CRM", "Salesforce Inc.", "Information Technology", "Application Software"),
     ("ADBE", "Adobe Inc.", "Information Technology", "Application Software"),
     ("PYPL", "PayPal Holdings", "Financials", "Transaction Processing"),
-    ("SQ", "Block Inc.", "Financials", "Transaction Processing"),
+    ("XYZ", "Block Inc.", "Financials", "Transaction Processing"),
     ("SHOP", "Shopify Inc.", "Information Technology", "Application Software"),
     ("UBER", "Uber Technologies", "Industrials", "Ground Transportation"),
     ("COIN", "Coinbase Global", "Financials", "Financial Exchanges"),
@@ -82,6 +82,7 @@ SEED_INSTRUMENTS = [
 async def init_database():
     """Initialize database with schema and seed data."""
     await db.init()
+    expected_count = len(SEED_INSTRUMENTS)
 
     # Check if schema already exists
     exists = await db.fetchval(
@@ -92,8 +93,12 @@ async def init_database():
         count = await db.fetchval("SELECT COUNT(*) FROM instruments")
         logger.info(f"Database already initialized ({count} instruments)")
 
-        if count == 0:
-            logger.info("Instruments table empty — seeding...")
+        if count < expected_count:
+            logger.info(
+                "Instruments table incomplete (%s/%s) — seeding missing instruments...",
+                count,
+                expected_count,
+            )
             await _seed_instruments()
     else:
         logger.info("Running schema.sql...")

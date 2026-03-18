@@ -11,8 +11,9 @@ Capability map:
                       other scan_types raise BrokerCapabilityError
 
 P&L is derived:
-  daily_realized_pnl  ← sum(realizedPL) from /v2/account/activities today
+  daily_total_pnl      ← latest profit_loss from /v2/account/portfolio/history
   daily_unrealized_pnl ← sum(unrealized_pl) from /v2/positions
+  daily_realized_pnl   ← daily_total_pnl - daily_unrealized_pnl
 
 Usage:
     from data.brokers import active_broker
@@ -85,7 +86,8 @@ class AlpacaBroker(BrokerBase):
 
     async def get_orders(self, status: str = "open") -> list[BrokerOrder]:
         """GET /v2/orders?status={status} → list[BrokerOrder]."""
-        resp = await self._alpaca._client.get(
+        client = await self._alpaca.api_client()
+        resp = await client.get(
             "/orders", params={"status": status, "limit": 500}
         )
         resp.raise_for_status()
@@ -97,7 +99,8 @@ class AlpacaBroker(BrokerBase):
 
     async def cancel_all_orders(self) -> int:
         """DELETE /v2/orders → count cancelled."""
-        resp = await self._alpaca._client.delete("/orders")
+        client = await self._alpaca.api_client()
+        resp = await client.delete("/orders")
         if resp.status_code in (200, 204, 207):
             cancelled = resp.json() if resp.status_code == 207 else []
             count = len(cancelled) if isinstance(cancelled, list) else 0
@@ -139,7 +142,8 @@ class AlpacaBroker(BrokerBase):
             params["after"] = since.strftime("%Y-%m-%dT%H:%M:%SZ")
 
         try:
-            resp = await self._alpaca._client.get("/account/activities", params=params)
+            client = await self._alpaca.api_client()
+            resp = await client.get("/account/activities", params=params)
             resp.raise_for_status()
             executions = []
             for item in resp.json():
@@ -189,7 +193,8 @@ class AlpacaBroker(BrokerBase):
             "adjustment": "all",
         }
         try:
-            resp = await self._alpaca._data_client.get(
+            data_client = await self._alpaca.data_client()
+            resp = await data_client.get(
                 f"/v2/stocks/{symbol}/bars", params=params
             )
             resp.raise_for_status()
@@ -220,7 +225,8 @@ class AlpacaBroker(BrokerBase):
         GET /v2/stocks/quotes/latest?symbols=... → dict[symbol, BrokerQuote].
         """
         try:
-            resp = await self._alpaca._data_client.get(
+            data_client = await self._alpaca.data_client()
+            resp = await data_client.get(
                 "/v2/stocks/quotes/latest",
                 params={"symbols": ",".join(symbols), "feed": "iex"},
             )
@@ -254,7 +260,8 @@ class AlpacaBroker(BrokerBase):
         GET /v2/stocks/{symbol}/trades → list[BrokerTradeTick].
         """
         try:
-            resp = await self._alpaca._data_client.get(
+            data_client = await self._alpaca.data_client()
+            resp = await data_client.get(
                 f"/v2/stocks/{symbol}/trades",
                 params={"limit": limit, "feed": "iex"},
             )
@@ -377,7 +384,8 @@ class AlpacaBroker(BrokerBase):
     ) -> list[ScannerResult]:
         """GET /v1beta1/screener/stocks/most-actives → by volume."""
         try:
-            resp = await self._alpaca._data_client.get(
+            data_client = await self._alpaca.data_client()
+            resp = await data_client.get(
                 "/v1beta1/screener/stocks/most-actives",
                 params={"by": "volume", "top": top},
             )
@@ -423,7 +431,8 @@ class AlpacaBroker(BrokerBase):
             params["strike_price_lte"] = str(strike_range[1])
 
         try:
-            resp = await self._alpaca._client.get("/options/contracts", params=params)
+            client = await self._alpaca.api_client()
+            resp = await client.get("/options/contracts", params=params)
             resp.raise_for_status()
             contracts = []
             for c in resp.json().get("option_contracts", []):
@@ -452,7 +461,8 @@ class AlpacaBroker(BrokerBase):
         GET /v1beta1/options/snapshots/{symbol} → list[OptionSnapshot].   [beta]
         """
         try:
-            resp = await self._alpaca._data_client.get(
+            data_client = await self._alpaca.data_client()
+            resp = await data_client.get(
                 f"/v1beta1/options/snapshots/{symbol}",
                 params={"feed": "indicative", "limit": 1000},
             )
@@ -523,7 +533,8 @@ class AlpacaBroker(BrokerBase):
             payload["limit_price"] = str(round(limit_price, 2))
 
         try:
-            resp = await self._alpaca._client.post("/orders", json=payload)
+            client = await self._alpaca.api_client()
+            resp = await client.post("/orders", json=payload)
             resp.raise_for_status()
             raw = resp.json()
             order = _order_from_alpaca(raw)
@@ -538,29 +549,33 @@ class AlpacaBroker(BrokerBase):
     async def get_pnl(self) -> PnLResult:
         """
         Derived P&L:
-          daily_realized   ← sum(profit_loss) from /v2/account/activities today
+          daily_total      ← latest profit_loss from /v2/account/portfolio/history
           daily_unrealized ← sum(unrealized_pl) from /v2/positions
+
+        Alpaca does not expose a documented "PNL" account activity type, so we
+        derive realized P&L from the total day P&L minus current unrealized P&L.
         """
         now = datetime.now(timezone.utc)
-        today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        daily_total = 0.0
 
-        # Realized: scan today's P&L activities
-        daily_realized = 0.0
+        # Total day P&L: use the latest portfolio history sample.
         try:
-            resp = await self._alpaca._client.get(
-                "/account/activities",
+            client = await self._alpaca.api_client()
+            resp = await client.get(
+                "/account/portfolio/history",
                 params={
-                    "activity_type": "PNL",
-                    "after": today_start.strftime("%Y-%m-%dT%H:%M:%SZ"),
-                    "page_size": 500,
+                    "period": "1D",
+                    "timeframe": "5Min",
+                    "extended_hours": "true",
                 },
             )
             if resp.status_code == 200:
-                for item in resp.json():
-                    pl = item.get("net_amount") or item.get("profit_loss") or 0
-                    daily_realized += float(pl)
+                payload = resp.json()
+                profit_loss = payload.get("profit_loss") or []
+                if profit_loss:
+                    daily_total = float(profit_loss[-1] or 0.0)
         except Exception as e:
-            logger.warning(f"get_pnl: activity fetch failed ({e}), realized=0")
+            logger.warning(f"get_pnl: portfolio history fetch failed ({e}), total=0")
 
         # Unrealized: sum from open positions
         daily_unrealized = 0.0
@@ -570,6 +585,8 @@ class AlpacaBroker(BrokerBase):
                 daily_unrealized += float(p.get("unrealized_pl", 0) or 0)
         except Exception as e:
             logger.warning(f"get_pnl: positions fetch failed ({e}), unrealized=0")
+
+        daily_realized = daily_total - daily_unrealized
 
         return PnLResult(
             daily_realized_pnl=daily_realized,

@@ -30,55 +30,12 @@ class AlpacaConnector:
     def __init__(self):
         self._client: Optional[httpx.AsyncClient] = None
         self._data_client: Optional[httpx.AsyncClient] = None
+        self._connect_lock = asyncio.Lock()
         self.connected: bool = False
         self.account_id: str = ""
 
-    # ---- Connection ----
-
-    async def connect(self) -> bool:
-        """Verify Alpaca credentials by calling GET /v2/account."""
-        try:
-            headers = {
-                "APCA-API-KEY-ID": settings.alpaca.api_key,
-                "APCA-API-SECRET-KEY": settings.alpaca.api_secret,
-            }
-
-            self._client = httpx.AsyncClient(
-                base_url=settings.alpaca.base_url,
-                headers=headers,
-                timeout=30.0,
-            )
-            self._data_client = httpx.AsyncClient(
-                base_url=settings.alpaca.data_url,
-                headers=headers,
-                timeout=30.0,
-            )
-
-            resp = await self._client.get("/account")
-            if resp.status_code != 200:
-                logger.error(f"Alpaca auth failed: {resp.status_code} {resp.text}")
-                return False
-
-            acct = resp.json()
-            self.account_id = acct.get("id", "")
-            self.connected = True
-
-            equity = acct.get("equity", "?")
-            buying_power = acct.get("buying_power", "?")
-            status = acct.get("status", "?")
-            logger.info(
-                f"Alpaca connected — account={self.account_id[:8]}... "
-                f"equity=${equity} buying_power=${buying_power} status={status}"
-            )
-            return True
-
-        except Exception as e:
-            logger.error(f"Alpaca connect failed: {e}")
-            self.connected = False
-            return False
-
-    async def disconnect(self) -> None:
-        """Close HTTP clients."""
+    async def _reset_clients_unlocked(self) -> None:
+        """Close and clear HTTP clients. Caller must hold _connect_lock."""
         if self._client:
             await self._client.aclose()
             self._client = None
@@ -86,13 +43,93 @@ class AlpacaConnector:
             await self._data_client.aclose()
             self._data_client = None
         self.connected = False
-        logger.info("Alpaca disconnected")
+
+    # ---- Connection ----
+
+    async def connect(self) -> bool:
+        """Verify Alpaca credentials by calling GET /v2/account."""
+        async with self._connect_lock:
+            if (
+                self.connected
+                and self._client is not None
+                and self._data_client is not None
+            ):
+                return True
+
+            try:
+                if self._client is not None:
+                    await self._client.aclose()
+                if self._data_client is not None:
+                    await self._data_client.aclose()
+
+                headers = {
+                    "APCA-API-KEY-ID": settings.alpaca.api_key,
+                    "APCA-API-SECRET-KEY": settings.alpaca.api_secret,
+                }
+
+                self._client = httpx.AsyncClient(
+                    base_url=settings.alpaca.base_url,
+                    headers=headers,
+                    timeout=30.0,
+                )
+                self._data_client = httpx.AsyncClient(
+                    base_url=settings.alpaca.data_url,
+                    headers=headers,
+                    timeout=30.0,
+                )
+
+                resp = await self._client.get("/account")
+                if resp.status_code != 200:
+                    logger.error(f"Alpaca auth failed: {resp.status_code} {resp.text}")
+                    await self._reset_clients_unlocked()
+                    return False
+
+                acct = resp.json()
+                self.account_id = acct.get("id", "")
+                self.connected = True
+
+                equity = acct.get("equity", "?")
+                buying_power = acct.get("buying_power", "?")
+                status = acct.get("status", "?")
+                logger.info(
+                    f"Alpaca connected — account={self.account_id[:8]}... "
+                    f"equity=${equity} buying_power=${buying_power} status={status}"
+                )
+                return True
+
+            except Exception as e:
+                logger.error(f"Alpaca connect failed: {e}")
+                await self._reset_clients_unlocked()
+                return False
+
+    async def disconnect(self) -> None:
+        """Close HTTP clients."""
+        async with self._connect_lock:
+            await self._reset_clients_unlocked()
+            logger.info("Alpaca disconnected")
+
+    async def api_client(self) -> httpx.AsyncClient:
+        """Return an authenticated trading client, reconnecting if needed."""
+        if self._client is None or not self.connected:
+            connected = await self.connect()
+            if not connected or self._client is None:
+                raise RuntimeError("Alpaca trading client is not connected")
+        return self._client
+
+    async def data_client(self) -> httpx.AsyncClient:
+        """Return an authenticated market-data client, reconnecting if needed."""
+        if self._data_client is None or not self.connected:
+            connected = await self.connect()
+            if not connected or self._data_client is None:
+                raise RuntimeError("Alpaca data client is not connected")
+        return self._data_client
 
     # ---- Account ----
 
     async def get_account(self) -> dict:
         """GET /v2/account → full account info."""
-        resp = await self._client.get("/account")
+        client = await self.api_client()
+        resp = await client.get("/account")
         resp.raise_for_status()
         return resp.json()
 
@@ -119,7 +156,8 @@ class AlpacaConnector:
             symbols_str = ",".join(chunk)
 
             try:
-                resp = await self._data_client.get(
+                data_client = await self.data_client()
+                resp = await data_client.get(
                     "/v2/stocks/snapshots",
                     params={"symbols": symbols_str, "feed": "iex"},
                 )
@@ -162,7 +200,8 @@ class AlpacaConnector:
 
     async def get_positions(self) -> list[dict]:
         """GET /v2/positions → list of position dicts."""
-        resp = await self._client.get("/positions")
+        client = await self.api_client()
+        resp = await client.get("/positions")
         resp.raise_for_status()
         return resp.json()
 
@@ -201,7 +240,8 @@ class AlpacaConnector:
         logger.info(f"Alpaca order: {side} {qty} {symbol} @ {order_type} "
                      f"{'$'+str(limit_price) if limit_price else ''}")
 
-        resp = await self._client.post("/orders", json=payload)
+        client = await self.api_client()
+        resp = await client.post("/orders", json=payload)
         if resp.status_code not in (200, 201):
             logger.error(f"Alpaca order failed: {resp.status_code} {resp.text[:300]}")
             resp.raise_for_status()
@@ -212,13 +252,15 @@ class AlpacaConnector:
 
     async def get_order(self, order_id: str) -> dict:
         """GET /v2/orders/{order_id} → order status."""
-        resp = await self._client.get(f"/orders/{order_id}")
+        client = await self.api_client()
+        resp = await client.get(f"/orders/{order_id}")
         resp.raise_for_status()
         return resp.json()
 
     async def cancel_order(self, order_id: str) -> bool:
         """DELETE /v2/orders/{order_id} → cancel unfilled order."""
-        resp = await self._client.delete(f"/orders/{order_id}")
+        client = await self.api_client()
+        resp = await client.delete(f"/orders/{order_id}")
         if resp.status_code in (200, 204):
             logger.info(f"Alpaca order cancelled: {order_id[:8]}...")
             return True

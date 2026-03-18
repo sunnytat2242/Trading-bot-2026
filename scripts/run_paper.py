@@ -17,12 +17,16 @@ Startup sequence:
 """
 
 import asyncio
+import atexit
 import fcntl
+import faulthandler
+import json
 import logging
 import logging.handlers
 import os
 import signal
 import sys
+import traceback
 from datetime import date as date_type
 from datetime import datetime, time, timedelta, timezone
 from pathlib import Path
@@ -72,6 +76,8 @@ _shutdown_called = False
 _instance_lock_fd = None
 
 _INSTANCE_LOCK_PATH = Path(__file__).parent.parent / "logs" / "run_paper.lock"
+_RUNTIME_STATE_PATH = Path(__file__).parent.parent / "logs" / "run_paper.state"
+_BOOTSTRAP_LOG_PATH = Path(__file__).parent.parent / "logs" / "run_paper.bootstrap.log"
 
 # Resolved once at startup — "ibkr" or "alpaca"
 # Reads settings.broker first; falls back to legacy alpaca.enabled flag.
@@ -88,6 +94,34 @@ _EARNINGS_CACHE_TTL = timedelta(hours=4)
 
 # Current monitor sleep interval in seconds — updated each loop based on open DTEs.
 _current_monitor_interval: int = 60
+
+
+def _write_runtime_state(status: str, **extra: object) -> None:
+    """Persist a tiny lifecycle marker for service supervision."""
+    payload = {
+        "status": status,
+        "pid": os.getpid(),
+        "updated_at": datetime.now(ET).isoformat(),
+    }
+    payload.update(extra)
+    _RUNTIME_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    _RUNTIME_STATE_PATH.write_text(json.dumps(payload, sort_keys=True))
+
+
+def _clear_runtime_state() -> None:
+    """Remove lifecycle marker on clean shutdown."""
+    try:
+        _RUNTIME_STATE_PATH.unlink()
+    except FileNotFoundError:
+        pass
+
+
+def _append_bootstrap_log(message: str) -> None:
+    """Write crash/startup breadcrumbs outside the normal logging stack."""
+    _BOOTSTRAP_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    timestamp = datetime.now(ET).isoformat()
+    with _BOOTSTRAP_LOG_PATH.open("a") as fh:
+        fh.write(f"{timestamp} pid={os.getpid()} {message}\n")
 
 
 def _release_instance_lock() -> None:
@@ -378,6 +412,87 @@ async def _get_nearest_earnings_date(ticker: str) -> "date_type | None":
     return nearest
 
 
+async def _reconcile_broker_positions() -> None:
+    """
+    Adopt live broker stock positions into the trades table at startup.
+
+    This ensures externally created positions are visible to the monitor loop.
+    It does not recreate in-memory stop state for legacy positions.
+    """
+    live_positions = await active_broker.get_positions()
+    if not live_positions:
+        return
+
+    open_trade_rows = await db.fetch(
+        """
+        SELECT i.ticker
+        FROM trades t
+        JOIN instruments i ON t.instrument_id = i.instrument_id
+        WHERE t.status = 'open'
+        """
+    )
+    tracked_tickers = {row["ticker"] for row in open_trade_rows}
+
+    for position in live_positions:
+        if position.asset_class != "us_equity":
+            logger.warning(
+                f"[reconcile] Skipping unsupported asset class for {position.symbol}: "
+                f"{position.asset_class}"
+            )
+            continue
+
+        if position.symbol in tracked_tickers:
+            continue
+
+        side = position.raw.get("side", "long") if position.raw else "long"
+        direction = Direction.LONG if side == "long" else Direction.SHORT
+
+        instrument_id = await db.fetchval(
+            """
+            INSERT INTO instruments (ticker, name, in_watchlist)
+            VALUES ($1, $1, false)
+            ON CONFLICT (ticker) DO UPDATE SET updated_at = NOW()
+            RETURNING instrument_id
+            """,
+            position.symbol,
+        )
+
+        trade_id = await db.fetchval(
+            """
+            INSERT INTO trades (
+                instrument_id, option_contract, direction, option_type,
+                strike, expiry, dte_at_entry, entry_time, entry_price,
+                contracts, planned_risk, slippage_entry, status,
+                regime, ml_confidence, alpha_score, fingerprint, signal_source
+            ) VALUES (
+                $1, $2, $3, $4, $5, NULL, 0, $6, $7,
+                $8, NULL, 0.0, $9,
+                $10, NULL, NULL, $11::jsonb, $12
+            )
+            RETURNING trade_id
+            """,
+            instrument_id,
+            f"STOCK:{position.symbol}:BROKER_RECON",
+            direction.value,
+            "stk",
+            float(position.avg_entry_price),
+            datetime.now(timezone.utc),
+            float(position.avg_entry_price),
+            abs(int(position.qty)),
+            TradeStatus.OPEN.value,
+            Regime.UNKNOWN.value,
+            "{}",
+            "startup_reconcile",
+        )
+
+        tracked_tickers.add(position.symbol)
+        logger.warning(
+            f"[reconcile] Adopted live broker position into trades table: "
+            f"trade_id={trade_id} ticker={position.symbol} qty={abs(int(position.qty))} "
+            f"direction={direction.value} entry_price={float(position.avg_entry_price):.4f}"
+        )
+
+
 async def _monitor_open_positions() -> None:
     """
     Check all open trades for stop triggers, trailing stop updates,
@@ -623,6 +738,8 @@ async def _position_monitor_loop() -> None:
 
 async def startup() -> bool:
     """Initialize all systems. Returns False if any critical step fails."""
+    _append_bootstrap_log("startup: begin")
+    _write_runtime_state("starting")
 
     # SAFETY: Refuse to start in live mode — execution modules are stubs
     if settings.is_live:
@@ -644,8 +761,10 @@ async def startup() -> bool:
         # 1. Database
         if not await _ensure_db_ready("startup"):
             logger.critical("Database health check failed during startup")
+            _append_bootstrap_log("startup: database health check failed")
             return False
         logger.info("Database connected")
+        _append_bootstrap_log("startup: database connected")
 
         # 2. Load persisted state
         await pdt_counter.load_state()
@@ -661,6 +780,7 @@ async def startup() -> bool:
         connected = await active_broker.connect()
         if not connected:
             logger.critical(f"Failed to connect to {broker_name}")
+            _append_bootstrap_log(f"startup: broker connect failed ({broker_name})")
             return False
 
         acct = await active_broker.get_account()
@@ -668,6 +788,8 @@ async def startup() -> bool:
             f"{broker_name.upper()} connected — account={acct.account_id[:8]}... "
             f"equity=${acct.equity:,.0f} buying_power=${acct.buying_power:,.0f}"
         )
+
+        await _reconcile_broker_positions()
 
         # IBKR-specific: verify we are on a paper account
         if broker_name == "ibkr":
@@ -707,13 +829,19 @@ async def startup() -> bool:
             logger.info("Telegram alerter not started (disabled or missing credentials)")
 
         logger.info("All systems initialized")
+        _append_bootstrap_log("startup: ready")
+        _write_runtime_state("ready", broker=_BROKER_NAME, market_open=market_clock.is_market_open())
         started = True
         return True
     except Exception:
+        _append_bootstrap_log(f"startup: exception\n{traceback.format_exc()}")
+        _write_runtime_state("failed")
         _release_instance_lock()
         raise
     finally:
         if not started:
+            _append_bootstrap_log("startup: failed before ready")
+            _write_runtime_state("failed")
             _release_instance_lock()
 
 
@@ -740,23 +868,22 @@ async def _build_risk_state() -> RiskState:
 async def _enrich_candidate(ticker: str, price: float) -> dict:
     """Enrich a single candidate with external data (Polygon + Finnhub)."""
     try:
+        _append_bootstrap_log(f"enrich:{ticker}: begin")
         news_task = polygon.get_news(ticker, limit=5)
-        sentiment_task = polygon.get_sentiment_score(ticker)
         analyst_task = finnhub.get_analyst_consensus(ticker)
         earnings_task = finnhub.get_earnings_calendar(ticker)
 
-        news, sentiment, analyst, earnings = await asyncio.gather(
-            news_task, sentiment_task, analyst_task, earnings_task,
+        _append_bootstrap_log(f"enrich:{ticker}: awaiting gather")
+        news, analyst, earnings = await asyncio.gather(
+            news_task, analyst_task, earnings_task,
             return_exceptions=True,
         )
+        _append_bootstrap_log(f"enrich:{ticker}: gather complete")
 
         # Handle exceptions from gather
         if isinstance(news, Exception):
             logger.warning(f"News fetch failed for {ticker}: {news}")
             news = []
-        if isinstance(sentiment, Exception):
-            logger.warning(f"Sentiment fetch failed for {ticker}: {sentiment}")
-            sentiment = 0.0
         if isinstance(analyst, Exception):
             logger.warning(f"Analyst fetch failed for {ticker}: {analyst}")
             analyst = {}
@@ -764,7 +891,11 @@ async def _enrich_candidate(ticker: str, price: float) -> dict:
             logger.warning(f"Earnings fetch failed for {ticker}: {earnings}")
             earnings = []
 
+        sentiment = polygon._sentiment_from_news(ticker, news)
         headlines = [a.get("title", "") for a in news if isinstance(a, dict)]
+        _append_bootstrap_log(
+            f"enrich:{ticker}: complete news={len(news)} analyst={'dict' if isinstance(analyst, dict) else type(analyst).__name__} earnings={len(earnings) if isinstance(earnings, list) else 'n/a'}"
+        )
 
         return {
             "ticker": ticker,
@@ -776,6 +907,7 @@ async def _enrich_candidate(ticker: str, price: float) -> dict:
         }
     except Exception as e:
         logger.warning(f"Enrichment failed for {ticker}: {e}")
+        _append_bootstrap_log(f"enrich:{ticker}: exception\n{traceback.format_exc()}")
         return {
             "ticker": ticker, "price": price,
             "news_headlines": [], "sentiment_score": 0.0,
@@ -885,6 +1017,18 @@ async def _run_full_scan_cycle():
     Step 9: Portfolio Construction + Position Sizing
     Step 10: Order Execution + Stop Registration + Pyramid Start
     """
+    scan_summary: dict[str, object] = {
+        "scanner_count": 0,
+        "merged_count": 0,
+        "minervini_passed": 0,
+        "gate_passed": [],
+        "gate_blocked": [],
+        "ai_approved": [],
+        "ai_rejected": [],
+        "macro_blocked": [],
+        "trades_allocated": 0,
+    }
+
     if not await _ensure_db_ready("scan cycle"):
         return
 
@@ -893,6 +1037,7 @@ async def _run_full_scan_cycle():
     try:
         scanner_tickers = await market_data_pipeline.stage0_scanner_discovery()
         logger.info(f"Scanner found {len(scanner_tickers)} candidates")
+        scan_summary["scanner_count"] = len(scanner_tickers)
     except Exception as e:
         logger.warning(f"Scanner failed: {e}")
         scanner_tickers = []
@@ -905,9 +1050,22 @@ async def _run_full_scan_cycle():
     merged = list(dict.fromkeys(db_tickers + scanner_tickers))
     logger.info(f"Merged candidates: {len(db_tickers)} DB (priority) + {len(scanner_tickers)} scanner = {len(merged)} unique")
     scanner_tickers = merged
+    scan_summary["merged_count"] = len(merged)
 
     if not scanner_tickers:
         logger.info("No candidates at all — skipping cycle")
+        await telegram_alerter.send_scan_summary(
+            scanner_count=int(scan_summary["scanner_count"]),
+            merged_count=int(scan_summary["merged_count"]),
+            minervini_passed=0,
+            gate_passed=[],
+            gate_blocked=[],
+            ai_approved=[],
+            ai_rejected=[],
+            macro_blocked=[],
+            trades_allocated=0,
+            skipped_reason="No candidates were available for this cycle.",
+        )
         return
 
     # ---- Step 1b: Classify Market Regime (SPY as proxy) ----
@@ -951,8 +1109,11 @@ async def _run_full_scan_cycle():
     logger.info(f"Step 2: Price scan for {len(scanner_tickers)} tickers...")
 
     # Only snapshot DB tickers (we need historical bars for Minervini anyway)
-    db_instruments = await db.fetch("SELECT instrument_id, ticker FROM instruments")
-    db_ticker_set = {r["ticker"] for r in db_instruments}
+    db_instruments = await db.fetch(
+        "SELECT instrument_id, ticker, gics_sector, beta_to_spy FROM instruments"
+    )
+    instrument_map = {r["ticker"]: r for r in db_instruments}
+    db_ticker_set = set(instrument_map)
     db_tickers_for_scan = [t for t in scanner_tickers if t in db_ticker_set]
 
     snapshots = await market_data_pipeline.stage1_snapshot_scan(db_tickers_for_scan)
@@ -967,9 +1128,7 @@ async def _run_full_scan_cycle():
             continue
 
         # Look up instrument_id for this ticker
-        inst_row = await db.fetchrow(
-            "SELECT instrument_id FROM instruments WHERE ticker = $1", ticker
-        )
+        inst_row = instrument_map.get(ticker)
         if not inst_row:
             continue  # Ticker not in instruments table
 
@@ -1023,12 +1182,27 @@ async def _run_full_scan_cycle():
             "stage2": s2_pass,
             "stage4": s4_pass,
             "instrument_id": inst_id,
+            "gics_sector": inst_row["gics_sector"] or "",
+            "beta_to_spy": float(inst_row["beta_to_spy"] or 1.0),
         })
 
     logger.info(f"Step 2: {len(qualified)} pass Minervini template")
+    scan_summary["minervini_passed"] = len(qualified)
 
     if not qualified:
         logger.info("No Minervini-qualified candidates — skipping cycle")
+        await telegram_alerter.send_scan_summary(
+            scanner_count=int(scan_summary["scanner_count"]),
+            merged_count=int(scan_summary["merged_count"]),
+            minervini_passed=int(scan_summary["minervini_passed"]),
+            gate_passed=[],
+            gate_blocked=[],
+            ai_approved=[],
+            ai_rejected=[],
+            macro_blocked=[],
+            trades_allocated=0,
+            skipped_reason="No candidates passed the Minervini template.",
+        )
         return
 
     # ---- Step 3: Greeks for top candidates ----
@@ -1083,7 +1257,12 @@ async def _run_full_scan_cycle():
             execution_cost=0.02,
             alpha_score=0.0,
             regime=current_regime,
-            fingerprint={"stage2": candidate["stage2"], "stage4": candidate["stage4"]},
+            fingerprint={
+                "stage2": candidate["stage2"],
+                "stage4": candidate["stage4"],
+                "gics_sector": candidate.get("gics_sector", ""),
+                "beta": candidate.get("beta_to_spy", 1.0),
+            },
             signal_time=datetime.now(ET),
         )
 
@@ -1122,13 +1301,37 @@ async def _run_full_scan_cycle():
         if result.passed:
             logger.info(f"  PASS: {sig.ticker} — {result.checks_passed}")
             gate_passed.append((sig, bars, enrichment, features, result))
+            gate_passed_items = scan_summary["gate_passed"]
+            assert isinstance(gate_passed_items, list)
+            gate_passed_items.append({
+                "ticker": sig.ticker,
+                "summary": ", ".join(result.checks_passed[:3]),
+            })
         else:
             logger.info(f"  BLOCK: {sig.ticker} — {result.checks_failed}")
+            gate_blocked_items = scan_summary["gate_blocked"]
+            assert isinstance(gate_blocked_items, list)
+            gate_blocked_items.append({
+                "ticker": sig.ticker,
+                "reason": ", ".join(result.checks_failed[:2]),
+            })
 
     logger.info(f"Step 6: {len(gate_passed)} signals pass gate")
 
     if not gate_passed:
         logger.info("No signals passed gate — skipping cycle")
+        await telegram_alerter.send_scan_summary(
+            scanner_count=int(scan_summary["scanner_count"]),
+            merged_count=int(scan_summary["merged_count"]),
+            minervini_passed=int(scan_summary["minervini_passed"]),
+            gate_passed=scan_summary["gate_passed"],  # type: ignore[arg-type]
+            gate_blocked=scan_summary["gate_blocked"],  # type: ignore[arg-type]
+            ai_approved=[],
+            ai_rejected=[],
+            macro_blocked=[],
+            trades_allocated=0,
+            skipped_reason="No signals passed the mechanical gate.",
+        )
         return
 
     # ---- Step 7: AI Verdict (only for gate-passed, max N per cycle) ----
@@ -1162,6 +1365,13 @@ async def _run_full_scan_cycle():
                     "recommendation": verdict.recommendation,
                 })
                 ai_approved.append((sig, verdict, enrichment))
+                ai_approved_items = scan_summary["ai_approved"]
+                assert isinstance(ai_approved_items, list)
+                ai_approved_items.append({
+                    "ticker": sig.ticker,
+                    "conviction": verdict.conviction,
+                    "recommendation": verdict.recommendation,
+                })
             else:
                 logger.info(
                     f"  AI REJECT: {sig.ticker} — conviction {verdict.conviction}% "
@@ -1171,14 +1381,38 @@ async def _run_full_scan_cycle():
                     "ticker": sig.ticker, "conviction": verdict.conviction,
                     "reason": verdict.reasoning,
                 })
+                ai_rejected_items = scan_summary["ai_rejected"]
+                assert isinstance(ai_rejected_items, list)
+                ai_rejected_items.append({
+                    "ticker": sig.ticker,
+                    "reason": (verdict.reasoning or "AI rejected")[:80],
+                })
 
         except Exception as e:
             logger.error(f"AI verdict failed for {sig.ticker}: {e}", exc_info=True)
+            ai_rejected_items = scan_summary["ai_rejected"]
+            assert isinstance(ai_rejected_items, list)
+            ai_rejected_items.append({
+                "ticker": sig.ticker,
+                "reason": f"AI error: {str(e)[:60]}",
+            })
 
     logger.info(f"Step 7: {len(ai_approved)} signals AI-approved")
 
     if not ai_approved:
         logger.info("No AI-approved signals — skipping cycle")
+        await telegram_alerter.send_scan_summary(
+            scanner_count=int(scan_summary["scanner_count"]),
+            merged_count=int(scan_summary["merged_count"]),
+            minervini_passed=int(scan_summary["minervini_passed"]),
+            gate_passed=scan_summary["gate_passed"],  # type: ignore[arg-type]
+            gate_blocked=scan_summary["gate_blocked"],  # type: ignore[arg-type]
+            ai_approved=scan_summary["ai_approved"],  # type: ignore[arg-type]
+            ai_rejected=scan_summary["ai_rejected"],  # type: ignore[arg-type]
+            macro_blocked=[],
+            trades_allocated=0,
+            skipped_reason="AI did not approve any gated signals.",
+        )
         return
 
     # ---- Step 8: Macro Filter ----
@@ -1196,9 +1430,27 @@ async def _run_full_scan_cycle():
             macro_passed.append((sig, verdict, enrichment, macro_result.size_multiplier))
         else:
             logger.info(f"  MACRO BLOCK: {sig.ticker} — {macro_result.reason}")
+            macro_blocked_items = scan_summary["macro_blocked"]
+            assert isinstance(macro_blocked_items, list)
+            macro_blocked_items.append({
+                "ticker": sig.ticker,
+                "reason": macro_result.reason,
+            })
 
     if not macro_passed:
         logger.info("All signals blocked by macro filter — skipping cycle")
+        await telegram_alerter.send_scan_summary(
+            scanner_count=int(scan_summary["scanner_count"]),
+            merged_count=int(scan_summary["merged_count"]),
+            minervini_passed=int(scan_summary["minervini_passed"]),
+            gate_passed=scan_summary["gate_passed"],  # type: ignore[arg-type]
+            gate_blocked=scan_summary["gate_blocked"],  # type: ignore[arg-type]
+            ai_approved=scan_summary["ai_approved"],  # type: ignore[arg-type]
+            ai_rejected=scan_summary["ai_rejected"],  # type: ignore[arg-type]
+            macro_blocked=scan_summary["macro_blocked"],  # type: ignore[arg-type]
+            trades_allocated=0,
+            skipped_reason="Macro filter blocked all AI-approved signals.",
+        )
         return
 
     # ---- Step 9: Portfolio Construction + Position Sizing ----
@@ -1210,6 +1462,7 @@ async def _run_full_scan_cycle():
     )
 
     logger.info(f"Step 9: {len(allocations)} trades allocated")
+    scan_summary["trades_allocated"] = len(allocations)
 
     # ---- Step 10: Order Execution ----
     logger.info("Step 10: Executing trades...")
@@ -1343,6 +1596,19 @@ async def _run_full_scan_cycle():
         except Exception as e:
             logger.error(f"Execution failed for {sig.ticker}: {e}", exc_info=True)
 
+    await telegram_alerter.send_scan_summary(
+        scanner_count=int(scan_summary["scanner_count"]),
+        merged_count=int(scan_summary["merged_count"]),
+        minervini_passed=int(scan_summary["minervini_passed"]),
+        gate_passed=scan_summary["gate_passed"],  # type: ignore[arg-type]
+        gate_blocked=scan_summary["gate_blocked"],  # type: ignore[arg-type]
+        ai_approved=scan_summary["ai_approved"],  # type: ignore[arg-type]
+        ai_rejected=scan_summary["ai_rejected"],  # type: ignore[arg-type]
+        macro_blocked=scan_summary["macro_blocked"],  # type: ignore[arg-type]
+        trades_allocated=int(scan_summary["trades_allocated"]),
+        skipped_reason=None if allocations else "No trades were allocated for execution.",
+    )
+
     logger.info("=== Scan cycle complete ===")
 
 
@@ -1356,9 +1622,12 @@ async def main_loop():
         if _shutdown_called:
             break
         try:
+            _append_bootstrap_log("main_loop: tick")
             if market_clock.is_market_open():
                 if market_clock.is_tradeable():
+                    _append_bootstrap_log("main_loop: entering full scan cycle")
                     await _run_full_scan_cycle()
+                    _append_bootstrap_log("main_loop: full scan cycle completed")
 
                 elif market_clock.is_first_n_minutes():
                     logger.debug("In first 30 min — no trades (Rule 7)")
@@ -1389,6 +1658,7 @@ async def main_loop():
             break
         except Exception as e:
             logger.error(f"Main loop error: {e}", exc_info=True)
+            _append_bootstrap_log(f"main_loop: exception\n{traceback.format_exc()}")
             await asyncio.sleep(30)
             if _shutdown_called:
                 break
@@ -1402,6 +1672,7 @@ async def shutdown():
     _shutdown_called = True
 
     logger.info("Shutting down...")
+    _append_bootstrap_log("shutdown: begin")
     # Send shutdown alert before disconnecting
     try:
         await telegram_alerter.send_shutdown_message()
@@ -1415,7 +1686,9 @@ async def shutdown():
         await active_broker.disconnect()
         await db.close()
         logger.info("Shutdown complete")
+        _append_bootstrap_log("shutdown: complete")
     finally:
+        _clear_runtime_state()
         _release_instance_lock()
 
 
@@ -1484,6 +1757,8 @@ async def _daily_reset_loop():
 if __name__ == "__main__":
     import argparse
 
+    atexit.register(lambda: _append_bootstrap_log("process: atexit"))
+
     parser = argparse.ArgumentParser(description="Paper trading bot")
     parser.add_argument(
         "--off-hours-test",
@@ -1492,16 +1767,46 @@ if __name__ == "__main__":
     )
     args = parser.parse_args()
 
+    project_root = Path(__file__).parent.parent
+    log_dir = project_root / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_file = log_dir / "run_paper.log"
+
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-        handlers=[
-            logging.StreamHandler(),
-            logging.handlers.RotatingFileHandler(
-                "trading_bot.log",
-                maxBytes=10 * 1024 * 1024,  # 10 MB
-                backupCount=5,
-            ),
-        ],
+        handlers=(
+            ([logging.StreamHandler()] if sys.stdout.isatty() else [])
+            + [
+                logging.handlers.RotatingFileHandler(
+                    log_file,
+                    maxBytes=10 * 1024 * 1024,  # 10 MB
+                    backupCount=5,
+                ),
+            ]
+        ),
     )
+
+    _append_bootstrap_log("process: logging configured")
+    faulthandler.enable()
+
+    def _bootstrap_signal_handler(signum, _frame):
+        try:
+            signame = signal.Signals(signum).name
+        except Exception:
+            signame = str(signum)
+        _append_bootstrap_log(f"process: received signal {signame}")
+        raise SystemExit(128 + signum)
+
+    for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, _bootstrap_signal_handler)
+
+    def _bootstrap_excepthook(exc_type, exc_value, exc_tb):
+        _append_bootstrap_log(
+            "process: unhandled exception\n" + "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
+        )
+        sys.__excepthook__(exc_type, exc_value, exc_tb)
+
+    sys.excepthook = _bootstrap_excepthook
+
     asyncio.run(run(off_hours_test=args.off_hours_test))
