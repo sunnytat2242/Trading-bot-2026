@@ -1,0 +1,242 @@
+# ============================================================
+# AI Trading Bot — Shared Base Configuration
+# ============================================================
+
+# ---- IBKR Connection ----
+ibkr:
+  host: "127.0.0.1"
+  port: 7497
+  client_id: 10
+  timeout_sec: 30
+  max_data_lines: 100
+  snapshot_scan_size: 50
+  greeks_stream_size: 8
+  persistent_stream_size: 3
+  watchdog_interval_sec: 5
+  reconnect_delay_sec: 1.5
+  max_reconnect_attempts: 10
+  snapshot_pacing_sec: 0.2
+  greeks_settle_sec: 1.0
+
+# ---- Database ----
+database:
+  host: "localhost"
+  port: 5432
+  name: "trading_bot"
+  user: "bot"
+  password: "${DB_PASSWORD}"
+  pool_min: 2
+  pool_max: 10
+
+# ---- Polygon.io ----
+polygon:
+  api_key: "${POLYGON_API_KEY}"
+  base_url: "https://api.polygon.io"
+  news_poll_interval_sec: 300
+  rate_limit_per_min: 5
+
+# ---- Telegram ----
+telegram:
+  bot_token: "${TELEGRAM_BOT_TOKEN}"
+  chat_id: "${TELEGRAM_CHAT_ID}"
+  enabled: true
+
+# ---- Risk Parameters ----
+risk:
+  max_risk_per_trade_pct: 0.01
+  daily_loss_cap_pct: 0.015
+  daily_protect_trigger_usd: 500
+  max_open_positions: 5
+  max_per_sector: 2
+  max_correlated_positions: 3
+  correlation_block_threshold: 0.75
+  correlation_resume_threshold: 0.65
+  correlation_lookback_days: 10
+  portfolio_beta_cap: 5.0
+  max_premium_at_risk_pct: 0.08
+  max_daily_slippage_pct: 0.005
+  pdt_limit: 3
+  account_min_for_no_pdt: 25000
+  max_hold_days_stocks: 20
+  max_hold_days_options: 0
+
+# ---- Sizing ----
+sizing:
+  streak_scale:
+    loss_2: 0.75
+    loss_3: 0.50
+    loss_4_plus: 0.25
+    win_3: 1.00
+    win_5_plus: 1.25
+  drawdown_ladder:
+    pct_5: 0.75
+    pct_8: 0.50
+    pct_10: 0
+    pct_15: -1
+
+# ---- Options ----
+options:
+  min_dte: 7
+  preferred_dte_min: 14
+  preferred_dte_max: 30
+  min_open_interest: 500
+  preferred_open_interest: 1000
+  max_spread_pct: 0.10
+  max_spread_abs: 0.15
+  min_daily_volume: 100
+  premium_decay_stop_pct: 0.40
+  premium_check_interval_min: 30
+  delta_min: 0.30
+  delta_max: 0.50
+
+# ---- Signals ----
+signals:
+  ml_confidence_threshold: 0.60
+  ensemble_min_models_agree: 2
+  min_confirming_indicators: 2
+  min_rr_ratio: 3.0
+  min_rr_ratio_swing: 5.0
+  min_edge_multiplier: 2.0
+  min_pattern_win_rate: 0.55
+  min_pattern_occurrences: 30
+  high_confidence_override: 0.80
+
+# ---- Regime ----
+regime:
+  adx_trending_threshold: 25
+  adx_mean_rev_threshold: 20
+  hurst_trending_threshold: 0.55
+  hurst_mean_rev_threshold: 0.45
+  vix_crisis_percentile: 90
+  vix_high_vol_percentile: 70
+  vix_low_vol_percentile: 20
+  realized_vol_high_ratio: 1.5
+  spy_direction_change_choppy: 3
+  update_interval_min: 30
+  hurst_lookback_days: 60
+
+# ---- Market Hours ----
+market_hours:
+  no_trade_open_min: 30
+  no_trade_close_min: 15
+  pre_market_scan_time: "08:30"
+  market_open: "09:30"
+  market_close: "16:00"
+  timezone: "US/Eastern"
+
+# ---- Protect Mode ----
+protect_mode:
+  override_ml_threshold: 0.75
+  override_requires_normal_vix: true
+  max_override_trades: 1
+
+# ---- Execution ----
+execution:
+  marketable_limit_spread_pct: 0.05
+  passive_limit_spread_pct: 0.10
+  passive_limit_timeout_sec: 30
+  high_vol_force_passive: true
+
+# ---- Pyramiding ----
+pyramiding:
+  initial_pct: 0.50
+  add_1_pct: 0.30
+  add_1_trigger_pct: 0.02
+  add_2_pct: 0.20
+  add_2_trigger: "momentum_continues"
+
+# ---- Stops ----
+stops:
+  atr_initial_multiplier: 1.5
+  atr_breakeven_trigger: 2.0
+  atr_trail_trigger: 4.0
+  atr_trail_multiplier: 1.0
+  gamma_adjusted_atr_threshold: 0.05
+
+# ---- Profit Taking ----
+profit_taking:
+  breakeven_at_1x: true
+  take_25pct_at_2x: true
+  take_25pct_at_3x: true
+  take_50pct_at_5x: true
+
+# ---- Weekly Review ----
+review:
+  day: "friday"
+  min_win_rate_2wk: 0.45
+  max_consecutive_losing_days: 4
+
+# ---- Paper Trading Gate ----
+paper_trading:
+  min_trades: 150
+  min_months: 3
+  trailing_window: 30
+  go_live_min_win_rate: 0.50
+  go_live_min_sharpe: 0.8
+  go_live_max_drawdown: 0.12
+
+# ---- ML Retraining ----
+ml:
+  retrain_schedule: "saturday"
+  psi_size_reduce_25: 0.10
+  psi_halt_retrain: 0.25
+  psi_full_stop: 0.40
+  ic_retirement_threshold: 0.01
+  ic_retirement_days: 60
+
+# ---- Anthropic ----
+anthropic:
+  api_key: "${ANTHROPIC_API_KEY}"
+  model: "claude-haiku-4-5-20251001"
+  max_tokens: 1024
+  deep_model: ""
+  deep_max_tokens: 4096
+  daily_cost_limit_usd: 5.00
+  enabled: true
+
+# ---- Finnhub ----
+finnhub:
+  api_key: "${FINNHUB_API_KEY}"
+  base_url: "https://finnhub.io"
+  rate_limit_per_min: 60
+
+# ---- Earnings ----
+earnings:
+  force_exit_stocks_days_before: 1
+  force_exit_options_days_before: 1
+  allow_hold_through_earnings: false
+
+# ---- AI Verdict ----
+ai_verdict:
+  min_conviction: 50
+  max_calls_per_cycle: 5
+  max_latency_ms: 7000
+  ai_unavailable_policy: reject
+
+# ---- Alpaca ----
+alpaca:
+  api_key: "${ALPACA_API_KEY}"
+  api_secret: "${ALPACA_API_SECRET}"
+  base_url: "${ALPACA_BASE_URL}"
+  data_url: "${ALPACA_DATA_URL}"
+  enabled: true
+
+# ---- Scheduler ----
+scheduler:
+  pre_market_start: "07:50"
+  trading_start_buffer_min: 5
+  post_close_buffer_min: 20
+  max_restart_attempts: 3
+  pre_market_client_id: 2
+  news_scan_top_n: 20
+  gap_threshold_pct: 2.0
+
+# ---- Data ----
+data:
+  historical_daily_years: 2
+  historical_1h_months: 6
+  historical_5m_days: 30
+  iv_surface_tickers: 20
+  iv_surface_history_weeks: 52
+  bar_partition_months: 12
+  feature_warmup_bars: 252

@@ -7,6 +7,8 @@ silently producing wrong behavior.
 Run: pytest tests/unit/test_settings_validation.py -v
 """
 
+from pathlib import Path
+
 import pytest
 from pydantic import ValidationError
 
@@ -112,8 +114,124 @@ class TestSettingsSingleton:
         assert settings.mode in ("paper", "live", "dev")
         assert settings.ibkr.port > 0
         assert 0 < settings.risk.max_risk_per_trade_pct <= 0.10
+        assert settings.active_profiles == ["paper", "alpaca-options"]
 
     def test_dsn_property(self):
         config = DatabaseConfig(host="localhost", port=5432, name="test", user="u", password="p")
         assert "postgresql://u:p@localhost:5432/test" == config.dsn
         assert "postgresql+asyncpg://u:p@localhost:5432/test" == config.async_dsn
+
+
+class TestProfileComposition:
+    def test_profile_manifest_load(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+        (tmp_path / "settings.base.yaml").write_text(
+            """
+database:
+  host: localhost
+  port: 5432
+  name: trading_bot
+  user: bot
+  password: "${DB_PASSWORD}"
+risk:
+  max_risk_per_trade_pct: 0.01
+            """.strip()
+        )
+        (tmp_path / "settings.paper.yaml").write_text("mode: paper\n")
+        (tmp_path / "settings.alpaca-options.yaml").write_text("broker: alpaca\ntrade_mode: options\n")
+        (tmp_path / "settings.test-overrides.yaml").write_text(
+            "paper_test_ignore_fomc: true\npaper_test_ignore_kill_switch: true\n"
+        )
+        (tmp_path / "settings.yaml").write_text(
+            """
+profiles:
+  - paper
+  - alpaca-options
+            """.strip()
+        )
+        (tmp_path / "secrets.env").write_text("DB_PASSWORD=secret\n")
+
+        settings = Settings(config_path=tmp_path / "settings.yaml")
+        assert settings.mode == "paper"
+        assert settings.broker == "alpaca"
+        assert settings.trade_mode == "options"
+        assert settings.active_profiles == ["paper", "alpaca-options"]
+        assert settings.database.password == "secret"
+
+    def test_extra_profile_load(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+        (tmp_path / "settings.base.yaml").write_text("risk:\n  max_risk_per_trade_pct: 0.01\n")
+        (tmp_path / "settings.paper.yaml").write_text("mode: paper\n")
+        (tmp_path / "settings.alpaca-options.yaml").write_text("broker: alpaca\ntrade_mode: options\n")
+        (tmp_path / "settings.test-overrides.yaml").write_text(
+            "paper_test_ignore_fomc: true\npaper_test_ignore_kill_switch: true\npaper_test_ignore_close_window: true\n"
+        )
+        (tmp_path / "settings.yaml").write_text(
+            """
+profiles:
+  - paper
+  - alpaca-options
+            """.strip()
+        )
+        monkeypatch.setenv("TRADING_BOT_EXTRA_PROFILES", "test-overrides")
+
+        settings = Settings(config_path=tmp_path / "settings.yaml")
+        assert settings.paper_test_ignore_fomc is True
+        assert settings.paper_test_ignore_kill_switch is True
+        assert settings.paper_test_ignore_close_window is True
+        assert settings.active_profiles == ["paper", "alpaca-options", "test-overrides"]
+
+    def test_profile_override_env(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+        (tmp_path / "settings.base.yaml").write_text("risk:\n  max_risk_per_trade_pct: 0.01\n")
+        (tmp_path / "settings.paper.yaml").write_text("mode: paper\n")
+        (tmp_path / "settings.live.yaml").write_text("mode: live\n")
+        (tmp_path / "settings.alpaca-options.yaml").write_text("broker: alpaca\ntrade_mode: options\n")
+        (tmp_path / "settings.alpaca-stocks.yaml").write_text("broker: alpaca\ntrade_mode: stocks\n")
+        (tmp_path / "settings.yaml").write_text(
+            """
+profiles:
+  - paper
+  - alpaca-options
+            """.strip()
+        )
+        monkeypatch.setenv("TRADING_BOT_PROFILE", "live,alpaca-stocks")
+
+        settings = Settings(config_path=tmp_path / "settings.yaml")
+        assert settings.mode == "live"
+        assert settings.trade_mode == "stocks"
+        assert settings.active_profiles == ["live", "alpaca-stocks"]
+
+    def test_missing_profile_fails_clearly(self, tmp_path: Path):
+        (tmp_path / "settings.base.yaml").write_text("risk:\n  max_risk_per_trade_pct: 0.01\n")
+        (tmp_path / "settings.yaml").write_text(
+            """
+profiles:
+  - missing-profile
+            """.strip()
+        )
+
+        with pytest.raises(FileNotFoundError, match="missing-profile"):
+            Settings(config_path=tmp_path / "settings.yaml")
+
+    def test_legacy_flat_config_still_loads(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+        (tmp_path / "settings.yaml").write_text(
+            """
+mode: paper
+broker: alpaca
+trade_mode: options
+database:
+  host: localhost
+  port: 5432
+  name: trading_bot
+  user: bot
+  password: "${DB_PASSWORD}"
+risk:
+  max_risk_per_trade_pct: 0.01
+            """.strip()
+        )
+        (tmp_path / "secrets.env").write_text("DB_PASSWORD=legacy-secret\n")
+
+        settings = Settings(config_path=tmp_path / "settings.yaml")
+        assert settings.mode == "paper"
+        assert settings.broker == "alpaca"
+        assert settings.trade_mode == "options"
+        assert settings.database.password == "legacy-secret"
+        assert settings.active_profiles == []

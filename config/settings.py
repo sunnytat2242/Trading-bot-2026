@@ -31,13 +31,16 @@ _CONFIG_DIR = Path(__file__).parent
 _PROJECT_ROOT = _CONFIG_DIR.parent
 _SETTINGS_FILE = _CONFIG_DIR / "settings.yaml"
 _SECRETS_FILE = _CONFIG_DIR / "secrets.env"
+_PROFILE_PREFIX = "settings."
+_PROFILE_SUFFIX = ".yaml"
 
 
-def _load_secrets() -> dict[str, str]:
+def _load_secrets(secrets_file: Path | None = None) -> dict[str, str]:
     """Load key=value pairs from secrets.env (if it exists)."""
     secrets = {}
-    if _SECRETS_FILE.exists():
-        for line in _SECRETS_FILE.read_text().splitlines():
+    path = secrets_file or _SECRETS_FILE
+    if path.exists():
+        for line in path.read_text().splitlines():
             line = line.strip()
             if line and not line.startswith("#") and "=" in line:
                 key, _, value = line.partition("=")
@@ -61,12 +64,90 @@ def _resolve_env_vars(obj: Any, secrets: dict[str, str]) -> Any:
     return obj
 
 
-def _load_yaml() -> dict:
-    """Load and resolve settings.yaml."""
-    with open(_SETTINGS_FILE) as f:
-        raw = yaml.safe_load(f)
-    secrets = _load_secrets()
-    return _resolve_env_vars(raw, secrets)
+def _load_yaml_file(path: Path) -> dict[str, Any]:
+    """Load a single YAML file into a dict."""
+    with open(path) as f:
+        raw = yaml.safe_load(f) or {}
+    if not isinstance(raw, dict):
+        raise ValueError(f"Config file must contain a YAML mapping: {path}")
+    return raw
+
+
+def _deep_merge(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str, Any]:
+    """Recursively merge overlay into base without mutating inputs."""
+    merged = dict(base)
+    for key, value in overlay.items():
+        if (
+            key in merged
+            and isinstance(merged[key], dict)
+            and isinstance(value, dict)
+        ):
+            merged[key] = _deep_merge(merged[key], value)
+        else:
+            merged[key] = value
+    return merged
+
+
+def _parse_profile_list(value: str | None) -> list[str]:
+    if not value:
+        return []
+    return [item.strip() for item in value.split(",") if item.strip()]
+
+
+def _profile_path(config_dir: Path, profile_name: str) -> Path:
+    return config_dir / f"{_PROFILE_PREFIX}{profile_name}{_PROFILE_SUFFIX}"
+
+
+def _load_yaml(config_path: Path | None = None) -> tuple[dict[str, Any], list[str], str]:
+    """
+    Load configuration with compatibility for both:
+    - legacy flat settings.yaml
+    - profile manifest settings.yaml + layered profile files
+    """
+    path = config_path or _SETTINGS_FILE
+    raw = _load_yaml_file(path)
+    local_secrets = path.parent / "secrets.env"
+    secrets = _load_secrets(local_secrets if local_secrets.exists() else _SECRETS_FILE)
+
+    if "profiles" not in raw:
+        return _resolve_env_vars(raw, secrets), [], str(path)
+
+    config_dir = path.parent
+    base_path = config_dir / "settings.base.yaml"
+    active_profiles = list(raw.get("profiles", []))
+
+    env_profiles = _parse_profile_list(os.environ.get("TRADING_BOT_PROFILE"))
+    if env_profiles:
+        active_profiles = env_profiles
+
+    extra_profiles = _parse_profile_list(os.environ.get("TRADING_BOT_EXTRA_PROFILES"))
+    for profile in extra_profiles:
+        if profile not in active_profiles:
+            active_profiles.append(profile)
+
+    merged: dict[str, Any] = {}
+    if base_path.exists():
+        merged = _load_yaml_file(base_path)
+
+    for profile_name in active_profiles:
+        profile_path = _profile_path(config_dir, profile_name)
+        if not profile_path.exists():
+            raise FileNotFoundError(
+                f"Config profile '{profile_name}' not found at {profile_path}"
+            )
+        merged = _deep_merge(merged, _load_yaml_file(profile_path))
+
+    manifest_overrides = {
+        key: value
+        for key, value in raw.items()
+        if key not in {"profiles", "overrides"}
+    }
+    if manifest_overrides:
+        merged = _deep_merge(merged, manifest_overrides)
+    if isinstance(raw.get("overrides"), dict):
+        merged = _deep_merge(merged, raw["overrides"])
+
+    return _resolve_env_vars(merged, secrets), active_profiles, str(path)
 
 
 # ---- Config models (Pydantic v2) ----
@@ -376,8 +457,10 @@ class Settings:
         settings.options.min_dte
     """
 
-    def __init__(self):
-        raw = _load_yaml()
+    def __init__(self, config_path: Path | None = None):
+        raw, active_profiles, source_path = _load_yaml(config_path)
+        self.config_path = Path(source_path)
+        self.active_profiles: list[str] = active_profiles
         self.mode: str = raw.get("mode", "paper")
         # "ibkr" | "alpaca" — single source of truth for broker selection.
         # Falls back to "alpaca" if alpaca.enabled=true (legacy compat),
@@ -421,7 +504,10 @@ class Settings:
 
     def log_config_summary(self) -> None:
         """Log all active settings at startup. Redacts sensitive fields."""
-        logger.info(f"=== Configuration Summary (mode={self.mode}, broker={self.broker or 'auto'}) ===")
+        logger.info(
+            f"=== Configuration Summary (mode={self.mode}, broker={self.broker or 'auto'}, "
+            f"profiles={self.active_profiles or ['legacy-flat']}) ==="
+        )
         sections = [
             ("ibkr", self.ibkr),
             ("database", self.database),
@@ -456,7 +542,10 @@ class Settings:
         logger.info("=== End Configuration ===")
 
     def __repr__(self):
-        return f"Settings(mode={self.mode}, ibkr_port={self.ibkr.port})"
+        return (
+            f"Settings(mode={self.mode}, trade_mode={self.trade_mode}, "
+            f"profiles={self.active_profiles or ['legacy-flat']}, ibkr_port={self.ibkr.port})"
+        )
 
 
 # ---- Singleton ----

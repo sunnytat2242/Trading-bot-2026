@@ -68,6 +68,8 @@ class MonitoringStateService:
         self._schema_ready = False
 
     async def ensure_schema(self) -> None:
+        if not db.is_initialized:
+            return
         if self._schema_ready:
             return
 
@@ -143,6 +145,8 @@ class MonitoringStateService:
         details: dict[str, Any] | None = None,
         pid: int | None = None,
     ) -> None:
+        if not db.is_initialized:
+            return
         await self.ensure_schema()
         await db.execute(
             """
@@ -163,6 +167,8 @@ class MonitoringStateService:
         *,
         payload: dict[str, Any] | None = None,
     ) -> None:
+        if not db.is_initialized:
+            return
         await self.ensure_schema()
         await db.execute(
             """
@@ -209,6 +215,8 @@ class MonitoringStateService:
         trades_executed_count: int = 0,
         metadata: dict[str, Any] | None = None,
     ) -> None:
+        if not db.is_initialized:
+            return
         await self.ensure_schema()
         payload = {
             "merged_count": int(summary.get("merged_count", 0) or 0),

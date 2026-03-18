@@ -13,12 +13,28 @@ Single source of truth for all bot configuration. Every parameter, credential, a
 
 **Import:** `from config.settings import settings`
 
-Loads `settings.yaml` and resolves `${VAR}` references from `secrets.env` or OS environment variables. Exposes a singleton `settings` object with typed attribute access.
+Loads configuration either from:
+- a legacy flat `settings.yaml`, or
+- a profile manifest `settings.yaml` composed with `settings.base.yaml` and one or more named profile files.
+
+Environment variable references `${VAR}` are resolved from `secrets.env` or OS environment variables. Exposes a singleton `settings` object with typed attribute access.
 
 **Key Functions:**
 - `_load_secrets()` — Parses `secrets.env` (key=value pairs, # comments, quotes stripped)
 - `_resolve_env_vars(obj, secrets)` — Recursively resolves `${VAR}` patterns in config values (checks secrets.env first, then OS env)
-- `_load_yaml()` — Loads and resolves `settings.yaml`
+- `_load_yaml()` — Loads and resolves either a flat config or a profile-composed config
+
+**Profile Composition:**
+- `settings.base.yaml` — shared defaults
+- `settings.paper.yaml` — paper mode
+- `settings.live.yaml` — live mode
+- `settings.alpaca-options.yaml` — Alpaca options workflow
+- `settings.alpaca-stocks.yaml` — Alpaca stocks workflow
+- `settings.test-overrides.yaml` — explicit test-only escape hatches
+
+**Manifest Env Overrides:**
+- `TRADING_BOT_PROFILE=paper,alpaca-options` — replace profile list
+- `TRADING_BOT_EXTRA_PROFILES=test-overrides` — append extra profiles
 
 **Config Dataclasses:**
 
@@ -39,11 +55,12 @@ Loads `settings.yaml` and resolves `${VAR}` references from `secrets.env` or OS 
 **Master Settings Class:**
 - `settings.mode` — `"paper"`, `"live"`, or `"dev"`
 - `settings.is_live` / `settings.is_paper` — convenience properties
+- `settings.active_profiles` — resolved profile list, or `[]` for legacy flat config
 - Singleton: `settings = Settings()` — imported everywhere
 
 ### `settings.yaml` — Configuration Values
 
-All tunable parameters with comments referencing the trading rules they implement. Sections match the dataclass names above. Additional sections not yet mapped to dataclasses:
+The active `settings.yaml` is now a manifest that names runtime profiles and optional local overrides. The shared tunables live in `settings.base.yaml` plus profile files. Additional sections not yet mapped to dataclasses:
 - `protect_mode` — Rule 3 override thresholds
 - `execution` — marketable/passive limit spread thresholds
 - `pyramiding` — 50/30/20 split with trigger percentages
