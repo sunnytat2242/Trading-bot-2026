@@ -5,6 +5,7 @@ import os
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
+from typing import Any
 
 
 ET = ZoneInfo("US/Eastern")
@@ -25,6 +26,16 @@ def write_runtime_state(status: str, **extra: object) -> None:
     payload.update(extra)
     RUNTIME_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
     RUNTIME_STATE_PATH.write_text(json.dumps(payload, sort_keys=True))
+
+
+def read_runtime_state() -> dict[str, Any] | None:
+    """Read the persisted lifecycle marker if present and valid."""
+    try:
+        return json.loads(RUNTIME_STATE_PATH.read_text())
+    except FileNotFoundError:
+        return None
+    except json.JSONDecodeError:
+        return None
 
 
 def clear_runtime_state() -> None:

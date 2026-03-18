@@ -1,0 +1,440 @@
+from __future__ import annotations
+
+import json
+import logging
+import re
+from dataclasses import dataclass, field
+from datetime import date, datetime, timezone
+from typing import Any, Optional
+
+from core.models import Direction, Regime, TradeStatus
+from data.brokers.base import BrokerPosition
+from db.connection import db
+
+logger = logging.getLogger(__name__)
+
+_OCC_OPTION_SYMBOL_RE = re.compile(
+    r"^(?P<underlying>[A-Z]+)(?P<expiry>\d{6})(?P<right>[CP])(?P<strike>\d{8})$"
+)
+
+
+@dataclass(frozen=True)
+class PositionIdentity:
+    asset_class: str
+    ticker: str
+    expiry: date | None = None
+    strike: float | None = None
+    option_side: str | None = None
+
+    def as_key(self) -> tuple:
+        strike = None if self.strike is None else round(float(self.strike), 3)
+        return (
+            self.asset_class,
+            self.ticker,
+            self.expiry.isoformat() if self.expiry else None,
+            strike,
+            self.option_side,
+        )
+
+    def label(self) -> str:
+        if self.asset_class == "option":
+            expiry = self.expiry.isoformat() if self.expiry else "?"
+            strike = f"{self.strike:g}" if self.strike is not None else "?"
+            side = self.option_side or "?"
+            return f"{self.ticker} {expiry} {strike} {side}"
+        return self.ticker
+
+
+@dataclass
+class ReconciliationItem:
+    issue_type: str
+    action: str
+    identity: PositionIdentity
+    broker_symbol: str | None = None
+    broker_qty: int | None = None
+    db_trade_id: int | None = None
+    db_qty: int | None = None
+    details: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class ReconciliationReport:
+    broker_position_count: int = 0
+    db_open_trade_count: int = 0
+    matched_count: int = 0
+    broker_only_count: int = 0
+    db_only_count: int = 0
+    qty_mismatch_count: int = 0
+    unsupported_count: int = 0
+    repair_actions_count: int = 0
+    items: list[ReconciliationItem] = field(default_factory=list)
+
+    def summary(self) -> dict[str, int]:
+        return {
+            "broker_position_count": self.broker_position_count,
+            "db_open_trade_count": self.db_open_trade_count,
+            "matched_count": self.matched_count,
+            "broker_only_count": self.broker_only_count,
+            "db_only_count": self.db_only_count,
+            "qty_mismatch_count": self.qty_mismatch_count,
+            "unsupported_count": self.unsupported_count,
+            "repair_actions_count": self.repair_actions_count,
+        }
+
+
+def parse_occ_option_symbol(symbol: str) -> Optional[PositionIdentity]:
+    match = _OCC_OPTION_SYMBOL_RE.match(symbol)
+    if not match:
+        return None
+
+    expiry = match.group("expiry")
+    try:
+        exp_date = date(
+            2000 + int(expiry[:2]),
+            int(expiry[2:4]),
+            int(expiry[4:6]),
+        )
+    except ValueError:
+        return None
+
+    return PositionIdentity(
+        asset_class="option",
+        ticker=match.group("underlying"),
+        expiry=exp_date,
+        strike=int(match.group("strike")) / 1000.0,
+        option_side=match.group("right"),
+    )
+
+
+def broker_identity(position: BrokerPosition) -> Optional[PositionIdentity]:
+    if position.asset_class == "option":
+        return parse_occ_option_symbol(position.symbol)
+    return PositionIdentity(asset_class="us_equity", ticker=position.symbol)
+
+
+def db_trade_identity(row: Any) -> PositionIdentity:
+    option_type = (row["option_type"] or "").lower()
+    if option_type == "stk" or not row["expiry"]:
+        return PositionIdentity(asset_class="us_equity", ticker=row["ticker"])
+
+    option_side = "C" if option_type in {"call", "c"} else "P"
+    return PositionIdentity(
+        asset_class="option",
+        ticker=row["ticker"],
+        expiry=row["expiry"],
+        strike=float(row["strike"]),
+        option_side=option_side,
+    )
+
+
+def signed_db_quantity(row: Any) -> int:
+    qty = abs(int(row["contracts"]))
+    return qty if row["direction"] == Direction.LONG.value else -qty
+
+
+def build_reconciliation_report(
+    broker_positions: list[BrokerPosition],
+    db_open_trades: list[Any],
+) -> ReconciliationReport:
+    report = ReconciliationReport(
+        broker_position_count=len(broker_positions),
+        db_open_trade_count=len(db_open_trades),
+    )
+
+    broker_map: dict[tuple, tuple[PositionIdentity, BrokerPosition]] = {}
+    for position in broker_positions:
+        identity = broker_identity(position)
+        if identity is None:
+            report.unsupported_count += 1
+            report.items.append(
+                ReconciliationItem(
+                    issue_type="unsupported_broker_position",
+                    action="manual_review",
+                    identity=PositionIdentity(
+                        asset_class=position.asset_class,
+                        ticker=position.symbol,
+                    ),
+                    broker_symbol=position.symbol,
+                    broker_qty=int(position.qty),
+                    details={"asset_class": position.asset_class},
+                )
+            )
+            continue
+        broker_map[identity.as_key()] = (identity, position)
+
+    db_map: dict[tuple, Any] = {}
+    for row in db_open_trades:
+        db_map[db_trade_identity(row).as_key()] = row
+
+    for key, (identity, broker_pos) in broker_map.items():
+        db_row = db_map.get(key)
+        if db_row is None:
+            report.broker_only_count += 1
+            report.items.append(
+                ReconciliationItem(
+                    issue_type="broker_only_position",
+                    action="adopt_into_db" if identity.asset_class == "us_equity" else "manual_review",
+                    identity=identity,
+                    broker_symbol=broker_pos.symbol,
+                    broker_qty=int(broker_pos.qty),
+                    details={"avg_entry_price": float(broker_pos.avg_entry_price)},
+                )
+            )
+            continue
+
+        db_qty = signed_db_quantity(db_row)
+        broker_qty = int(broker_pos.qty)
+        if db_qty != broker_qty:
+            report.qty_mismatch_count += 1
+            report.items.append(
+                ReconciliationItem(
+                    issue_type="quantity_mismatch",
+                    action="manual_review",
+                    identity=identity,
+                    broker_symbol=broker_pos.symbol,
+                    broker_qty=broker_qty,
+                    db_trade_id=int(db_row["trade_id"]),
+                    db_qty=db_qty,
+                    details={
+                        "db_option_contract": db_row["option_contract"],
+                        "db_entry_price": float(db_row["entry_price"]),
+                        "broker_avg_entry_price": float(broker_pos.avg_entry_price),
+                    },
+                )
+            )
+            continue
+
+        report.matched_count += 1
+
+    for key, db_row in db_map.items():
+        if key in broker_map:
+            continue
+        identity = db_trade_identity(db_row)
+        report.db_only_count += 1
+        report.items.append(
+            ReconciliationItem(
+                issue_type="db_only_open_trade",
+                action="manual_review",
+                identity=identity,
+                db_trade_id=int(db_row["trade_id"]),
+                db_qty=signed_db_quantity(db_row),
+                details={
+                    "option_contract": db_row["option_contract"],
+                    "entry_time": db_row["entry_time"].isoformat(),
+                    "entry_price": float(db_row["entry_price"]),
+                },
+            )
+        )
+
+    return report
+
+
+class StartupReconciliationService:
+    def __init__(self, service_name: str = "run_paper"):
+        self.service_name = service_name
+        self._schema_ready = False
+
+    async def ensure_schema(self) -> None:
+        if not db.is_initialized:
+            return
+        if self._schema_ready:
+            return
+
+        statements = [
+            """
+            CREATE TABLE IF NOT EXISTS position_reconciliations (
+                reconciliation_id BIGSERIAL PRIMARY KEY,
+                service_name TEXT NOT NULL,
+                mode TEXT NOT NULL DEFAULT 'startup',
+                started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                finished_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                broker_position_count INTEGER NOT NULL DEFAULT 0,
+                db_open_trade_count INTEGER NOT NULL DEFAULT 0,
+                matched_count INTEGER NOT NULL DEFAULT 0,
+                broker_only_count INTEGER NOT NULL DEFAULT 0,
+                db_only_count INTEGER NOT NULL DEFAULT 0,
+                qty_mismatch_count INTEGER NOT NULL DEFAULT 0,
+                unsupported_count INTEGER NOT NULL DEFAULT 0,
+                repair_actions_count INTEGER NOT NULL DEFAULT 0,
+                metadata JSONB NOT NULL DEFAULT '{}'::jsonb
+            )
+            """,
+            """
+            CREATE INDEX IF NOT EXISTS idx_position_reconciliations_service_time
+            ON position_reconciliations(service_name, started_at DESC)
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS position_reconciliation_items (
+                item_id BIGSERIAL PRIMARY KEY,
+                reconciliation_id BIGINT NOT NULL REFERENCES position_reconciliations(reconciliation_id) ON DELETE CASCADE,
+                issue_type TEXT NOT NULL,
+                action TEXT NOT NULL,
+                asset_class TEXT NOT NULL,
+                ticker TEXT NOT NULL,
+                broker_symbol TEXT,
+                broker_qty INTEGER,
+                db_trade_id INTEGER,
+                db_qty INTEGER,
+                details JSONB NOT NULL DEFAULT '{}'::jsonb,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+            """,
+            """
+            CREATE INDEX IF NOT EXISTS idx_position_reconciliation_items_reconciliation
+            ON position_reconciliation_items(reconciliation_id, created_at)
+            """,
+        ]
+        for statement in statements:
+            await db.execute(statement)
+        self._schema_ready = True
+
+    async def reconcile_startup_positions(self, broker_positions: list[BrokerPosition]) -> ReconciliationReport:
+        await self.ensure_schema()
+        db_open_trades = await db.fetch(
+            """
+            SELECT
+                t.trade_id,
+                i.ticker,
+                t.direction,
+                t.option_type,
+                t.option_contract,
+                t.strike,
+                t.expiry,
+                t.contracts,
+                t.entry_price,
+                t.entry_time
+            FROM trades t
+            JOIN instruments i ON t.instrument_id = i.instrument_id
+            WHERE t.status = 'open'
+            """
+        )
+
+        report = build_reconciliation_report(broker_positions, db_open_trades)
+
+        for item in report.items:
+            if item.issue_type != "broker_only_position":
+                continue
+            if item.identity.asset_class != "us_equity":
+                continue
+            trade_id = await self._adopt_broker_stock_position(item)
+            item.db_trade_id = trade_id
+            item.action = "adopted_into_db"
+            report.repair_actions_count += 1
+
+        await self._persist_report(report)
+        return report
+
+    async def _adopt_broker_stock_position(self, item: ReconciliationItem) -> int:
+        instrument_id = await db.fetchval(
+            """
+            INSERT INTO instruments (ticker, name, in_watchlist)
+            VALUES ($1, $1, false)
+            ON CONFLICT (ticker) DO UPDATE SET updated_at = NOW()
+            RETURNING instrument_id
+            """,
+            item.identity.ticker,
+        )
+
+        avg_entry_price = float(item.details.get("avg_entry_price", 0) or 0)
+        qty = abs(int(item.broker_qty or 0))
+        direction = Direction.LONG.value if (item.broker_qty or 0) >= 0 else Direction.SHORT.value
+
+        trade_id = await db.fetchval(
+            """
+            INSERT INTO trades (
+                instrument_id, option_contract, direction, option_type,
+                strike, expiry, dte_at_entry, entry_time, entry_price,
+                contracts, planned_risk, slippage_entry, status,
+                regime, ml_confidence, alpha_score, fingerprint, signal_source
+            ) VALUES (
+                $1, $2, $3, $4, $5, NULL, 0, $6, $7,
+                $8, NULL, 0.0, $9,
+                $10, NULL, NULL, $11::jsonb, $12
+            )
+            RETURNING trade_id
+            """,
+            instrument_id,
+            f"STOCK:{item.identity.ticker}:BROKER_RECON",
+            direction,
+            "stk",
+            avg_entry_price,
+            datetime.now(timezone.utc),
+            avg_entry_price,
+            qty,
+            TradeStatus.OPEN.value,
+            Regime.UNKNOWN.value,
+            "{}",
+            "startup_reconcile",
+        )
+        logger.warning(
+            "Reconciliation adopted live broker position into trades table: "
+            "trade_id=%s ticker=%s qty=%s direction=%s entry_price=%.4f",
+            trade_id,
+            item.identity.ticker,
+            qty,
+            direction,
+            avg_entry_price,
+        )
+        return int(trade_id)
+
+    async def _persist_report(self, report: ReconciliationReport) -> None:
+        reconciliation_id = await db.fetchval(
+            """
+            INSERT INTO position_reconciliations (
+                service_name, mode, started_at, finished_at,
+                broker_position_count, db_open_trade_count, matched_count,
+                broker_only_count, db_only_count, qty_mismatch_count,
+                unsupported_count, repair_actions_count, metadata
+            ) VALUES (
+                $1, 'startup', NOW(), NOW(),
+                $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb
+            )
+            RETURNING reconciliation_id
+            """,
+            self.service_name,
+            report.broker_position_count,
+            report.db_open_trade_count,
+            report.matched_count,
+            report.broker_only_count,
+            report.db_only_count,
+            report.qty_mismatch_count,
+            report.unsupported_count,
+            report.repair_actions_count,
+            json.dumps(report.summary()),
+        )
+
+        if report.items:
+            await db.executemany(
+                """
+                INSERT INTO position_reconciliation_items (
+                    reconciliation_id, issue_type, action, asset_class, ticker,
+                    broker_symbol, broker_qty, db_trade_id, db_qty, details
+                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb)
+                """,
+                [
+                    (
+                        int(reconciliation_id),
+                        item.issue_type,
+                        item.action,
+                        item.identity.asset_class,
+                        item.identity.ticker,
+                        item.broker_symbol,
+                        item.broker_qty,
+                        item.db_trade_id,
+                        item.db_qty,
+                        json.dumps(
+                            {
+                                **item.details,
+                                "label": item.identity.label(),
+                                "expiry": item.identity.expiry.isoformat() if item.identity.expiry else None,
+                                "strike": item.identity.strike,
+                                "option_side": item.identity.option_side,
+                            }
+                        ),
+                    )
+                    for item in report.items
+                ],
+            )
+
+
+startup_reconciliation_service = StartupReconciliationService()

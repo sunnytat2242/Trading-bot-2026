@@ -286,6 +286,44 @@ CREATE INDEX IF NOT EXISTS idx_service_events_service_time
 CREATE INDEX IF NOT EXISTS idx_service_events_type_time
     ON service_events(event_type, created_at DESC);
 
+CREATE TABLE IF NOT EXISTS position_reconciliations (
+    reconciliation_id BIGSERIAL PRIMARY KEY,
+    service_name TEXT NOT NULL,
+    mode TEXT NOT NULL DEFAULT 'startup',
+    started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    finished_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    broker_position_count INTEGER NOT NULL DEFAULT 0,
+    db_open_trade_count INTEGER NOT NULL DEFAULT 0,
+    matched_count INTEGER NOT NULL DEFAULT 0,
+    broker_only_count INTEGER NOT NULL DEFAULT 0,
+    db_only_count INTEGER NOT NULL DEFAULT 0,
+    qty_mismatch_count INTEGER NOT NULL DEFAULT 0,
+    unsupported_count INTEGER NOT NULL DEFAULT 0,
+    repair_actions_count INTEGER NOT NULL DEFAULT 0,
+    metadata JSONB NOT NULL DEFAULT '{}'::jsonb
+);
+
+CREATE INDEX IF NOT EXISTS idx_position_reconciliations_service_time
+    ON position_reconciliations(service_name, started_at DESC);
+
+CREATE TABLE IF NOT EXISTS position_reconciliation_items (
+    item_id BIGSERIAL PRIMARY KEY,
+    reconciliation_id BIGINT NOT NULL REFERENCES position_reconciliations(reconciliation_id) ON DELETE CASCADE,
+    issue_type TEXT NOT NULL,
+    action TEXT NOT NULL,
+    asset_class TEXT NOT NULL,
+    ticker TEXT NOT NULL,
+    broker_symbol TEXT,
+    broker_qty INTEGER,
+    db_trade_id INTEGER,
+    db_qty INTEGER,
+    details JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_position_reconciliation_items_reconciliation
+    ON position_reconciliation_items(reconciliation_id, created_at);
+
 CREATE TABLE IF NOT EXISTS scan_cycles (
     cycle_id BIGSERIAL PRIMARY KEY,
     service_name TEXT NOT NULL,

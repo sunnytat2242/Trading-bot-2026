@@ -233,6 +233,16 @@ class MonitoringQueries:
                 ORDER BY heartbeat_at DESC
                 LIMIT 1
             """)
+            try:
+                latest_reconciliation = await db.fetchrow("""
+                    SELECT *
+                    FROM position_reconciliations
+                    WHERE service_name = 'run_paper'
+                    ORDER BY started_at DESC
+                    LIMIT 1
+                """)
+            except Exception:
+                latest_reconciliation = None
 
             return {
                 "db_ok": db_ok,
@@ -243,6 +253,7 @@ class MonitoringQueries:
                 "service_pid": latest_status["pid"] if latest_status else None,
                 "heartbeat_at": latest_status["heartbeat_at"] if latest_status else None,
                 "heartbeat_details": latest_status["details"] if latest_status else {},
+                "latest_reconciliation": dict(latest_reconciliation) if latest_reconciliation else None,
             }
         except Exception as e:
             logger.error(f"get_system_health failed: {e}")
@@ -278,6 +289,22 @@ class MonitoringQueries:
             """, service_name)
         except Exception as e:
             logger.error(f"get_latest_scan_cycle failed: {e}")
+            return None
+
+    async def get_latest_reconciliation(
+        self,
+        service_name: str = "run_paper",
+    ) -> Optional[asyncpg.Record]:
+        try:
+            return await db.fetchrow("""
+                SELECT *
+                FROM position_reconciliations
+                WHERE service_name = $1
+                ORDER BY started_at DESC
+                LIMIT 1
+            """, service_name)
+        except Exception as e:
+            logger.error(f"get_latest_reconciliation failed: {e}")
             return None
 
     # ── Weekly stats ──────────────────────────────────────────────

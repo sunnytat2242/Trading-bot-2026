@@ -19,6 +19,7 @@ Startup sequence:
 import asyncio
 import logging
 import math
+import os
 import signal
 import sys
 import traceback
@@ -36,7 +37,12 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from config.settings import settings
 from app.process_bootstrap import configure_process_logging, install_process_guards
-from app.runtime_state import append_bootstrap_log, clear_runtime_state, write_runtime_state
+from app.runtime_state import (
+    append_bootstrap_log,
+    clear_runtime_state,
+    read_runtime_state,
+    write_runtime_state,
+)
 from app.service_lock import acquire_instance_lock, release_instance_lock
 from engine.scan_cycle import ScanCycleDependencies, run_full_scan_cycle as run_engine_scan_cycle
 from core.events import event_bus, EventType
@@ -61,6 +67,7 @@ from risk.kill_switch import kill_switch
 from risk.drawdown_tracker import drawdown_tracker
 from risk.position_sizer import calculate_position_size
 from execution.service import execution_service
+from execution.reconciliation import startup_reconciliation_service
 from execution.order_manager import order_manager
 from execution.pyramid_manager import pyramid_manager
 from execution.stop_manager import stop_manager
@@ -333,85 +340,88 @@ async def _get_nearest_earnings_date(ticker: str) -> "date_type | None":
     return nearest
 
 
-async def _reconcile_broker_positions() -> None:
-    """
-    Adopt live broker stock positions into the trades table at startup.
+def _is_pid_running(pid: int) -> bool:
+    try:
+        import os
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
 
-    This ensures externally created positions are visible to the monitor loop.
-    It does not recreate in-memory stop state for legacy positions.
-    """
+
+async def _run_startup_reconciliation() -> dict:
+    """Reconcile broker positions against DB state and persist a startup report."""
     live_positions = await execution_broker.get_positions()
-    if not live_positions:
-        return
+    report = await startup_reconciliation_service.reconcile_startup_positions(live_positions)
 
-    open_trade_rows = await db.fetch(
-        """
-        SELECT i.ticker
-        FROM trades t
-        JOIN instruments i ON t.instrument_id = i.instrument_id
-        WHERE t.status = 'open'
-        """
+    summary = report.summary()
+    logger.info(
+        "[reconcile] Startup reconciliation: matched=%s broker_only=%s db_only=%s "
+        "qty_mismatch=%s repaired=%s unsupported=%s",
+        summary["matched_count"],
+        summary["broker_only_count"],
+        summary["db_only_count"],
+        summary["qty_mismatch_count"],
+        summary["repair_actions_count"],
+        summary["unsupported_count"],
     )
-    tracked_tickers = {row["ticker"] for row in open_trade_rows}
 
-    for position in live_positions:
-        if position.asset_class != "us_equity":
-            logger.warning(
-                f"[reconcile] Skipping unsupported asset class for {position.symbol}: "
-                f"{position.asset_class}"
-            )
+    for item in report.items:
+        level = logger.warning if item.issue_type in {"db_only_open_trade", "quantity_mismatch", "unsupported_broker_position"} else logger.info
+        level(
+            "[reconcile] %s action=%s label=%s broker_qty=%s db_qty=%s db_trade_id=%s",
+            item.issue_type,
+            item.action,
+            item.identity.label(),
+            item.broker_qty,
+            item.db_qty,
+            item.db_trade_id,
+        )
+
+    await monitoring_state.record_event(
+        "INFO",
+        "STARTUP_RECONCILIATION_COMPLETE",
+        (
+            "Startup reconciliation completed: "
+            f"matched={summary['matched_count']} "
+            f"broker_only={summary['broker_only_count']} "
+            f"db_only={summary['db_only_count']} "
+            f"qty_mismatch={summary['qty_mismatch_count']} "
+            f"repaired={summary['repair_actions_count']}"
+        ),
+        payload=summary,
+    )
+
+    for item in report.items:
+        if item.issue_type == "broker_only_position" and item.action == "adopted_into_db":
+            severity = "INFO"
+            event_type = "STARTUP_RECONCILE_ADOPTED"
+        elif item.issue_type == "unsupported_broker_position":
+            severity = "WARNING"
+            event_type = "STARTUP_RECONCILE_UNSUPPORTED"
+        elif item.issue_type == "db_only_open_trade":
+            severity = "WARNING"
+            event_type = "STARTUP_RECONCILE_DB_ONLY"
+        elif item.issue_type == "quantity_mismatch":
+            severity = "WARNING"
+            event_type = "STARTUP_RECONCILE_QTY_MISMATCH"
+        else:
             continue
-
-        if position.symbol in tracked_tickers:
-            continue
-
-        side = position.raw.get("side", "long") if position.raw else "long"
-        direction = Direction.LONG if side == "long" else Direction.SHORT
-
-        instrument_id = await db.fetchval(
-            """
-            INSERT INTO instruments (ticker, name, in_watchlist)
-            VALUES ($1, $1, false)
-            ON CONFLICT (ticker) DO UPDATE SET updated_at = NOW()
-            RETURNING instrument_id
-            """,
-            position.symbol,
+        await monitoring_state.record_event(
+            severity,
+            event_type,
+            f"{item.identity.label()} ({item.action})",
+            payload={
+                "asset_class": item.identity.asset_class,
+                "ticker": item.identity.ticker,
+                "broker_qty": item.broker_qty,
+                "db_qty": item.db_qty,
+                "db_trade_id": item.db_trade_id,
+                **item.details,
+            },
         )
 
-        trade_id = await db.fetchval(
-            """
-            INSERT INTO trades (
-                instrument_id, option_contract, direction, option_type,
-                strike, expiry, dte_at_entry, entry_time, entry_price,
-                contracts, planned_risk, slippage_entry, status,
-                regime, ml_confidence, alpha_score, fingerprint, signal_source
-            ) VALUES (
-                $1, $2, $3, $4, $5, NULL, 0, $6, $7,
-                $8, NULL, 0.0, $9,
-                $10, NULL, NULL, $11::jsonb, $12
-            )
-            RETURNING trade_id
-            """,
-            instrument_id,
-            f"STOCK:{position.symbol}:BROKER_RECON",
-            direction.value,
-            "stk",
-            float(position.avg_entry_price),
-            datetime.now(timezone.utc),
-            float(position.avg_entry_price),
-            abs(int(position.qty)),
-            TradeStatus.OPEN.value,
-            Regime.UNKNOWN.value,
-            "{}",
-            "startup_reconcile",
-        )
-
-        tracked_tickers.add(position.symbol)
-        logger.warning(
-            f"[reconcile] Adopted live broker position into trades table: "
-            f"trade_id={trade_id} ticker={position.symbol} qty={abs(int(position.qty))} "
-            f"direction={direction.value} entry_price={float(position.avg_entry_price):.4f}"
-        )
+    return summary
 
 
 async def _monitor_open_positions() -> None:
@@ -659,6 +669,7 @@ async def _position_monitor_loop() -> None:
 
 async def startup() -> bool:
     """Initialize all systems. Returns False if any critical step fails."""
+    previous_state = read_runtime_state()
     append_bootstrap_log("startup: begin")
     write_runtime_state("starting")
 
@@ -690,15 +701,39 @@ async def startup() -> bool:
             append_bootstrap_log("startup: database health check failed")
             return False
         await execution_service.ensure_schema()
+        await startup_reconciliation_service.ensure_schema()
         await monitoring_state.ensure_schema()
+        stale_runtime_recovered = False
+        stale_runtime_details = None
+        if previous_state and previous_state.get("pid") != os.getpid():
+            previous_pid = int(previous_state.get("pid", 0) or 0)
+            if previous_pid and not _is_pid_running(previous_pid):
+                stale_runtime_recovered = True
+                stale_runtime_details = {
+                    "previous_pid": previous_pid,
+                    "previous_status": previous_state.get("status"),
+                    "updated_at": previous_state.get("updated_at"),
+                }
+                append_bootstrap_log(
+                    f"startup: replacing stale runtime state pid={previous_pid} "
+                    f"status={previous_state.get('status', 'unknown')}"
+                )
         await monitoring_state.write_heartbeat(
             "starting",
             details={
                 "mode": settings.mode,
                 "broker": settings.broker,
                 "trade_mode": settings.trade_mode,
+                "stale_runtime_recovered": stale_runtime_recovered,
             },
         )
+        if stale_runtime_recovered and stale_runtime_details:
+            await monitoring_state.record_event(
+                "WARNING",
+                "STALE_RUNTIME_STATE_RECOVERED",
+                "Recovered stale runtime state from prior dead process",
+                payload=stale_runtime_details,
+            )
         logger.info("Database connected")
         append_bootstrap_log("startup: database connected")
 
@@ -725,7 +760,7 @@ async def startup() -> bool:
             f"equity=${acct.equity:,.0f} buying_power=${acct.buying_power:,.0f}"
         )
 
-        await _reconcile_broker_positions()
+        reconciliation_summary = await _run_startup_reconciliation()
 
         # IBKR-specific: verify we are on a paper account
         if broker_name == "ibkr":
@@ -773,6 +808,8 @@ async def startup() -> bool:
                 "market_open": market_clock.is_market_open(),
                 "broker": _BROKER_NAME,
                 "trade_mode": settings.trade_mode,
+                "startup_reconciliation": reconciliation_summary,
+                "stale_runtime_recovered": stale_runtime_recovered,
             },
         )
         await monitoring_state.record_event(

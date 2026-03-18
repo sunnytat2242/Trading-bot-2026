@@ -268,6 +268,7 @@ class MonitoringStateService:
     ) -> OperatorSnapshot:
         health = await monitoring_queries.get_system_health()
         heartbeat = await monitoring_queries.get_latest_service_heartbeat(self.service_name)
+        reconciliation = await monitoring_queries.get_latest_reconciliation(self.service_name)
 
         if market_clock.is_market_open():
             market_label = "Market OPEN"
@@ -296,6 +297,15 @@ class MonitoringStateService:
             trade_mode=settings.trade_mode,
             details=heartbeat["details"] if heartbeat and heartbeat["details"] else {},
         )
+        if reconciliation:
+            snapshot.details["startup_reconciliation"] = {
+                "started_at": reconciliation["started_at"].isoformat() if reconciliation["started_at"] else None,
+                "matched_count": reconciliation["matched_count"],
+                "broker_only_count": reconciliation["broker_only_count"],
+                "db_only_count": reconciliation["db_only_count"],
+                "qty_mismatch_count": reconciliation["qty_mismatch_count"],
+                "repair_actions_count": reconciliation["repair_actions_count"],
+            }
 
         try:
             account = await execution_broker.get_account()
