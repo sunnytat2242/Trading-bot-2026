@@ -1,0 +1,244 @@
+"""
+Lightweight read-only monitoring agent for paper trading sessions.
+
+Purpose:
+    - Observe the bot without affecting trading logic
+    - Summarize why trades were taken, skipped, and exited
+    - Surface obvious warnings/errors during the session
+
+Usage:
+    python scripts/monitor_agent.py
+    python scripts/monitor_agent.py --telegram
+    python scripts/monitor_agent.py --once
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import logging
+import sys
+from collections import Counter
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Optional
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(PROJECT_ROOT))
+LOG_DIR = PROJECT_ROOT / "logs"
+
+from config.settings import settings
+from db.connection import db
+from monitoring.db_queries import MonitoringQueries
+
+logger = logging.getLogger("monitor_agent")
+
+
+@dataclass
+class LogEvent:
+    kind: str
+    ticker: str = ""
+    reason: str = ""
+    raw: str = ""
+
+
+class LogTail:
+    """Track appended lines from a log file using a persistent byte offset."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        self.offset = 0
+
+    def read_new_lines(self) -> list[str]:
+        if not self.path.exists():
+            return []
+
+        size = self.path.stat().st_size
+        if size < self.offset:
+            # Log rotated/truncated.
+            self.offset = 0
+
+        with self.path.open("r", encoding="utf-8", errors="replace") as f:
+            f.seek(self.offset)
+            lines = f.readlines()
+            self.offset = f.tell()
+        return [line.rstrip("\n") for line in lines]
+
+
+def parse_log_event(line: str) -> Optional[LogEvent]:
+    """Extract simple monitoring events from existing log lines."""
+    stripped = line.strip()
+    if not stripped:
+        return None
+
+    # Structured rejection log from signal_gate.
+    if '{"event": "trade_rejected"' in stripped or '"event": "trade_rejected"' in stripped:
+        try:
+            json_start = stripped.index("{")
+            payload = json.loads(stripped[json_start:])
+            return LogEvent(
+                kind="skipped",
+                ticker=str(payload.get("ticker", "")),
+                reason=str(payload.get("gate", payload.get("failing_value", ""))),
+                raw=stripped,
+            )
+        except Exception:
+            pass
+
+    if "Recorded stock trade:" in stripped or "Recorded trade entry:" in stripped:
+        ticker = ""
+        parts = stripped.split()
+        for idx, part in enumerate(parts):
+            if part in {"trade:", "entry:"} and idx + 2 < len(parts):
+                ticker = parts[idx + 2]
+        if not ticker and parts:
+            ticker = parts[-1]
+        return LogEvent(kind="traded", ticker=ticker, reason="entry_recorded", raw=stripped)
+
+    if "Signal APPROVED:" in stripped:
+        after = stripped.split("Signal APPROVED:", 1)[1].strip()
+        ticker = after.split()[0] if after else ""
+        return LogEvent(kind="approved", ticker=ticker, reason="signal_approved", raw=stripped)
+
+    if "STOP triggered:" in stripped:
+        ticker = ""
+        reason = ""
+        parts = stripped.split()
+        for idx, part in enumerate(parts):
+            if "reason=" in part:
+                reason = part.split("reason=", 1)[1]
+            if part.startswith("trade_id=") and idx + 1 < len(parts):
+                ticker = parts[idx + 1]
+        return LogEvent(kind="exited", ticker=ticker, reason=reason or "stop", raw=stripped)
+
+    if "EARNINGS PROXIMITY:" in stripped:
+        after = stripped.split("EARNINGS PROXIMITY:", 1)[1].strip()
+        ticker = after.split()[0] if after else ""
+        return LogEvent(kind="exited", ticker=ticker, reason="earnings_proximity", raw=stripped)
+
+    if "MAX HOLD BREACHED:" in stripped:
+        after = stripped.split("MAX HOLD BREACHED:", 1)[1].strip()
+        ticker = after.split()[0] if after else ""
+        return LogEvent(kind="exited", ticker=ticker, reason="max_hold_period", raw=stripped)
+
+    if "Signal BLOCKED:" in stripped:
+        after = stripped.split("Signal BLOCKED:", 1)[1].strip()
+        ticker = after.split()[0] if after else ""
+        return LogEvent(kind="blocked_summary", ticker=ticker, reason="signal_blocked", raw=stripped)
+
+    if "ERROR" in stripped or "CRITICAL" in stripped:
+        return LogEvent(kind="warning", reason="error_or_critical", raw=stripped)
+
+    return None
+
+
+class MonitorAgent:
+    def __init__(self, send_telegram: bool = False):
+        self.send_telegram = send_telegram
+        self.queries = MonitoringQueries()
+        self.log_tails = [
+            LogTail(LOG_DIR / "run_paper.log"),
+            LogTail(PROJECT_ROOT / "trading_bot.log"),
+            LogTail(LOG_DIR / "scheduler.log"),
+        ]
+        self.traded = Counter()
+        self.skipped = Counter()
+        self.exited = Counter()
+        self.warnings = 0
+
+    async def _send_message(self, text: str) -> None:
+        print(text, flush=True)
+        if not self.send_telegram or not settings.telegram.enabled:
+            return
+        try:
+            import telegram
+
+            bot = telegram.Bot(token=settings.telegram.bot_token)
+            await bot.send_message(chat_id=settings.telegram.chat_id, text=text)
+        except Exception as exc:
+            logger.warning("Monitor agent Telegram send failed: %s", exc)
+
+    async def process_new_logs(self) -> None:
+        for tail in self.log_tails:
+            for line in tail.read_new_lines():
+                event = parse_log_event(line)
+                if not event:
+                    continue
+                if event.kind == "traded":
+                    self.traded[event.ticker or "UNKNOWN"] += 1
+                elif event.kind == "skipped":
+                    self.skipped[event.reason or "unknown"] += 1
+                elif event.kind == "exited":
+                    self.exited[event.reason or "unknown"] += 1
+                elif event.kind == "warning":
+                    self.warnings += 1
+
+    async def build_summary(self) -> str:
+        daily = await self.queries.get_daily_summary()
+        open_positions = await self.queries.get_open_positions()
+        health = await self.queries.get_system_health()
+
+        skipped_top = ", ".join(
+            f"{gate}={count}" for gate, count in self.skipped.most_common(3)
+        ) or "none"
+        traded_top = ", ".join(
+            f"{ticker}={count}" for ticker, count in self.traded.most_common(3)
+        ) or "none"
+        exited_top = ", ".join(
+            f"{reason}={count}" for reason, count in self.exited.most_common(3)
+        ) or "none"
+
+        return (
+            "Monitor Summary\n"
+            f"Trades today: {daily.get('trade_count', 0)}\n"
+            f"Open positions: {len(open_positions)}\n"
+            f"Realized PnL: {daily.get('realized_pnl', 0)}\n"
+            f"Top traded: {traded_top}\n"
+            f"Top skipped: {skipped_top}\n"
+            f"Top exits: {exited_top}\n"
+            f"Recent warnings/errors: {health.get('recent_errors_1h', 0)} db, {self.warnings} log"
+        )
+
+    async def run(self, poll_sec: int, summary_sec: int, once: bool = False) -> None:
+        await db.init()
+        try:
+            next_summary = asyncio.get_running_loop().time()
+            while True:
+                await self.process_new_logs()
+
+                now = asyncio.get_running_loop().time()
+                if now >= next_summary:
+                    summary = await self.build_summary()
+                    await self._send_message(summary)
+                    next_summary = now + summary_sec
+
+                if once:
+                    break
+                await asyncio.sleep(poll_sec)
+        finally:
+            await db.close()
+
+
+def setup_logging() -> None:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    )
+
+
+async def main() -> None:
+    parser = argparse.ArgumentParser(description="Read-only trading bot monitor agent")
+    parser.add_argument("--telegram", action="store_true", help="Send summaries to Telegram")
+    parser.add_argument("--once", action="store_true", help="Run one scan and emit one summary")
+    parser.add_argument("--poll-sec", type=int, default=30, help="Log polling interval in seconds")
+    parser.add_argument("--summary-sec", type=int, default=300, help="Summary interval in seconds")
+    args = parser.parse_args()
+
+    setup_logging()
+    agent = MonitorAgent(send_telegram=args.telegram)
+    await agent.run(args.poll_sec, args.summary_sec, once=args.once)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

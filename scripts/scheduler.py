@@ -35,6 +35,7 @@ logger = logging.getLogger("scheduler")
 # ---- Global state for signal handling ----
 _shutdown_requested = False
 _trading_proc: subprocess.Popen | None = None
+_monitor_proc: subprocess.Popen | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -49,6 +50,9 @@ def handle_sigterm(signum, frame):
     if _trading_proc is not None and _trading_proc.poll() is None:
         logger.info("Terminating trading bot subprocess...")
         _trading_proc.terminate()
+    if _monitor_proc is not None and _monitor_proc.poll() is None:
+        logger.info("Terminating monitor agent subprocess...")
+        _monitor_proc.terminate()
 
 
 signal.signal(signal.SIGTERM, handle_sigterm)
@@ -148,6 +152,31 @@ async def launch_trading_bot() -> subprocess.Popen:
     )
     _trading_proc = proc
     logger.info(f"Trading bot started — PID {proc.pid}")
+    return proc
+
+
+async def launch_monitor_agent() -> subprocess.Popen:
+    """Launch the read-only monitor agent as a subprocess."""
+    global _monitor_proc
+
+    python = PROJECT_DIR / ".venv" / "bin" / "python"
+    script = PROJECT_DIR / "scripts" / "monitor_agent.py"
+    log_dir = PROJECT_DIR / "logs"
+    log_dir.mkdir(exist_ok=True)
+    log_file = log_dir / "monitor_agent.log"
+
+    logger.info(f"Launching: {python} {script} --telegram")
+    logger.info(f"Monitor log file: {log_file}")
+
+    fh = open(log_file, "a")
+    proc = subprocess.Popen(
+        [str(python), str(script), "--telegram"],
+        stdout=fh,
+        stderr=subprocess.STDOUT,
+        cwd=str(PROJECT_DIR),
+    )
+    _monitor_proc = proc
+    logger.info(f"Monitor agent started — PID {proc.pid}")
     return proc
 
 
@@ -253,11 +282,12 @@ async def main() -> None:
     if _shutdown_requested:
         return
 
-    # 7. Launch trading bot
+    # 7. Launch trading bot + read-only monitor agent
     await send_telegram("\ud83d\ude80 Launching trading bot...")
     proc = await launch_trading_bot()
+    monitor_proc = await launch_monitor_agent()
 
-    # 8. Monitor subprocess during market hours
+    # 8. Monitor subprocesses during market hours
     restart_count = 0
     while not _shutdown_requested:
         close_time = get_close_time()
@@ -289,9 +319,16 @@ async def main() -> None:
                 logger.error(f"Trading bot crashed {restart_count} times — giving up")
                 break
 
+        if monitor_proc.poll() is not None:
+            logger.warning(
+                "Monitor agent exited with code %s — continuing without monitor",
+                monitor_proc.returncode,
+            )
+            monitor_proc = subprocess.Popen(["/usr/bin/true"])
+
         await asyncio.sleep(60)
 
-    # 9. Graceful shutdown of trading bot
+    # 9. Graceful shutdown of trading bot + monitor agent
     if proc.poll() is None:
         await send_telegram("\ud83d\udd04 Market closed. Shutting down trading bot...")
         logger.info("Terminating trading bot subprocess")
@@ -303,6 +340,17 @@ async def main() -> None:
             logger.warning("Trading bot did not exit within 30s — killing")
             proc.kill()
             proc.wait()
+
+    if monitor_proc.poll() is None:
+        logger.info("Terminating monitor agent subprocess")
+        monitor_proc.terminate()
+        try:
+            monitor_proc.wait(timeout=15)
+            logger.info(f"Monitor agent exited cleanly (code {monitor_proc.returncode})")
+        except subprocess.TimeoutExpired:
+            logger.warning("Monitor agent did not exit within 15s — killing")
+            monitor_proc.kill()
+            monitor_proc.wait()
 
     # 10. Day complete
     await send_telegram("\u2705 Day complete. Scheduler shutting down.")
