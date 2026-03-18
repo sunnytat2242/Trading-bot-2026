@@ -230,6 +230,46 @@ All parameters live in `config/settings.yaml` — the single source of truth.
 ```yaml
 # In config/settings.yaml
 mode: paper  # paper | live | dev
+broker: alpaca  # alpaca | ibkr
+trade_mode: stocks  # stocks | options
+```
+
+### Most Important Runtime Settings
+
+These are the settings you'll change most often in [`config/settings.yaml`](/Users/sirichaparala/Desktop/Trading-bot-2026/config/settings.yaml):
+
+| Setting | Example | What it does |
+|---------|---------|--------------|
+| `mode` | `paper` | Chooses paper vs live behavior |
+| `broker` | `alpaca` | Selects the execution/data broker |
+| `trade_mode` | `stocks` or `options` | Chooses stock workflow vs options workflow |
+| `ai_verdict.max_latency_ms` | `7000` | Max wait time for the AI verdict before default reject |
+| `options.min_dte` | `7` | Prevents very short-dated options |
+| `options.preferred_dte_min` / `options.preferred_dte_max` | `14` / `30` | Preferred expiration window |
+| `options.delta_min` / `options.delta_max` | `0.30` / `0.50` | Target delta range for option selection |
+| `options.max_spread_pct` | `0.10` | Hard spread-percent cap for options |
+| `options.max_spread_abs` | `0.15` | Base absolute spread cap; high-premium options may use a wider effective cap in code |
+
+### Paper-Test Overrides
+
+These are test-only switches for paper sessions. They are useful for dry runs and late-day validation, but they should normally stay `false`.
+
+| Setting | Purpose |
+|---------|---------|
+| `paper_test_ignore_fomc` | Allows paper entries even on FOMC days |
+| `paper_test_ignore_kill_switch` | Prevents the paper kill switch from shutting the bot down |
+| `paper_test_ignore_close_window` | Allows paper entries inside the normal last-15-minutes no-trade window |
+
+Example:
+
+```yaml
+mode: paper
+broker: alpaca
+trade_mode: options
+
+paper_test_ignore_fomc: true
+paper_test_ignore_kill_switch: true
+paper_test_ignore_close_window: true
 ```
 
 ### IBKR Port Configuration
@@ -261,7 +301,7 @@ python scripts/run_paper.py
 **Startup sequence:**
 1. Connects to PostgreSQL, runs health check
 2. Loads persisted PDT state from database
-3. Connects to IBKR paper account
+3. Connects to the configured broker (`alpaca` or `ibkr`)
 4. Retrieves account summary
 5. Wires event bus (fills → PDT counter + kill switch)
 6. Starts corporate action pipeline
@@ -289,7 +329,7 @@ Press `Ctrl+C` — triggers graceful shutdown:
 2. Stops Telegram monitoring agent
 3. Cancels all persistent data streams
 4. Stops corporate action pipeline
-5. Disconnects from IBKR
+5. Disconnects from the configured broker
 6. Closes database connection pool
 
 ### Other Scripts
@@ -329,10 +369,22 @@ TELEGRAM_CHAT_ID=your_chat_id_here
 | Kill Switch Triggered | Daily loss cap hit | Action needed |
 | PDT Limit Reached | 3 day trades in 5 days | Warning |
 | Regime Changed | Market regime shift | Info |
-| Data Gap Detected | No bars for 15+ min during market hours | Action needed |
+| Data Gap Detected | Missing expected live data for non-Alpaca workflows | Action needed |
 | Database Unreachable | DB health check fails | Action needed |
 | Daily EOD Summary | 4:05 PM ET every trading day | Info |
 | Bot Started / Shutdown | Startup and graceful shutdown | Info |
+
+Additional operator updates now include:
+
+- startup notifications
+- scan summaries after each cycle
+- AI health summary in scan updates
+- open-position / account heartbeat updates during market hours
+
+Notes:
+
+- In the current `alpaca` workflow, the old raw `bars`-based data-gap alert is intentionally suppressed because Alpaca stock/options monitoring relies on snapshots and account polling instead of constant intraday bar writes.
+- The canonical runtime log is [logs/run_paper.log](/Users/sirichaparala/Desktop/Trading-bot-2026/logs/run_paper.log).
 
 ---
 

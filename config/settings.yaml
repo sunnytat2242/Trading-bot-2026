@@ -9,9 +9,9 @@
 mode: paper       # paper | live | dev
 broker: alpaca    # alpaca | ibkr
 trade_mode: options  # stocks | options — controls what instrument is traded at execution
-paper_test_ignore_fomc: true  # paper-only override to validate order placement on 2026-03-18
-paper_test_ignore_kill_switch: true  # paper-only override to keep the bot running through daily loss cap today
-paper_test_ignore_close_window: true  # paper-only override to allow entry scans inside the last 15 minutes today
+paper_test_ignore_fomc: false  # paper-only override for exceptional same-day testing
+paper_test_ignore_kill_switch: false  # paper-only override for exceptional same-day testing
+paper_test_ignore_close_window: false  # paper-only override for exceptional same-day testing
 
 # ---- IBKR Connection ----
 ibkr:
