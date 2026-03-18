@@ -218,31 +218,37 @@ async def main() -> None:
     if _shutdown_requested:
         return
 
-    # 6. Verify IBKR TWS is reachable
-    logger.info(f"Checking IBKR TWS at {settings.ibkr.host}:{settings.ibkr.port}")
-    if not await check_ibkr_reachable():
-        await send_telegram(
-            "\ud83d\udea8 IBKR TWS not reachable! Start TWS manually."
-        )
-        logger.warning("IBKR TWS not reachable — retrying for 10 minutes")
-        connected = False
-        for i in range(10):
-            if _shutdown_requested:
-                return
-            await asyncio.sleep(60)
-            if await check_ibkr_reachable():
-                await send_telegram("\u2705 IBKR TWS connected")
-                logger.info("IBKR TWS connected after retry")
-                connected = True
-                break
-        if not connected:
+    # 6. Verify broker-specific prerequisites
+    if settings.broker == "ibkr":
+        logger.info(f"Checking IBKR TWS at {settings.ibkr.host}:{settings.ibkr.port}")
+        if not await check_ibkr_reachable():
             await send_telegram(
-                "\u274c IBKR TWS unreachable after 10 min. Aborting."
+                "\ud83d\udea8 IBKR TWS not reachable! Start TWS manually."
             )
-            logger.error("IBKR TWS unreachable — aborting")
-            return
+            logger.warning("IBKR TWS not reachable — retrying for 10 minutes")
+            connected = False
+            for i in range(10):
+                if _shutdown_requested:
+                    return
+                await asyncio.sleep(60)
+                if await check_ibkr_reachable():
+                    await send_telegram("\u2705 IBKR TWS connected")
+                    logger.info("IBKR TWS connected after retry")
+                    connected = True
+                    break
+            if not connected:
+                await send_telegram(
+                    "\u274c IBKR TWS unreachable after 10 min. Aborting."
+                )
+                logger.error("IBKR TWS unreachable — aborting")
+                return
+        else:
+            logger.info("IBKR TWS reachable")
     else:
-        logger.info("IBKR TWS reachable")
+        logger.info(
+            "Skipping IBKR TWS reachability check for broker=%s",
+            settings.broker or "auto",
+        )
 
     if _shutdown_requested:
         return

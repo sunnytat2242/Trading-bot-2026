@@ -17,7 +17,7 @@ all singletons are reset in setUp/teardown via pytest fixtures.
 from __future__ import annotations
 
 import sys
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timezone, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch, call
 
@@ -966,6 +966,96 @@ class TestPositionMonitorLoop:
             await rp._monitor_open_positions()
 
         mock_add.assert_called_once_with(TRADE_ID, TICKER, "pyramid_2", price_up)
+
+    @pytest.mark.asyncio
+    async def test_monitor_exits_on_earnings_proximity(self):
+        """When earnings are within the configured threshold, the trade is exited before the event."""
+        import scripts.run_paper as rp
+
+        sm = StopManager()
+        sm.register_stop(
+            trade_id=TRADE_ID, direction=Direction.LONG,
+            entry_underlying=UNDERLYING_PRICE, atr=ATR, entry_premium=0.0,
+        )
+        pm = PyramidManager()
+        pm.start_pyramid(TRADE_ID, TICKER, "LONG", UNDERLYING_PRICE, 10)
+        rp._profit_targets_hit[TRADE_ID] = {"1x"}
+
+        open_trade_row = {
+            "trade_id": TRADE_ID, "ticker": TICKER, "direction": "long",
+            "contracts": 10, "option_type": None, "strike": None, "expiry": None,
+            "entry_time": datetime(2026, 3, 15, 9, 30, tzinfo=timezone.utc),
+            "dte": None,
+        }
+
+        near_earnings = datetime.now(timezone.utc).date() + timedelta(days=1)
+
+        with patch("scripts.run_paper.db") as mock_db, \
+             patch("scripts.run_paper.market_data_pipeline") as mock_mdp, \
+             patch("scripts.run_paper.stop_manager", sm), \
+             patch("scripts.run_paper.pyramid_manager", pm), \
+             patch("scripts.run_paper._get_nearest_earnings_date", new_callable=AsyncMock, return_value=near_earnings), \
+             patch("scripts.run_paper._exit_trade", new_callable=AsyncMock, return_value=True) as mock_exit, \
+             patch("scripts.run_paper.telegram_alerter") as mock_tg:
+
+            mock_db.fetch = AsyncMock(return_value=[open_trade_row])
+            mock_mdp.stage1_snapshot_scan = AsyncMock()
+            mock_tg.send_message = AsyncMock()
+
+            await rp._monitor_open_positions()
+
+        mock_exit.assert_called_once_with(
+            TRADE_ID, 10, "earnings_proximity", is_partial=False
+        )
+        mock_mdp.stage1_snapshot_scan.assert_not_called()
+        assert TRADE_ID not in rp._profit_targets_hit
+        assert sm.get_stop(TRADE_ID) is None
+        assert pm.get_state(TRADE_ID) is None
+
+    @pytest.mark.asyncio
+    async def test_monitor_exits_on_max_hold_period(self):
+        """When a stock trade exceeds max_hold_days_stocks, the monitor forces an exit."""
+        import scripts.run_paper as rp
+        from config.settings import settings
+
+        sm = StopManager()
+        sm.register_stop(
+            trade_id=TRADE_ID, direction=Direction.LONG,
+            entry_underlying=UNDERLYING_PRICE, atr=ATR, entry_premium=0.0,
+        )
+        pm = PyramidManager()
+        pm.start_pyramid(TRADE_ID, TICKER, "LONG", UNDERLYING_PRICE, 10)
+        rp._profit_targets_hit[TRADE_ID] = {"1x"}
+
+        stale_entry = datetime.now(timezone.utc) - timedelta(days=settings.risk.max_hold_days_stocks + 1)
+        open_trade_row = {
+            "trade_id": TRADE_ID, "ticker": TICKER, "direction": "long",
+            "contracts": 10, "option_type": None, "strike": None, "expiry": None,
+            "entry_time": stale_entry,
+            "dte": None,
+        }
+
+        with patch("scripts.run_paper.db") as mock_db, \
+             patch("scripts.run_paper.market_data_pipeline") as mock_mdp, \
+             patch("scripts.run_paper.stop_manager", sm), \
+             patch("scripts.run_paper.pyramid_manager", pm), \
+             patch("scripts.run_paper._get_nearest_earnings_date", new_callable=AsyncMock, return_value=None), \
+             patch("scripts.run_paper._exit_trade", new_callable=AsyncMock, return_value=True) as mock_exit, \
+             patch("scripts.run_paper.telegram_alerter") as mock_tg:
+
+            mock_db.fetch = AsyncMock(return_value=[open_trade_row])
+            mock_mdp.stage1_snapshot_scan = AsyncMock()
+            mock_tg.send_message = AsyncMock()
+
+            await rp._monitor_open_positions()
+
+        mock_exit.assert_called_once_with(
+            TRADE_ID, 10, "max_hold_period", is_partial=False
+        )
+        mock_mdp.stage1_snapshot_scan.assert_not_called()
+        assert TRADE_ID not in rp._profit_targets_hit
+        assert sm.get_stop(TRADE_ID) is None
+        assert pm.get_state(TRADE_ID) is None
 
 
 # ─────────────────────────────────────────────────────────────────────────────

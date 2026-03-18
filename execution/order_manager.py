@@ -27,6 +27,9 @@ from core.events import event_bus, EventType
 from core.models import (
     Signal, OptionQuote, OrderAction, TradeStatus, LegType, Direction, OptionType,
 )
+from data.brokers import active_broker
+from data.alpaca_connector import alpaca as alpaca_conn
+from data.brokers.alpaca import AlpacaBroker
 from data.ibkr_connector import ibkr
 from db.connection import db
 
@@ -126,6 +129,8 @@ class OrderManager:
     def _build_ib_contract(self, signal: Signal) -> Option:
         """Build an ib_insync Option contract from a Signal."""
         right = "C" if signal.option_type == OptionType.CALL else "P"
+        if signal.expiry is None:
+            raise ValueError(f"Signal.expiry is None for {signal.ticker} — cannot build IBKR contract")
         expiry_str = signal.expiry.strftime("%Y%m%d")
         return Option(
             symbol=signal.ticker,
@@ -177,6 +182,11 @@ class OrderManager:
     ) -> Optional[int]:
         """Record a new trade entry in the database. Returns trade_id."""
         try:
+            if signal.expiry is None:
+                raise ValueError(
+                    f"Signal.expiry is None for {signal.ticker} — "
+                    f"expiry must be set before recording an option trade entry"
+                )
             option_contract = (
                 f"{signal.ticker} "
                 f"{signal.expiry.strftime('%Y%m%d')} "
@@ -217,8 +227,14 @@ class OrderManager:
             logger.info(f"Recorded trade entry: trade_id={trade_id} {signal.ticker}")
             return trade_id
         except Exception as e:
-            logger.error(f"Failed to record trade entry for {signal.ticker}: {e}")
-            return None
+            # Re-raise so the caller (execute_option_entry / execute_entry) returns
+            # success=False rather than success=True with trade_id=None.
+            # A fill without a DB record leaves an unmonitored broker position.
+            logger.error(
+                f"CRITICAL: DB record failed for {signal.ticker} fill — "
+                f"broker position exists but is untracked. Manual check required. Error: {e}"
+            )
+            raise
 
     async def _record_trade_exit(
         self,
@@ -602,13 +618,12 @@ class OrderManager:
         Uses the same spread-based limit price policy as execute_entry().
         Routes to AlpacaBroker.place_option_order() or IBKRBroker equivalent.
         """
-        from data.brokers import active_broker
-        from data.alpaca_connector import alpaca as alpaca_conn
-        from data.brokers.alpaca import AlpacaBroker
-        from datetime import date as date_t
-
         ticker = signal.ticker
         spread_pct = option_quote.spread_pct
+
+        # IBKR path: delegate entirely to execute_entry() — no double-order
+        if not isinstance(active_broker, AlpacaBroker):
+            return await self.execute_entry(signal, contracts, option_quote, leg)
 
         action = self._determine_action(spread_pct)
         if action == OrderAction.CANCEL:
@@ -631,20 +646,8 @@ class OrderManager:
         right = "C" if signal.option_type == OptionType.CALL else "P"
         side = "buy" if signal.direction == Direction.LONG else "sell"
 
-        # Parse expiry from option_quote (YYYYMMDD string → date)
-        try:
-            expiry = date_t(
-                int(option_quote.expiry[:4]),
-                int(option_quote.expiry[4:6]),
-                int(option_quote.expiry[6:8]),
-            )
-        except Exception as e:
-            logger.error(f"Invalid expiry format in option_quote for {ticker}: {e}")
-            return OrderResult(
-                success=False, trade_id=None, fill_price=0.0, contracts=0,
-                slippage=0.0, action_taken="cancelled",
-                reason=f"invalid expiry: {option_quote.expiry}",
-            )
+        # expiry is a date object (OptionQuote.expiry: date)
+        expiry = option_quote.expiry
 
         try:
             logger.info(
@@ -672,15 +675,9 @@ class OrderManager:
                 "leg": leg, "order_id": order_id,
             })
 
-            # Wait for fill — Alpaca path uses alpaca_conn.wait_for_fill
-            if isinstance(active_broker, AlpacaBroker):
-                filled, fill_price = await alpaca_conn.wait_for_fill(
-                    order_id, timeout_sec=30
-                )
-            else:
-                # IBKR path — delegate back to original execute_entry
-                result = await self.execute_entry(signal, contracts, option_quote, leg)
-                return result
+            filled, fill_price = await alpaca_conn.wait_for_fill(
+                order_id, timeout_sec=30
+            )
 
             if filled:
                 slippage = round(fill_price - limit_price, 4)
@@ -713,8 +710,186 @@ class OrderManager:
                 reason=f"execution error: {e}",
             )
 
+    async def execute_option_exit(
+        self,
+        trade_id: int,
+        contracts: int,
+        reason: str,
+        is_partial: bool = False,
+    ) -> OrderResult:
+        """
+        Exit an option position via active_broker (broker-agnostic).
+
+        Partial exits (is_partial=True) record to trade_legs and decrement
+        trades.contracts without closing the trade. Full exits mark status='closed'.
+        """
+        try:
+            row = await db.fetchrow(
+                """
+                SELECT t.instrument_id, i.ticker, t.direction, t.option_type,
+                       t.strike, t.expiry, t.entry_price, t.contracts
+                FROM trades t
+                JOIN instruments i ON t.instrument_id = i.instrument_id
+                WHERE t.trade_id = $1 AND t.status = 'open'
+                """,
+                trade_id,
+            )
+            if not row:
+                return OrderResult(
+                    success=False, trade_id=trade_id, fill_price=0.0,
+                    contracts=0, slippage=0.0, action_taken="cancelled",
+                    reason="trade not found or not open",
+                )
+
+            ticker = row["ticker"]
+            direction = row["direction"]
+            option_type = row["option_type"]
+            strike = float(row["strike"])
+            expiry = row["expiry"]  # date object from DB
+
+            right = "C" if option_type in ("call", "C") else "P"
+            side = "sell" if direction == "long" else "buy"
+
+            from datetime import date as date_t
+            if isinstance(expiry, str):
+                expiry_date = date_t(int(expiry[:4]), int(expiry[4:6]), int(expiry[6:8]))
+            else:
+                expiry_date = expiry  # already a date
+
+            # Get current mid price for slippage calc
+            snapshots = await active_broker.get_option_chain(ticker)
+            current_mid = float(row["entry_price"])  # fallback
+            for snap in (snapshots or []):
+                c = snap.contract
+                if (c.right.upper() == right and
+                        abs(c.strike - strike) < 0.01 and
+                        c.expiry == expiry_date):
+                    if snap.bid and snap.ask:
+                        current_mid = (snap.bid + snap.ask) / 2
+                    break
+
+            broker_order = await active_broker.place_option_order(
+                symbol=ticker,
+                right=right,
+                expiry=expiry_date,
+                strike=strike,
+                qty=contracts,
+                side=side,
+                order_type="market",
+                limit_price=None,
+            )
+            order_id = broker_order.order_id
+
+            logger.info(
+                f"Placing option exit: {side} {contracts}x {ticker} {right} ${strike} "
+                f"(reason={reason}, trade_id={trade_id}, partial={is_partial})"
+            )
+
+            if isinstance(active_broker, AlpacaBroker):
+                filled, fill_price = await alpaca_conn.wait_for_fill(order_id, timeout_sec=60)
+            else:
+                filled, fill_price = True, current_mid  # IBKR path — simplified
+
+            if filled:
+                slippage = round(fill_price - current_mid, 4)
+                if is_partial:
+                    await self._record_partial_exit(trade_id, fill_price, contracts, reason)
+                else:
+                    await self._record_trade_exit(trade_id, fill_price, contracts, reason)
+
+                logger.info(
+                    f"Option exit filled: {ticker} {contracts}x @ ${fill_price:.2f} "
+                    f"(reason={reason}, slippage={slippage:+.4f})"
+                )
+                return OrderResult(
+                    success=True, trade_id=trade_id, fill_price=fill_price,
+                    contracts=contracts, slippage=slippage,
+                    action_taken="market", reason=f"exit filled ({reason})",
+                )
+            else:
+                await active_broker.cancel_order(order_id)
+                logger.warning(f"Option exit timeout for {ticker} trade_id={trade_id}")
+                return OrderResult(
+                    success=False, trade_id=trade_id, fill_price=0.0,
+                    contracts=contracts, slippage=0.0,
+                    action_taken="cancelled", reason=f"exit timeout ({reason})",
+                )
+
+        except Exception as e:
+            logger.error(f"Option exit failed for trade_id={trade_id}: {e}", exc_info=True)
+            return OrderResult(
+                success=False, trade_id=trade_id, fill_price=0.0,
+                contracts=0, slippage=0.0, action_taken="cancelled",
+                reason=f"exit error: {e}",
+            )
+
+    async def _record_partial_exit(
+        self,
+        trade_id: int,
+        exit_price: float,
+        contracts: int,
+        reason: str,
+    ) -> bool:
+        """
+        Record a partial exit:
+        1. Insert into trade_legs.
+        2. Decrement trades.contracts.
+        3. If contracts remaining == 0, close the trade (status='closed').
+        """
+        try:
+            # Insert exit leg
+            await db.execute(
+                """
+                INSERT INTO trade_legs (
+                    trade_id, leg_type, fill_time, fill_price, contracts, order_type
+                ) VALUES ($1, $2, $3, $4, $5, $6)
+                """,
+                trade_id,
+                "partial_exit",
+                datetime.now(timezone.utc),
+                exit_price,
+                contracts,
+                reason,
+            )
+
+            # Decrement contracts and close if zero
+            remaining = await db.fetchval(
+                """
+                UPDATE trades
+                SET contracts = contracts - $1
+                WHERE trade_id = $2
+                RETURNING contracts
+                """,
+                contracts,
+                trade_id,
+            )
+
+            if remaining is not None and remaining <= 0:
+                await db.execute(
+                    """
+                    UPDATE trades SET status = $1, exit_time = $2, exit_price = $3,
+                                      stop_type_hit = $4
+                    WHERE trade_id = $5
+                    """,
+                    TradeStatus.CLOSED.value,
+                    datetime.now(timezone.utc),
+                    exit_price,
+                    reason,
+                    trade_id,
+                )
+                logger.info(f"Trade fully exited via partial exits: trade_id={trade_id}")
+            else:
+                logger.info(
+                    f"Partial exit recorded: trade_id={trade_id} "
+                    f"contracts_exited={contracts} remaining={remaining} reason={reason}"
+                )
+            return True
+        except Exception as e:
+            logger.error(f"Failed to record partial exit for trade_id={trade_id}: {e}")
+            return False
+
     # ================================================================
-    # Stock execution via Alpaca (paper trading)
+    # Stock execution via active_broker (broker-agnostic)
     # ================================================================
 
     async def execute_stock_entry(
@@ -724,31 +899,28 @@ class OrderManager:
         current_price: float,
     ) -> OrderResult:
         """
-        Execute a stock entry via Alpaca paper trading.
+        Execute a stock entry via active_broker (broker-agnostic).
 
         Uses market orders for simplicity — paper trading has no real slippage.
         Records trade in DB with option_contract set to "STOCK".
         """
-        from data.alpaca_connector import alpaca
-
         ticker = signal.ticker
         side = "buy" if signal.direction == Direction.LONG else "sell"
 
         try:
             logger.info(
-                f"Placing Alpaca stock entry: {side} {shares} {ticker} "
-                f"@ market (est ${current_price:.2f})"
+                f"Placing stock entry via {active_broker.__class__.__name__}: "
+                f"{side} {shares} {ticker} @ market (est ${current_price:.2f})"
             )
 
-            order = await alpaca.place_order(
+            broker_order = await active_broker.place_order(
                 symbol=ticker,
                 qty=shares,
                 side=side,
                 order_type="market",
                 time_in_force="day",
             )
-
-            order_id = order["id"]
+            order_id = broker_order.order_id
 
             await event_bus.publish(EventType.ORDER_PLACED, {
                 "ticker": ticker,
@@ -760,7 +932,11 @@ class OrderManager:
                 "order_id": order_id,
             })
 
-            filled, fill_price = await alpaca.wait_for_fill(order_id, timeout_sec=30)
+            if isinstance(active_broker, AlpacaBroker):
+                filled, fill_price = await alpaca_conn.wait_for_fill(order_id, timeout_sec=30)
+            else:
+                # IBKR and other brokers — simplified synchronous assumption for paper mode
+                filled, fill_price = True, current_price
 
             if filled:
                 slippage = round(fill_price - current_price, 4)
@@ -788,7 +964,7 @@ class OrderManager:
                     reason="filled",
                 )
             else:
-                await alpaca.cancel_order(order_id)
+                await active_broker.cancel_order(order_id)
                 logger.warning(f"Stock entry timeout for {ticker} — cancelled")
                 return OrderResult(
                     success=False,
@@ -801,7 +977,7 @@ class OrderManager:
                 )
 
         except Exception as e:
-            logger.error(f"Alpaca stock entry failed for {ticker}: {e}", exc_info=True)
+            logger.error(f"Stock entry failed for {ticker}: {e}", exc_info=True)
             return OrderResult(
                 success=False,
                 trade_id=None,
@@ -816,9 +992,7 @@ class OrderManager:
         self,
         trade_id: int,
     ) -> OrderResult:
-        """Exit a stock position via Alpaca paper trading."""
-        from data.alpaca_connector import alpaca
-
+        """Exit a stock position via active_broker (broker-agnostic)."""
         try:
             row = await db.fetchrow(
                 """
@@ -840,15 +1014,18 @@ class OrderManager:
 
             ticker = row["ticker"]
             shares = row["shares"]
-            # Exit is opposite side
             side = "sell" if row["direction"] == "long" else "buy"
 
-            order = await alpaca.place_order(
+            broker_order = await active_broker.place_order(
                 symbol=ticker, qty=shares, side=side,
                 order_type="market", time_in_force="day",
             )
+            order_id = broker_order.order_id
 
-            filled, fill_price = await alpaca.wait_for_fill(order["id"], timeout_sec=30)
+            if isinstance(active_broker, AlpacaBroker):
+                filled, fill_price = await alpaca_conn.wait_for_fill(order_id, timeout_sec=30)
+            else:
+                filled, fill_price = True, float(row["entry_price"])
 
             if filled:
                 slippage = round(fill_price - float(row["entry_price"]), 4)
@@ -861,7 +1038,7 @@ class OrderManager:
                     action_taken="market", reason="exit filled",
                 )
             else:
-                await alpaca.cancel_order(order["id"])
+                await active_broker.cancel_order(order_id)
                 return OrderResult(
                     success=False, trade_id=trade_id, fill_price=0.0,
                     contracts=shares, slippage=0.0,
@@ -869,7 +1046,7 @@ class OrderManager:
                 )
 
         except Exception as e:
-            logger.error(f"Alpaca stock exit failed for trade_id={trade_id}: {e}", exc_info=True)
+            logger.error(f"Stock exit failed for trade_id={trade_id}: {e}", exc_info=True)
             return OrderResult(
                 success=False, trade_id=trade_id, fill_price=0.0,
                 contracts=0, slippage=0.0,
@@ -920,8 +1097,13 @@ class OrderManager:
             logger.info(f"Recorded stock trade: trade_id={trade_id} {signal.ticker} {shares}sh")
             return trade_id
         except Exception as e:
-            logger.error(f"Failed to record stock trade for {signal.ticker}: {e}")
-            return None
+            # Re-raise so execute_stock_entry returns success=False rather than
+            # success=True with trade_id=None — prevents an unmonitored broker position.
+            logger.error(
+                f"CRITICAL: DB record failed for {signal.ticker} stock fill — "
+                f"broker position exists but is untracked. Manual check required. Error: {e}"
+            )
+            raise
 
     @property
     def pending_count(self) -> int:

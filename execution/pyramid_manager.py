@@ -161,11 +161,13 @@ class PyramidManager:
             return None
 
         # Calculate price move percentage
+        # Round to 8 decimal places to avoid IEEE 754 boundary errors
+        # (e.g. 210 * 1.025 = 215.24999... → move_pct = 0.024999... misses >= 0.025)
         if state.direction == "LONG":
-            move_pct = (current_underlying_price - entry) / entry
+            move_pct = round((current_underlying_price - entry) / entry, 8)
         else:
             # SHORT: favorable move is price going down
-            move_pct = (entry - current_underlying_price) / entry
+            move_pct = round((entry - current_underlying_price) / entry, 8)
 
         # Check leg 3 first (higher threshold), then leg 2
         # This prevents triggering leg 2 when leg 3 is also ready

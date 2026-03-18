@@ -10,7 +10,10 @@ Provides:
 from __future__ import annotations
 
 import asyncio
+import os
+import subprocess
 import sys
+import time
 from pathlib import Path
 from datetime import datetime, date, timezone, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -35,41 +38,92 @@ from fixtures.synthetic_data import (
 
 # ── Database fixtures ─────────────────────────────────────────
 
+REPO_ROOT = Path(__file__).parent.parent
+TEST_COMPOSE_FILE = REPO_ROOT / "docker-compose.test.yml"
+
 def _load_test_db_password() -> str:
-    """Read DB password from secrets.env or environment."""
-    import os
-    pw = os.environ.get("DB_PASSWORD")
+    """Read the test DB password from environment, falling back to a safe local default."""
+    pw = os.environ.get("TEST_DB_PASSWORD")
     if pw:
         return pw
-    secrets_path = Path(__file__).parent.parent / "config" / "secrets.env"
-    if secrets_path.exists():
-        for line in secrets_path.read_text().splitlines():
-            line = line.strip()
-            if line.startswith("DB_PASSWORD="):
-                return line.split("=", 1)[1].strip()
-    return ""  # will fail at connect time with clear error
+    return "testpassword"
 
 TEST_DB_CONFIG = {
-    "host": "127.0.0.1",
-    "port": 5432,
-    "database": "trading_bot",
-    "user": "bot",
+    "host": os.environ.get("TEST_DB_HOST", "127.0.0.1"),
+    "port": int(os.environ.get("TEST_DB_PORT", "55432")),
+    "database": os.environ.get("TEST_DB_NAME", "trading_bot_test"),
+    "user": os.environ.get("TEST_DB_USER", "bot"),
     "password": _load_test_db_password(),
 }
 
 
-@pytest.fixture
-async def test_db():
-    """
-    Connect to the real PostgreSQL database, create a fresh schema,
-    and clean up after each test.
+async def _wait_for_test_db(timeout_sec: float = 30.0) -> None:
+    """Wait until the test Postgres accepts connections."""
+    started = time.time()
+    last_error = None
 
-    Requires: docker-compose up -d (PostgreSQL running on port 5432)
+    while time.time() - started < timeout_sec:
+        try:
+            conn = await asyncpg.connect(**TEST_DB_CONFIG)
+            await conn.close()
+            return
+        except Exception as exc:  # pragma: no cover - retry path
+            last_error = exc
+            await asyncio.sleep(1.0)
+
+    raise RuntimeError(
+        f"Timed out waiting for test Postgres at "
+        f"{TEST_DB_CONFIG['host']}:{TEST_DB_CONFIG['port']}"
+    ) from last_error
+
+
+@pytest.fixture(scope="session")
+def test_db_container():
+    """
+    Start an isolated Postgres container for integration tests.
+
+    Set TEST_DB_AUTO_START=0 to use an already-running database instead.
+    """
+    if os.environ.get("TEST_DB_AUTO_START", "1") == "0":
+        yield
+        return
+
+    result = subprocess.run(
+        ["docker", "compose", "-f", str(TEST_COMPOSE_FILE), "up", "-d"],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        stderr = (result.stderr or "").strip()
+        raise RuntimeError(
+            "Failed to start the isolated test database via Docker. "
+            "If Docker is already running elsewhere, set TEST_DB_AUTO_START=0 "
+            "and provide TEST_DB_HOST/PORT/NAME/USER/PASSWORD. "
+            f"Docker compose stderr: {stderr}"
+        )
+
+    try:
+        asyncio.run(_wait_for_test_db())
+        yield
+    finally:
+        subprocess.run(
+            ["docker", "compose", "-f", str(TEST_COMPOSE_FILE), "down", "-v"],
+            cwd=REPO_ROOT,
+            check=False,
+        )
+
+
+@pytest.fixture
+async def test_db(test_db_container):
+    """
+    Connect to the isolated PostgreSQL test database, create a fresh schema,
+    and clean up after each test.
     """
     conn = await asyncpg.connect(**TEST_DB_CONFIG)
 
     # Read and execute schema
-    schema_path = Path(__file__).parent.parent / "db" / "schema.sql"
+    schema_path = REPO_ROOT / "db" / "schema.sql"
     schema_sql = schema_path.read_text()
 
     # Drop and recreate all tables for a clean slate

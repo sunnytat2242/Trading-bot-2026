@@ -176,7 +176,30 @@
       "Bash(python -m pytest tests/unit/test_shutdown.py -v)",
       "Bash(python -c \"import ast; ast.parse\\(open\\(''data/market_data.py''\\).read\\(\\)\\); print\\(''market_data.py OK''\\)\")",
       "Bash(python -c \"import ast; ast.parse\\(open\\(''data/ibkr_broker.py''\\).read\\(\\)\\); print\\(''ibkr_broker.py OK''\\)\")",
-      "WebFetch(domain:alpaca.markets)"
+      "WebFetch(domain:alpaca.markets)",
+      "Bash(python scripts/run_paper.py --off-hours-test)",
+      "Bash(python -m pytest tests/ -v)",
+      "Bash(python -m pytest tests/ -v --tb=short)",
+      "Bash(python -m pytest tests/unit/test_portfolio_risk.py tests/integration/test_happy_path.py::TestKillSwitch tests/integration/test_risk_scenarios.py::TestKillSwitchReset -v --tb=short)",
+      "Bash(python -m pytest tests/ --tb=short -q)",
+      "Bash(python -c \"import scripts.run_paper\")",
+      "Bash(python -m pytest tests/ -q --tb=short)",
+      "Bash(pytest tests/unit/ -x -q)",
+      "Bash(.venv/bin/pytest tests/unit/ -x -q)",
+      "Bash(python -m pytest tests/integration/test_workflows.py -q)",
+      "Bash(venv/bin/python -m pytest tests/integration/test_workflows.py -q)",
+      "Bash(venv/bin/python -m pytest tests/integration/test_workflows.py::TestPyramidRegistration::test_leg2_triggers_at_2pt5pct -v)",
+      "Bash(venv/bin/python -c \":*)",
+      "Bash(venv/bin/python -m pytest tests/integration/test_workflows.py::TestOptionsEntryExecution::test_alpaca_option_entry_fills_and_records -v)",
+      "Bash(venv/bin/python -m pytest tests/integration/test_workflows.py::TestOptionsExitExecution::test_full_exit_calls_record_trade_exit -v)",
+      "Bash(venv/bin/python -m pytest tests/integration/test_workflows.py::TestProfitTargets::test_5x_atr_exits_all_remaining -v)",
+      "Bash(venv/bin/python -m pytest -q --ignore=tests/integration/test_workflows.py)",
+      "Bash(venv/bin/python -m pytest -q)",
+      "Bash(python -m pytest tests/unit/ -x -q)",
+      "Bash(.venv/bin/pytest tests/unit/test_review_fixes.py -v)",
+      "Bash(.venv/bin/pytest tests/unit/ tests/integration/ -q --ignore=tests/integration/test_workflows.py)",
+      "Bash(.venv/bin/pytest tests/ -x -q)",
+      "Bash(launchctl list:*)"
     ]
   }
 }

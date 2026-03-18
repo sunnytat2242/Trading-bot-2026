@@ -39,6 +39,9 @@ class ActiveStop:
     # Premium decay stop
     entry_premium: float = 0.0    # option premium at entry
     decay_threshold: float = 0.40  # from settings.options.premium_decay_stop_pct
+    # Original underlying price at entry — used for profit target calculations
+    # (trailing_high gets modified by trailing logic, so it can't be used)
+    entry_underlying: float = 0.0
 
 
 def compute_atr_stop(
@@ -110,6 +113,7 @@ class StopManager:
             trailing_low=entry_underlying if direction == Direction.SHORT else None,
             entry_premium=entry_premium,
             decay_threshold=decay_threshold,
+            entry_underlying=entry_underlying,
         )
 
         self._stops[trade_id] = stop
