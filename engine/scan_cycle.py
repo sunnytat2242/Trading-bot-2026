@@ -6,6 +6,7 @@ from datetime import datetime
 from typing import Awaitable, Callable
 
 from config.settings import settings
+from core.clock import market_clock
 from core.events import event_bus, EventType
 from core.models import Bar, Direction, OptionType, Regime, Signal, Timeframe
 from data.execution import execution_broker
@@ -17,6 +18,7 @@ from execution.order_manager import order_manager
 from execution.pyramid_manager import pyramid_manager
 from execution.stop_manager import stop_manager
 from features.technical import compute_technical_features
+from monitoring.service_health import monitoring_state
 from monitoring.telegram_alerts import telegram_alerter
 from risk.portfolio_risk import OpenPosition, portfolio_risk
 from risk.position_sizer import calculate_position_size
@@ -51,6 +53,7 @@ async def run_full_scan_cycle(deps: ScanCycleDependencies) -> None:
     scan_summary: dict[str, object] = {
         "scanner_count": 0,
         "merged_count": 0,
+        "priced_count": 0,
         "minervini_passed": 0,
         "gate_passed": [],
         "gate_blocked": [],
@@ -58,12 +61,36 @@ async def run_full_scan_cycle(deps: ScanCycleDependencies) -> None:
         "ai_rejected": [],
         "macro_blocked": [],
         "trades_allocated": 0,
+        "trades_executed": 0,
         "ai_evaluated": 0,
         "ai_timeouts": 0,
     }
 
     if not await deps.ensure_db_ready("scan cycle"):
         return
+
+    cycle_id = await monitoring_state.start_scan_cycle(
+        market_state=(
+            "market_open" if market_clock.is_market_open()
+            else "pre_market" if market_clock.is_pre_market()
+            else "market_closed"
+        ),
+        broker_profile=f"{settings.mode}:{settings.broker}",
+        trade_mode=settings.trade_mode,
+        metadata={
+            "paper_test_ignore_fomc": settings.paper_test_ignore_fomc,
+            "paper_test_ignore_kill_switch": settings.paper_test_ignore_kill_switch,
+            "paper_test_ignore_close_window": settings.paper_test_ignore_close_window,
+        },
+    )
+
+    async def finalize_cycle(skipped_reason: str | None = None) -> None:
+        await monitoring_state.finish_scan_cycle(
+            cycle_id,
+            scan_summary,
+            skipped_reason=skipped_reason,
+            trades_executed_count=int(scan_summary["trades_executed"]),
+        )
 
     logger.info("Step 1: Running IBKR scanner discovery...")
     try:
@@ -86,6 +113,7 @@ async def run_full_scan_cycle(deps: ScanCycleDependencies) -> None:
 
     if not scanner_tickers:
         logger.info("No candidates at all — skipping cycle")
+        await finalize_cycle("No candidates were available for this cycle.")
         await telegram_alerter.send_scan_summary(
             scanner_count=int(scan_summary["scanner_count"]),
             merged_count=int(scan_summary["merged_count"]),
@@ -144,6 +172,7 @@ async def run_full_scan_cycle(deps: ScanCycleDependencies) -> None:
     snapshots = await market_data_provider.stage1_snapshot_scan(db_tickers_for_scan)
     snap_prices = {s["ticker"]: s for s in snapshots if s.get("last") and s["last"] > 0}
     logger.info(f"Snapshots with valid price: {len(snap_prices)}")
+    scan_summary["priced_count"] = len(snap_prices)
 
     qualified = []
     for ticker, snap in snap_prices.items():
@@ -227,6 +256,7 @@ async def run_full_scan_cycle(deps: ScanCycleDependencies) -> None:
 
     if not qualified:
         logger.info("No Minervini-qualified candidates — skipping cycle")
+        await finalize_cycle("No candidates passed the Minervini template.")
         await telegram_alerter.send_scan_summary(
             scanner_count=int(scan_summary["scanner_count"]),
             merged_count=int(scan_summary["merged_count"]),
@@ -344,6 +374,7 @@ async def run_full_scan_cycle(deps: ScanCycleDependencies) -> None:
 
     if not gate_passed:
         logger.info("No signals passed gate — skipping cycle")
+        await finalize_cycle("No signals passed the mechanical gate.")
         await telegram_alerter.send_scan_summary(
             scanner_count=int(scan_summary["scanner_count"]),
             merged_count=int(scan_summary["merged_count"]),
@@ -436,6 +467,7 @@ async def run_full_scan_cycle(deps: ScanCycleDependencies) -> None:
 
     if not ai_approved:
         logger.info("No AI-approved signals — skipping cycle")
+        await finalize_cycle("AI did not approve any gated signals.")
         await telegram_alerter.send_scan_summary(
             scanner_count=int(scan_summary["scanner_count"]),
             merged_count=int(scan_summary["merged_count"]),
@@ -473,6 +505,7 @@ async def run_full_scan_cycle(deps: ScanCycleDependencies) -> None:
 
     if not macro_passed:
         logger.info("All signals blocked by macro filter — skipping cycle")
+        await finalize_cycle("Macro filter blocked all AI-approved signals.")
         await telegram_alerter.send_scan_summary(
             scanner_count=int(scan_summary["scanner_count"]),
             merged_count=int(scan_summary["merged_count"]),
@@ -591,6 +624,7 @@ async def run_full_scan_cycle(deps: ScanCycleDependencies) -> None:
                 )
 
             if order_result.success:
+                scan_summary["trades_executed"] = int(scan_summary["trades_executed"]) + 1
                 logger.info(
                     f"  FILLED: {sig.ticker} x{order_result.contracts} @ ${order_result.fill_price:.2f} "
                     f"({order_result.action_taken}) — trade_id={order_result.trade_id}"
@@ -635,6 +669,7 @@ async def run_full_scan_cycle(deps: ScanCycleDependencies) -> None:
         except Exception as e:
             logger.error(f"Execution failed for {sig.ticker}: {e}", exc_info=True)
 
+    await finalize_cycle(None if allocations else "No trades were allocated for execution.")
     await telegram_alerter.send_scan_summary(
         scanner_count=int(scan_summary["scanner_count"]),
         merged_count=int(scan_summary["merged_count"]),

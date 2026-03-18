@@ -15,6 +15,8 @@ import logging
 from datetime import datetime, timedelta
 from typing import Any, Optional
 
+import asyncpg
+
 from db.connection import db
 
 logger = logging.getLogger(__name__)
@@ -95,12 +97,26 @@ class MonitoringQueries:
                 )
                 ORDER BY log_time
             """)
+            service_risk_events = await db.fetch("""
+                SELECT event_type, message FROM service_events
+                WHERE created_at >= CURRENT_DATE
+                AND event_type IN (
+                    'KILL_SWITCH_TRIGGERED', 'PDT_LIMIT_REACHED',
+                    'PROTECT_MODE_ENTERED', 'DRAWDOWN_ALERT', 'CONNECTION_LOST'
+                )
+                ORDER BY created_at
+            """)
 
             # Error count from system_log
             error_count = await db.fetchval("""
                 SELECT count(*) FROM system_log
                 WHERE log_time >= CURRENT_DATE AND level = 'ERROR'
             """) or 0
+            service_error_count = await db.fetchval("""
+                SELECT count(*) FROM service_events
+                WHERE created_at >= CURRENT_DATE AND severity = 'ERROR'
+            """) or 0
+            latest_cycle = await self.get_latest_scan_cycle()
 
             return {
                 "bars_today": bars_today,
@@ -116,9 +132,10 @@ class MonitoringQueries:
                 "swing_only": state["swing_only_mode"] if state else False,
                 "risk_events": [
                     {"type": r["event_type"], "msg": r["message"]}
-                    for r in risk_events
+                    for r in [*risk_events, *service_risk_events]
                 ],
-                "error_count": error_count,
+                "error_count": error_count + service_error_count,
+                "latest_cycle": dict(latest_cycle) if latest_cycle else None,
             }
         except Exception as e:
             logger.error(f"get_daily_summary failed: {e}")
@@ -204,16 +221,64 @@ class MonitoringQueries:
                 WHERE log_time >= now() - interval '1 hour'
                 AND level IN ('ERROR', 'CRITICAL')
             """) or 0
+            service_errors = await db.fetchval("""
+                SELECT count(*) FROM service_events
+                WHERE created_at >= now() - interval '1 hour'
+                AND severity IN ('ERROR', 'CRITICAL')
+            """) or 0
+            latest_status = await db.fetchrow("""
+                SELECT status, pid, heartbeat_at, details
+                FROM service_heartbeats
+                WHERE service_name = 'run_paper'
+                ORDER BY heartbeat_at DESC
+                LIMIT 1
+            """)
 
             return {
                 "db_ok": db_ok,
                 "pool_size": db.pool_size,
                 "pool_free": db.pool_free,
-                "recent_errors_1h": recent_errors,
+                "recent_errors_1h": recent_errors + service_errors,
+                "service_status": latest_status["status"] if latest_status else "unknown",
+                "service_pid": latest_status["pid"] if latest_status else None,
+                "heartbeat_at": latest_status["heartbeat_at"] if latest_status else None,
+                "heartbeat_details": latest_status["details"] if latest_status else {},
             }
         except Exception as e:
             logger.error(f"get_system_health failed: {e}")
             return {"db_ok": False, "error": str(e)}
+
+    async def get_latest_service_heartbeat(
+        self,
+        service_name: str = "run_paper",
+    ) -> Optional[asyncpg.Record]:
+        try:
+            return await db.fetchrow("""
+                SELECT service_name, pid, status, heartbeat_at, details
+                FROM service_heartbeats
+                WHERE service_name = $1
+                ORDER BY heartbeat_at DESC
+                LIMIT 1
+            """, service_name)
+        except Exception as e:
+            logger.error(f"get_latest_service_heartbeat failed: {e}")
+            return None
+
+    async def get_latest_scan_cycle(
+        self,
+        service_name: str = "run_paper",
+    ) -> Optional[asyncpg.Record]:
+        try:
+            return await db.fetchrow("""
+                SELECT *
+                FROM scan_cycles
+                WHERE service_name = $1
+                ORDER BY started_at DESC
+                LIMIT 1
+            """, service_name)
+        except Exception as e:
+            logger.error(f"get_latest_scan_cycle failed: {e}")
+            return None
 
     # ── Weekly stats ──────────────────────────────────────────────
 

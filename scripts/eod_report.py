@@ -178,6 +178,20 @@ async def report_data():
     """)
     metric("Tickers with data today", f"{tickers_today}")
 
+    latest_cycle = await db.fetchrow("""
+        SELECT scanner_count, priced_count, gate_pass_count, ai_approved_count, trades_executed_count
+        FROM scan_cycles
+        ORDER BY started_at DESC
+        LIMIT 1
+    """)
+    if latest_cycle:
+        print()
+        metric("Latest cycle scanner", f"{latest_cycle['scanner_count']}")
+        metric("Latest cycle priced", f"{latest_cycle['priced_count']}")
+        metric("Latest cycle gate pass", f"{latest_cycle['gate_pass_count']}")
+        metric("Latest cycle AI approved", f"{latest_cycle['ai_approved_count']}")
+        metric("Latest cycle executed", f"{latest_cycle['trades_executed_count']}")
+
 
 # ── Report 4: Risk Events ─────────────────────────────────────────
 

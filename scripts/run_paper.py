@@ -65,6 +65,7 @@ from execution.order_manager import order_manager
 from execution.pyramid_manager import pyramid_manager
 from execution.stop_manager import stop_manager
 from monitoring.telegram_alerts import telegram_alerter
+from monitoring.service_health import monitoring_state
 
 logger = logging.getLogger(__name__)
 
@@ -689,6 +690,15 @@ async def startup() -> bool:
             append_bootstrap_log("startup: database health check failed")
             return False
         await execution_service.ensure_schema()
+        await monitoring_state.ensure_schema()
+        await monitoring_state.write_heartbeat(
+            "starting",
+            details={
+                "mode": settings.mode,
+                "broker": settings.broker,
+                "trade_mode": settings.trade_mode,
+            },
+        )
         logger.info("Database connected")
         append_bootstrap_log("startup: database connected")
 
@@ -757,11 +767,34 @@ async def startup() -> bool:
         logger.info("All systems initialized")
         append_bootstrap_log("startup: ready")
         write_runtime_state("ready", broker=_BROKER_NAME, market_open=market_clock.is_market_open())
+        await monitoring_state.write_heartbeat(
+            "ready",
+            details={
+                "market_open": market_clock.is_market_open(),
+                "broker": _BROKER_NAME,
+                "trade_mode": settings.trade_mode,
+            },
+        )
+        await monitoring_state.record_event(
+            "INFO",
+            "STARTUP_READY",
+            "Trading runtime reached ready state",
+            payload={"broker": _BROKER_NAME, "trade_mode": settings.trade_mode},
+        )
         started = True
         return True
     except Exception:
         append_bootstrap_log(f"startup: exception\n{traceback.format_exc()}")
         write_runtime_state("failed")
+        try:
+            await monitoring_state.record_event(
+                "CRITICAL",
+                "STARTUP_FAILED",
+                "Startup raised an exception",
+                payload={"traceback": traceback.format_exc()[:4000]},
+            )
+        except Exception:
+            pass
         release_instance_lock()
         raise
     finally:
@@ -966,6 +999,15 @@ async def main_loop():
             break
         try:
             append_bootstrap_log("main_loop: tick")
+            if db.is_initialized:
+                await monitoring_state.write_heartbeat(
+                    "running",
+                    details={
+                        "market_open": market_clock.is_market_open(),
+                        "tradeable": market_clock.is_tradeable(),
+                        "pre_market": market_clock.is_pre_market(),
+                    },
+                )
             if market_clock.is_market_open():
                 if market_clock.is_tradeable():
                     append_bootstrap_log("main_loop: entering full scan cycle")
@@ -1016,6 +1058,12 @@ async def shutdown():
 
     logger.info("Shutting down...")
     append_bootstrap_log("shutdown: begin")
+    try:
+        if db.is_initialized:
+            await monitoring_state.write_heartbeat("stopping", details={"shutdown_called": True})
+            await monitoring_state.record_event("INFO", "SHUTDOWN_BEGIN", "Shutdown started")
+    except Exception:
+        pass
     # Send shutdown alert before disconnecting
     try:
         await telegram_alerter.send_shutdown_message()
@@ -1028,6 +1076,9 @@ async def shutdown():
         await corp_action_pipeline.stop()
         await research_service.close()
         await execution_broker.disconnect()
+        if db.is_initialized:
+            await monitoring_state.write_heartbeat("stopped", details={"shutdown_called": True})
+            await monitoring_state.record_event("INFO", "SHUTDOWN_COMPLETE", "Shutdown completed")
         await db.close()
         logger.info("Shutdown complete")
         append_bootstrap_log("shutdown: complete")

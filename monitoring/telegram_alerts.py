@@ -36,9 +36,8 @@ import telegram
 from config.settings import settings
 from core.events import event_bus, EventType
 from core.clock import market_clock
-from data.brokers import active_broker
-from risk.kill_switch import kill_switch
 from monitoring.db_queries import monitoring_queries
+from monitoring.service_health import OperatorSnapshot, monitoring_state
 
 logger = logging.getLogger(__name__)
 
@@ -224,22 +223,22 @@ class TelegramAlerter:
     async def send_startup_message(self):
         """Send bot startup notification."""
         now_et = datetime.now(ET)
-        market_status = (
-            "Market OPEN" if market_clock.is_market_open()
-            else "Pre-market" if market_clock.is_pre_market()
-            else "Market CLOSED"
-        )
-        next_open = market_clock.next_market_open()
+        snapshot = await monitoring_state.build_operator_snapshot(include_positions=False)
 
         msg = (
             f"<b>Trading Bot Started</b>\n"
             f"\n"
-            f"Mode: {settings.mode}\n"
+            f"Mode: {snapshot.mode}\n"
+            f"Workflow: {snapshot.broker}/{snapshot.trade_mode}\n"
             f"Time: {now_et.strftime('%Y-%m-%d %H:%M ET')}\n"
-            f"Market: {market_status}\n"
+            f"Market: {snapshot.market_label}\n"
         )
-        if not market_clock.is_market_open():
-            msg += f"Next open: {next_open.strftime('%A %H:%M ET')}\n"
+        if snapshot.next_open_label:
+            msg += f"Next open: {snapshot.next_open_label}\n"
+        msg += (
+            f"Service: {snapshot.service_status}"
+            + (f" (pid {snapshot.service_pid})\n" if snapshot.service_pid else "\n")
+        )
 
         msg += f"\nAll systems initialized."
         await self.send_message(msg, "startup")
@@ -247,10 +246,12 @@ class TelegramAlerter:
     async def send_shutdown_message(self):
         """Send bot shutdown notification."""
         now_et = datetime.now(ET)
+        snapshot = await monitoring_state.build_operator_snapshot(include_positions=False)
         msg = (
             f"<b>Trading Bot Shutting Down</b>\n"
             f"\n"
             f"Time: {now_et.strftime('%Y-%m-%d %H:%M ET')}\n"
+            f"Workflow: {snapshot.broker}/{snapshot.trade_mode}\n"
             f"\n"
             f"<b>Action needed:</b> Restart the bot before next market open."
         )
@@ -360,53 +361,33 @@ class TelegramAlerter:
     async def _build_positions_summary(self) -> str:
         """Build a concise open-positions + P&L block from live broker state."""
         try:
-            account = await active_broker.get_account()
-            positions = await active_broker.get_positions()
+            snapshot = await monitoring_state.build_operator_snapshot(include_positions=True)
         except Exception as e:
             logger.warning("Telegram position summary fetch failed: %s", e)
             return ""
+        return self._format_operator_snapshot(snapshot)
 
-        equity = self._get_field(account, "equity", 0) or 0
-        buying_power = self._get_field(account, "buying_power", 0) or 0
-        try:
-            equity = float(equity)
-        except Exception:
-            equity = 0.0
-        try:
-            buying_power = float(buying_power)
-        except Exception:
-            buying_power = 0.0
+    def _format_operator_snapshot(self, snapshot: OperatorSnapshot) -> str:
+        if snapshot.account is None:
+            return ""
 
         lines = [
             "<b>Account:</b>",
-            f"  Equity: ${equity:,.2f}",
-            f"  Buying power: ${buying_power:,.2f}",
+            f"  Equity: ${snapshot.account.equity:,.2f}",
+            f"  Buying power: ${snapshot.account.buying_power:,.2f}",
             (
-                f"  Day P&amp;L: ${kill_switch.daily_realized_pnl + kill_switch.daily_unrealized_pnl:,.2f} "
-                f"(realized ${kill_switch.daily_realized_pnl:,.2f}, "
-                f"unrealized ${kill_switch.daily_unrealized_pnl:,.2f})"
+                f"  Day P&amp;L: ${snapshot.account.total_day_pnl:,.2f} "
+                f"(realized ${snapshot.account.realized_pnl:,.2f}, "
+                f"unrealized ${snapshot.account.unrealized_pnl:,.2f})"
             ),
         ]
 
-        if positions:
-            lines.append(f"<b>Open Positions ({len(positions)}):</b>")
-            for pos in positions[:5]:
-                symbol = self._get_field(pos, "symbol", "?")
-                qty = self._get_field(pos, "qty", "?")
-                current_price = self._get_field(pos, "current_price", 0) or 0
-                avg_entry = self._get_field(pos, "avg_entry_price", 0) or 0
-                unrealized = self._get_field(pos, "unrealized_pl", 0) or 0
-                unrealized_pct = self._get_field(pos, "unrealized_plpc", 0) or 0
-                try:
-                    current_price = float(current_price)
-                    avg_entry = float(avg_entry)
-                    unrealized = float(unrealized)
-                    unrealized_pct = float(unrealized_pct) * 100
-                except Exception:
-                    pass
+        if snapshot.positions:
+            lines.append(f"<b>Open Positions ({len(snapshot.positions)}):</b>")
+            for pos in snapshot.positions[:5]:
                 lines.append(
-                    f"  - {symbol}: {qty} @ ${avg_entry:.2f} -> ${current_price:.2f} | "
-                    f"P&amp;L ${unrealized:,.2f} ({unrealized_pct:.2f}%)"
+                    f"  - {pos.symbol}: {pos.qty} @ ${pos.avg_entry_price:.2f} -> ${pos.current_price:.2f} | "
+                    f"P&amp;L ${pos.unrealized_pl:,.2f} ({pos.unrealized_plpc * 100:.2f}%)"
                 )
         else:
             lines.append("<b>Open Positions:</b>\n  - none")
@@ -416,6 +397,12 @@ class TelegramAlerter:
     # ── Event handlers ────────────────────────────────────────────
 
     async def _on_connection_lost(self, data: Any):
+        await monitoring_state.record_event(
+            "ERROR",
+            "CONNECTION_LOST",
+            "Broker connection lost",
+            payload={"data": data if isinstance(data, dict) else str(data or "")},
+        )
         msg = (
             f"<b>IBKR Connection Lost</b>\n"
             f"\n"
@@ -429,6 +416,12 @@ class TelegramAlerter:
         await self.send_message(msg, "connection_lost")
 
     async def _on_connection_restored(self, data: Any):
+        await monitoring_state.record_event(
+            "INFO",
+            "CONNECTION_RESTORED",
+            "Broker connection restored",
+            payload={"data": data if isinstance(data, dict) else str(data or "")},
+        )
         msg = (
             f"<b>IBKR Connection Restored</b>\n"
             f"\n"
@@ -439,6 +432,12 @@ class TelegramAlerter:
 
     async def _on_kill_switch(self, data: Any):
         reason = data.get("reason", "unknown") if isinstance(data, dict) else str(data or "unknown")
+        await monitoring_state.record_event(
+            "CRITICAL",
+            "KILL_SWITCH_TRIGGERED",
+            f"Kill switch triggered: {reason}",
+            payload={"reason": reason},
+        )
         msg = (
             f"<b>KILL SWITCH TRIGGERED</b>\n"
             f"\n"
@@ -455,6 +454,12 @@ class TelegramAlerter:
         await self.send_message(msg, "kill_switch")
 
     async def _on_pdt_limit(self, data: Any):
+        await monitoring_state.record_event(
+            "WARNING",
+            "PDT_LIMIT_REACHED",
+            "PDT limit reached",
+            payload={"limit": settings.risk.pdt_limit},
+        )
         msg = (
             f"<b>PDT Limit Reached</b>\n"
             f"\n"
@@ -484,6 +489,12 @@ class TelegramAlerter:
         await self.send_message(msg, "regime_changed")
 
     async def _on_protect_mode(self, data: Any):
+        await monitoring_state.record_event(
+            "WARNING",
+            "PROTECT_MODE_ENTERED",
+            "Protect mode activated",
+            payload={"trigger": settings.risk.daily_protect_trigger_usd},
+        )
         msg = (
             f"<b>Protect Mode Activated</b>\n"
             f"\n"
@@ -496,6 +507,12 @@ class TelegramAlerter:
 
     async def _on_drawdown(self, data: Any):
         level = data.get("level", "?") if isinstance(data, dict) else str(data or "?")
+        await monitoring_state.record_event(
+            "WARNING",
+            "DRAWDOWN_ALERT",
+            f"Drawdown alert level {level}",
+            payload={"level": level},
+        )
         msg = (
             f"<b>Drawdown Alert</b>\n"
             f"\n"
@@ -640,7 +657,21 @@ class TelegramAlerter:
 
                 # DB health is always relevant.
                 health = await monitoring_queries.get_system_health()
+                await monitoring_state.write_heartbeat(
+                    "running" if health.get("db_ok", False) else "degraded",
+                    details={
+                        "market_open": market_clock.is_market_open(),
+                        "tradeable": market_clock.is_tradeable(),
+                        "recent_errors_1h": health.get("recent_errors_1h", 0),
+                    },
+                )
                 if not health.get("db_ok", False):
+                    await monitoring_state.record_event(
+                        "ERROR",
+                        "DB_UNREACHABLE",
+                        "Database health check failed",
+                        payload={"health": health},
+                    )
                     msg = (
                         f"<b>Database Unreachable</b>\n"
                         f"\n"
@@ -703,7 +734,8 @@ class TelegramAlerter:
                 if not market_clock.is_market_open():
                     continue
 
-                summary = await self._build_positions_summary()
+                snapshot = await monitoring_state.build_operator_snapshot(include_positions=True)
+                summary = self._format_operator_snapshot(snapshot)
                 if not summary:
                     continue
 
@@ -772,6 +804,7 @@ class TelegramAlerter:
     async def _send_eod_summary(self):
         """Build and send the end-of-day P&L sheet + summary."""
         summary = await monitoring_queries.get_daily_summary()
+        latest_cycle = summary.get("latest_cycle")
 
         if "error" in summary:
             msg = (
@@ -908,6 +941,15 @@ class TelegramAlerter:
             msg += f"\n<b>Flags:</b> {' | '.join(flags)}\n"
 
         msg += f"\n<b>Next trading day:</b> {tomorrow_str}"
+        if latest_cycle:
+            msg += (
+                f"\n<b>Latest Cycle:</b>\n"
+                f"  Scanner {latest_cycle.get('scanner_count', 0)} | "
+                f"Priced {latest_cycle.get('priced_count', 0)} | "
+                f"Gate {latest_cycle.get('gate_pass_count', 0)} | "
+                f"AI approved {latest_cycle.get('ai_approved_count', 0)} | "
+                f"Executed {latest_cycle.get('trades_executed_count', 0)}\n"
+            )
 
         # ── Part 6: Action Items ──
         actions = []

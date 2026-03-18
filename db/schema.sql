@@ -259,6 +259,57 @@ CREATE INDEX IF NOT EXISTS idx_order_attempts_trade ON order_attempts(trade_id);
 CREATE INDEX IF NOT EXISTS idx_order_attempts_ticker_created
     ON order_attempts(ticker, created_at DESC);
 
+CREATE TABLE IF NOT EXISTS service_heartbeats (
+    heartbeat_id BIGSERIAL PRIMARY KEY,
+    service_name TEXT NOT NULL,
+    pid INTEGER,
+    status TEXT NOT NULL,
+    heartbeat_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    details JSONB NOT NULL DEFAULT '{}'::jsonb
+);
+
+CREATE INDEX IF NOT EXISTS idx_service_heartbeats_service_time
+    ON service_heartbeats(service_name, heartbeat_at DESC);
+
+CREATE TABLE IF NOT EXISTS service_events (
+    event_id BIGSERIAL PRIMARY KEY,
+    service_name TEXT NOT NULL,
+    severity TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    message TEXT NOT NULL,
+    payload JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_service_events_service_time
+    ON service_events(service_name, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_service_events_type_time
+    ON service_events(event_type, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS scan_cycles (
+    cycle_id BIGSERIAL PRIMARY KEY,
+    service_name TEXT NOT NULL,
+    started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    finished_at TIMESTAMPTZ,
+    market_state TEXT NOT NULL,
+    broker_profile TEXT NOT NULL,
+    trade_mode TEXT NOT NULL,
+    scanner_count INTEGER NOT NULL DEFAULT 0,
+    priced_count INTEGER NOT NULL DEFAULT 0,
+    minervini_pass_count INTEGER NOT NULL DEFAULT 0,
+    gate_pass_count INTEGER NOT NULL DEFAULT 0,
+    ai_evaluated_count INTEGER NOT NULL DEFAULT 0,
+    ai_approved_count INTEGER NOT NULL DEFAULT 0,
+    macro_pass_count INTEGER NOT NULL DEFAULT 0,
+    trades_allocated_count INTEGER NOT NULL DEFAULT 0,
+    trades_executed_count INTEGER NOT NULL DEFAULT 0,
+    skipped_reason TEXT,
+    metadata JSONB NOT NULL DEFAULT '{}'::jsonb
+);
+
+CREATE INDEX IF NOT EXISTS idx_scan_cycles_service_started
+    ON scan_cycles(service_name, started_at DESC);
+
 -- ------------------------------------------------------------
 -- 6. RISK STATE — persisted for crash recovery
 -- ------------------------------------------------------------
