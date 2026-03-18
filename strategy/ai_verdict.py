@@ -275,10 +275,23 @@ class AIVerdict:
         # ---- Call Claude (sync client in a thread) -----------------------
         model = settings.anthropic.model
         max_tokens = settings.anthropic.max_tokens
+        timeout_sec = settings.ai_verdict.max_latency_ms / 1000.0
 
         try:
-            response = await asyncio.to_thread(
-                self._call_claude, model, max_tokens, user_prompt,
+            response = await asyncio.wait_for(
+                asyncio.to_thread(self._call_claude, model, max_tokens, user_prompt),
+                timeout=timeout_sec,
+            )
+        except asyncio.TimeoutError:
+            logger.warning(
+                "Claude API call timed out after %.1fs for %s (policy=%s)",
+                timeout_sec, ticker, settings.ai_verdict.ai_unavailable_policy,
+            )
+            return AIVerdictResult(
+                conviction=0,
+                recommendation="avoid",
+                reasoning=f"AI call timed out after {timeout_sec:.1f}s.",
+                key_risk="ai_timeout",
             )
         except Exception as exc:
             logger.exception("Claude API call failed for %s", ticker)

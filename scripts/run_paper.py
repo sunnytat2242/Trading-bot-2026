@@ -21,7 +21,8 @@ import logging
 import logging.handlers
 import signal
 import sys
-from datetime import datetime, time
+from datetime import date as date_type
+from datetime import datetime, time, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -70,6 +71,487 @@ _shutdown_called = False
 # Resolved once at startup — "ibkr" or "alpaca"
 # Reads settings.broker first; falls back to legacy alpaca.enabled flag.
 _BROKER_NAME: str = settings.broker or ("alpaca" if settings.alpaca.enabled else "ibkr")
+
+# In-memory profit target tracking — keyed by trade_id, value is set of
+# multiplier strings already hit ("1x", "2x", "3x", "5x").
+_profit_targets_hit: dict[int, set] = {}
+
+# Earnings proximity cache — ticker → (nearest_earnings_date | None, fetched_at)
+# TTL: 4 hours. Prevents hammering Finnhub once per monitor loop iteration.
+_earnings_cache: dict[str, tuple[date_type | None, datetime]] = {}
+_EARNINGS_CACHE_TTL = timedelta(hours=4)
+
+# Current monitor sleep interval in seconds — updated each loop based on open DTEs.
+_current_monitor_interval: int = 60
+
+
+def _get_monitor_interval(open_trades: list) -> int:
+    """Return the monitor sleep interval based on the minimum DTE across open option positions.
+
+    Stock trades (no DTE) always return 60 — zero behavior change in stocks mode.
+    """
+    option_dtes = [
+        t["dte"] for t in open_trades
+        if t.get("dte") is not None and t.get("option_type") is not None
+    ]
+    if not option_dtes:
+        return 60  # stocks mode — unchanged
+    min_dte = min(option_dtes)
+    if min_dte >= 21:
+        return 30
+    elif min_dte >= 8:
+        return 15
+    else:
+        return 10  # DTE <= 7 — 5s would require chain-level monitoring not yet in place
+
+
+async def _exit_trade(trade_id: int, contracts: int, reason: str, is_partial: bool = False) -> bool:
+    """Route exit to the appropriate broker method based on trade_mode."""
+    if settings.trade_mode == "options":
+        result = await order_manager.execute_option_exit(
+            trade_id=trade_id, contracts=contracts, reason=reason, is_partial=is_partial,
+        )
+    else:
+        result = await order_manager.execute_stock_exit(trade_id=trade_id)
+    return result.success
+
+
+async def _check_profit_targets(
+    trade_id: int,
+    stop: "ActiveStop",
+    current_underlying: float,
+    remaining_contracts: int,
+) -> None:
+    """
+    Rule 8: Profit-taking ladder based on ATR multiples from entry.
+
+    Levels (each fires at most once per trade):
+      1x ATR → move stop to breakeven (no exit)
+      2x ATR → exit 25% of remaining
+      3x ATR → exit 25% of remaining
+      5x ATR → exit 50% of remaining (or all remaining)
+    """
+    if stop.entry_underlying <= 0 or stop.atr_value <= 0:
+        return
+
+    hits = _profit_targets_hit.setdefault(trade_id, set())
+
+    if stop.direction.value == "long":
+        move = current_underlying - stop.entry_underlying
+    else:
+        move = stop.entry_underlying - current_underlying
+
+    atr_multiples = move / stop.atr_value if stop.atr_value > 0 else 0.0
+
+    # 1x ATR: move stop to breakeven
+    if atr_multiples >= 1.0 and "1x" not in hits and settings.profit_taking.breakeven_at_1x:
+        hits.add("1x")
+        breakeven_stop = stop.entry_underlying
+        if stop.direction.value == "long":
+            if breakeven_stop > stop.atr_stop_price:
+                stop.atr_stop_price = breakeven_stop
+                logger.info(
+                    f"[monitor] trade_id={trade_id}: breakeven stop set @ {breakeven_stop:.2f} "
+                    f"(+1x ATR = {atr_multiples:.2f}x)"
+                )
+        else:
+            if breakeven_stop < stop.atr_stop_price:
+                stop.atr_stop_price = breakeven_stop
+                logger.info(
+                    f"[monitor] trade_id={trade_id}: breakeven stop set @ {breakeven_stop:.2f} "
+                    f"(+1x ATR = {atr_multiples:.2f}x)"
+                )
+
+    # 2x ATR: exit 25%
+    if atr_multiples >= 2.0 and "2x" not in hits and settings.profit_taking.take_25pct_at_2x:
+        contracts_to_exit = max(1, int(remaining_contracts * 0.25))
+        hits.add("2x")
+        logger.info(
+            f"[monitor] trade_id={trade_id}: profit target 2x ATR — "
+            f"selling {contracts_to_exit}/{remaining_contracts} contracts (25%)"
+        )
+        success = await _exit_trade(trade_id, contracts_to_exit, "profit_2x_atr", is_partial=True)
+        if not success:
+            hits.discard("2x")  # retry next cycle
+
+    # 3x ATR: exit 25%
+    if atr_multiples >= 3.0 and "3x" not in hits and settings.profit_taking.take_25pct_at_3x:
+        contracts_to_exit = max(1, int(remaining_contracts * 0.25))
+        hits.add("3x")
+        logger.info(
+            f"[monitor] trade_id={trade_id}: profit target 3x ATR — "
+            f"selling {contracts_to_exit}/{remaining_contracts} contracts (25%)"
+        )
+        success = await _exit_trade(trade_id, contracts_to_exit, "profit_3x_atr", is_partial=True)
+        if not success:
+            hits.discard("3x")
+
+    # 5x ATR: exit remaining
+    if atr_multiples >= 5.0 and "5x" not in hits and settings.profit_taking.take_50pct_at_5x:
+        hits.add("5x")
+        logger.info(
+            f"[monitor] trade_id={trade_id}: profit target 5x ATR — "
+            f"selling all {remaining_contracts} contracts (full exit)"
+        )
+        success = await _exit_trade(trade_id, remaining_contracts, "profit_5x_atr", is_partial=False)
+        if success:
+            _profit_targets_hit.pop(trade_id, None)
+            stop_manager.remove_stops(trade_id)
+            pyramid_manager.remove(trade_id)
+        else:
+            hits.discard("5x")
+
+
+async def _execute_pyramid_add(
+    trade_id: int,
+    ticker: str,
+    leg: str,
+    current_price: float,
+) -> None:
+    """Execute a pyramid add order for leg 2 or leg 3."""
+    state = pyramid_manager.get_state(trade_id)
+    if state is None:
+        return
+
+    contracts = pyramid_manager.get_contracts_for_leg(trade_id, leg)
+    if contracts <= 0:
+        return
+
+    # Fetch trade details to reconstruct signal for option entry
+    row = await db.fetchrow(
+        """
+        SELECT t.instrument_id, i.ticker, t.direction, t.option_type,
+               t.strike, t.expiry
+        FROM trades t
+        JOIN instruments i ON t.instrument_id = i.instrument_id
+        WHERE t.trade_id = $1 AND t.status = 'open'
+        """,
+        trade_id,
+    )
+    if not row:
+        return
+
+    from core.models import Signal, OptionType, Direction, Regime
+    from datetime import date as date_t
+
+    direction = Direction(row["direction"])
+    option_type = OptionType(row["option_type"]) if row["option_type"] in ("call", "put") else OptionType.CALL
+    expiry = row["expiry"] if isinstance(row["expiry"], date_t) else None
+
+    sig = Signal(
+        instrument_id=row["instrument_id"],
+        ticker=ticker,
+        direction=direction,
+        option_type=option_type,
+        strike=float(row["strike"]),
+        expiry=expiry,
+        dte=0,
+        ml_confidence=1.0,
+        confirming_indicators=[],
+        expected_return=None,
+        risk_score=0.0,
+        execution_cost=0.0,
+        alpha_score=0.0,
+        regime=Regime.UNKNOWN,
+        fingerprint={},
+        signal_time=datetime.now(ET),
+    )
+
+    option_quote = await _fetch_live_option_quote(sig, current_price)
+    if not option_quote:
+        logger.warning(f"[monitor] Pyramid {leg} for {ticker} skipped — no option quote")
+        return
+
+    logger.info(
+        f"[monitor] Pyramid {leg} triggered for trade_id={trade_id} {ticker} "
+        f"({contracts} contracts @ ~${option_quote.ask:.2f})"
+    )
+
+    result = await order_manager.execute_option_entry(
+        signal=sig, contracts=contracts, option_quote=option_quote, leg=leg,
+    )
+    if result.success:
+        pyramid_manager.mark_filled(trade_id, leg)
+        logger.info(
+            f"[monitor] Pyramid {leg} filled: {ticker} {contracts}x @ ${result.fill_price:.2f}"
+        )
+    else:
+        logger.warning(f"[monitor] Pyramid {leg} failed for {ticker}: {result.reason}")
+
+
+async def _get_nearest_earnings_date(ticker: str) -> "date_type | None":
+    """Return the nearest upcoming earnings date for ticker, using a 4-hour cache.
+
+    Returns None if earnings data is unavailable or no upcoming event found.
+    """
+    now = datetime.now(timezone.utc)
+    cached = _earnings_cache.get(ticker)
+    if cached is not None:
+        nearest_date, fetched_at = cached
+        if now - fetched_at < _EARNINGS_CACHE_TTL:
+            return nearest_date
+
+    try:
+        calendar = await finnhub.get_earnings_calendar(ticker)
+        today = now.date()
+        upcoming = []
+        for entry in calendar:
+            raw_date = entry.get("date", "")
+            if raw_date:
+                try:
+                    from datetime import date as _date
+                    d = _date.fromisoformat(raw_date)
+                    if d >= today:
+                        upcoming.append(d)
+                except ValueError:
+                    pass
+        nearest = min(upcoming) if upcoming else None
+    except Exception as exc:
+        logger.warning(f"[monitor] Earnings calendar fetch failed for {ticker}: {exc}")
+        nearest = None
+
+    _earnings_cache[ticker] = (nearest, now)
+    return nearest
+
+
+async def _monitor_open_positions() -> None:
+    """
+    Check all open trades for stop triggers, trailing stop updates,
+    profit target levels, and pyramid add opportunities.
+
+    Called every 60 seconds by _position_monitor_loop().
+    """
+    try:
+        open_trades = await db.fetch(
+            """
+            SELECT t.trade_id, i.ticker, t.direction, t.contracts, t.option_type,
+                   t.strike, t.expiry, t.entry_time,
+                   CASE WHEN t.expiry IS NOT NULL
+                        THEN (t.expiry - CURRENT_DATE)
+                        ELSE NULL END AS dte
+            FROM trades t
+            JOIN instruments i ON t.instrument_id = i.instrument_id
+            WHERE t.status = 'open'
+            ORDER BY t.entry_time
+            """,
+        )
+
+        if not open_trades:
+            return
+
+        # Update sleep interval for next loop based on current open position DTEs
+        global _current_monitor_interval
+        _current_monitor_interval = _get_monitor_interval(open_trades)
+        logger.debug(
+            f"[monitor] Checking {len(open_trades)} open trade(s) "
+            f"(next interval={_current_monitor_interval}s)"
+        )
+
+        for trade_row in open_trades:
+            trade_id = trade_row["trade_id"]
+            ticker = trade_row["ticker"]
+            remaining_contracts = trade_row["contracts"]
+            entry_time = trade_row["entry_time"]
+            trade_dte = trade_row["dte"]  # None for stocks
+
+            try:
+                # ── Check earnings proximity ──
+                if not settings.earnings.allow_hold_through_earnings:
+                    nearest_earnings = await _get_nearest_earnings_date(ticker)
+                    if nearest_earnings is not None:
+                        today = datetime.now(timezone.utc).date()
+                        days_to_earnings = (nearest_earnings - today).days
+                        is_option = trade_row["option_type"] is not None
+                        threshold = (
+                            settings.earnings.force_exit_options_days_before
+                            if is_option else
+                            settings.earnings.force_exit_stocks_days_before
+                        )
+                        if 0 <= days_to_earnings <= threshold:
+                            logger.warning(
+                                f"[monitor] EARNINGS PROXIMITY: {ticker} trade_id={trade_id} "
+                                f"earnings in {days_to_earnings}d (threshold={threshold}d) — forcing exit"
+                            )
+                            success = await _exit_trade(
+                                trade_id, remaining_contracts, "earnings_proximity", is_partial=False
+                            )
+                            if success:
+                                _profit_targets_hit.pop(trade_id, None)
+                                stop_manager.remove_stops(trade_id)
+                                pyramid_manager.remove(trade_id)
+                                try:
+                                    await telegram_alerter.send_message(
+                                        f"EARNINGS EXIT: {ticker} trade_id={trade_id}\n"
+                                        f"Earnings in {days_to_earnings}d — closed before event"
+                                    )
+                                except Exception:
+                                    pass
+                            continue
+
+                # ── Check maximum holding period ──
+                if entry_time is not None:
+                    entry_date = entry_time.date() if hasattr(entry_time, "date") else entry_time
+                    today = datetime.now(timezone.utc).date()
+                    days_held = (today - entry_date).days
+                    is_option = trade_row["option_type"] is not None
+                    if is_option:
+                        if settings.risk.max_hold_days_options == 0 and trade_dte is not None:
+                            hold_limit = max(1, int(trade_dte) // 2)
+                        elif settings.risk.max_hold_days_options > 0:
+                            hold_limit = settings.risk.max_hold_days_options
+                        else:
+                            hold_limit = None
+                    else:
+                        hold_limit = settings.risk.max_hold_days_stocks
+                    if hold_limit is not None and days_held >= hold_limit:
+                        logger.warning(
+                            f"[monitor] MAX HOLD BREACHED: {ticker} trade_id={trade_id} "
+                            f"held {days_held}d >= {hold_limit}d — forcing exit"
+                        )
+                        success = await _exit_trade(
+                            trade_id, remaining_contracts, "max_hold_period", is_partial=False
+                        )
+                        if success:
+                            _profit_targets_hit.pop(trade_id, None)
+                            stop_manager.remove_stops(trade_id)
+                            pyramid_manager.remove(trade_id)
+                            try:
+                                await telegram_alerter.send_message(
+                                    f"MAX HOLD EXIT: {ticker} trade_id={trade_id}\n"
+                                    f"Held {days_held}d >= limit {hold_limit}d"
+                                )
+                            except Exception:
+                                pass
+                        continue
+
+                # Get current underlying price
+                snapshots = await market_data_pipeline.stage1_snapshot_scan([ticker])
+                snap = next((s for s in snapshots if s.get("ticker") == ticker), None)
+                if not snap or not snap.get("last"):
+                    logger.debug(f"[monitor] No price for {ticker} — skipping")
+                    continue
+                current_underlying = float(snap["last"])
+
+                # Get current option premium (if options mode)
+                current_premium = 0.0
+                premium_fetched = False   # True only when we got a real quote
+                stop = stop_manager.get_stop(trade_id)
+
+                if settings.trade_mode == "options" and stop and stop.entry_premium > 0:
+                    option_type = trade_row["option_type"]
+                    strike = float(trade_row["strike"])
+                    expiry = trade_row["expiry"]
+                    right = "C" if option_type in ("call", "C") else "P"
+
+                    expiry_date = expiry if isinstance(expiry, date_type) else None
+                    if expiry_date:
+                        chain = await active_broker.get_option_chain(ticker)
+                        for snap_opt in (chain or []):
+                            c = snap_opt.contract
+                            if (c.right.upper() == right and
+                                    abs(c.strike - strike) < 0.01 and
+                                    c.expiry == expiry_date):
+                                if snap_opt.bid and snap_opt.ask:
+                                    current_premium = (snap_opt.bid + snap_opt.ask) / 2
+                                    premium_fetched = True
+                                break
+
+                    if not premium_fetched:
+                        logger.warning(
+                            f"[monitor] No live premium for {ticker} trade_id={trade_id} "
+                            f"— skipping premium decay check this cycle"
+                        )
+
+                # ── Check stops ──
+                # Pass current_premium only when we got a real quote.
+                # Passing 0.0 from a failed lookup would look like 100% decay
+                # and trigger a spurious exit on a healthy position.
+                if stop:
+                    triggered = stop_manager.check_stops(
+                        trade_id, current_underlying,
+                        current_premium if premium_fetched else stop.entry_premium,
+                    )
+                    if triggered:
+                        logger.warning(
+                            f"[monitor] STOP triggered: trade_id={trade_id} {ticker} "
+                            f"reason={triggered.value}"
+                        )
+                        success = await _exit_trade(
+                            trade_id, remaining_contracts, triggered.value, is_partial=False
+                        )
+                        if success:
+                            _profit_targets_hit.pop(trade_id, None)
+                            stop_manager.remove_stops(trade_id)
+                            pyramid_manager.remove(trade_id)
+                            try:
+                                await telegram_alerter.send_message(
+                                    f"STOP HIT: {ticker} trade_id={trade_id}\n"
+                                    f"Reason: {triggered.value}\n"
+                                    f"Underlying: ${current_underlying:.2f}"
+                                )
+                            except Exception:
+                                pass
+                        continue  # done with this trade
+
+                    # ── Update trailing stop ──
+                    stop_manager.update_trailing(trade_id, current_underlying)
+
+                    # ── Check profit targets ──
+                    await _check_profit_targets(
+                        trade_id, stop, current_underlying, remaining_contracts
+                    )
+
+                # ── Check pyramid add triggers ──
+                pyr_state = pyramid_manager.get_state(trade_id)
+                if pyr_state and not pyramid_manager.is_fully_filled(trade_id):
+                    triggered_leg = pyramid_manager.check_add_triggers(
+                        trade_id, current_underlying
+                    )
+                    if triggered_leg:
+                        await _execute_pyramid_add(
+                            trade_id, ticker, triggered_leg, current_underlying
+                        )
+
+            except Exception as e:
+                logger.error(
+                    f"[monitor] Error monitoring trade_id={trade_id} {ticker}: {e}",
+                    exc_info=True,
+                )
+
+    except Exception as e:
+        logger.error(f"[monitor] _monitor_open_positions error: {e}", exc_info=True)
+
+
+async def _position_monitor_loop() -> None:
+    """
+    Background loop — monitors open positions during market hours.
+
+    Sleep interval is dynamic: 60s for stocks, shorter for options based on DTE.
+    See _get_monitor_interval() for the DTE→interval mapping.
+    """
+    global _current_monitor_interval
+
+    logger.info("[monitor] Position monitor loop started (initial interval=60s)")
+
+    while not _shutdown_called:
+        try:
+            await asyncio.sleep(_current_monitor_interval)
+
+            if _shutdown_called:
+                break
+
+            if not market_clock.is_market_open():
+                continue
+
+            await _monitor_open_positions()
+
+        except asyncio.CancelledError:
+            break
+        except Exception as e:
+            logger.error(f"[monitor] Loop error: {e}", exc_info=True)
+            await asyncio.sleep(10)
+
+    logger.info("[monitor] Position monitor loop stopped")
 
 
 async def startup() -> bool:
@@ -141,7 +623,11 @@ async def startup() -> bool:
     asyncio.create_task(_daily_reset_loop())
     logger.info("Daily reset scheduler started (midnight ET)")
 
-    # 8. Start Telegram monitoring agent
+    # 8. Start position monitor loop (every 60s for options stops/targets/pyramids)
+    asyncio.create_task(_position_monitor_loop())
+    logger.info("Position monitor loop started (60s interval)")
+
+    # 9. Start Telegram monitoring agent
     tg_started = await telegram_alerter.start()
     if tg_started:
         await telegram_alerter.send_startup_message()
@@ -277,7 +763,7 @@ async def _fetch_live_option_quote(sig: Signal, price: float) -> "OptionQuote | 
             instrument_id=0,
             ticker=sig.ticker,
             snapshot_time=datetime.now(ET),
-            expiry=c.expiry.strftime("%Y%m%d"),
+            expiry=c.expiry,
             strike=c.strike,
             option_type=OptionType.CALL if right == "C" else OptionType.PUT,
             bid=bid,
@@ -742,13 +1228,13 @@ async def _run_full_scan_cycle():
                     # Register ATR stop immediately after fill
                     try:
                         feat = _features_lookup.get(sig.ticker, {})
-                        atr = feat.get("atr_14") or (order_result.fill_price * 0.02)
+                        atr = feat.get("atr_14") or (current_price * 0.02)
                         stop_manager.register_stop(
                             trade_id=order_result.trade_id,
                             direction=sig.direction,
-                            entry_underlying=order_result.fill_price,
+                            entry_underlying=current_price,   # underlying stock price
                             atr=atr,
-                            entry_premium=order_result.fill_price,
+                            entry_premium=order_result.fill_price,  # option premium paid
                         )
                         logger.info(
                             f"  Stop registered: {sig.ticker} ATR={atr:.2f} "
@@ -763,7 +1249,7 @@ async def _run_full_scan_cycle():
                             trade_id=order_result.trade_id,
                             ticker=sig.ticker,
                             direction=sig.direction.name,
-                            entry_price=order_result.fill_price,
+                            entry_price=current_price,  # underlying price, not option premium
                             total_contracts=order_result.contracts,
                         )
                     except Exception as pyr_err:

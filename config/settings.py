@@ -143,6 +143,8 @@ class RiskConfig(BaseModel):
     max_daily_slippage_pct: float = Field(default=0.005, ge=0, le=0.10)
     pdt_limit: int = Field(default=3, ge=0, le=3)
     account_min_for_no_pdt: int = Field(default=25000, gt=0)
+    max_hold_days_stocks: int = Field(default=20, gt=0)
+    max_hold_days_options: int = Field(default=0, ge=0)  # 0 = use DTE/2 dynamically
 
     model_config = {"frozen": False}
 
@@ -299,9 +301,19 @@ class FinnhubConfig(BaseModel):
     model_config = {"frozen": False}
 
 
+class EarningsConfig(BaseModel):
+    force_exit_stocks_days_before: int = Field(default=1, ge=0)
+    force_exit_options_days_before: int = Field(default=1, ge=0)
+    allow_hold_through_earnings: bool = False
+
+    model_config = {"frozen": False}
+
+
 class AIVerdictConfig(BaseModel):
     min_conviction: int = Field(default=70, ge=0, le=100)
     max_calls_per_cycle: int = Field(default=5, gt=0)
+    max_latency_ms: int = Field(default=3000, gt=0)
+    ai_unavailable_policy: str = Field(default="reject")  # "reject" | "skip"
 
     model_config = {"frozen": False}
 
@@ -312,6 +324,25 @@ class AlpacaConfig(BaseModel):
     base_url: str = "https://paper-api.alpaca.markets/v2"
     data_url: str = "https://data.alpaca.markets"
     enabled: bool = False
+
+    model_config = {"frozen": False}
+
+
+class StopsConfig(BaseModel):
+    atr_initial_multiplier: float = Field(default=1.5, gt=0)
+    atr_breakeven_trigger: float = Field(default=2.0, gt=0)
+    atr_trail_trigger: float = Field(default=4.0, gt=0)
+    atr_trail_multiplier: float = Field(default=1.0, gt=0)
+    gamma_adjusted_atr_threshold: float = Field(default=0.05, ge=0)
+
+    model_config = {"frozen": False}
+
+
+class ProfitTakingConfig(BaseModel):
+    breakeven_at_1x: bool = True
+    take_25pct_at_2x: bool = True
+    take_25pct_at_3x: bool = True
+    take_50pct_at_5x: bool = True
 
     model_config = {"frozen": False}
 
@@ -368,9 +399,12 @@ class Settings:
         self.data = DataConfig(**raw.get("data", {}))
         self.anthropic = AnthropicConfig(**raw.get("anthropic", {}))
         self.finnhub = FinnhubConfig(**raw.get("finnhub", {}))
+        self.earnings = EarningsConfig(**raw.get("earnings", {}))
         self.ai_verdict = AIVerdictConfig(**raw.get("ai_verdict", {}))
         self.alpaca = AlpacaConfig(**raw.get("alpaca", {}))
         self.scheduler = SchedulerConfig(**raw.get("scheduler", {}))
+        self.stops = StopsConfig(**raw.get("stops", {}))
+        self.profit_taking = ProfitTakingConfig(**raw.get("profit_taking", {}))
 
     @property
     def is_live(self) -> bool:
@@ -397,6 +431,7 @@ class Settings:
             ("data", self.data),
             ("anthropic", self.anthropic),
             ("finnhub", self.finnhub),
+            ("earnings", self.earnings),
             ("ai_verdict", self.ai_verdict),
             ("alpaca", self.alpaca),
             ("scheduler", self.scheduler),

@@ -65,6 +65,8 @@ risk:
   max_daily_slippage_pct: 0.005       # 0.5% of account (Rule 10)
   pdt_limit: 3                        # FINRA Rule 4210
   account_min_for_no_pdt: 25000
+  max_hold_days_stocks: 20            # exit after N calendar days if no stop/target hit
+  max_hold_days_options: 0            # 0 = use DTE/2 dynamically
 
 # ---- Streak-Based Position Scaling (Rule 1 — PTJ) ----
 sizing:
@@ -206,10 +208,18 @@ finnhub:
   base_url: "https://finnhub.io"
   rate_limit_per_min: 60
 
+# ---- Earnings Proximity Policy (open position management) ----
+earnings:
+  force_exit_stocks_days_before: 1    # exit stock positions N days before earnings
+  force_exit_options_days_before: 1   # exit options positions N days before earnings
+  allow_hold_through_earnings: false  # set true to disable auto-exit (not recommended)
+
 # ---- AI Verdict (final gate before execution) ----
 ai_verdict:
   min_conviction: 50              # 0-100, signals below this are rejected
   max_calls_per_cycle: 5          # max AI calls per scan cycle (cost control)
+  max_latency_ms: 3000            # abort AI call if it exceeds this timeout
+  ai_unavailable_policy: reject   # reject | skip — what to do when AI is down
 
 # ---- Alpaca Paper Trading ----
 alpaca:

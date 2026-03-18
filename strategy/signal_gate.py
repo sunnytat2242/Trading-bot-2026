@@ -16,8 +16,10 @@ Usage:
 
 from __future__ import annotations
 
+import json
 import logging
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Optional
 
 from config.settings import settings
@@ -93,7 +95,7 @@ class SignalGate:
         self._check_drawdown(passed, failed)
 
         # 9. PDT
-        self._check_pdt(risk_state, passed, failed)
+        self._check_pdt(signal, risk_state, passed, failed)
 
         all_passed = len(failed) == 0
 
@@ -108,6 +110,17 @@ class SignalGate:
             logger.info(
                 f"Signal BLOCKED: {signal.ticker} {signal.direction.value} — {reason}"
             )
+            # Structured rejection log — one entry per failed check for analysis
+            ts = datetime.now(timezone.utc).isoformat()
+            for fail in failed:
+                gate_name = fail.split(":")[0].strip()
+                logger.info(json.dumps({
+                    "event": "trade_rejected",
+                    "ticker": signal.ticker,
+                    "gate": gate_name,
+                    "failing_value": fail,
+                    "timestamp": ts,
+                }))
             await event_bus.publish(EventType.SIGNAL_BLOCKED, {
                 "ticker": signal.ticker,
                 "direction": signal.direction.value,
@@ -264,10 +277,12 @@ class SignalGate:
             failed.append(f"drawdown: {reason}")
 
     def _check_pdt(
-        self, risk_state: RiskState,
+        self, signal: Signal, risk_state: RiskState,
         passed: list[str], failed: list[str],
     ) -> None:
         """Check PDT counter allows the trade."""
+        from risk.pdt_counter import pdt_counter
+
         if risk_state.day_trade_count >= settings.risk.pdt_limit:
             # Not necessarily blocked — swing trades are still allowed
             if risk_state.swing_only_mode:
@@ -275,6 +290,18 @@ class SignalGate:
             else:
                 failed.append(
                     f"pdt_limit: {risk_state.day_trade_count}/{settings.risk.pdt_limit} day trades used"
+                )
+        elif pdt_counter.caution_mode:
+            # 1 slot remaining — only allow high-conviction setups
+            threshold = settings.signals.high_confidence_override
+            if signal.ml_confidence < threshold:
+                failed.append(
+                    f"pdt_caution: confidence {signal.ml_confidence:.0%} < {threshold:.0%} "
+                    f"(saving last day-trade slot for high-conviction setup)"
+                )
+            else:
+                passed.append(
+                    f"pdt_caution_override ({signal.ml_confidence:.0%} >= {threshold:.0%})"
                 )
         else:
             passed.append(f"pdt_ok ({risk_state.day_trade_count}/{settings.risk.pdt_limit})")

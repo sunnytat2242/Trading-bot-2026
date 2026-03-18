@@ -66,6 +66,15 @@ class PDTCounter:
         """How many day trades are still allowed."""
         return max(0, settings.risk.pdt_limit - self.day_trade_count)
 
+    @property
+    def caution_mode(self) -> bool:
+        """True when exactly 1 day-trade slot remains.
+
+        At this point the bot should only spend the last slot on a high-conviction
+        setup. swing_only_mode is a harder gate and supersedes this.
+        """
+        return self.day_trades_remaining == 1 and not self.swing_only_mode
+
     def can_day_trade(self, account_value: float = 0) -> bool:
         """
         True if a new day trade is allowed.
