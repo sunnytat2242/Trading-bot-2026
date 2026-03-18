@@ -123,7 +123,7 @@ def test_scan_summary_rendering():
     )
     assert "Scan Update" in text
     assert "AI Health: DEGRADED" in text
-    assert "Candidates: 91 from scanner, 135 after watchlist merge" in text
+    assert "Candidates: 91 from scanner, 135 after universe merge" in text
     assert "Rules Check: 2 passed pre-AI / 1 blocked" in text
     assert "Awaiting AI Review" in text
     assert "MU | LONG | Stage 2 | R/R 2493.0:1" in text

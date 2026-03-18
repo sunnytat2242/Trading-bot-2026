@@ -79,7 +79,7 @@ def render_scan_summary(summary: ScanSummaryView, now_et: datetime) -> str:
     msg += (
         f"\n"
         f"Candidates: {summary.scanner_count} from scanner, "
-        f"{summary.merged_count} after watchlist merge\n"
+        f"{summary.merged_count} after universe merge\n"
         f"Template Match: {summary.minervini_passed} passed\n"
         f"Rules Check: {len(summary.gate_passed)} passed pre-AI / "
         f"{len(summary.gate_blocked)} blocked\n"
