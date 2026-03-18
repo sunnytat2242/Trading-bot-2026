@@ -34,10 +34,9 @@ async def run():
     from config.settings import settings
     from core.models import Signal, Regime, Direction, OptionType, RiskState, Bar, Timeframe
     from db.connection import db
-    from data.brokers import active_broker
-    from data.market_data import market_data_pipeline
-    from data.polygon_client import polygon
-    from data.finnhub_client import finnhub
+    from data.execution import execution_broker
+    from data.market import market_data_provider
+    from data.research import research_service
     from features.technical import compute_technical_features
     from strategy.minervini_filter import check_stage2, check_stage4
     from strategy.regime_classifier import regime_classifier
@@ -55,18 +54,18 @@ async def run():
         logger.info("DB connected")
 
         await pdt_counter.load_state()
-        connected = await active_broker.connect()
+        connected = await execution_broker.connect()
         if not connected:
             logger.error("Broker connect failed — aborting")
             return
 
-        acct = await active_broker.get_account()
-        logger.info(f"Broker: {active_broker.__class__.__name__}  equity=${acct.equity:,.0f}")
+        acct = await execution_broker.get_account()
+        logger.info(f"Broker: {execution_broker.__class__.__name__}  equity=${acct.equity:,.0f}")
 
         # ── Step 1: Scanner ───────────────────────────────────────────────────
         logger.info("\n=== STEP 1: Scanner Discovery ===")
         try:
-            scanner_tickers = await market_data_pipeline.stage0_scanner_discovery()
+            scanner_tickers = await market_data_provider.stage0_scanner_discovery()
             logger.info(f"Scanner returned {len(scanner_tickers)} tickers: {scanner_tickers[:10]}...")
         except Exception as e:
             logger.warning(f"Scanner failed: {e} — using DB only")
@@ -85,7 +84,7 @@ async def run():
         instrument_map = {r["ticker"]: r for r in db_instruments}
         db_tickers_for_scan = [t for t in merged if t in instrument_map]
 
-        snapshots = await market_data_pipeline.stage1_snapshot_scan(db_tickers_for_scan)
+        snapshots = await market_data_provider.stage1_snapshot_scan(db_tickers_for_scan)
         snap_prices = {s["ticker"]: s for s in snapshots if s.get("last") and s["last"] > 0}
         logger.info(f"Priced tickers: {len(snap_prices)}/{len(db_tickers_for_scan)}")
 
@@ -166,21 +165,7 @@ async def run():
         logger.info("\n=== STEP 4: Enrich (Polygon + Finnhub) ===")
         async def enrich(ticker, price):
             try:
-                news, sentiment, analyst, earnings = await asyncio.gather(
-                    polygon.get_news(ticker, limit=5),
-                    polygon.get_sentiment_score(ticker),
-                    finnhub.get_analyst_consensus(ticker),
-                    finnhub.get_earnings_calendar(ticker),
-                    return_exceptions=True,
-                )
-                headlines = [a.get("title", "") for a in (news or []) if isinstance(a, dict)]
-                return {
-                    "ticker": ticker, "price": price,
-                    "news_headlines": headlines[:5],
-                    "sentiment_score": float(sentiment) if not isinstance(sentiment, Exception) else 0.0,
-                    "analyst_consensus": analyst if isinstance(analyst, dict) else {},
-                    "earnings_calendar": earnings if isinstance(earnings, list) else [],
-                }
+                return await research_service.enrich_candidate(ticker, price)
             except Exception as e:
                 logger.warning(f"Enrich failed for {ticker}: {e}")
                 return {"ticker": ticker, "price": price, "news_headlines": [],
@@ -250,7 +235,7 @@ async def run():
 
         # ── Step 6: Signal Gate ───────────────────────────────────────────────
         logger.info("\n=== STEP 6: Signal Gate ===")
-        live_positions = await active_broker.get_positions()
+        live_positions = await execution_broker.get_positions()
         _sector_rows = await db.fetch("SELECT ticker, gics_sector FROM instruments")
         _sector_map = {r["ticker"]: (r["gics_sector"] or "") for r in _sector_rows}
         portfolio_risk.update_positions([
@@ -321,9 +306,8 @@ async def run():
         logger.info(f"{'='*60}")
         logger.info("Test complete")
     finally:
-        await polygon.close()
-        await finnhub.close()
-        await active_broker.disconnect()
+        await research_service.close()
+        await execution_broker.disconnect()
         await db.close()
 
 

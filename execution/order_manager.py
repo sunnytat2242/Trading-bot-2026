@@ -27,9 +27,9 @@ from core.events import event_bus, EventType
 from core.models import (
     Signal, OptionQuote, OrderAction, TradeStatus, LegType, Direction, OptionType,
 )
-from data.brokers import active_broker
 from data.alpaca_connector import alpaca as alpaca_conn
 from data.brokers.alpaca import AlpacaBroker
+from data.execution import execution_broker
 from data.ibkr_connector import ibkr
 from db.connection import db
 
@@ -612,7 +612,7 @@ class OrderManager:
         leg: str = "entry_1",
     ) -> OrderResult:
         """
-        Execute an option entry via active_broker.place_option_order().
+        Execute an option entry via execution_broker.place_option_order().
 
         Broker-agnostic replacement for execute_entry() which was IBKR-only.
         Uses the same spread-based limit price policy as execute_entry().
@@ -622,7 +622,7 @@ class OrderManager:
         spread_pct = option_quote.spread_pct
 
         # IBKR path: delegate entirely to execute_entry() — no double-order
-        if not isinstance(active_broker, AlpacaBroker):
+        if not isinstance(execution_broker, AlpacaBroker):
             return await self.execute_entry(signal, contracts, option_quote, leg)
 
         action = self._determine_action(spread_pct)
@@ -651,13 +651,13 @@ class OrderManager:
 
         try:
             logger.info(
-                f"Placing {action.value} option entry via {active_broker.__class__.__name__}: "
+                f"Placing {action.value} option entry via {execution_broker.__class__.__name__}: "
                 f"{side} {contracts}x {ticker} {right} ${option_quote.strike} "
                 f"exp={expiry} @ limit={limit_price:.2f} "
                 f"(mid={option_quote.mid:.2f} spread={spread_pct:.1%})"
             )
 
-            broker_order = await active_broker.place_option_order(
+            broker_order = await execution_broker.place_option_order(
                 symbol=ticker,
                 right=right,
                 expiry=expiry,
@@ -695,7 +695,7 @@ class OrderManager:
                     action_taken=action.value, reason="filled",
                 )
             else:
-                await active_broker.cancel_order(order_id)
+                await execution_broker.cancel_order(order_id)
                 logger.warning(f"Option entry timeout for {ticker} — cancelled")
                 return OrderResult(
                     success=False, trade_id=None, fill_price=0.0, contracts=0,
@@ -718,7 +718,7 @@ class OrderManager:
         is_partial: bool = False,
     ) -> OrderResult:
         """
-        Exit an option position via active_broker (broker-agnostic).
+        Exit an option position via execution_broker (broker-agnostic).
 
         Partial exits (is_partial=True) record to trade_legs and decrement
         trades.contracts without closing the trade. Full exits mark status='closed'.
@@ -757,7 +757,7 @@ class OrderManager:
                 expiry_date = expiry  # already a date
 
             # Get current mid price for slippage calc
-            snapshots = await active_broker.get_option_chain(ticker)
+            snapshots = await execution_broker.get_option_chain(ticker)
             current_mid = float(row["entry_price"])  # fallback
             for snap in (snapshots or []):
                 c = snap.contract
@@ -768,7 +768,7 @@ class OrderManager:
                         current_mid = (snap.bid + snap.ask) / 2
                     break
 
-            broker_order = await active_broker.place_option_order(
+            broker_order = await execution_broker.place_option_order(
                 symbol=ticker,
                 right=right,
                 expiry=expiry_date,
@@ -785,7 +785,7 @@ class OrderManager:
                 f"(reason={reason}, trade_id={trade_id}, partial={is_partial})"
             )
 
-            if isinstance(active_broker, AlpacaBroker):
+            if isinstance(execution_broker, AlpacaBroker):
                 filled, fill_price = await alpaca_conn.wait_for_fill(order_id, timeout_sec=60)
             else:
                 filled, fill_price = True, current_mid  # IBKR path — simplified
@@ -807,7 +807,7 @@ class OrderManager:
                     action_taken="market", reason=f"exit filled ({reason})",
                 )
             else:
-                await active_broker.cancel_order(order_id)
+                await execution_broker.cancel_order(order_id)
                 logger.warning(f"Option exit timeout for {ticker} trade_id={trade_id}")
                 return OrderResult(
                     success=False, trade_id=trade_id, fill_price=0.0,
@@ -889,7 +889,7 @@ class OrderManager:
             return False
 
     # ================================================================
-    # Stock execution via active_broker (broker-agnostic)
+    # Stock execution via execution_broker (broker-agnostic)
     # ================================================================
 
     async def execute_stock_entry(
@@ -899,7 +899,7 @@ class OrderManager:
         current_price: float,
     ) -> OrderResult:
         """
-        Execute a stock entry via active_broker (broker-agnostic).
+        Execute a stock entry via execution_broker (broker-agnostic).
 
         Uses market orders for simplicity — paper trading has no real slippage.
         Records trade in DB with option_contract set to "STOCK".
@@ -909,11 +909,11 @@ class OrderManager:
 
         try:
             logger.info(
-                f"Placing stock entry via {active_broker.__class__.__name__}: "
+                f"Placing stock entry via {execution_broker.__class__.__name__}: "
                 f"{side} {shares} {ticker} @ market (est ${current_price:.2f})"
             )
 
-            broker_order = await active_broker.place_order(
+            broker_order = await execution_broker.place_order(
                 symbol=ticker,
                 qty=shares,
                 side=side,
@@ -932,7 +932,7 @@ class OrderManager:
                 "order_id": order_id,
             })
 
-            if isinstance(active_broker, AlpacaBroker):
+            if isinstance(execution_broker, AlpacaBroker):
                 filled, fill_price = await alpaca_conn.wait_for_fill(order_id, timeout_sec=30)
             else:
                 # IBKR and other brokers — simplified synchronous assumption for paper mode
@@ -964,7 +964,7 @@ class OrderManager:
                     reason="filled",
                 )
             else:
-                await active_broker.cancel_order(order_id)
+                await execution_broker.cancel_order(order_id)
                 logger.warning(f"Stock entry timeout for {ticker} — cancelled")
                 return OrderResult(
                     success=False,
@@ -992,7 +992,7 @@ class OrderManager:
         self,
         trade_id: int,
     ) -> OrderResult:
-        """Exit a stock position via active_broker (broker-agnostic)."""
+        """Exit a stock position via execution_broker (broker-agnostic)."""
         try:
             row = await db.fetchrow(
                 """
@@ -1016,13 +1016,13 @@ class OrderManager:
             shares = row["shares"]
             side = "sell" if row["direction"] == "long" else "buy"
 
-            broker_order = await active_broker.place_order(
+            broker_order = await execution_broker.place_order(
                 symbol=ticker, qty=shares, side=side,
                 order_type="market", time_in_force="day",
             )
             order_id = broker_order.order_id
 
-            if isinstance(active_broker, AlpacaBroker):
+            if isinstance(execution_broker, AlpacaBroker):
                 filled, fill_price = await alpaca_conn.wait_for_fill(order_id, timeout_sec=30)
             else:
                 filled, fill_price = True, float(row["entry_price"])
@@ -1038,7 +1038,7 @@ class OrderManager:
                     action_taken="market", reason="exit filled",
                 )
             else:
-                await active_broker.cancel_order(order_id)
+                await execution_broker.cancel_order(order_id)
                 return OrderResult(
                     success=False, trade_id=trade_id, fill_price=0.0,
                     contracts=shares, slippage=0.0,

@@ -44,11 +44,10 @@ from core.clock import market_clock
 from core.models import Signal, Regime, Direction, OptionType, RiskState, Bar, Timeframe
 from db.connection import db
 from data.ibkr_connector import ibkr           # used only for IBKR-specific paths (options, Greeks)
-from data.brokers import active_broker  # single entry point for broker-agnostic calls
+from data.execution import execution_broker
 from data.corporate_actions import corp_action_pipeline
-from data.market_data import market_data_pipeline
-from data.polygon_client import polygon
-from data.finnhub_client import finnhub
+from data.market import market_data_provider
+from data.research import research_service
 from features.technical import compute_technical_features
 from strategy.minervini_filter import check_stage2, check_stage4
 from strategy.regime_classifier import regime_classifier
@@ -310,7 +309,7 @@ async def _get_nearest_earnings_date(ticker: str) -> "date_type | None":
             return nearest_date
 
     try:
-        calendar = await finnhub.get_earnings_calendar(ticker)
+        calendar = await research_service.get_earnings_calendar(ticker)
         today = now.date()
         upcoming = []
         for entry in calendar:
@@ -339,7 +338,7 @@ async def _reconcile_broker_positions() -> None:
     This ensures externally created positions are visible to the monitor loop.
     It does not recreate in-memory stop state for legacy positions.
     """
-    live_positions = await active_broker.get_positions()
+    live_positions = await execution_broker.get_positions()
     if not live_positions:
         return
 
@@ -527,7 +526,7 @@ async def _monitor_open_positions() -> None:
                         continue
 
                 # Get current underlying price
-                snapshots = await market_data_pipeline.stage1_snapshot_scan([ticker])
+                snapshots = await market_data_provider.stage1_snapshot_scan([ticker])
                 snap = next((s for s in snapshots if s.get("ticker") == ticker), None)
                 if not snap or not snap.get("last"):
                     logger.debug(f"[monitor] No price for {ticker} — skipping")
@@ -547,7 +546,7 @@ async def _monitor_open_positions() -> None:
 
                     expiry_date = expiry if isinstance(expiry, date_type) else None
                     if expiry_date:
-                        chain = await active_broker.get_option_chain(ticker)
+                        chain = await market_data_provider.get_option_chain(ticker)
                         for snap_opt in (chain or []):
                             c = snap_opt.contract
                             if (c.right.upper() == right and
@@ -702,13 +701,13 @@ async def startup() -> bool:
         broker_name = _BROKER_NAME
         logger.info(f"Connecting to broker: {broker_name}")
 
-        connected = await active_broker.connect()
+        connected = await execution_broker.connect()
         if not connected:
             logger.critical(f"Failed to connect to {broker_name}")
             append_bootstrap_log(f"startup: broker connect failed ({broker_name})")
             return False
 
-        acct = await active_broker.get_account()
+        acct = await execution_broker.get_account()
         logger.info(
             f"{broker_name.upper()} connected — account={acct.account_id[:8]}... "
             f"equity=${acct.equity:,.0f} buying_power=${acct.buying_power:,.0f}"
@@ -772,9 +771,9 @@ async def startup() -> bool:
 
 async def _build_risk_state() -> RiskState:
     """Build current risk state snapshot from all risk modules."""
-    acct = await active_broker.get_account()
+    acct = await execution_broker.get_account()
     account_value = acct.equity
-    positions = await active_broker.get_positions()
+    positions = await execution_broker.get_positions()
     open_pos_count = len(positions)
 
     return RiskState(
@@ -794,42 +793,18 @@ async def _enrich_candidate(ticker: str, price: float) -> dict:
     """Enrich a single candidate with external data (Polygon + Finnhub)."""
     try:
         append_bootstrap_log(f"enrich:{ticker}: begin")
-        news_task = polygon.get_news(ticker, limit=5)
-        analyst_task = finnhub.get_analyst_consensus(ticker)
-        earnings_task = finnhub.get_earnings_calendar(ticker)
-
         append_bootstrap_log(f"enrich:{ticker}: awaiting gather")
-        news, analyst, earnings = await asyncio.gather(
-            news_task, analyst_task, earnings_task,
-            return_exceptions=True,
-        )
+        enrichment = await research_service.enrich_candidate(ticker, price)
         append_bootstrap_log(f"enrich:{ticker}: gather complete")
-
-        # Handle exceptions from gather
-        if isinstance(news, Exception):
-            logger.warning(f"News fetch failed for {ticker}: {news}")
-            news = []
-        if isinstance(analyst, Exception):
-            logger.warning(f"Analyst fetch failed for {ticker}: {analyst}")
-            analyst = {}
-        if isinstance(earnings, Exception):
-            logger.warning(f"Earnings fetch failed for {ticker}: {earnings}")
-            earnings = []
-
-        sentiment = polygon._sentiment_from_news(ticker, news)
-        headlines = [a.get("title", "") for a in news if isinstance(a, dict)]
         append_bootstrap_log(
-            f"enrich:{ticker}: complete news={len(news)} analyst={'dict' if isinstance(analyst, dict) else type(analyst).__name__} earnings={len(earnings) if isinstance(earnings, list) else 'n/a'}"
+            "enrich:{ticker}: complete news={news_count} analyst={analyst_type} earnings={earnings_count}".format(
+                ticker=ticker,
+                news_count=len(enrichment.get("news_headlines", [])),
+                analyst_type="dict" if isinstance(enrichment.get("analyst_consensus"), dict) else type(enrichment.get("analyst_consensus")).__name__,
+                earnings_count=len(enrichment.get("earnings_calendar", [])),
+            )
         )
-
-        return {
-            "ticker": ticker,
-            "price": price,
-            "news_headlines": headlines[:10],
-            "sentiment_score": float(sentiment) if not isinstance(sentiment, Exception) else 0.0,
-            "analyst_consensus": analyst if isinstance(analyst, dict) else {},
-            "earnings_calendar": earnings if isinstance(earnings, list) else [],
-        }
+        return enrichment
     except Exception as e:
         logger.warning(f"Enrichment failed for {ticker}: {e}")
         append_bootstrap_log(f"enrich:{ticker}: exception\n{traceback.format_exc()}")
@@ -842,9 +817,9 @@ async def _enrich_candidate(ticker: str, price: float) -> dict:
 
 async def _fetch_live_option_quote(sig: Signal, price: float) -> "OptionQuote | None":
     """
-    Fetch a live option quote via active_broker for order execution.
+    Fetch a live option quote via the market-data provider for order execution.
 
-    Uses active_broker.get_option_chain() to find the best ATM contract
+    Uses market_data_provider.get_option_chain() to find the best ATM contract
     in the 14-30 DTE window, then returns a structured OptionQuote.
 
     Works with both Alpaca (/v1beta1/options/snapshots) and IBKR
@@ -857,9 +832,9 @@ async def _fetch_live_option_quote(sig: Signal, price: float) -> "OptionQuote | 
         right = "C" if sig.option_type == OptionType.CALL else "P"
         today = date.today()
 
-        snapshots = await active_broker.get_option_chain(sig.ticker)
+        snapshots = await market_data_provider.get_option_chain(sig.ticker)
         if not snapshots:
-            logger.warning(f"No option chain for {sig.ticker} from {active_broker.__class__.__name__}")
+            logger.warning(f"No option chain for {sig.ticker} from {market_data_provider.provider_name}")
             return None
 
         # Select the best contract using practical liquidity constraints. We keep
@@ -950,11 +925,11 @@ async def _fetch_live_option_quote(sig: Signal, price: float) -> "OptionQuote | 
             theta=best.theta or 0.0,
             vega=best.vega or 0.0,
             underlying_price=price,
-            source=active_broker.__class__.__name__.replace("Broker", "").lower(),
+            source=market_data_provider.provider_name,
         )
 
         logger.info(
-            f"  Option quote ({active_broker.__class__.__name__}): "
+            f"  Option quote ({market_data_provider.provider_name}): "
             f"{sig.ticker} {right} ${c.strike} exp={c.expiry} DTE={(c.expiry - today).days} "
             f"bid={bid:.2f} ask={ask:.2f} spread={quote.spread_pct:.1%}"
         )
@@ -1012,7 +987,7 @@ async def main_loop():
                     "SELECT ticker FROM instruments WHERE in_watchlist = true"
                 )
                 watchlist = [r["ticker"] for r in rows]
-                await market_data_pipeline.stage1_snapshot_scan(watchlist)
+                await market_data_provider.stage1_snapshot_scan(watchlist)
                 await asyncio.sleep(300)
 
             else:
@@ -1047,9 +1022,10 @@ async def shutdown():
     try:
         await telegram_alerter.stop()
         await kill_switch.stop()
-        await market_data_pipeline.cancel_all_persistent()
+        await market_data_provider.cancel_all_persistent()
         await corp_action_pipeline.stop()
-        await active_broker.disconnect()
+        await research_service.close()
+        await execution_broker.disconnect()
         await db.close()
         logger.info("Shutdown complete")
         append_bootstrap_log("shutdown: complete")

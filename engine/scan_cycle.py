@@ -8,8 +8,8 @@ from typing import Awaitable, Callable
 from config.settings import settings
 from core.events import event_bus, EventType
 from core.models import Bar, Direction, OptionType, Regime, Signal, Timeframe
-from data.brokers import active_broker
-from data.market_data import market_data_pipeline
+from data.execution import execution_broker
+from data.market import market_data_provider
 from db.connection import db
 from execution.order_manager import order_manager
 from execution.pyramid_manager import pyramid_manager
@@ -65,7 +65,7 @@ async def run_full_scan_cycle(deps: ScanCycleDependencies) -> None:
 
     logger.info("Step 1: Running IBKR scanner discovery...")
     try:
-        scanner_tickers = await market_data_pipeline.stage0_scanner_discovery()
+        scanner_tickers = await market_data_provider.stage0_scanner_discovery()
         logger.info(f"Scanner found {len(scanner_tickers)} candidates")
         scan_summary["scanner_count"] = len(scanner_tickers)
     except Exception as e:
@@ -139,7 +139,7 @@ async def run_full_scan_cycle(deps: ScanCycleDependencies) -> None:
     instrument_map = {r["ticker"]: r for r in db_instruments}
     db_tickers_for_scan = [t for t in scanner_tickers if t in instrument_map]
 
-    snapshots = await market_data_pipeline.stage1_snapshot_scan(db_tickers_for_scan)
+    snapshots = await market_data_provider.stage1_snapshot_scan(db_tickers_for_scan)
     snap_prices = {s["ticker"]: s for s in snapshots if s.get("last") and s["last"] > 0}
     logger.info(f"Snapshots with valid price: {len(snap_prices)}")
 
@@ -299,7 +299,7 @@ async def run_full_scan_cycle(deps: ScanCycleDependencies) -> None:
     logger.info(f"Step 5: {len(signals_with_data)} signals built")
 
     logger.info("Step 6: Running signal gate...")
-    live_broker_positions = await active_broker.get_positions()
+    live_broker_positions = await execution_broker.get_positions()
     _sector_rows = await db.fetch("SELECT ticker, gics_sector FROM instruments")
     _sector_map = {r["ticker"]: (r["gics_sector"] or "") for r in _sector_rows}
 
@@ -488,7 +488,7 @@ async def run_full_scan_cycle(deps: ScanCycleDependencies) -> None:
         return
 
     logger.info("Step 9: Portfolio construction...")
-    account_value = (await active_broker.get_account()).equity
+    account_value = (await execution_broker.get_account()).equity
     approved_for_constructor = [(sig, verdict) for sig, verdict, _, _ in macro_passed]
     allocations = await portfolio_constructor.construct(
         approved_for_constructor, risk_state, account_value,
