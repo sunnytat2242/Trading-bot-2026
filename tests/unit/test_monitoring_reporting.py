@@ -81,10 +81,36 @@ def test_scan_summary_rendering():
             scanner_count=91,
             merged_count=135,
             minervini_passed=46,
-            gate_passed=[{"ticker": "PFE", "summary": "long setup"}],
+            gate_passed=[
+                {
+                    "ticker": "PFE",
+                    "direction": "LONG",
+                    "setup": "Stage 2",
+                    "rr_ratio": "(63.7:1)",
+                },
+                {
+                    "ticker": "MU",
+                    "direction": "LONG",
+                    "setup": "Stage 2",
+                    "rr_ratio": "(2493.0:1)",
+                },
+            ],
             gate_blocked=[{"ticker": "NVDA", "summary": "already open"}],
-            ai_approved=[{"ticker": "PFE", "conviction": 62, "recommendation": "buy"}],
-            ai_rejected=[{"ticker": "BAC", "reason": "35% conviction < 50% threshold"}],
+            ai_approved=[{
+                "ticker": "PFE",
+                "direction": "LONG",
+                "conviction": 62,
+                "recommendation": "buy",
+                "key_risk": "earnings volatility",
+            }],
+            ai_rejected=[{
+                "ticker": "BAC",
+                "direction": "SHORT",
+                "conviction": 35,
+                "recommendation": "avoid",
+                "reason": "35% conviction < 50% threshold",
+                "key_risk": "weak follow-through",
+            }],
             macro_blocked=[{"ticker": "PFE", "reason": "FOMC meeting day"}],
             trades_allocated=0,
             ai_evaluated=2,
@@ -97,8 +123,14 @@ def test_scan_summary_rendering():
     )
     assert "Scan Update" in text
     assert "AI Health: DEGRADED" in text
-    assert "Passed Gate" in text
-    assert "AI Approved" in text
+    assert "Candidates: 91 from scanner, 135 after watchlist merge" in text
+    assert "Rules Check: 2 passed pre-AI / 1 blocked" in text
+    assert "Awaiting AI Review" in text
+    assert "MU | LONG | Stage 2 | R/R 2493.0:1" in text
+    assert "AI Trade Ideas" in text
+    assert "PFE | LONG | 62% buy | watch: earnings volatility" in text
+    assert "AI Passed On" in text
+    assert "BAC | SHORT | 35% avoid | 35% conviction < 50% threshold" in text
     assert "Why Not Trading" in text
     assert "Account block here" in text
 

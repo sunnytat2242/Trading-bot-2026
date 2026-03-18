@@ -357,9 +357,16 @@ async def run_full_scan_cycle(deps: ScanCycleDependencies) -> None:
             gate_passed.append((sig, bars, enrichment, features, result))
             gate_passed_items = scan_summary["gate_passed"]
             assert isinstance(gate_passed_items, list)
+            rr_check = next(
+                (check for check in result.checks_passed if check.startswith("rr_ratio")),
+                "",
+            )
+            setup_label = "Stage 2" if sig.fingerprint.get("stage2") else "Stage 4"
             gate_passed_items.append({
                 "ticker": sig.ticker,
-                "summary": ", ".join(result.checks_passed[:3]),
+                "direction": sig.direction.name,
+                "setup": setup_label,
+                "rr_ratio": rr_check.replace("rr_ratio ", "", 1) if rr_check else "",
             })
         else:
             logger.info(f"  BLOCK: {sig.ticker} — {result.checks_failed}")
@@ -426,8 +433,10 @@ async def run_full_scan_cycle(deps: ScanCycleDependencies) -> None:
                 assert isinstance(ai_approved_items, list)
                 ai_approved_items.append({
                     "ticker": sig.ticker,
+                    "direction": sig.direction.name,
                     "conviction": verdict.conviction,
                     "recommendation": verdict.recommendation,
+                    "key_risk": verdict.key_risk,
                 })
             else:
                 logger.info(
@@ -451,7 +460,11 @@ async def run_full_scan_cycle(deps: ScanCycleDependencies) -> None:
                     )
                 ai_rejected_items.append({
                     "ticker": sig.ticker,
+                    "direction": sig.direction.name,
+                    "conviction": verdict.conviction,
+                    "recommendation": verdict.recommendation,
                     "reason": rejection_reason,
+                    "key_risk": verdict.key_risk,
                 })
 
         except Exception as e:

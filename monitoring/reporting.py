@@ -78,9 +78,11 @@ def render_scan_summary(summary: ScanSummaryView, now_et: datetime) -> str:
         msg += f" ({summary.ai_timeouts}/{summary.ai_evaluated} timeouts this cycle)"
     msg += (
         f"\n"
-        f"Scanner: {summary.scanner_count} found, {summary.merged_count} merged\n"
-        f"Minervini: {summary.minervini_passed} passed\n"
-        f"Gate: {len(summary.gate_passed)} passed / {len(summary.gate_blocked)} blocked\n"
+        f"Candidates: {summary.scanner_count} from scanner, "
+        f"{summary.merged_count} after watchlist merge\n"
+        f"Template Match: {summary.minervini_passed} passed\n"
+        f"Rules Check: {len(summary.gate_passed)} passed pre-AI / "
+        f"{len(summary.gate_blocked)} blocked\n"
         f"AI: {len(summary.ai_approved)} approved / {len(summary.ai_rejected)} rejected\n"
         f"Trades allocated: {summary.trades_allocated}\n"
     )
@@ -91,23 +93,21 @@ def render_scan_summary(summary: ScanSummaryView, now_et: datetime) -> str:
         )
     msg += f"Last successful AI approval: {last_ai_approval}\n"
 
-    if summary.gate_passed:
-        msg += "\n<b>Passed Gate:</b>\n"
-        for item in summary.gate_passed[:4]:
-            msg += f"  - {item['ticker']}: {item['summary']}\n"
+    awaiting_review = _awaiting_ai_review(summary)
+    if awaiting_review:
+        msg += "\n<b>Awaiting AI Review:</b>\n"
+        for item in awaiting_review[:4]:
+            msg += f"  - {_format_candidate_line(item)}\n"
 
     if summary.ai_approved:
-        msg += "\n<b>AI Approved:</b>\n"
+        msg += "\n<b>AI Trade Ideas:</b>\n"
         for item in summary.ai_approved[:4]:
-            msg += (
-                f"  - {item['ticker']}: {item['conviction']}% "
-                f"({item['recommendation']})\n"
-            )
+            msg += f"  - {_format_ai_decision_line(item, include_reason=False)}\n"
 
     if summary.ai_rejected:
-        msg += "\n<b>AI Rejected:</b>\n"
+        msg += "\n<b>AI Passed On:</b>\n"
         for item in summary.ai_rejected[:3]:
-            msg += f"  - {item['ticker']}: {item['reason']}\n"
+            msg += f"  - {_format_ai_decision_line(item, include_reason=True)}\n"
 
     if summary.macro_blocked:
         msg += "\n<b>Why Not Trading:</b>\n"
@@ -178,3 +178,71 @@ def _ai_health_label(ai_evaluated: int, ai_timeouts: int) -> str:
     if ai_timeouts >= ai_evaluated:
         return "DOWN"
     return "DEGRADED"
+
+
+def _awaiting_ai_review(summary: ScanSummaryView) -> list[dict[str, Any]]:
+    reviewed = {
+        str(item.get("ticker", ""))
+        for item in (*summary.ai_approved, *summary.ai_rejected)
+    }
+    return [
+        item for item in summary.gate_passed
+        if str(item.get("ticker", "")) not in reviewed
+    ]
+
+
+def _format_candidate_line(item: dict[str, Any]) -> str:
+    parts = [str(item.get("ticker", ""))]
+
+    direction = str(item.get("direction", "")).strip()
+    if direction:
+        parts.append(direction)
+
+    setup = str(item.get("setup", "")).strip()
+    if setup:
+        parts.append(setup)
+
+    rr_ratio = str(item.get("rr_ratio", "")).strip()
+    if rr_ratio:
+        parts.append(f"R/R {rr_ratio.strip('()')}")
+
+    return " | ".join(parts)
+
+
+def _format_ai_decision_line(item: dict[str, Any], *, include_reason: bool) -> str:
+    parts = [str(item.get("ticker", ""))]
+
+    direction = str(item.get("direction", "")).strip()
+    if direction:
+        parts.append(direction)
+
+    conviction = item.get("conviction")
+    if conviction not in (None, ""):
+        recommendation = _humanize_recommendation(str(item.get("recommendation", "")))
+        conviction_text = f"{conviction}%"
+        if recommendation:
+            conviction_text += f" {recommendation}"
+        parts.append(conviction_text)
+
+    if include_reason:
+        reason = str(item.get("reason", "")).strip()
+        if reason:
+            parts.append(reason)
+    else:
+        key_risk = _humanize_risk(str(item.get("key_risk", "")))
+        if key_risk:
+            parts.append(f"watch: {key_risk}")
+
+    return " | ".join(parts)
+
+
+def _humanize_recommendation(value: str) -> str:
+    if not value:
+        return ""
+    return value.replace("_", " ")
+
+
+def _humanize_risk(value: str) -> str:
+    if not value:
+        return ""
+    return value.replace("_", " ")
