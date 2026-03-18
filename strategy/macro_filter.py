@@ -133,15 +133,20 @@ class MacroFilter:
         checks["fomc_clear"] = not is_fomc
 
         if is_fomc:
-            logger.warning(
-                f"Macro filter BLOCKED {ticker}: FOMC meeting day ({today})"
-            )
-            return MacroFilterResult(
-                allowed=False,
-                size_multiplier=0.0,
-                reason=f"FOMC meeting day ({today})",
-                checks=checks,
-            )
+            if settings.is_paper and getattr(settings, "paper_test_ignore_fomc", False):
+                logger.warning(
+                    f"Macro filter override active in paper mode: allowing {ticker} on FOMC day ({today})"
+                )
+            else:
+                logger.warning(
+                    f"Macro filter BLOCKED {ticker}: FOMC meeting day ({today})"
+                )
+                return MacroFilterResult(
+                    allowed=False,
+                    size_multiplier=0.0,
+                    reason=f"FOMC meeting day ({today})",
+                    checks=checks,
+                )
 
         # ---- Hard block 3: Earnings day for this ticker ----
         has_earnings = await self._has_earnings_today(ticker, today)

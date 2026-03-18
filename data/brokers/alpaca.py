@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from datetime import date, datetime, timezone, timedelta
 from typing import Optional
 
@@ -35,6 +36,39 @@ from data.brokers.base import (
 )
 
 logger = logging.getLogger(__name__)
+
+_OCC_OPTION_SYMBOL_RE = re.compile(r"^(?P<underlying>[A-Z]+)(?P<expiry>\d{6})(?P<right>[CP])(?P<strike>\d{8})$")
+
+
+def _parse_occ_option_symbol(contract_id: str) -> Optional[OptionContract]:
+    """
+    Parse OCC option symbols like AAPL240119C00150000 into OptionContract.
+
+    Alpaca's option snapshot endpoint returns the contract metadata in the
+    contract symbol key rather than a nested "details" object, so we decode it
+    here instead of dropping valid snapshots.
+    """
+    match = _OCC_OPTION_SYMBOL_RE.match(contract_id)
+    if not match:
+        return None
+
+    expiry = match.group("expiry")
+    try:
+        exp_date = date(
+            2000 + int(expiry[:2]),
+            int(expiry[2:4]),
+            int(expiry[4:6]),
+        )
+    except ValueError:
+        return None
+
+    return OptionContract(
+        underlying=match.group("underlying"),
+        contract_id=contract_id,
+        expiry=exp_date,
+        strike=int(match.group("strike")) / 1000.0,
+        right=match.group("right"),
+    )
 
 
 class AlpacaBroker(BrokerBase):
@@ -462,39 +496,47 @@ class AlpacaBroker(BrokerBase):
         """
         try:
             data_client = await self._alpaca.data_client()
-            resp = await data_client.get(
-                f"/v1beta1/options/snapshots/{symbol}",
-                params={"feed": "indicative", "limit": 1000},
-            )
-            resp.raise_for_status()
             snapshots = []
-            for contract_sym, snap in resp.json().get("snapshots", {}).items():
-                greeks = snap.get("greeks", {})
-                details = snap.get("details", {})
-                try:
-                    exp_date = date.fromisoformat(details.get("expiration_date", ""))
-                except Exception:
-                    continue
-                opt_contract = OptionContract(
-                    underlying=symbol,
-                    contract_id=contract_sym,
-                    expiry=exp_date,
-                    strike=float(details.get("strike_price", 0)),
-                    right="C" if details.get("type", "").lower() == "call" else "P",
+            page_token: Optional[str] = None
+
+            while True:
+                params = {"feed": "indicative", "limit": 1000}
+                if page_token:
+                    params["page_token"] = page_token
+
+                resp = await data_client.get(
+                    f"/v1beta1/options/snapshots/{symbol}",
+                    params=params,
                 )
-                latest_quote = snap.get("latestQuote", {})
-                snapshots.append(OptionSnapshot(
-                    contract=opt_contract,
-                    bid=float(latest_quote.get("bp")) if latest_quote.get("bp") else None,
-                    ask=float(latest_quote.get("ap")) if latest_quote.get("ap") else None,
-                    volume=int(snap.get("dailyBar", {}).get("v", 0)),
-                    open_interest=int(details.get("open_interest", 0)),
-                    iv=float(greeks.get("implied_volatility")) if greeks.get("implied_volatility") else None,
-                    delta=float(greeks.get("delta")) if greeks.get("delta") else None,
-                    gamma=float(greeks.get("gamma")) if greeks.get("gamma") else None,
-                    theta=float(greeks.get("theta")) if greeks.get("theta") else None,
-                    vega=float(greeks.get("vega")) if greeks.get("vega") else None,
-                ))
+                resp.raise_for_status()
+                body = resp.json()
+
+                for contract_sym, snap in body.get("snapshots", {}).items():
+                    opt_contract = _parse_occ_option_symbol(contract_sym)
+                    if not opt_contract:
+                        continue
+
+                    latest_quote = snap.get("latestQuote", {})
+                    latest_trade = snap.get("latestTrade", {})
+                    greeks = snap.get("greeks", {})
+                    snapshots.append(OptionSnapshot(
+                        contract=opt_contract,
+                        last=float(latest_trade.get("p")) if latest_trade.get("p") else None,
+                        bid=float(latest_quote.get("bp")) if latest_quote.get("bp") else None,
+                        ask=float(latest_quote.get("ap")) if latest_quote.get("ap") else None,
+                        volume=int(snap.get("dailyBar", {}).get("v", 0)),
+                        open_interest=None,
+                        iv=float(snap.get("impliedVolatility")) if snap.get("impliedVolatility") else None,
+                        delta=float(greeks.get("delta")) if greeks.get("delta") else None,
+                        gamma=float(greeks.get("gamma")) if greeks.get("gamma") else None,
+                        theta=float(greeks.get("theta")) if greeks.get("theta") else None,
+                        vega=float(greeks.get("vega")) if greeks.get("vega") else None,
+                    ))
+
+                page_token = body.get("next_page_token")
+                if not page_token:
+                    break
+
             return snapshots
         except Exception as e:
             logger.error(f"get_option_chain Alpaca error for {symbol}: {e}")

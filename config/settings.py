@@ -386,6 +386,11 @@ class Settings:
         # "stocks" → trade shares via active_broker.place_order()
         # "options" → trade option contracts via active_broker.place_option_order()
         self.trade_mode: str = raw.get("trade_mode", "stocks")
+        # Temporary paper-testing escape hatch for strategy validation days.
+        # Kept top-level so it is easy to toggle without touching live settings.
+        self.paper_test_ignore_fomc: bool = bool(raw.get("paper_test_ignore_fomc", False))
+        self.paper_test_ignore_kill_switch: bool = bool(raw.get("paper_test_ignore_kill_switch", False))
+        self.paper_test_ignore_close_window: bool = bool(raw.get("paper_test_ignore_close_window", False))
         self.ibkr = IBKRConfig(**raw.get("ibkr", {}))
         self.database = DatabaseConfig(**raw.get("database", {}))
         self.polygon = PolygonConfig(**raw.get("polygon", {}))

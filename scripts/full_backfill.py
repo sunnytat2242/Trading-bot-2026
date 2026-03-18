@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import sys
 from datetime import datetime, timedelta, timezone, date
 from pathlib import Path
@@ -150,15 +151,22 @@ async def backfill_daily_bars():
             bars = []
             for idx, row_data in df.iterrows():
                 try:
+                    open_price = float(row_data["Open"])
+                    high_price = float(row_data["High"])
+                    low_price = float(row_data["Low"])
+                    close_price = float(row_data["Close"])
+                    volume = float(row_data["Volume"])
+                    if not all(math.isfinite(v) for v in (open_price, high_price, low_price, close_price, volume)):
+                        continue
                     bars.append((
                         instrument_id,
                         Timeframe.D1.value,
                         idx.to_pydatetime().replace(tzinfo=timezone.utc),
-                        float(row_data["Open"]),
-                        float(row_data["High"]),
-                        float(row_data["Low"]),
-                        float(row_data["Close"]),
-                        int(row_data["Volume"]),
+                        open_price,
+                        high_price,
+                        low_price,
+                        close_price,
+                        int(volume),
                         "yfinance",
                         1.0,  # adj_factor
                     ))

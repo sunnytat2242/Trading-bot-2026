@@ -24,6 +24,7 @@ from typing import Optional
 from zoneinfo import ZoneInfo
 
 import pandas as pd
+from config.settings import settings
 
 logger = logging.getLogger(__name__)
 
@@ -236,6 +237,8 @@ class MarketClock:
         close = self.market_close_time(now_et.date())
         cutoff_min = (close.hour * 60 + close.minute) - self.no_trade_close_min
         cutoff = time(cutoff_min // 60, cutoff_min % 60)
+        if settings.is_paper and getattr(settings, "paper_test_ignore_close_window", False):
+            return False
         return t >= cutoff
 
     def is_no_trade_zone(self, now: Optional[datetime] = None) -> bool:

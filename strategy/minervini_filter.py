@@ -17,6 +17,7 @@ Usage:
 from __future__ import annotations
 
 import logging
+import math
 from typing import Optional
 
 from core.models import Bar
@@ -47,9 +48,14 @@ def check_stage2(bars: list[Bar]) -> tuple[bool, list[str]]:
     closes = [b.close for b in bars]
     price = closes[-1]
 
+    if any(not math.isfinite(c) for c in closes):
+        return False, ["non-finite close values in bar history"]
+
     ma50 = _sma(closes, 50)
     ma150 = _sma(closes, 150)
     ma200 = _sma(closes, 200)
+    if any(v is None or not math.isfinite(v) for v in (ma50, ma150, ma200)):
+        return False, ["non-finite moving averages in bar history"]
 
     # 52-week (252 trading days) high and low
     year_closes = closes[-252:]
@@ -116,9 +122,14 @@ def check_stage4(bars: list[Bar]) -> tuple[bool, list[str]]:
     closes = [b.close for b in bars]
     price = closes[-1]
 
+    if any(not math.isfinite(c) for c in closes):
+        return False, ["non-finite close values in bar history"]
+
     ma50 = _sma(closes, 50)
     ma150 = _sma(closes, 150)
     ma200 = _sma(closes, 200)
+    if any(v is None or not math.isfinite(v) for v in (ma50, ma150, ma200)):
+        return False, ["non-finite moving averages in bar history"]
 
     year_closes = closes[-252:]
     week52_high = max(year_closes)

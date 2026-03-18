@@ -23,6 +23,7 @@ import faulthandler
 import json
 import logging
 import logging.handlers
+import math
 import os
 import signal
 import sys
@@ -937,31 +938,68 @@ async def _fetch_live_option_quote(sig: Signal, price: float) -> "OptionQuote | 
             logger.warning(f"No option chain for {sig.ticker} from {active_broker.__class__.__name__}")
             return None
 
-        # Select best ATM contract: prefer 14-30 DTE, closest strike to current price
+        # Select the best contract using practical liquidity constraints. We keep
+        # the percentage spread limit strict, but avoid over-penalizing expensive
+        # contracts with the same flat absolute-spread cap used for cheap options.
         best = None
         best_score = float("inf")
+        rejection_counts: dict[str, int] = {}
+
+        def reject(reason: str) -> None:
+            rejection_counts[reason] = rejection_counts.get(reason, 0) + 1
 
         for snap in snapshots:
             c = snap.contract
             if c.right.upper() != right:
+                reject("wrong_right")
                 continue
             dte = (c.expiry - today).days
             if dte < settings.options.min_dte or dte > 45:
+                reject("dte")
                 continue
             if snap.bid is None or snap.ask is None or snap.bid <= 0 or snap.ask <= 0:
+                reject("bad_bidask")
+                continue
+            mid = (snap.bid + snap.ask) / 2
+            spread = snap.ask - snap.bid
+            spread_pct = spread / mid if mid > 0 else float("inf")
+            delta = abs(snap.delta) if snap.delta is not None else None
+            if delta is None:
+                reject("no_delta")
+                continue
+            if not (settings.options.delta_min <= delta <= settings.options.delta_max):
+                reject("delta_range")
+                continue
+            if spread_pct > settings.options.max_spread_pct:
+                reject("spread_pct")
+                continue
+            # Keep the absolute spread cap for low-premium options where a few
+            # cents matter materially, but avoid rejecting otherwise liquid
+            # higher-premium contracts that already satisfy the pct-spread rule.
+            effective_max_spread_abs = max(settings.options.max_spread_abs, mid * 0.05)
+            if spread > effective_max_spread_abs:
+                reject("spread_abs")
                 continue
 
             dte_penalty = 0 if settings.options.preferred_dte_min <= dte <= settings.options.preferred_dte_max else abs(dte - 21)
             strike_dist = abs(c.strike - price)
             if strike_dist > price * 0.10:
+                reject("strike_dist")
                 continue
-            score = strike_dist + dte_penalty
+            delta_penalty = abs(delta - 0.40) * 10
+            volume_penalty = 0 if (snap.volume or 0) > 0 else 2
+            score = strike_dist + dte_penalty + (spread_pct * 10) + delta_penalty + volume_penalty
             if score < best_score:
                 best_score = score
                 best = snap
 
         if not best:
-            logger.warning(f"No suitable ATM option contract found for {sig.ticker} {right}")
+            logger.warning(
+                "No suitable ATM option contract found for %s %s (rejections=%s)",
+                sig.ticker,
+                right,
+                rejection_counts,
+            )
             return None
 
         c = best.contract
@@ -988,6 +1026,7 @@ async def _fetch_live_option_quote(sig: Signal, price: float) -> "OptionQuote | 
             theta=best.theta or 0.0,
             vega=best.vega or 0.0,
             underlying_price=price,
+            source=active_broker.__class__.__name__.replace("Broker", "").lower(),
         )
 
         logger.info(
@@ -1027,6 +1066,8 @@ async def _run_full_scan_cycle():
         "ai_rejected": [],
         "macro_blocked": [],
         "trades_allocated": 0,
+        "ai_evaluated": 0,
+        "ai_timeouts": 0,
     }
 
     if not await _ensure_db_ready("scan cycle"):
@@ -1064,6 +1105,8 @@ async def _run_full_scan_cycle():
             ai_rejected=[],
             macro_blocked=[],
             trades_allocated=0,
+            ai_evaluated=0,
+            ai_timeouts=0,
             skipped_reason="No candidates were available for this cycle.",
         )
         return
@@ -1144,6 +1187,23 @@ async def _run_full_scan_cycle():
             logger.info(f"  {ticker}: skip — only {len(bars)} bars (need 252)")
             continue
 
+        invalid_bar = next(
+            (
+                b for b in bars
+                if any(
+                    not math.isfinite(float(b[field]))
+                    for field in ("open", "high", "low", "close")
+                )
+            ),
+            None,
+        )
+        if invalid_bar is not None:
+            logger.warning(
+                f"  {ticker}: skip — non-finite daily bar values at "
+                f"{invalid_bar['bar_time']}"
+            )
+            continue
+
         bar_list = [
             Bar(
                 instrument_id=b["instrument_id"], ticker=ticker,
@@ -1201,6 +1261,8 @@ async def _run_full_scan_cycle():
             ai_rejected=[],
             macro_blocked=[],
             trades_allocated=0,
+            ai_evaluated=0,
+            ai_timeouts=0,
             skipped_reason="No candidates passed the Minervini template.",
         )
         return
@@ -1330,6 +1392,8 @@ async def _run_full_scan_cycle():
             ai_rejected=[],
             macro_blocked=[],
             trades_allocated=0,
+            ai_evaluated=0,
+            ai_timeouts=0,
             skipped_reason="No signals passed the mechanical gate.",
         )
         return
@@ -1341,6 +1405,7 @@ async def _run_full_scan_cycle():
 
     for sig, bars, enrichment, features, gate_result in gate_passed[:max_ai_calls]:
         try:
+            scan_summary["ai_evaluated"] = int(scan_summary["ai_evaluated"]) + 1
             verdict = await ai_verdict.evaluate(
                 ticker=sig.ticker,
                 price=enrichment.get("price", 0.0),
@@ -1383,9 +1448,18 @@ async def _run_full_scan_cycle():
                 })
                 ai_rejected_items = scan_summary["ai_rejected"]
                 assert isinstance(ai_rejected_items, list)
+                rejection_reason = (verdict.reasoning or "AI rejected")[:80]
+                if verdict.key_risk == "ai_timeout":
+                    scan_summary["ai_timeouts"] = int(scan_summary["ai_timeouts"]) + 1
+                    rejection_reason = "timeout -> reject (threshold 50%)"
+                elif verdict.conviction >= 0:
+                    rejection_reason = (
+                        f"{verdict.conviction}% conviction < "
+                        f"{settings.ai_verdict.min_conviction}% threshold"
+                    )
                 ai_rejected_items.append({
                     "ticker": sig.ticker,
-                    "reason": (verdict.reasoning or "AI rejected")[:80],
+                    "reason": rejection_reason,
                 })
 
         except Exception as e:
@@ -1411,6 +1485,8 @@ async def _run_full_scan_cycle():
             ai_rejected=scan_summary["ai_rejected"],  # type: ignore[arg-type]
             macro_blocked=[],
             trades_allocated=0,
+            ai_evaluated=int(scan_summary["ai_evaluated"]),
+            ai_timeouts=int(scan_summary["ai_timeouts"]),
             skipped_reason="AI did not approve any gated signals.",
         )
         return
@@ -1449,6 +1525,8 @@ async def _run_full_scan_cycle():
             ai_rejected=scan_summary["ai_rejected"],  # type: ignore[arg-type]
             macro_blocked=scan_summary["macro_blocked"],  # type: ignore[arg-type]
             trades_allocated=0,
+            ai_evaluated=int(scan_summary["ai_evaluated"]),
+            ai_timeouts=int(scan_summary["ai_timeouts"]),
             skipped_reason="Macro filter blocked all AI-approved signals.",
         )
         return
@@ -1606,6 +1684,8 @@ async def _run_full_scan_cycle():
         ai_rejected=scan_summary["ai_rejected"],  # type: ignore[arg-type]
         macro_blocked=scan_summary["macro_blocked"],  # type: ignore[arg-type]
         trades_allocated=int(scan_summary["trades_allocated"]),
+        ai_evaluated=int(scan_summary["ai_evaluated"]),
+        ai_timeouts=int(scan_summary["ai_timeouts"]),
         skipped_reason=None if allocations else "No trades were allocated for execution.",
     )
 

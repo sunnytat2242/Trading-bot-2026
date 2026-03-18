@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 from datetime import datetime, timedelta, timezone
 
 from config.settings import settings
@@ -103,16 +104,23 @@ class HistoricalBackfill:
 
         bars = []
         for idx, row_data in df.iterrows():
+            open_price = float(row_data["Open"])
+            high_price = float(row_data["High"])
+            low_price = float(row_data["Low"])
+            close_price = float(row_data["Close"])
+            volume = float(row_data["Volume"])
+            if not all(math.isfinite(v) for v in (open_price, high_price, low_price, close_price, volume)):
+                continue
             bars.append(Bar(
                 instrument_id=instrument_id,
                 ticker=ticker,
                 timeframe=Timeframe.D1,
                 bar_time=idx.to_pydatetime().replace(tzinfo=timezone.utc),
-                open=float(row_data["Open"]),
-                high=float(row_data["High"]),
-                low=float(row_data["Low"]),
-                close=float(row_data["Close"]),
-                volume=int(row_data["Volume"]),
+                open=open_price,
+                high=high_price,
+                low=low_price,
+                close=close_price,
+                volume=int(volume),
                 source="yfinance",
             ))
         return bars

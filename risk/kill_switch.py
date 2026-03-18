@@ -132,6 +132,14 @@ class KillSwitch:
         account_value = acct.equity
 
         if self.is_breached(account_value):
+            if settings.is_paper and getattr(settings, "paper_test_ignore_kill_switch", False):
+                cap = account_value * settings.risk.daily_loss_cap_pct
+                logger.warning(
+                    f"Kill switch override active in paper mode: P&L={self.kill_switch_pnl:.2f} "
+                    f"breached cap=-${cap:.2f}, continuing for test session"
+                )
+                return
+
             self.triggered = True
             cap = account_value * settings.risk.daily_loss_cap_pct
 

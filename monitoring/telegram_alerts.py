@@ -24,6 +24,8 @@ Usage:
 from __future__ import annotations
 
 import asyncio
+from collections import deque
+import html
 import logging
 from datetime import datetime, time, timedelta
 from typing import Any, Optional
@@ -73,6 +75,8 @@ class TelegramAlerter:
         self._eod_task: Optional[asyncio.Task] = None
         self._last_alert_times: dict[str, datetime] = {}
         self._running: bool = False
+        self._ai_cycle_history: deque[dict[str, int]] = deque(maxlen=20)
+        self._last_ai_approval_at: Optional[datetime] = None
 
     # ── Lifecycle ─────────────────────────────────────────────────
 
@@ -184,7 +188,7 @@ class TelegramAlerter:
         try:
             await self._bot.send_message(
                 chat_id=self._chat_id,
-                text=text,
+                text=self._sanitize_html(text),
                 parse_mode="HTML",
             )
             self._last_alert_times[alert_type] = now
@@ -193,6 +197,29 @@ class TelegramAlerter:
         except Exception as e:
             logger.error(f"Failed to send Telegram message: {e}")
             return False
+
+    def _sanitize_html(self, text: str) -> str:
+        """Escape dynamic HTML while preserving the small set of tags we use."""
+        placeholders = {
+            "<b>": "__TG_B_OPEN__",
+            "</b>": "__TG_B_CLOSE__",
+            "<i>": "__TG_I_OPEN__",
+            "</i>": "__TG_I_CLOSE__",
+            "<code>": "__TG_CODE_OPEN__",
+            "</code>": "__TG_CODE_CLOSE__",
+            "&amp;": "__TG_AMP__",
+        }
+
+        sanitized = text
+        for original, placeholder in placeholders.items():
+            sanitized = sanitized.replace(original, placeholder)
+
+        sanitized = html.escape(sanitized, quote=False)
+
+        for original, placeholder in placeholders.items():
+            sanitized = sanitized.replace(placeholder, original)
+
+        return sanitized
 
     async def send_startup_message(self):
         """Send bot startup notification."""
@@ -241,14 +268,47 @@ class TelegramAlerter:
         ai_rejected: list[dict[str, Any]],
         macro_blocked: list[dict[str, Any]],
         trades_allocated: int,
+        ai_evaluated: int = 0,
+        ai_timeouts: int = 0,
         skipped_reason: str | None = None,
     ) -> bool:
         """Send a concise post-scan status update to Telegram."""
         now_et = datetime.now(ET)
+        if ai_approved:
+            self._last_ai_approval_at = now_et
+        if ai_evaluated > 0:
+            self._ai_cycle_history.append({
+                "evaluated": ai_evaluated,
+                "timeouts": ai_timeouts,
+                "approved": len(ai_approved),
+            })
+
+        total_eval = sum(item["evaluated"] for item in self._ai_cycle_history)
+        total_timeouts = sum(item["timeouts"] for item in self._ai_cycle_history)
+        completed_eval = max(0, total_eval - total_timeouts)
+        if ai_evaluated <= 0:
+            ai_health = "N/A"
+        elif ai_timeouts == 0:
+            ai_health = "HEALTHY"
+        elif ai_timeouts >= ai_evaluated:
+            ai_health = "DOWN"
+        else:
+            ai_health = "DEGRADED"
+
+        if self._last_ai_approval_at is None:
+            last_ai_approval = "none this session"
+        else:
+            last_ai_approval = self._last_ai_approval_at.strftime("%Y-%m-%d %H:%M ET")
 
         msg = (
             f"<b>Scan Update</b>\n"
             f"{now_et.strftime('%Y-%m-%d %H:%M ET')}\n"
+            f"\n"
+            f"AI Health: {ai_health}"
+        )
+        if ai_evaluated > 0:
+            msg += f" ({ai_timeouts}/{ai_evaluated} timeouts this cycle)"
+        msg += (
             f"\n"
             f"Scanner: {scanner_count} found, {merged_count} merged\n"
             f"Minervini: {minervini_passed} passed\n"
@@ -256,6 +316,9 @@ class TelegramAlerter:
             f"AI: {len(ai_approved)} approved / {len(ai_rejected)} rejected\n"
             f"Trades allocated: {trades_allocated}\n"
         )
+        if total_eval > 0:
+            msg += f"AI trend: {completed_eval}/{total_eval} completed, {total_timeouts} timed out (last 20 cycles)\n"
+        msg += f"Last successful AI approval: {last_ai_approval}\n"
 
         if gate_passed:
             msg += "\n<b>Passed Gate:</b>\n"
@@ -575,7 +638,29 @@ class TelegramAlerter:
                 if not market_clock.is_market_open():
                     continue
 
-                # Check for data gaps
+                # DB health is always relevant.
+                health = await monitoring_queries.get_system_health()
+                if not health.get("db_ok", False):
+                    msg = (
+                        f"<b>Database Unreachable</b>\n"
+                        f"\n"
+                        f"Time: {datetime.now(ET).strftime('%H:%M:%S ET')}\n"
+                        f"\n"
+                        f"<b>Action needed:</b>\n"
+                        f"1. Check Docker: <code>docker-compose ps</code>\n"
+                        f"2. Restart if needed: <code>docker-compose restart db</code>"
+                    )
+                    await self.send_message(msg, "db_down")
+                    continue
+
+                # Alpaca-managed workflows rely on live snapshots and
+                # account/position polling, not continuous bar persistence.
+                # A bars-table gap is therefore expected and should not alert.
+                if settings.broker == "alpaca":
+                    logger.debug("Skipping bar-gap alert for Alpaca workflow")
+                    continue
+
+                # Check for data gaps only in workflows that should be writing bars.
                 bars_recent = await monitoring_queries.get_bars_count_since(
                     DATA_GAP_THRESHOLD_MIN
                 )
@@ -595,21 +680,6 @@ class TelegramAlerter:
                         f"<b>Action needed:</b> Check bot logs and IBKR TWS."
                     )
                     await self.send_message(msg, "data_gap")
-
-                elif bars_recent == -1:
-                    # Query itself failed — DB might be down
-                    health = await monitoring_queries.get_system_health()
-                    if not health.get("db_ok", False):
-                        msg = (
-                            f"<b>Database Unreachable</b>\n"
-                            f"\n"
-                            f"Time: {datetime.now(ET).strftime('%H:%M:%S ET')}\n"
-                            f"\n"
-                            f"<b>Action needed:</b>\n"
-                            f"1. Check Docker: <code>docker-compose ps</code>\n"
-                            f"2. Restart if needed: <code>docker-compose restart db</code>"
-                        )
-                        await self.send_message(msg, "db_down")
 
             except asyncio.CancelledError:
                 break
