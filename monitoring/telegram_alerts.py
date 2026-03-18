@@ -37,6 +37,14 @@ from config.settings import settings
 from core.events import event_bus, EventType
 from core.clock import market_clock
 from monitoring.db_queries import monitoring_queries
+from monitoring.reporting import (
+    ScanSummaryView,
+    format_operator_snapshot,
+    render_position_heartbeat,
+    render_scan_summary,
+    render_shutdown_message,
+    render_startup_message,
+)
 from monitoring.service_health import OperatorSnapshot, monitoring_state
 
 logger = logging.getLogger(__name__)
@@ -224,37 +232,14 @@ class TelegramAlerter:
         """Send bot startup notification."""
         now_et = datetime.now(ET)
         snapshot = await monitoring_state.build_operator_snapshot(include_positions=False)
-
-        msg = (
-            f"<b>Trading Bot Started</b>\n"
-            f"\n"
-            f"Mode: {snapshot.mode}\n"
-            f"Workflow: {snapshot.broker}/{snapshot.trade_mode}\n"
-            f"Time: {now_et.strftime('%Y-%m-%d %H:%M ET')}\n"
-            f"Market: {snapshot.market_label}\n"
-        )
-        if snapshot.next_open_label:
-            msg += f"Next open: {snapshot.next_open_label}\n"
-        msg += (
-            f"Service: {snapshot.service_status}"
-            + (f" (pid {snapshot.service_pid})\n" if snapshot.service_pid else "\n")
-        )
-
-        msg += f"\nAll systems initialized."
+        msg = render_startup_message(snapshot, now_et)
         await self.send_message(msg, "startup")
 
     async def send_shutdown_message(self):
         """Send bot shutdown notification."""
         now_et = datetime.now(ET)
         snapshot = await monitoring_state.build_operator_snapshot(include_positions=False)
-        msg = (
-            f"<b>Trading Bot Shutting Down</b>\n"
-            f"\n"
-            f"Time: {now_et.strftime('%Y-%m-%d %H:%M ET')}\n"
-            f"Workflow: {snapshot.broker}/{snapshot.trade_mode}\n"
-            f"\n"
-            f"<b>Action needed:</b> Restart the bot before next market open."
-        )
+        msg = render_shutdown_message(snapshot, now_et)
         await self.send_message(msg, "shutdown")
 
     async def send_scan_summary(
@@ -284,71 +269,27 @@ class TelegramAlerter:
                 "approved": len(ai_approved),
             })
 
-        total_eval = sum(item["evaluated"] for item in self._ai_cycle_history)
-        total_timeouts = sum(item["timeouts"] for item in self._ai_cycle_history)
-        completed_eval = max(0, total_eval - total_timeouts)
-        if ai_evaluated <= 0:
-            ai_health = "N/A"
-        elif ai_timeouts == 0:
-            ai_health = "HEALTHY"
-        elif ai_timeouts >= ai_evaluated:
-            ai_health = "DOWN"
-        else:
-            ai_health = "DEGRADED"
-
-        if self._last_ai_approval_at is None:
-            last_ai_approval = "none this session"
-        else:
-            last_ai_approval = self._last_ai_approval_at.strftime("%Y-%m-%d %H:%M ET")
-
-        msg = (
-            f"<b>Scan Update</b>\n"
-            f"{now_et.strftime('%Y-%m-%d %H:%M ET')}\n"
-            f"\n"
-            f"AI Health: {ai_health}"
-        )
-        if ai_evaluated > 0:
-            msg += f" ({ai_timeouts}/{ai_evaluated} timeouts this cycle)"
-        msg += (
-            f"\n"
-            f"Scanner: {scanner_count} found, {merged_count} merged\n"
-            f"Minervini: {minervini_passed} passed\n"
-            f"Gate: {len(gate_passed)} passed / {len(gate_blocked)} blocked\n"
-            f"AI: {len(ai_approved)} approved / {len(ai_rejected)} rejected\n"
-            f"Trades allocated: {trades_allocated}\n"
-        )
-        if total_eval > 0:
-            msg += f"AI trend: {completed_eval}/{total_eval} completed, {total_timeouts} timed out (last 20 cycles)\n"
-        msg += f"Last successful AI approval: {last_ai_approval}\n"
-
-        if gate_passed:
-            msg += "\n<b>Passed Gate:</b>\n"
-            for item in gate_passed[:4]:
-                msg += f"  - {item['ticker']}: {item['summary']}\n"
-
-        if ai_approved:
-            msg += "\n<b>AI Approved:</b>\n"
-            for item in ai_approved[:4]:
-                msg += (
-                    f"  - {item['ticker']}: {item['conviction']}% "
-                    f"({item['recommendation']})\n"
-                )
-
-        if ai_rejected:
-            msg += "\n<b>AI Rejected:</b>\n"
-            for item in ai_rejected[:3]:
-                msg += f"  - {item['ticker']}: {item['reason']}\n"
-
-        if macro_blocked:
-            msg += "\n<b>Why Not Trading:</b>\n"
-            for item in macro_blocked[:4]:
-                msg += f"  - {item['ticker']}: {item['reason']}\n"
-        elif skipped_reason:
-            msg += f"\n<b>Why Not Trading:</b>\n  - {skipped_reason}\n"
-
         positions_summary = await self._build_positions_summary()
-        if positions_summary:
-            msg += f"\n{positions_summary}"
+        msg = render_scan_summary(
+            ScanSummaryView(
+                scanner_count=scanner_count,
+                merged_count=merged_count,
+                minervini_passed=minervini_passed,
+                gate_passed=gate_passed,
+                gate_blocked=gate_blocked,
+                ai_approved=ai_approved,
+                ai_rejected=ai_rejected,
+                macro_blocked=macro_blocked,
+                trades_allocated=trades_allocated,
+                ai_evaluated=ai_evaluated,
+                ai_timeouts=ai_timeouts,
+                skipped_reason=skipped_reason,
+                last_ai_approval_at=self._last_ai_approval_at,
+                ai_cycle_history=tuple(self._ai_cycle_history),
+                positions_summary=positions_summary,
+            ),
+            now_et,
+        )
 
         return await self.send_message(msg[:4000], "scan_summary")
 
@@ -365,34 +306,7 @@ class TelegramAlerter:
         except Exception as e:
             logger.warning("Telegram position summary fetch failed: %s", e)
             return ""
-        return self._format_operator_snapshot(snapshot)
-
-    def _format_operator_snapshot(self, snapshot: OperatorSnapshot) -> str:
-        if snapshot.account is None:
-            return ""
-
-        lines = [
-            "<b>Account:</b>",
-            f"  Equity: ${snapshot.account.equity:,.2f}",
-            f"  Buying power: ${snapshot.account.buying_power:,.2f}",
-            (
-                f"  Day P&amp;L: ${snapshot.account.total_day_pnl:,.2f} "
-                f"(realized ${snapshot.account.realized_pnl:,.2f}, "
-                f"unrealized ${snapshot.account.unrealized_pnl:,.2f})"
-            ),
-        ]
-
-        if snapshot.positions:
-            lines.append(f"<b>Open Positions ({len(snapshot.positions)}):</b>")
-            for pos in snapshot.positions[:5]:
-                lines.append(
-                    f"  - {pos.symbol}: {pos.qty} @ ${pos.avg_entry_price:.2f} -> ${pos.current_price:.2f} | "
-                    f"P&amp;L ${pos.unrealized_pl:,.2f} ({pos.unrealized_plpc * 100:.2f}%)"
-                )
-        else:
-            lines.append("<b>Open Positions:</b>\n  - none")
-
-        return "\n".join(lines)
+        return format_operator_snapshot(snapshot)
 
     # ── Event handlers ────────────────────────────────────────────
 
@@ -735,16 +649,12 @@ class TelegramAlerter:
                     continue
 
                 snapshot = await monitoring_state.build_operator_snapshot(include_positions=True)
-                summary = self._format_operator_snapshot(snapshot)
+                summary = format_operator_snapshot(snapshot)
                 if not summary:
                     continue
 
                 now_et = datetime.now(ET)
-                msg = (
-                    f"<b>Position Heartbeat</b>\n"
-                    f"{now_et.strftime('%Y-%m-%d %H:%M ET')}\n\n"
-                    f"{summary}"
-                )
+                msg = render_position_heartbeat(snapshot, now_et)
                 await self.send_message(msg[:4000], "position_heartbeat")
 
             except asyncio.CancelledError:
