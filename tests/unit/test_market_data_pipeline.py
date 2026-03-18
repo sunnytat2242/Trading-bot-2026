@@ -1,0 +1,91 @@
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import pytest
+
+from data.market_data import MarketDataPipeline
+
+
+class _FakeScannerResult:
+    def __init__(self, symbol: str):
+        self.symbol = symbol
+
+
+class _FakeSnapshot:
+    def __init__(self, symbol: str, last: float, bid: float, ask: float, volume: int):
+        self.symbol = symbol
+        self.last = last
+        self.bid = bid
+        self.ask = ask
+        self.volume = volume
+        self.spread = ask - bid
+
+
+@pytest.mark.asyncio
+async def test_stage0_prefers_ibkr_scanner_when_available(monkeypatch):
+    pipeline = MarketDataPipeline()
+
+    class _AnalysisBroker:
+        async def scan(self, scan_type: str, number_of_rows: int):
+            return [_FakeScannerResult("AAPL"), _FakeScannerResult("MSFT")]
+
+    async def _analysis_broker():
+        return _AnalysisBroker()
+
+    monkeypatch.setattr(pipeline, "_get_ibkr_analysis_broker", _analysis_broker)
+
+    class _ActiveBroker:
+        async def scan(self, scan_type: str, number_of_rows: int):
+            raise AssertionError("active_broker.scan should not be used when IBKR analysis is available")
+
+    monkeypatch.setattr("data.market_data.active_broker", _ActiveBroker())
+
+    tickers = await pipeline.stage0_scanner_discovery()
+
+    assert "AAPL" in tickers
+    assert "MSFT" in tickers
+
+
+@pytest.mark.asyncio
+async def test_stage1_hybrid_uses_ibkr_then_alpaca_fallback(monkeypatch):
+    pipeline = MarketDataPipeline()
+    monkeypatch.setattr(pipeline, "_is_alpaca_execution_broker", lambda: True)
+
+    class _AnalysisBroker:
+        async def get_snapshots(self, symbols: list[str]):
+            return {
+                "AAPL": _FakeSnapshot("AAPL", 200.0, 199.9, 200.1, 1_000_000),
+            }
+
+    async def _analysis_broker():
+        return _AnalysisBroker()
+
+    monkeypatch.setattr(pipeline, "_get_ibkr_analysis_broker", _analysis_broker)
+    monkeypatch.setattr(
+        pipeline,
+        "_stage1_alpaca",
+        lambda tickers: _async_value([
+            {
+                "ticker": "MSFT",
+                "last": 300.0,
+                "bid": 299.9,
+                "ask": 300.1,
+                "volume": 2_000_000,
+                "spread": 0.2,
+            }
+        ]),
+    )
+
+    rows = await pipeline.stage1_snapshot_scan(["AAPL", "MSFT"])
+
+    assert [row["ticker"] for row in rows] == ["AAPL", "MSFT"]
+    assert rows[0]["last"] == 200.0
+    assert rows[0]["volume"] == 1_000_000
+    assert rows[0]["spread"] == pytest.approx(0.2)
+    assert rows[1]["last"] == 300.0
+    assert rows[1]["volume"] == 2_000_000
+
+
+async def _async_value(value):
+    return value

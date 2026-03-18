@@ -17,8 +17,10 @@ Startup sequence:
 """
 
 import asyncio
+import fcntl
 import logging
 import logging.handlers
+import os
 import signal
 import sys
 from datetime import date as date_type
@@ -67,6 +69,9 @@ ET = ZoneInfo("US/Eastern")
 
 # Track shutdown state to prevent double-shutdown
 _shutdown_called = False
+_instance_lock_fd = None
+
+_INSTANCE_LOCK_PATH = Path(__file__).parent.parent / "logs" / "run_paper.lock"
 
 # Resolved once at startup — "ibkr" or "alpaca"
 # Reads settings.broker first; falls back to legacy alpaca.enabled flag.
@@ -83,6 +88,65 @@ _EARNINGS_CACHE_TTL = timedelta(hours=4)
 
 # Current monitor sleep interval in seconds — updated each loop based on open DTEs.
 _current_monitor_interval: int = 60
+
+
+def _release_instance_lock() -> None:
+    """Release the singleton process lock, if held."""
+    global _instance_lock_fd
+    if _instance_lock_fd is None:
+        return
+
+    try:
+        fcntl.flock(_instance_lock_fd.fileno(), fcntl.LOCK_UN)
+    except OSError:
+        pass
+
+    try:
+        _instance_lock_fd.close()
+    finally:
+        _instance_lock_fd = None
+
+
+def _acquire_instance_lock() -> bool:
+    """Ensure only one run_paper.py process is active at a time."""
+    global _instance_lock_fd
+    if _instance_lock_fd is not None:
+        return True
+
+    _INSTANCE_LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
+    lock_fd = open(_INSTANCE_LOCK_PATH, "a+")
+
+    try:
+        fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        lock_fd.seek(0)
+        existing_pid = lock_fd.read().strip() or "unknown"
+        lock_fd.close()
+        logger.critical(
+            "Another run_paper.py instance is already active "
+            f"(lock: {_INSTANCE_LOCK_PATH}, pid={existing_pid}). Refusing duplicate startup."
+        )
+        return False
+
+    lock_fd.seek(0)
+    lock_fd.truncate()
+    lock_fd.write(str(os.getpid()))
+    lock_fd.flush()
+    _instance_lock_fd = lock_fd
+    return True
+
+
+async def _ensure_db_ready(context: str) -> bool:
+    """Initialize and verify the DB pool if it is not ready."""
+    if not db.is_initialized:
+        logger.warning(f"[db] Pool not initialized during {context}; reinitializing")
+        await db.init()
+
+    if not await db.health_check():
+        logger.error(f"[db] Health check failed during {context}")
+        return False
+
+    return True
 
 
 def _get_monitor_interval(open_trades: list) -> int:
@@ -322,6 +386,9 @@ async def _monitor_open_positions() -> None:
     Called every 60 seconds by _position_monitor_loop().
     """
     try:
+        if not await _ensure_db_ready("position monitor"):
+            return
+
         open_trades = await db.fetch(
             """
             SELECT t.trade_id, i.ticker, t.direction, t.contracts, t.option_type,
@@ -569,74 +636,85 @@ async def startup() -> bool:
     logger.info(f"Starting trading bot (mode={settings.mode})")
     logger.info(f"Market open: {market_clock.is_market_open()}")
 
-    # 1. Database
-    await db.init()
-    if not await db.health_check():
-        logger.critical("Database health check failed")
-        return False
-    logger.info("Database connected")
-
-    # 2. Load persisted state
-    await pdt_counter.load_state()
-    logger.info(
-        f"PDT state: {pdt_counter.day_trade_count} day trades, "
-        f"swing_only={pdt_counter.swing_only_mode}"
-    )
-
-    # 3. Connect to broker (IBKR or Alpaca — driven by settings.broker)
-    broker_name = _BROKER_NAME
-    logger.info(f"Connecting to broker: {broker_name}")
-
-    connected = await active_broker.connect()
-    if not connected:
-        logger.critical(f"Failed to connect to {broker_name}")
+    if not _acquire_instance_lock():
         return False
 
-    acct = await active_broker.get_account()
-    logger.info(
-        f"{broker_name.upper()} connected — account={acct.account_id[:8]}... "
-        f"equity=${acct.equity:,.0f} buying_power=${acct.buying_power:,.0f}"
-    )
+    started = False
+    try:
+        # 1. Database
+        if not await _ensure_db_ready("startup"):
+            logger.critical("Database health check failed during startup")
+            return False
+        logger.info("Database connected")
 
-    # IBKR-specific: verify we are on a paper account
-    if broker_name == "ibkr":
-        acct_ids = ibkr.ib.managedAccounts()
-        acct_id = acct_ids[0] if acct_ids else "UNKNOWN"
-        if not acct_id.startswith("DU"):
-            logger.warning(
-                "*** LIVE ACCOUNT DETECTED — IBKR order placement is BLOCKED by safety guard ***"
-            )
+        # 2. Load persisted state
+        await pdt_counter.load_state()
+        logger.info(
+            f"PDT state: {pdt_counter.day_trade_count} day trades, "
+            f"swing_only={pdt_counter.swing_only_mode}"
+        )
 
-    # 4. Wire up event bus
-    event_bus.subscribe(EventType.FILL_RECEIVED, pdt_counter.on_fill)
-    event_bus.subscribe(EventType.FILL_RECEIVED, kill_switch.on_fill)
-    event_bus.subscribe(EventType.POSITION_UPDATED, kill_switch.on_position_update)
-    logger.info("Event bus wired")
+        # 3. Connect to broker (IBKR or Alpaca — driven by settings.broker)
+        broker_name = _BROKER_NAME
+        logger.info(f"Connecting to broker: {broker_name}")
 
-    # 5. Start corporate action pipeline
-    await corp_action_pipeline.start()
+        connected = await active_broker.connect()
+        if not connected:
+            logger.critical(f"Failed to connect to {broker_name}")
+            return False
 
-    # 6. Start kill switch fallback polling
-    await kill_switch.start_fallback_polling()
+        acct = await active_broker.get_account()
+        logger.info(
+            f"{broker_name.upper()} connected — account={acct.account_id[:8]}... "
+            f"equity=${acct.equity:,.0f} buying_power=${acct.buying_power:,.0f}"
+        )
 
-    # 7. Schedule daily reset at midnight ET
-    asyncio.create_task(_daily_reset_loop())
-    logger.info("Daily reset scheduler started (midnight ET)")
+        # IBKR-specific: verify we are on a paper account
+        if broker_name == "ibkr":
+            acct_ids = ibkr.ib.managedAccounts()
+            acct_id = acct_ids[0] if acct_ids else "UNKNOWN"
+            if not acct_id.startswith("DU"):
+                logger.warning(
+                    "*** LIVE ACCOUNT DETECTED — IBKR order placement is BLOCKED by safety guard ***"
+                )
 
-    # 8. Start position monitor loop (every 60s for options stops/targets/pyramids)
-    asyncio.create_task(_position_monitor_loop())
-    logger.info("Position monitor loop started (60s interval)")
+        # 4. Wire up event bus
+        event_bus.subscribe(EventType.FILL_RECEIVED, pdt_counter.on_fill)
+        event_bus.subscribe(EventType.FILL_RECEIVED, kill_switch.on_fill)
+        event_bus.subscribe(EventType.POSITION_UPDATED, kill_switch.on_position_update)
+        logger.info("Event bus wired")
 
-    # 9. Start Telegram monitoring agent
-    tg_started = await telegram_alerter.start()
-    if tg_started:
-        await telegram_alerter.send_startup_message()
-        logger.info("Telegram alerter started — monitoring active")
-    else:
-        logger.info("Telegram alerter not started (disabled or missing credentials)")
+        # 5. Start corporate action pipeline
+        await corp_action_pipeline.start()
 
-    logger.info("All systems initialized")
-    return True
+        # 6. Start kill switch fallback polling
+        await kill_switch.start_fallback_polling()
+
+        # 7. Schedule daily reset at midnight ET
+        asyncio.create_task(_daily_reset_loop())
+        logger.info("Daily reset scheduler started (midnight ET)")
+
+        # 8. Start position monitor loop (every 60s for options stops/targets/pyramids)
+        asyncio.create_task(_position_monitor_loop())
+        logger.info("Position monitor loop started (60s interval)")
+
+        # 9. Start Telegram monitoring agent
+        tg_started = await telegram_alerter.start()
+        if tg_started:
+            await telegram_alerter.send_startup_message()
+            logger.info("Telegram alerter started — monitoring active")
+        else:
+            logger.info("Telegram alerter not started (disabled or missing credentials)")
+
+        logger.info("All systems initialized")
+        started = True
+        return True
+    except Exception:
+        _release_instance_lock()
+        raise
+    finally:
+        if not started:
+            _release_instance_lock()
 
 
 async def _build_risk_state() -> RiskState:
@@ -807,6 +885,9 @@ async def _run_full_scan_cycle():
     Step 9: Portfolio Construction + Position Sizing
     Step 10: Order Execution + Stop Registration + Pyramid Start
     """
+    if not await _ensure_db_ready("scan cycle"):
+        return
+
     # ---- Step 1: IBKR Scanner Discovery ----
     logger.info("Step 1: Running IBKR scanner discovery...")
     try:
@@ -1289,6 +1370,9 @@ async def main_loop():
 
             elif market_clock.is_pre_market():
                 logger.info("Pre-market — running snapshot scan")
+                if not await _ensure_db_ready("pre-market snapshot scan"):
+                    await asyncio.sleep(30)
+                    continue
                 rows = await db.fetch(
                     "SELECT ticker FROM instruments WHERE in_watchlist = true"
                 )
@@ -1323,13 +1407,16 @@ async def shutdown():
         await telegram_alerter.send_shutdown_message()
     except Exception as e:
         logger.warning(f"Failed to send shutdown alert: {e}")
-    await telegram_alerter.stop()
-    await kill_switch.stop()
-    await market_data_pipeline.cancel_all_persistent()
-    await corp_action_pipeline.stop()
-    await active_broker.disconnect()
-    await db.close()
-    logger.info("Shutdown complete")
+    try:
+        await telegram_alerter.stop()
+        await kill_switch.stop()
+        await market_data_pipeline.cancel_all_persistent()
+        await corp_action_pipeline.stop()
+        await active_broker.disconnect()
+        await db.close()
+        logger.info("Shutdown complete")
+    finally:
+        _release_instance_lock()
 
 
 async def run(off_hours_test: bool = False):
@@ -1377,6 +1464,9 @@ async def _daily_reset_loop():
             await asyncio.sleep(wait_seconds)
 
             logger.info("Running daily reset (midnight ET)")
+            if not await _ensure_db_ready("daily reset"):
+                await asyncio.sleep(3600)
+                continue
             await kill_switch.daily_reset()
             await pdt_counter.daily_reset()
             await event_bus.publish(EventType.DAILY_RESET, {

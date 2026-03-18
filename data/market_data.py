@@ -32,6 +32,8 @@ from db.connection import db
 
 logger = logging.getLogger(__name__)
 
+_IBKR_ANALYSIS_CONNECT_COOLDOWN_SEC = 300
+
 
 class MarketDataPipeline:
     """
@@ -46,6 +48,64 @@ class MarketDataPipeline:
     def __init__(self):
         self._persistent_streams: dict[int, Ticker] = {}  # conId → Ticker
         self._bar_aggregators: dict[str, _BarAggregator] = {}
+        self._ibkr_analysis_broker = None
+        self._last_ibkr_analysis_connect_attempt: Optional[datetime] = None
+
+    def _is_alpaca_execution_broker(self) -> bool:
+        """True when Alpaca is the active execution broker."""
+        from data.brokers.alpaca import AlpacaBroker
+        return isinstance(active_broker, AlpacaBroker)
+
+    def _build_snapshot_rows(self, raw: dict) -> list[dict]:
+        """Normalize broker snapshots into the pipeline's common row shape."""
+        return [
+            {
+                "ticker": snap.symbol,
+                "last": snap.last,
+                "bid": snap.bid,
+                "ask": snap.ask,
+                "volume": snap.volume,
+                "spread": snap.spread,
+            }
+            for snap in raw.values()
+        ]
+
+    async def _get_ibkr_analysis_broker(self):
+        """
+        Opportunistically use IBKR for analysis when Alpaca is the execution broker.
+
+        This keeps Alpaca in charge of stock execution while allowing richer
+        IBKR scanner and snapshot data when TWS is available. Failures are
+        cooled down so we do not spam reconnect attempts every cycle.
+        """
+        if not self._is_alpaca_execution_broker():
+            return None
+
+        now = datetime.now(timezone.utc)
+        if (
+            self._last_ibkr_analysis_connect_attempt is not None
+            and (now - self._last_ibkr_analysis_connect_attempt).total_seconds() < _IBKR_ANALYSIS_CONNECT_COOLDOWN_SEC
+            and not ibkr.ib.isConnected()
+        ):
+            return None
+
+        if self._ibkr_analysis_broker is None:
+            from data.brokers.ibkr import IBKRBroker
+            self._ibkr_analysis_broker = IBKRBroker()
+
+        if ibkr.ib.isConnected():
+            return self._ibkr_analysis_broker
+
+        self._last_ibkr_analysis_connect_attempt = now
+        try:
+            connected = await self._ibkr_analysis_broker.connect()
+            if connected:
+                logger.info("Stage 0/1: IBKR analysis path enabled alongside Alpaca execution")
+                return self._ibkr_analysis_broker
+        except Exception as e:
+            logger.warning(f"IBKR analysis connect attempt failed: {e}")
+
+        return None
 
     # ================================================================
     # Stage 0 — Scanner discovery (replaces static watchlist)
@@ -86,16 +146,17 @@ class MarketDataPipeline:
         watchlist instead.
         """
         all_tickers: set[str] = set()
+        scanner_broker = await self._get_ibkr_analysis_broker() or active_broker
 
         for cfg in self._SCANNER_CONFIGS:
             scan_code = cfg["scanCode"]
             try:
                 logger.info(
                     f"Stage 0: requesting scanner '{scan_code}' "
-                    f"({cfg['description']})"
+                    f"({cfg['description']}) via {scanner_broker.__class__.__name__}"
                 )
 
-                results = await active_broker.scan(
+                results = await scanner_broker.scan(
                     scan_type=scan_code,
                     number_of_rows=cfg["numberOfRows"],
                 )
@@ -113,12 +174,13 @@ class MarketDataPipeline:
             except BrokerCapabilityError as e:
                 logger.warning(
                     f"Stage 0: scanner '{scan_code}' not supported by "
-                    f"{active_broker.__class__.__name__}: {e}"
+                    f"{scanner_broker.__class__.__name__}: {e}"
                 )
                 continue
             except Exception as e:
                 logger.error(
-                    f"Stage 0: scanner '{scan_code}' failed: {e}"
+                    f"Stage 0: scanner '{scan_code}' failed via "
+                    f"{scanner_broker.__class__.__name__}: {e}"
                 )
                 continue
 
@@ -142,10 +204,46 @@ class MarketDataPipeline:
 
         Returns list of dicts with price, volume, spread for ranking.
         """
-        from data.brokers.alpaca import AlpacaBroker
-        if isinstance(active_broker, AlpacaBroker):
+        if self._is_alpaca_execution_broker():
+            analysis_broker = await self._get_ibkr_analysis_broker()
+            if analysis_broker is not None:
+                return await self._stage1_ibkr_preferred(tickers, analysis_broker)
             return await self._stage1_alpaca(tickers)
         return await self._stage1_ibkr(tickers)
+
+    async def _stage1_ibkr_preferred(self, tickers: list[str], analysis_broker) -> list[dict]:
+        """Prefer IBKR snapshots for analysis, then fill gaps from Alpaca."""
+        scan_size = settings.ibkr.snapshot_scan_size
+        symbols = tickers[:scan_size]
+
+        logger.info(
+            f"Stage 1 (Hybrid): Prefer IBKR snapshots for {len(symbols)} tickers, "
+            "fallback to Alpaca for misses"
+        )
+
+        ibkr_rows: list[dict] = []
+        try:
+            ibkr_raw = await analysis_broker.get_snapshots(symbols)
+            ibkr_rows = self._build_snapshot_rows(ibkr_raw)
+        except Exception as e:
+            logger.warning(f"Stage 1 (Hybrid): IBKR snapshot fetch failed: {e}")
+
+        merged = {row["ticker"]: row for row in ibkr_rows if row.get("last") and row["last"] > 0}
+        missing = [symbol for symbol in symbols if symbol not in merged]
+
+        if missing:
+            logger.info(f"Stage 1 (Hybrid): {len(missing)} tickers missing from IBKR, falling back to Alpaca")
+            alpaca_rows = await self._stage1_alpaca(missing)
+            for row in alpaca_rows:
+                if row.get("last") and row["last"] > 0:
+                    merged[row["ticker"]] = row
+
+        results = [merged[symbol] for symbol in symbols if symbol in merged]
+        logger.info(
+            f"Stage 1 complete: {len(results)}/{len(symbols)} snapshots "
+            "(IBKR preferred, Alpaca fallback)"
+        )
+        return results
 
     async def _stage1_alpaca(self, tickers: list[str]) -> list[dict]:
         """Alpaca REST snapshot — single batch call, no streaming needed."""
@@ -154,18 +252,7 @@ class MarketDataPipeline:
 
         logger.info(f"Stage 1 (Alpaca): Scanning {len(symbols)} tickers via REST snapshots")
         raw = await active_broker.get_snapshots(symbols)
-
-        results = [
-            {
-                "ticker": snap.symbol,
-                "last": snap.last,
-                "bid": snap.bid,
-                "ask": snap.ask,
-                "volume": snap.volume,
-                "spread": snap.spread,
-            }
-            for snap in raw.values()
-        ]
+        results = self._build_snapshot_rows(raw)
         logger.info(f"Stage 1 complete: {len(results)}/{len(tickers)} snapshots (Alpaca)")
         return results
 

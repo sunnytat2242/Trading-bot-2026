@@ -113,6 +113,11 @@ class Database:
         return self._pool.get_size() if self._pool else 0
 
     @property
+    def is_initialized(self) -> bool:
+        """Whether the connection pool has been created."""
+        return self._pool is not None
+
+    @property
     def pool_free(self) -> int:
         """Free connections in pool."""
         return self._pool.get_idle_size() if self._pool else 0

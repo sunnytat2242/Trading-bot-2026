@@ -7,6 +7,7 @@ Does NOT modify any trading state — read-only analysis.
 
 Commands:
     /analyze TSLA  — Minervini + technicals for a ticker
+    /trade TSLA    — trade if it passes the full bot pipeline
     /scan          — Full opportunity scan (Stage 2/4)
     /regime        — Current market regime
     /status        — DB stats and bot health
@@ -20,6 +21,7 @@ Usage:
 from __future__ import annotations
 
 import asyncio
+import csv
 import logging
 import math
 import sys
@@ -42,12 +44,23 @@ import pandas as pd
 import yfinance as yf
 
 from config.settings import settings
-from core.models import Bar, Timeframe
+from core.clock import market_clock
+from core.models import Bar, Direction, OptionType, Regime, RiskState, Signal, Timeframe
+from data.brokers import active_broker
 from data.finnhub_client import finnhub
 from data.polygon_client import polygon
 from db.connection import db
+from execution.order_manager import order_manager
 from features.technical import compute_technical_features
+from risk.drawdown_tracker import drawdown_tracker
+from risk.pdt_counter import pdt_counter
+from risk.portfolio_risk import OpenPosition, portfolio_risk
+from strategy.ai_verdict import ai_verdict
+from strategy.macro_filter import macro_filter
 from strategy.minervini_filter import check_stage2, check_stage4
+from strategy.portfolio_constructor import portfolio_constructor
+from strategy.regime_classifier import regime_classifier
+from strategy.signal_gate import signal_gate
 
 logging.basicConfig(
     level=logging.INFO,
@@ -355,6 +368,7 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "<b>📊 Trading Bot Commands</b>\n\n"
         "/analyze TSLA — Minervini + technicals (any ticker)\n"
+        "/trade TSLA — Trade now if it passes the full bot pipeline\n"
         "/deep TSLA — Deep AI research agent (30-60s)\n"
         "/add PLTR — Add ticker to DB permanently\n"
         "/scan — Full opportunity scan\n"
@@ -365,6 +379,273 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/help — This message",
         parse_mode="HTML",
     )
+
+
+async def _load_current_regime() -> tuple[Regime, float]:
+    """Compute current regime from DB SPY bars + cached VIX history."""
+    vix_path = Path(__file__).parent.parent / "data" / "vix_history.csv"
+    vix_values: list[float] = []
+
+    if vix_path.exists():
+        with open(vix_path) as f:
+            vix_values = [float(r["close"]) for r in csv.DictReader(f) if r.get("close")]
+
+    vix_current = vix_values[-1] if vix_values else 20.0
+
+    spy = await get_instrument("SPY")
+    if not spy:
+        return Regime.UNKNOWN, vix_current
+
+    bars = await load_bars(spy["instrument_id"], "SPY")
+    if len(bars) < 252:
+        return Regime.UNKNOWN, vix_current
+
+    features = compute_technical_features(bars) or {}
+    adx = features.get("adx_14", 0.0)
+    hurst = features.get("hurst", 0.5)
+    closes = [b.close for b in bars[-6:]]
+    returns = []
+    for i in range(1, len(closes)):
+        if closes[i - 1] > 0:
+            returns.append((closes[i] - closes[i - 1]) / closes[i - 1])
+
+    if vix_values:
+        regime_classifier.seed_vix_history(vix_values[-252:])
+
+    try:
+        regime = await regime_classifier.classify(
+            adx=adx,
+            hurst=hurst,
+            vix=vix_current,
+            spy_daily_returns=returns,
+        )
+        return regime, vix_current
+    except Exception as exc:
+        logger.warning(f"Regime classification failed in /trade: {exc}")
+        return Regime.UNKNOWN, vix_current
+
+
+async def _build_trade_risk_state() -> RiskState:
+    """Rebuild enough risk state for a one-off /trade decision."""
+    await pdt_counter.load_state()
+    await drawdown_tracker.load_from_db()
+
+    account = await active_broker.get_account()
+    drawdown_tracker.update(account.equity)
+
+    positions = await active_broker.get_positions()
+    return RiskState(
+        account_value=account.equity,
+        account_peak=drawdown_tracker.account_peak,
+        drawdown_pct=drawdown_tracker.current_drawdown_pct,
+        day_trade_count=pdt_counter.day_trade_count,
+        swing_only_mode=pdt_counter.swing_only_mode,
+        open_positions=len(positions),
+    )
+
+
+async def _enrich_trade_candidate(ticker: str, price: float) -> dict:
+    """Fetch the same external enrichment the main bot uses."""
+    try:
+        news_task = polygon.get_news(ticker, limit=5)
+        sentiment_task = polygon.get_sentiment_score(ticker)
+        analyst_task = finnhub.get_analyst_consensus(ticker)
+        earnings_task = finnhub.get_earnings_calendar(ticker)
+
+        news, sentiment, analyst, earnings = await asyncio.gather(
+            news_task,
+            sentiment_task,
+            analyst_task,
+            earnings_task,
+            return_exceptions=True,
+        )
+
+        headlines = [a.get("title", "") for a in news if isinstance(a, dict)] if not isinstance(news, Exception) else []
+        return {
+            "ticker": ticker,
+            "price": price,
+            "news_headlines": headlines[:10],
+            "sentiment_score": float(sentiment) if not isinstance(sentiment, Exception) else 0.0,
+            "analyst_consensus": analyst if isinstance(analyst, dict) else {},
+            "earnings_calendar": earnings if isinstance(earnings, list) else [],
+        }
+    except Exception as exc:
+        logger.warning(f"Trade enrichment failed for {ticker}: {exc}")
+        return {
+            "ticker": ticker,
+            "price": price,
+            "news_headlines": [],
+            "sentiment_score": 0.0,
+            "analyst_consensus": {},
+            "earnings_calendar": [],
+        }
+
+
+async def _evaluate_trade_request(ticker: str) -> dict:
+    """Run the full trading pipeline for one ticker and optionally execute it."""
+    if settings.trade_mode != "stocks":
+        return {"ok": False, "stage": "mode", "reason": f"/trade currently supports stocks mode only (trade_mode={settings.trade_mode})"}
+
+    if settings.mode != "paper":
+        return {"ok": False, "stage": "mode", "reason": f"/trade is blocked outside paper mode (mode={settings.mode})"}
+
+    if not market_clock.is_tradeable():
+        return {"ok": False, "stage": "clock", "reason": "Market is not in a tradeable window right now"}
+
+    inst = await get_instrument(ticker)
+    if not inst:
+        return {"ok": False, "stage": "universe", "reason": f"{ticker} is not in the DB universe yet. Use /add {ticker} first."}
+
+    if not active_broker.is_connected:
+        connected = await active_broker.connect()
+        if not connected:
+            return {"ok": False, "stage": "broker", "reason": f"Could not connect to broker ({active_broker.__class__.__name__})"}
+
+    bars = await load_bars(inst["instrument_id"], ticker)
+    if len(bars) < 252:
+        return {"ok": False, "stage": "bars", "reason": f"{ticker} only has {len(bars)} bars in DB (need 252+)"}
+
+    snapshots = await active_broker.get_snapshots([ticker])
+    snapshot = snapshots.get(ticker)
+    price = snapshot.last if snapshot and snapshot.last and snapshot.last > 0 else bars[-1].close
+    if not price or price <= 0:
+        return {"ok": False, "stage": "price", "reason": f"Could not get a usable live price for {ticker}"}
+
+    features = compute_technical_features(bars)
+    if not features:
+        return {"ok": False, "stage": "features", "reason": f"Could not compute technical features for {ticker}"}
+
+    stage2_pass, stage2_fail = check_stage2(bars)
+    stage4_pass, stage4_fail = check_stage4(bars)
+    if stage2_pass:
+        direction = Direction.LONG
+        option_type = OptionType.CALL
+    elif stage4_pass:
+        direction = Direction.SHORT
+        option_type = OptionType.PUT
+    else:
+        fail_reason = "; ".join((stage2_fail[:1] + stage4_fail[:1])) or "failed Minervini Stage 2 and Stage 4"
+        return {"ok": False, "stage": "minervini", "reason": fail_reason}
+
+    current_regime, vix = await _load_current_regime()
+    risk_state = await _build_trade_risk_state()
+    enrichment = await _enrich_trade_candidate(ticker, price)
+
+    _sector_rows = await db.fetch("SELECT ticker, gics_sector FROM instruments")
+    _sector_map = {r["ticker"]: (r["gics_sector"] or "") for r in _sector_rows}
+    broker_positions = await active_broker.get_positions()
+    open_positions = [{"ticker": p.symbol, "sector": _sector_map.get(p.symbol, "")} for p in broker_positions]
+    portfolio_constructor.update_held_tickers({p.symbol for p in broker_positions})
+    portfolio_risk.update_positions([
+        OpenPosition(
+            ticker=p.symbol,
+            gics_sector=_sector_map.get(p.symbol, ""),
+            beta=1.0,
+            contracts=1,
+        )
+        for p in broker_positions
+    ])
+
+    sig = Signal(
+        instrument_id=inst["instrument_id"],
+        ticker=ticker,
+        direction=direction,
+        option_type=option_type,
+        strike=round(price),
+        expiry=None,
+        dte=21,
+        ml_confidence=0.65,
+        confirming_indicators=[
+            k for k, v in features.items()
+            if k in ("rsi_14", "macd_histogram", "adx_14", "volume_surge") and v is not None
+        ],
+        expected_return=features.get("atr_14", 0.0) * 2 if features.get("atr_14") else None,
+        risk_score=0.5,
+        execution_cost=0.02,
+        alpha_score=0.0,
+        regime=current_regime,
+        fingerprint={
+            "stage2": stage2_pass,
+            "stage4": stage4_pass,
+            "gics_sector": _sector_map.get(ticker, ""),
+            "beta": 1.0,
+        },
+        signal_time=datetime.now(timezone.utc),
+    )
+
+    gate_result = await signal_gate.evaluate(sig, bars, risk_state, open_positions)
+    if not gate_result.passed:
+        return {
+            "ok": False,
+            "stage": "signal_gate",
+            "reason": gate_result.reason,
+            "details": gate_result.checks_failed,
+        }
+
+    verdict = await ai_verdict.evaluate(
+        ticker=ticker,
+        price=price,
+        technicals=features,
+        fundamentals=enrichment.get("analyst_consensus", {}),
+        news_headlines=enrichment.get("news_headlines", []),
+        sentiment_score=enrichment.get("sentiment_score", 0.0),
+        analyst_consensus=enrichment.get("analyst_consensus", {}),
+        earnings_calendar=enrichment.get("earnings_calendar", []),
+        regime=current_regime.name if current_regime else "UNKNOWN",
+        signal_gate_checks=gate_result.checks_passed,
+    )
+    if verdict.conviction < settings.ai_verdict.min_conviction:
+        return {
+            "ok": False,
+            "stage": "ai_verdict",
+            "reason": f"AI rejected {ticker}: conviction {verdict.conviction}% < {settings.ai_verdict.min_conviction}%",
+            "details": [verdict.reasoning or verdict.key_risk or "no reasoning returned"],
+        }
+
+    sig.ml_confidence = verdict.conviction / 100.0
+
+    macro_result = await macro_filter.check(current_regime, vix, ticker)
+    if not macro_result.allowed:
+        return {"ok": False, "stage": "macro_filter", "reason": macro_result.reason}
+
+    account_value = (await active_broker.get_account()).equity
+    allocations = await portfolio_constructor.construct([(sig, verdict)], risk_state, account_value)
+    if not allocations:
+        return {"ok": False, "stage": "allocation", "reason": f"{ticker} passed checks but did not receive a portfolio allocation"}
+
+    allocation = allocations[0]
+    risk_budget = allocation.allocated_risk_budget * macro_result.size_multiplier
+    if risk_budget <= 0:
+        return {"ok": False, "stage": "allocation", "reason": f"{ticker} risk budget became zero after macro sizing"}
+
+    stop_distance = price * 0.05
+    shares = max(1, int(risk_budget / stop_distance))
+    max_shares = int((account_value * 0.10) / price)
+    shares = min(shares, max_shares)
+    if shares <= 0:
+        return {"ok": False, "stage": "sizing", "reason": f"{ticker} position sizing resolved to 0 shares"}
+
+    order_result = await order_manager.execute_stock_entry(signal=sig, shares=shares, current_price=price)
+    if not order_result.success:
+        return {
+            "ok": False,
+            "stage": "execution",
+            "reason": f"Order not filled: {order_result.reason}",
+            "order_result": order_result,
+        }
+
+    return {
+        "ok": True,
+        "ticker": ticker,
+        "signal": sig,
+        "price": price,
+        "shares": shares,
+        "trade_id": order_result.trade_id,
+        "fill_price": order_result.fill_price,
+        "allocation": allocation,
+        "verdict": verdict,
+        "macro_result": macro_result,
+    }
 
 
 async def cmd_analyze(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -561,6 +842,59 @@ async def cmd_analyze(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except Exception as e:
         logger.exception(f"Error analyzing {ticker}")
         await update.message.reply_text(f"Error analyzing {ticker}: {esc(str(e))}")
+
+
+async def cmd_trade(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Trade a single ticker if it passes the full live pipeline."""
+    if not auth_check(update):
+        return
+
+    if not context.args:
+        await update.message.reply_text("Usage: /trade TSLA")
+        return
+
+    ticker = context.args[0].upper()
+    chat_id = update.effective_chat.id
+    await update.message.reply_text(f"Running full trade check for {ticker}...")
+    await log_bot_message(chat_id, f"/trade {ticker}", command="/trade", ticker=ticker, direction="incoming")
+
+    try:
+        result = await _evaluate_trade_request(ticker)
+        if result.get("ok"):
+            allocation = result["allocation"]
+            verdict = result["verdict"]
+            signal = result["signal"]
+            msg = (
+                f"<b>✅ Trade Executed: {esc(ticker)}</b>\n\n"
+                f"Direction: {esc(signal.direction.name)} STOCK\n"
+                f"Shares: {result['shares']}\n"
+                f"Entry est: ${result['price']:.2f}\n"
+                f"Fill: ${result['fill_price']:.2f}\n"
+                f"Trade ID: {result['trade_id']}\n"
+                f"AI Conviction: {verdict.conviction}%\n"
+                f"Risk Budget: ${allocation.allocated_risk_budget:.2f}\n"
+                f"Allocation: {esc(allocation.reason)}\n"
+                f"Macro: {esc(result['macro_result'].reason)}"
+            )
+            await update.message.reply_text(msg, parse_mode="HTML")
+            await log_bot_message(chat_id, msg, command="/trade", ticker=ticker)
+            return
+
+        details = result.get("details") or []
+        detail_text = ""
+        if details:
+            detail_text = "\n" + "\n".join(f"  - {esc(str(item))}" for item in details[:3])
+        msg = (
+            f"<b>⛔ Not Trading: {esc(ticker)}</b>\n\n"
+            f"Stage: {esc(result.get('stage', 'unknown'))}\n"
+            f"Reason: {esc(result.get('reason', 'blocked'))}"
+            f"{detail_text}"
+        )
+        await update.message.reply_text(msg, parse_mode="HTML")
+        await log_bot_message(chat_id, msg, command="/trade", ticker=ticker)
+    except Exception as e:
+        logger.exception(f"Error trading {ticker}")
+        await update.message.reply_text(f"Error trading {ticker}: {esc(str(e))}")
 
 
 async def cmd_deep(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1040,6 +1374,7 @@ def main():
     app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CommandHandler("start", cmd_help))
     app.add_handler(CommandHandler("analyze", cmd_analyze))
+    app.add_handler(CommandHandler("trade", cmd_trade))
     app.add_handler(CommandHandler("deep", cmd_deep))
     app.add_handler(CommandHandler("scan", cmd_scan))
     app.add_handler(CommandHandler("regime", cmd_regime))
