@@ -56,7 +56,7 @@ from data.market import market_data_provider
 from data.research import research_service
 from features.technical import compute_technical_features
 from strategy.minervini_filter import check_stage2, check_stage4
-from strategy.regime_classifier import regime_classifier
+from strategy.regime_classifier import regime_classifier, seed_classifier_from_cached_vix
 from strategy.signal_gate import signal_gate
 from strategy.ai_verdict import ai_verdict
 from strategy.macro_filter import macro_filter
@@ -68,7 +68,11 @@ from risk.kill_switch import kill_switch
 from risk.drawdown_tracker import drawdown_tracker
 from risk.position_sizer import calculate_position_size
 from execution.service import execution_service
-from execution.reconciliation import startup_reconciliation_service
+from execution.reconciliation import (
+    broker_identity,
+    db_trade_identity,
+    startup_reconciliation_service,
+)
 from execution.order_manager import order_manager
 from execution.pyramid_manager import pyramid_manager
 from execution.stop_manager import stop_manager
@@ -89,6 +93,7 @@ _BROKER_NAME: str = settings.broker or ("alpaca" if settings.alpaca.enabled else
 # In-memory profit target tracking — keyed by trade_id, value is set of
 # multiplier strings already hit ("1x", "2x", "3x", "5x").
 _profit_targets_hit: dict[int, set] = {}
+_premium_quote_miss_counts: dict[int, int] = {}
 
 # Earnings proximity cache — ticker → (nearest_earnings_date | None, fetched_at)
 # TTL: 4 hours. Prevents hammering Finnhub once per monitor loop iteration.
@@ -110,6 +115,20 @@ async def _ensure_db_ready(context: str) -> bool:
         return False
 
     return True
+
+
+def _bootstrap_options_regime_cache() -> float | None:
+    """Seed cached VIX history for options mode so regime sizing can classify on first scan."""
+    if settings.trade_mode != "options":
+        return None
+
+    current_vix = seed_classifier_from_cached_vix(regime_classifier)
+    logger.info(
+        "Seeded options regime cache from VIX history: latest=%.2f samples=%d",
+        current_vix,
+        regime_classifier.get_status()["vix_history_length"],
+    )
+    return current_vix
 
 
 def _get_monitor_interval(open_trades: list) -> int:
@@ -227,6 +246,61 @@ async def _check_profit_targets(
             pyramid_manager.remove(trade_id)
         else:
             hits.discard("5x")
+
+
+async def _check_option_profit_targets(
+    trade_id: int,
+    stop: "ActiveStop",
+    current_premium: float,
+    remaining_contracts: int,
+    *,
+    options_policy: "OptionsModePolicy | None" = None,
+) -> None:
+    """Option-aware profit ladder for long-premium options."""
+    if settings.trade_mode != "options" or stop.entry_premium <= 0 or current_premium <= 0:
+        return
+    if stop.direction != Direction.LONG:
+        return
+
+    policy = options_policy or resolve_options_policy(settings_obj=settings)
+    if policy.mode_name != "aggressive":
+        return
+
+    gain_pct = (current_premium / stop.entry_premium) - 1.0
+    hits = _profit_targets_hit.setdefault(trade_id, set())
+
+    if gain_pct >= 0.25 and "opt_25" not in hits:
+        hits.add("opt_25")
+        if remaining_contracts >= 2:
+            contracts_to_exit = max(1, int(math.ceil(remaining_contracts * 0.25)))
+            success = await _exit_trade(
+                trade_id, contracts_to_exit, "premium_profit_25pct", is_partial=True
+            )
+            if not success:
+                hits.discard("opt_25")
+
+    if gain_pct >= 0.50 and "opt_50" not in hits:
+        hits.add("opt_50")
+        contracts_to_exit = max(1, int(math.ceil(remaining_contracts * 0.50)))
+        success = await _exit_trade(
+            trade_id,
+            min(contracts_to_exit, remaining_contracts),
+            "premium_profit_50pct",
+            is_partial=remaining_contracts > 1,
+        )
+        if not success:
+            hits.discard("opt_50")
+
+    if gain_pct >= 1.00 and "opt_100" not in hits:
+        hits.add("opt_100")
+        success = await _exit_trade(trade_id, remaining_contracts, "premium_profit_100pct", is_partial=False)
+        if success:
+            _profit_targets_hit.pop(trade_id, None)
+            _premium_quote_miss_counts.pop(trade_id, None)
+            stop_manager.remove_stops(trade_id)
+            pyramid_manager.remove(trade_id)
+        else:
+            hits.discard("opt_100")
 
 
 async def _execute_pyramid_add(
@@ -361,6 +435,67 @@ def _is_pid_running(pid: int) -> bool:
         return False
 
 
+def _build_broker_position_map(broker_positions: list) -> dict[tuple, object]:
+    position_map: dict[tuple, object] = {}
+    for broker_position in broker_positions:
+        identity = broker_identity(broker_position)
+        if identity is None:
+            continue
+        position_map[identity.as_key()] = broker_position
+    return position_map
+
+
+def _resolve_live_contracts(trade_row, broker_position_map: dict[tuple, object]) -> int:
+    broker_position = broker_position_map.get(db_trade_identity(trade_row).as_key())
+    if broker_position is None:
+        return int(trade_row["contracts"])
+
+    live_contracts = abs(int(broker_position.qty))
+    db_contracts = abs(int(trade_row["contracts"]))
+    if live_contracts != db_contracts:
+        logger.warning(
+            "[monitor] Using broker quantity for trade_id=%s %s: broker=%s db=%s",
+            trade_row["trade_id"],
+            trade_row["ticker"],
+            live_contracts,
+            db_contracts,
+        )
+    return live_contracts
+
+
+def _should_force_assignment_exit(*, trade_row, current_underlying: float, remaining_dte: int | None) -> bool:
+    if remaining_dte is None or int(remaining_dte) > 3:
+        return False
+    if trade_row["direction"] != "short":
+        return False
+
+    option_type = (trade_row["option_type"] or "").lower()
+    strike = float(trade_row["strike"]) if trade_row["strike"] is not None else None
+    if strike is None:
+        return False
+
+    if option_type in {"put", "p"}:
+        return current_underlying < strike
+    if option_type in {"call", "c"}:
+        return current_underlying > strike
+    return False
+
+
+def _should_force_stale_option_quote_exit(*, trade_row, miss_count: int, remaining_dte: int | None) -> bool:
+    if miss_count < 3:
+        return False
+    if settings.trade_mode != "options":
+        return False
+
+    policy = resolve_options_policy(settings_obj=settings)
+    if remaining_dte is None:
+        return False
+    threshold = policy.min_remaining_dte_exit + 2
+    if trade_row["direction"] == "short":
+        threshold = max(threshold, 7)
+    return int(remaining_dte) <= threshold
+
+
 async def _run_startup_reconciliation() -> dict:
     """Reconcile broker positions against DB state and persist a startup report."""
     live_positions = await execution_broker.get_positions()
@@ -447,9 +582,25 @@ async def _monitor_open_positions() -> None:
         if not await _ensure_db_ready("position monitor"):
             return
 
+        broker_positions = await execution_broker.get_positions()
+        runtime_report = await startup_reconciliation_service.reconcile_runtime_positions(broker_positions)
+        if runtime_report.items or runtime_report.repair_actions_count:
+            summary = runtime_report.summary()
+            logger.warning(
+                "[monitor] Runtime reconciliation: matched=%s broker_only=%s db_only=%s "
+                "qty_mismatch=%s repaired=%s unsupported=%s",
+                summary["matched_count"],
+                summary["broker_only_count"],
+                summary["db_only_count"],
+                summary["qty_mismatch_count"],
+                summary["repair_actions_count"],
+                summary["unsupported_count"],
+            )
+        broker_position_map = _build_broker_position_map(broker_positions)
+
         open_trades = await db.fetch(
             """
-            SELECT t.trade_id, i.ticker, t.direction, t.contracts, t.option_type,
+            SELECT t.trade_id, i.ticker, t.direction, t.contracts, t.entry_price, t.option_type,
                    t.strike, t.expiry, t.entry_time,
                    CASE WHEN t.expiry IS NOT NULL
                         THEN (t.expiry - CURRENT_DATE)
@@ -475,7 +626,7 @@ async def _monitor_open_positions() -> None:
         for trade_row in open_trades:
             trade_id = trade_row["trade_id"]
             ticker = trade_row["ticker"]
-            remaining_contracts = trade_row["contracts"]
+            remaining_contracts = _resolve_live_contracts(trade_row, broker_position_map)
             entry_time = trade_row["entry_time"]
             trade_dte = trade_row["dte"]  # None for stocks
 
@@ -502,6 +653,7 @@ async def _monitor_open_positions() -> None:
                             )
                             if success:
                                 _profit_targets_hit.pop(trade_id, None)
+                                _premium_quote_miss_counts.pop(trade_id, None)
                                 stop_manager.remove_stops(trade_id)
                                 pyramid_manager.remove(trade_id)
                                 try:
@@ -534,6 +686,7 @@ async def _monitor_open_positions() -> None:
                             )
                             if success:
                                 _profit_targets_hit.pop(trade_id, None)
+                                _premium_quote_miss_counts.pop(trade_id, None)
                                 stop_manager.remove_stops(trade_id)
                                 pyramid_manager.remove(trade_id)
                                 try:
@@ -562,6 +715,7 @@ async def _monitor_open_positions() -> None:
                         )
                         if success:
                             _profit_targets_hit.pop(trade_id, None)
+                            _premium_quote_miss_counts.pop(trade_id, None)
                             stop_manager.remove_stops(trade_id)
                             pyramid_manager.remove(trade_id)
                             try:
@@ -586,6 +740,42 @@ async def _monitor_open_positions() -> None:
                 premium_fetched = False   # True only when we got a real quote
                 stop = stop_manager.get_stop(trade_id)
 
+                if (
+                    trade_row["option_type"] not in (None, "stk")
+                    and stop is None
+                    and float(trade_row["entry_price"] or 0) > 0
+                ):
+                    direction = Direction.LONG if trade_row["direction"] == "long" else Direction.SHORT
+                    stop = stop_manager.register_stop(
+                        trade_id=trade_id,
+                        direction=direction,
+                        entry_underlying=current_underlying,
+                        atr=0.0,
+                        entry_premium=float(trade_row["entry_price"]),
+                    )
+                    logger.warning(
+                        "[monitor] Reconstructed premium-only stop for trade_id=%s %s after restart/reconcile",
+                        trade_id,
+                        ticker,
+                    )
+
+                if _should_force_assignment_exit(
+                    trade_row=trade_row,
+                    current_underlying=current_underlying,
+                    remaining_dte=int(trade_dte) if trade_dte is not None else None,
+                ):
+                    logger.warning(
+                        f"[monitor] ASSIGNMENT RISK: {ticker} trade_id={trade_id} "
+                        f"remaining_dte={trade_dte} — forcing exit"
+                    )
+                    success = await _exit_trade(trade_id, remaining_contracts, "assignment_risk", is_partial=False)
+                    if success:
+                        _profit_targets_hit.pop(trade_id, None)
+                        _premium_quote_miss_counts.pop(trade_id, None)
+                        stop_manager.remove_stops(trade_id)
+                        pyramid_manager.remove(trade_id)
+                    continue
+
                 if settings.trade_mode == "options" and stop and stop.entry_premium > 0:
                     option_type = trade_row["option_type"]
                     strike = float(trade_row["strike"])
@@ -606,10 +796,31 @@ async def _monitor_open_positions() -> None:
                                 break
 
                     if not premium_fetched:
+                        misses = _premium_quote_miss_counts.get(trade_id, 0) + 1
+                        _premium_quote_miss_counts[trade_id] = misses
                         logger.warning(
                             f"[monitor] No live premium for {ticker} trade_id={trade_id} "
-                            f"— skipping premium decay check this cycle"
+                            f"(miss #{misses}) — skipping premium decay check this cycle"
                         )
+                        if _should_force_stale_option_quote_exit(
+                            trade_row=trade_row,
+                            miss_count=misses,
+                            remaining_dte=int(trade_dte) if trade_dte is not None else None,
+                        ):
+                            success = await _exit_trade(
+                                trade_id,
+                                remaining_contracts,
+                                "stale_option_quote",
+                                is_partial=False,
+                            )
+                            if success:
+                                _profit_targets_hit.pop(trade_id, None)
+                                _premium_quote_miss_counts.pop(trade_id, None)
+                                stop_manager.remove_stops(trade_id)
+                                pyramid_manager.remove(trade_id)
+                            continue
+                    else:
+                        _premium_quote_miss_counts.pop(trade_id, None)
 
                 # ── Check stops ──
                 # Pass current_premium only when we got a real quote.
@@ -630,6 +841,7 @@ async def _monitor_open_positions() -> None:
                         )
                         if success:
                             _profit_targets_hit.pop(trade_id, None)
+                            _premium_quote_miss_counts.pop(trade_id, None)
                             stop_manager.remove_stops(trade_id)
                             pyramid_manager.remove(trade_id)
                             try:
@@ -649,6 +861,14 @@ async def _monitor_open_positions() -> None:
                     await _check_profit_targets(
                         trade_id, stop, current_underlying, remaining_contracts
                     )
+                    if premium_fetched:
+                        await _check_option_profit_targets(
+                            trade_id,
+                            stop,
+                            current_premium,
+                            remaining_contracts,
+                            options_policy=resolve_options_policy(settings_obj=settings),
+                        )
 
                 # ── Check pyramid add triggers ──
                 pyr_state = pyramid_manager.get_state(trade_id)
@@ -707,7 +927,6 @@ async def startup() -> bool:
     """Initialize all systems. Returns False if any critical step fails."""
     previous_state = read_runtime_state()
     append_bootstrap_log("startup: begin")
-    write_runtime_state("starting")
 
     # SAFETY: Refuse to start in live mode — execution modules are stubs
     if settings.is_live:
@@ -731,6 +950,7 @@ async def startup() -> bool:
 
     started = False
     try:
+        write_runtime_state("starting")
         # 1. Database
         if not await _ensure_db_ready("startup"):
             logger.critical("Database health check failed during startup")
@@ -772,6 +992,7 @@ async def startup() -> bool:
             )
         logger.info("Database connected")
         append_bootstrap_log("startup: database connected")
+        _bootstrap_options_regime_cache()
 
         # 2. Load persisted state
         await pdt_counter.load_state()
@@ -873,7 +1094,10 @@ async def startup() -> bool:
     finally:
         if not started:
             append_bootstrap_log("startup: failed before ready")
-            write_runtime_state("failed")
+            try:
+                write_runtime_state("failed")
+            except Exception as state_err:
+                logger.warning(f"Failed to persist startup failure state: {state_err}")
             release_instance_lock()
 
 

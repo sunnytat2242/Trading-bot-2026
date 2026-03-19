@@ -107,7 +107,7 @@ def parse_occ_option_symbol(symbol: str) -> Optional[PositionIdentity]:
 
 
 def broker_identity(position: BrokerPosition) -> Optional[PositionIdentity]:
-    if position.asset_class == "option":
+    if position.asset_class in {"option", "us_option"}:
         return parse_occ_option_symbol(position.symbol)
     return PositionIdentity(asset_class="us_equity", ticker=position.symbol)
 
@@ -173,7 +173,7 @@ def build_reconciliation_report(
             report.items.append(
                 ReconciliationItem(
                     issue_type="broker_only_position",
-                    action="adopt_into_db" if identity.asset_class == "us_equity" else "manual_review",
+                    action="adopt_into_db" if identity.asset_class in {"us_equity", "option"} else "manual_review",
                     identity=identity,
                     broker_symbol=broker_pos.symbol,
                     broker_qty=int(broker_pos.qty),
@@ -289,6 +289,24 @@ class StartupReconciliationService:
         self._schema_ready = True
 
     async def reconcile_startup_positions(self, broker_positions: list[BrokerPosition]) -> ReconciliationReport:
+        return await self.reconcile_positions(broker_positions, mode="startup", persist_if_clean=True)
+
+    async def reconcile_runtime_positions(self, broker_positions: list[BrokerPosition]) -> ReconciliationReport:
+        return await self.reconcile_positions(
+            broker_positions,
+            mode="runtime",
+            persist_if_clean=False,
+            adopt_broker_only=False,
+        )
+
+    async def reconcile_positions(
+        self,
+        broker_positions: list[BrokerPosition],
+        *,
+        mode: str = "startup",
+        persist_if_clean: bool = False,
+        adopt_broker_only: bool = True,
+    ) -> ReconciliationReport:
         await self.ensure_schema()
         db_open_trades = await db.fetch(
             """
@@ -314,17 +332,23 @@ class StartupReconciliationService:
         for item in report.items:
             if item.issue_type != "broker_only_position":
                 continue
-            if item.identity.asset_class != "us_equity":
+            if not adopt_broker_only:
                 continue
-            trade_id = await self._adopt_broker_stock_position(item)
+            if item.identity.asset_class == "us_equity":
+                trade_id = await self._adopt_broker_stock_position(item)
+            elif item.identity.asset_class == "option":
+                trade_id = await self._adopt_broker_option_position(item, mode=mode)
+            else:
+                continue
             item.db_trade_id = trade_id
             item.action = "adopted_into_db"
             report.repair_actions_count += 1
 
-        await self._persist_report(report)
+        if persist_if_clean or report.items or report.repair_actions_count:
+            await self._persist_report(report, mode=mode)
         return report
 
-    async def _adopt_broker_stock_position(self, item: ReconciliationItem) -> int:
+    async def _ensure_instrument_id(self, ticker: str) -> int:
         instrument_id = await db.fetchval(
             """
             INSERT INTO instruments (ticker, name, in_watchlist)
@@ -332,8 +356,12 @@ class StartupReconciliationService:
             ON CONFLICT (ticker) DO UPDATE SET updated_at = NOW()
             RETURNING instrument_id
             """,
-            item.identity.ticker,
+            ticker,
         )
+        return int(instrument_id)
+
+    async def _adopt_broker_stock_position(self, item: ReconciliationItem) -> int:
+        instrument_id = await self._ensure_instrument_id(item.identity.ticker)
 
         avg_entry_price = float(item.details.get("avg_entry_price", 0) or 0)
         qty = abs(int(item.broker_qty or 0))
@@ -377,7 +405,67 @@ class StartupReconciliationService:
         )
         return int(trade_id)
 
-    async def _persist_report(self, report: ReconciliationReport) -> None:
+    async def _adopt_broker_option_position(self, item: ReconciliationItem, *, mode: str) -> int:
+        instrument_id = await self._ensure_instrument_id(item.identity.ticker)
+
+        avg_entry_price = float(item.details.get("avg_entry_price", 0) or 0)
+        qty = abs(int(item.broker_qty or 0))
+        direction = Direction.LONG.value if (item.broker_qty or 0) >= 0 else Direction.SHORT.value
+        option_type = "call" if item.identity.option_side == "C" else "put"
+        expiry = item.identity.expiry
+        dte_at_entry = max(0, (expiry - datetime.now(timezone.utc).date()).days) if expiry else 0
+
+        trade_id = await db.fetchval(
+            """
+            INSERT INTO trades (
+                instrument_id, option_contract, direction, option_type,
+                strike, expiry, dte_at_entry, entry_time, entry_price,
+                contracts, planned_risk, slippage_entry, status,
+                regime, ml_confidence, alpha_score, fingerprint, signal_source
+            ) VALUES (
+                $1, $2, $3, $4,
+                $5, $6, $7, $8, $9,
+                $10, NULL, 0.0, $11,
+                $12, NULL, NULL, $13::jsonb, $14
+            )
+            RETURNING trade_id
+            """,
+            instrument_id,
+            item.broker_symbol or item.identity.label(),
+            direction,
+            option_type,
+            item.identity.strike,
+            expiry,
+            dte_at_entry,
+            datetime.now(timezone.utc),
+            avg_entry_price,
+            qty,
+            TradeStatus.OPEN.value,
+            Regime.UNKNOWN.value,
+            json.dumps(
+                {
+                    "reconcile_mode": mode,
+                    "adopted_from": "broker_only_position",
+                    "broker_symbol": item.broker_symbol,
+                    "broker_qty": item.broker_qty,
+                    "asset_class": item.identity.asset_class,
+                }
+            ),
+            "broker_reconcile",
+        )
+        logger.warning(
+            "Reconciliation adopted live broker option into trades table: "
+            "trade_id=%s ticker=%s contract=%s qty=%s direction=%s entry_price=%.4f",
+            trade_id,
+            item.identity.ticker,
+            item.broker_symbol,
+            qty,
+            direction,
+            avg_entry_price,
+        )
+        return int(trade_id)
+
+    async def _persist_report(self, report: ReconciliationReport, *, mode: str = "startup") -> None:
         reconciliation_id = await db.fetchval(
             """
             INSERT INTO position_reconciliations (
@@ -386,12 +474,13 @@ class StartupReconciliationService:
                 broker_only_count, db_only_count, qty_mismatch_count,
                 unsupported_count, repair_actions_count, metadata
             ) VALUES (
-                $1, 'startup', NOW(), NOW(),
-                $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb
+                $1, $2, NOW(), NOW(),
+                $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb
             )
             RETURNING reconciliation_id
             """,
             self.service_name,
+            mode,
             report.broker_position_count,
             report.db_open_trade_count,
             report.matched_count,

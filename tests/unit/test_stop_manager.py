@@ -102,6 +102,15 @@ class TestPremiumDecayTrigger:
         result = sm.check_stops(1, current_underlying=148.0, current_premium=0.0)
         assert result is None  # shouldn't crash
 
+    def test_short_option_adverse_premium_move_triggers(self):
+        sm = StopManager()
+        sm.register_stop(
+            trade_id=1, direction=Direction.SHORT,
+            entry_underlying=150.0, atr=3.0, entry_premium=5.00,
+        )
+        result = sm.check_stops(1, current_underlying=148.0, current_premium=7.10)
+        assert result == StopType.PREMIUM_DECAY
+
 
 class TestATRPriorityOverPremium:
     def test_atr_fires_first(self):

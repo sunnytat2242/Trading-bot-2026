@@ -3,7 +3,10 @@ from __future__ import annotations
 from contextlib import contextmanager
 
 from config.settings import settings
-from scripts.run_paper import _should_force_option_exit_for_remaining_dte
+from scripts.run_paper import (
+    _should_force_option_exit_for_remaining_dte,
+    _should_force_stale_option_quote_exit,
+)
 from strategy.options_policy import resolve_options_policy
 
 
@@ -53,6 +56,30 @@ def test_explicit_policy_can_override_active_mode_for_remaining_dte():
         should_exit = _should_force_option_exit_for_remaining_dte(
             remaining_dte=6,
             options_policy=resolve_options_policy("stable"),
+        )
+
+    assert should_exit is True
+
+
+def test_stale_quote_exit_holds_long_option_above_aggressive_threshold():
+    trade_row = {"direction": "long"}
+    with _temporary_trade_settings(trade_mode="options", options_mode="aggressive"):
+        should_exit = _should_force_stale_option_quote_exit(
+            trade_row=trade_row,
+            miss_count=3,
+            remaining_dte=8,
+        )
+
+    assert should_exit is False
+
+
+def test_stale_quote_exit_forces_short_option_near_expiry():
+    trade_row = {"direction": "short"}
+    with _temporary_trade_settings(trade_mode="options", options_mode="aggressive"):
+        should_exit = _should_force_stale_option_quote_exit(
+            trade_row=trade_row,
+            miss_count=3,
+            remaining_dte=7,
         )
 
     assert should_exit is True

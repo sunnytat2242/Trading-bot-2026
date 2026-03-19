@@ -5,10 +5,15 @@ Run: pytest tests/unit/test_regime_classifier.py -v
 """
 
 import asyncio
+import csv
 import pytest
 import numpy as np
 
-from strategy.regime_classifier import RegimeClassifier
+from strategy.regime_classifier import (
+    RegimeClassifier,
+    load_cached_vix_history,
+    seed_classifier_from_cached_vix,
+)
 from core.models import Regime
 from features.technical import _adx, _hurst_exponent
 
@@ -192,3 +197,72 @@ class TestRegimeClassifier:
         rc = RegimeClassifier()
         rc.seed_vix_history([15, 16, 17, 18, 19])
         assert rc.get_status()["vix_history_length"] == 5
+
+    def test_load_cached_vix_history_from_csv(self, tmp_path):
+        csv_path = tmp_path / "vix_history.csv"
+        with csv_path.open("w", newline="") as handle:
+            writer = csv.DictWriter(handle, fieldnames=["date", "close"])
+            writer.writeheader()
+            writer.writerow({"date": "2026-03-16", "close": "23.51"})
+            writer.writerow({"date": "2026-03-17", "close": "22.37"})
+            writer.writerow({"date": "2026-03-18", "close": "22.94"})
+
+        assert load_cached_vix_history(csv_path) == [23.51, 22.37, 22.94]
+
+    def test_load_cached_vix_history_skips_malformed_rows(self, tmp_path):
+        csv_path = tmp_path / "vix_history.csv"
+        with csv_path.open("w", newline="") as handle:
+            handle.write("date,close\n")
+            handle.write("2026-03-16,23.51\n")
+            handle.write("2026-03-17,not-a-number\n")
+            handle.write("2026-03-18,22.94\n")
+
+        assert load_cached_vix_history(csv_path) == [23.51, 22.94]
+
+    def test_seed_classifier_from_cached_vix_returns_latest_close(self, tmp_path):
+        csv_path = tmp_path / "vix_history.csv"
+        with csv_path.open("w", newline="") as handle:
+            writer = csv.DictWriter(handle, fieldnames=["date", "close"])
+            writer.writeheader()
+            for day, close in enumerate(range(15, 40), start=1):
+                writer.writerow({"date": f"2026-02-{day:02d}", "close": str(close)})
+
+        rc = RegimeClassifier()
+        latest = seed_classifier_from_cached_vix(rc, csv_path)
+
+        assert latest == 39.0
+        assert rc.get_status()["vix_history_length"] == 25
+        assert rc.get_latest_vix() == 39.0
+
+    def test_seed_classifier_from_cached_vix_falls_back_without_csv(self, tmp_path):
+        rc = RegimeClassifier()
+        latest = seed_classifier_from_cached_vix(rc, tmp_path / "missing.csv")
+
+        assert latest == 20.0
+        assert rc.get_status()["vix_history_length"] == 0
+
+    @pytest.mark.asyncio
+    async def test_seed_classifier_from_cached_vix_enables_real_classification(self, tmp_path):
+        csv_path = tmp_path / "vix_history.csv"
+        with csv_path.open("w", newline="") as handle:
+            writer = csv.DictWriter(handle, fieldnames=["date", "close"])
+            writer.writeheader()
+            for offset, close in enumerate(
+                [
+                    14.5, 15.1, 15.8, 16.0, 16.3,
+                    16.7, 17.0, 17.2, 17.5, 17.9,
+                    18.0, 18.2, 18.5, 18.8, 19.0,
+                    19.2, 19.4, 19.6, 19.9, 20.1,
+                    20.3, 20.5, 20.8, 21.0, 18.6,
+                ],
+                start=1,
+            ):
+                writer.writerow({"date": f"2026-02-{offset:02d}", "close": str(close)})
+
+        rc = RegimeClassifier()
+        latest = seed_classifier_from_cached_vix(rc, csv_path)
+        regime = await rc.classify(adx=30.0, hurst=0.61, vix=latest)
+
+        assert latest == 18.6
+        assert regime != Regime.UNKNOWN
+        assert rc.get_position_size_multiplier() > 0.0

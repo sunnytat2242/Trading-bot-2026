@@ -19,6 +19,7 @@ from __future__ import annotations
 import sys
 from datetime import date, datetime, timezone, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch, call
 
 import pytest
@@ -28,6 +29,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 from core.models import (
     Direction, OptionType, Regime, Signal, OptionQuote, Bar, Timeframe,
 )
+from data.brokers.base import BrokerPosition
 from execution.stop_manager import StopManager, ActiveStop
 from execution.pyramid_manager import PyramidManager
 
@@ -477,6 +479,31 @@ class TestProfitTargets:
 class TestOptionsEntryExecution:
 
     @pytest.mark.asyncio
+    async def test_wait_for_fill_returns_partial_qty_on_timeout(self):
+        """Timed-out partial fills must preserve the executed quantity."""
+        from execution.order_manager import FillWaitResult, OrderManager
+
+        om = OrderManager()
+        trade = SimpleNamespace(
+            orderStatus=SimpleNamespace(
+                filled=2,
+                avgFillPrice=OPTION_PREMIUM,
+                status="Submitted",
+            ),
+            order=SimpleNamespace(totalQuantity=5),
+            isDone=lambda: False,
+        )
+
+        with patch("execution.order_manager.asyncio.sleep", new_callable=AsyncMock):
+            result = await om._wait_for_fill(trade, timeout_sec=1.0)
+
+        assert result == FillWaitResult(
+            filled=False,
+            fill_price=OPTION_PREMIUM,
+            filled_qty=2,
+        )
+
+    @pytest.mark.asyncio
     async def test_alpaca_option_entry_fills_and_records(self):
         """Full Alpaca option entry: order placed → fill → DB record → OrderResult."""
         from execution.order_manager import OrderManager
@@ -574,6 +601,48 @@ class TestOptionsEntryExecution:
         assert isinstance(call_kwargs["expiry"], date), (
             "expiry passed to broker must be datetime.date, not a string"
         )
+
+    @pytest.mark.asyncio
+    async def test_ibkr_entry_partial_timeout_records_partial_fill(self):
+        """IBKR partial fills must be recorded before cancelling the remainder."""
+        from execution.order_manager import FillWaitResult, OrderManager
+
+        om = OrderManager()
+        signal = _make_signal()
+        quote = _make_option_quote()
+
+        fake_trade = MagicMock()
+        fake_trade.order.permId = 12345
+
+        with patch("execution.order_manager._assert_paper_account"), \
+             patch("execution.order_manager.ibkr") as mock_ibkr, \
+             patch("execution.order_manager.event_bus.publish", new_callable=AsyncMock) as mock_publish, \
+             patch.object(
+                 om,
+                 "_wait_for_fill",
+                 new_callable=AsyncMock,
+                 return_value=FillWaitResult(False, OPTION_PREMIUM, 2),
+             ), \
+             patch.object(om, "_record_trade_entry", new_callable=AsyncMock, return_value=TRADE_ID) as mock_record:
+
+            mock_ibkr.ib.placeOrder.return_value = fake_trade
+            result = await om.execute_entry(signal, contracts=5, option_quote=quote)
+
+        assert result.success is True
+        assert result.trade_id == TRADE_ID
+        assert result.contracts == 2
+        assert result.requested_qty == 5
+        assert result.filled_qty == 2
+        assert "partial fill 2/5" in result.reason
+        mock_ibkr.ib.cancelOrder.assert_called_once()
+        mock_record.assert_called_once()
+        assert mock_record.await_args.kwargs["contracts"] == 2
+        timeout_events = [
+            call.args[0]
+            for call in mock_publish.await_args_list
+            if call.args and call.args[0].name == "ORDER_TIMEOUT"
+        ]
+        assert timeout_events, "Expected ORDER_TIMEOUT event for cancelled remainder"
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1056,6 +1125,102 @@ class TestPositionMonitorLoop:
         assert TRADE_ID not in rp._profit_targets_hit
         assert sm.get_stop(TRADE_ID) is None
         assert pm.get_state(TRADE_ID) is None
+
+    @pytest.mark.asyncio
+    async def test_monitor_uses_broker_quantity_for_option_exit(self):
+        import scripts.run_paper as rp
+
+        open_trade_row = {
+            "trade_id": TRADE_ID, "ticker": TICKER, "direction": "long",
+            "contracts": 2, "entry_price": 5.0, "option_type": "call", "strike": 210.0, "expiry": date.today() + timedelta(days=4),
+            "entry_time": datetime.now(timezone.utc) - timedelta(days=1),
+            "dte": 4,
+        }
+        broker_pos = BrokerPosition(
+            symbol="AAPL260323C00210000",
+            qty=4,
+            avg_entry_price=5.0,
+            market_value=1000.0,
+            unrealized_pl=50.0,
+            unrealized_plpc=0.05,
+            asset_class="option",
+        )
+
+        with patch("scripts.run_paper.db") as mock_db, \
+             patch("scripts.run_paper.execution_broker") as mock_exec_broker, \
+             patch("scripts.run_paper.market_data_provider") as mock_mdp, \
+             patch("scripts.run_paper.startup_reconciliation_service") as mock_reconcile, \
+             patch("scripts.run_paper._get_nearest_earnings_date", new_callable=AsyncMock, return_value=None), \
+             patch("scripts.run_paper._exit_trade", new_callable=AsyncMock, return_value=True) as mock_exit:
+
+            mock_db.is_initialized = True
+            mock_db.health_check = AsyncMock(return_value=True)
+            mock_db.fetch = AsyncMock(return_value=[open_trade_row])
+            mock_exec_broker.get_positions = AsyncMock(return_value=[broker_pos])
+            mock_mdp.stage1_snapshot_scan = AsyncMock()
+            mock_reconcile.reconcile_runtime_positions = AsyncMock(
+                return_value=SimpleNamespace(items=[], repair_actions_count=0)
+            )
+
+            await rp._monitor_open_positions()
+
+        mock_exit.assert_called_once_with(TRADE_ID, 4, "remaining_dte_floor", is_partial=False)
+
+    @pytest.mark.asyncio
+    async def test_monitor_reconstructs_option_stop_after_restart_and_exits_on_premium_decay(self):
+        import scripts.run_paper as rp
+
+        sm = StopManager()
+        pm = PyramidManager()
+        open_trade_row = {
+            "trade_id": TRADE_ID, "ticker": TICKER, "direction": "long",
+            "contracts": 2, "entry_price": 5.0, "option_type": "call", "strike": 210.0, "expiry": EXPIRY_DATE,
+            "entry_time": datetime.now(timezone.utc) - timedelta(days=1),
+            "dte": 12,
+        }
+        broker_pos = BrokerPosition(
+            symbol="AAPL260417C00210000",
+            qty=2,
+            avg_entry_price=5.0,
+            market_value=600.0,
+            unrealized_pl=-400.0,
+            unrealized_plpc=-0.4,
+            asset_class="option",
+        )
+
+        class Contract:
+            right = "C"
+            strike = 210.0
+            expiry = EXPIRY_DATE
+
+        class Snap:
+            def __init__(self):
+                self.contract = Contract()
+                self.bid = 2.9
+                self.ask = 3.1
+
+        with patch("scripts.run_paper.db") as mock_db, \
+             patch("scripts.run_paper.execution_broker") as mock_exec_broker, \
+             patch("scripts.run_paper.market_data_provider") as mock_mdp, \
+             patch("scripts.run_paper.stop_manager", sm), \
+             patch("scripts.run_paper.pyramid_manager", pm), \
+             patch("scripts.run_paper.startup_reconciliation_service") as mock_reconcile, \
+             patch("scripts.run_paper._get_nearest_earnings_date", new_callable=AsyncMock, return_value=None), \
+             patch("scripts.run_paper._exit_trade", new_callable=AsyncMock, return_value=True) as mock_exit:
+
+            mock_db.is_initialized = True
+            mock_db.health_check = AsyncMock(return_value=True)
+            mock_db.fetch = AsyncMock(return_value=[open_trade_row])
+            mock_exec_broker.get_positions = AsyncMock(return_value=[broker_pos])
+            mock_mdp.stage1_snapshot_scan = AsyncMock(return_value=[{"ticker": TICKER, "last": UNDERLYING_PRICE}])
+            mock_mdp.get_option_chain = AsyncMock(return_value=[Snap()])
+            mock_reconcile.reconcile_runtime_positions = AsyncMock(
+                return_value=SimpleNamespace(items=[], repair_actions_count=0)
+            )
+
+            await rp._monitor_open_positions()
+
+        mock_exit.assert_called_once_with(TRADE_ID, 2, "premium_decay", is_partial=False)
 
 
 # ─────────────────────────────────────────────────────────────────────────────

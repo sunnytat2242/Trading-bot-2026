@@ -194,3 +194,85 @@ async def test_scan_cycle_skips_live_execution_when_allow_execution_is_false():
     mock_finish_cycle.assert_awaited_once()
     assert mock_finish_cycle.await_args.kwargs["trades_executed_count"] == 0
     logger.info.assert_any_call("Step 10: Off-hours test mode — execution disabled")
+
+
+@pytest.mark.asyncio
+async def test_scan_cycle_uses_cached_vix_for_regime_classification():
+    import engine.scan_cycle as sc
+
+    original_regime = sc.regime_classifier._current_regime
+
+    async def fetch_side_effect(query: str, *args):
+        if query == "SELECT ticker FROM instruments":
+            return [{"ticker": "PFE"}]
+        if query == "SELECT instrument_id, ticker, gics_sector, beta_to_spy FROM instruments":
+            return []
+        if "SELECT * FROM bars WHERE instrument_id = $1 AND timeframe = '1d'" in query:
+            return _make_bar_rows(args[0], 260)
+        raise AssertionError(f"Unexpected query: {query}")
+
+    logger = Mock()
+    logger.info = Mock()
+    logger.warning = Mock()
+    logger.error = Mock()
+
+    deps = ScanCycleDependencies(
+        ensure_db_ready=AsyncMock(return_value=True),
+        enrich_candidate=AsyncMock(),
+        build_risk_state=AsyncMock(),
+        fetch_live_option_quote=AsyncMock(),
+        logger=logger,
+        et=timezone.utc,
+        allow_execution=False,
+    )
+
+    try:
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(
+                sc.market_data_provider,
+                "stage0_scanner_discovery",
+                AsyncMock(return_value=[]),
+            ))
+            stack.enter_context(patch.object(
+                sc.market_data_provider,
+                "stage1_snapshot_scan",
+                AsyncMock(return_value=[]),
+            ))
+            stack.enter_context(patch.object(sc.db, "fetch", AsyncMock(side_effect=fetch_side_effect)))
+            stack.enter_context(patch.object(sc.db, "fetchrow", AsyncMock(return_value={"instrument_id": 999})))
+            stack.enter_context(patch.object(
+                sc,
+                "compute_technical_features",
+                return_value={"adx_14": 31.0, "hurst_exp": 0.61},
+            ))
+            stack.enter_context(patch.object(
+                sc.regime_classifier,
+                "get_latest_vix",
+                return_value=22.94,
+            ))
+            mock_classify = stack.enter_context(patch.object(
+                sc.regime_classifier,
+                "classify",
+                AsyncMock(return_value=Regime.TRENDING),
+            ))
+            stack.enter_context(patch.object(
+                sc.monitoring_state,
+                "start_scan_cycle",
+                AsyncMock(return_value=123),
+            ))
+            stack.enter_context(patch.object(
+                sc.monitoring_state,
+                "finish_scan_cycle",
+                AsyncMock(),
+            ))
+            stack.enter_context(patch.object(
+                sc.telegram_alerter,
+                "send_scan_summary",
+                AsyncMock(),
+            ))
+
+            await run_full_scan_cycle(deps)
+    finally:
+        sc.regime_classifier._current_regime = original_regime
+
+    assert mock_classify.await_args.kwargs["vix"] == 22.94

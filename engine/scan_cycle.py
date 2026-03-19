@@ -174,10 +174,15 @@ async def run_full_scan_cycle(deps: ScanCycleDependencies) -> None:
                     for b in reversed(spy_bars_raw)
                 ]
                 spy_feat = compute_technical_features(spy_bar_list)
+                current_vix = (
+                    regime_classifier.get_latest_vix(20.0)
+                    if settings.trade_mode == "options"
+                    else 20.0
+                )
                 await regime_classifier.classify(
                     adx=spy_feat.get("adx_14", 25.0),
                     hurst=spy_feat.get("hurst_exp", 0.5),
-                    vix=20.0,
+                    vix=current_vix,
                 )
                 logger.info(f"Regime classified: {regime_classifier.current_regime.value}")
             else:

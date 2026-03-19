@@ -59,3 +59,36 @@ def test_cli_main_routes_off_hours_flag_to_run():
     mock_asyncio_run.assert_called_once_with("RUN_COROUTINE")
     mock_configure_logging.assert_called_once()
     mock_install_guards.assert_called_once()
+
+
+def test_bootstrap_options_regime_cache_seeds_only_in_options_mode():
+    import scripts.run_paper as rp
+
+    original_trade_mode = rp.settings.trade_mode
+    rp.settings.trade_mode = "options"
+    try:
+        with patch.object(rp, "seed_classifier_from_cached_vix", return_value=22.94) as mock_seed, \
+            patch.object(rp.regime_classifier, "get_status", return_value={"vix_history_length": 252}), \
+            patch.object(rp, "logger") as mock_logger:
+            current_vix = rp._bootstrap_options_regime_cache()
+    finally:
+        rp.settings.trade_mode = original_trade_mode
+
+    assert current_vix == 22.94
+    mock_seed.assert_called_once_with(rp.regime_classifier)
+    mock_logger.info.assert_called_once()
+
+
+def test_bootstrap_options_regime_cache_skips_non_options_mode():
+    import scripts.run_paper as rp
+
+    original_trade_mode = rp.settings.trade_mode
+    rp.settings.trade_mode = "stocks"
+    try:
+        with patch.object(rp, "seed_classifier_from_cached_vix") as mock_seed:
+            current_vix = rp._bootstrap_options_regime_cache()
+    finally:
+        rp.settings.trade_mode = original_trade_mode
+
+    assert current_vix is None
+    mock_seed.assert_not_called()
