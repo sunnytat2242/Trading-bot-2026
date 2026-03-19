@@ -7,6 +7,7 @@ from unittest.mock import patch
 from core.models import (
     Bar, Direction, OptionType, Regime, RiskState, Signal, Timeframe,
 )
+from strategy.options_policy import resolve_options_policy
 from strategy.signal_gate import SignalGate
 
 
@@ -129,9 +130,46 @@ class TestMLConfidence:
 
 class TestConfirmingIndicators:
     @pytest.mark.asyncio
+    async def test_default_gate_still_allows_two_confirmations_without_options_policy(self, gate, bars):
+        signal = _make_signal(confirming_indicators=["rsi_bullish", "macd_cross"])
+
+        result = await gate.evaluate(signal, bars, _make_risk_state(), [])
+
+        assert result.passed, f"Expected default pass but got: {result.checks_failed}"
+
+    @pytest.mark.asyncio
     async def test_insufficient_indicators_blocked(self, gate, bars):
         signal = _make_signal(confirming_indicators=["rsi_only"])
         result = await gate.evaluate(signal, bars, _make_risk_state(), [])
+        assert not result.passed
+        assert any("confirming_indicators" in f for f in result.checks_failed)
+
+    @pytest.mark.asyncio
+    async def test_aggressive_options_policy_allows_two_confirmations(self, gate, bars):
+        signal = _make_signal(confirming_indicators=["rsi_bullish", "macd_cross"])
+
+        result = await gate.evaluate(
+            signal,
+            bars,
+            _make_risk_state(),
+            [],
+            options_policy=resolve_options_policy("aggressive"),
+        )
+
+        assert result.passed, f"Expected aggressive pass but got: {result.checks_failed}"
+
+    @pytest.mark.asyncio
+    async def test_stable_options_policy_blocks_two_confirmations(self, gate, bars):
+        signal = _make_signal(confirming_indicators=["rsi_bullish", "macd_cross"])
+
+        result = await gate.evaluate(
+            signal,
+            bars,
+            _make_risk_state(),
+            [],
+            options_policy=resolve_options_policy("stable"),
+        )
+
         assert not result.passed
         assert any("confirming_indicators" in f for f in result.checks_failed)
 

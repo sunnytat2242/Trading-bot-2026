@@ -25,6 +25,7 @@ from risk.position_sizer import calculate_position_size
 from strategy.ai_verdict import ai_verdict
 from strategy.macro_filter import macro_filter
 from strategy.minervini_filter import check_stage2, check_stage4
+from strategy.options_policy import OptionsModePolicy, resolve_options_policy
 from strategy.portfolio_constructor import portfolio_constructor
 from strategy.regime_classifier import regime_classifier
 from strategy.signal_gate import signal_gate
@@ -38,6 +39,20 @@ class ScanCycleDependencies:
     fetch_live_option_quote: Callable[[Signal, float], Awaitable]
     logger: object
     et: object
+
+
+def _resolve_active_options_policy() -> OptionsModePolicy | None:
+    if settings.trade_mode != "options":
+        return None
+    return resolve_options_policy(settings_obj=settings)
+
+
+def _resolve_active_ai_conviction_threshold(
+    options_policy: OptionsModePolicy | None = None,
+) -> int:
+    if settings.trade_mode != "options":
+        return settings.ai_verdict.min_conviction
+    return (options_policy or _resolve_active_options_policy()).min_ai_conviction
 
 
 async def run_full_scan_cycle(deps: ScanCycleDependencies) -> None:
@@ -289,6 +304,7 @@ async def run_full_scan_cycle(deps: ScanCycleDependencies) -> None:
     logger.info("Step 5: Building signals...")
     risk_state = await deps.build_risk_state()
     current_regime = regime_classifier.current_regime or Regime.UNKNOWN
+    options_policy = _resolve_active_options_policy()
 
     signals_with_data = []
     for candidate, enrichment in zip(top_candidates, enrichments):
@@ -351,7 +367,13 @@ async def run_full_scan_cycle(deps: ScanCycleDependencies) -> None:
 
     gate_passed = []
     for sig, bars, enrichment, features in signals_with_data:
-        result = await signal_gate.evaluate(sig, bars, risk_state, open_positions)
+        result = await signal_gate.evaluate(
+            sig,
+            bars,
+            risk_state,
+            open_positions,
+            options_policy=options_policy,
+        )
         if result.passed:
             logger.info(f"  PASS: {sig.ticker} — {result.checks_passed}")
             gate_passed.append((sig, bars, enrichment, features, result))
@@ -400,6 +422,7 @@ async def run_full_scan_cycle(deps: ScanCycleDependencies) -> None:
 
     logger.info("Step 7: Running AI verdict...")
     max_ai_calls = settings.ai_verdict.max_calls_per_cycle
+    min_ai_conviction = _resolve_active_ai_conviction_threshold(options_policy)
     ai_approved = []
 
     for sig, bars, enrichment, features, gate_result in gate_passed[:max_ai_calls]:
@@ -418,7 +441,7 @@ async def run_full_scan_cycle(deps: ScanCycleDependencies) -> None:
                 signal_gate_checks=gate_result.checks_passed,
             )
 
-            if verdict.conviction >= settings.ai_verdict.min_conviction:
+            if verdict.conviction >= min_ai_conviction:
                 sig.ml_confidence = verdict.conviction / 100.0
                 logger.info(
                     f"  AI APPROVE: {sig.ticker} — conviction {verdict.conviction}%, "
@@ -441,7 +464,7 @@ async def run_full_scan_cycle(deps: ScanCycleDependencies) -> None:
             else:
                 logger.info(
                     f"  AI REJECT: {sig.ticker} — conviction {verdict.conviction}% "
-                    f"(min={settings.ai_verdict.min_conviction}%), reason: {verdict.reasoning[:100]}"
+                    f"(min={min_ai_conviction}%), reason: {verdict.reasoning[:100]}"
                 )
                 await event_bus.publish(EventType.AI_VERDICT_REJECTED, {
                     "ticker": sig.ticker, "conviction": verdict.conviction,
@@ -456,7 +479,7 @@ async def run_full_scan_cycle(deps: ScanCycleDependencies) -> None:
                 elif verdict.conviction >= 0:
                     rejection_reason = (
                         f"{verdict.conviction}% conviction < "
-                        f"{settings.ai_verdict.min_conviction}% threshold"
+                        f"{min_ai_conviction}% threshold"
                     )
                 ai_rejected_items.append({
                     "ticker": sig.ticker,

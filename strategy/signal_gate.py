@@ -20,11 +20,14 @@ import json
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Optional
+from typing import Optional, TYPE_CHECKING
 
 from config.settings import settings
 from core.events import event_bus, EventType
 from core.models import Bar, Direction, OptionType, Regime, RiskState, Signal
+
+if TYPE_CHECKING:
+    from strategy.options_policy import OptionsModePolicy
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +56,7 @@ class SignalGate:
         risk_state: RiskState,
         open_positions: list[dict],
         daily_returns: Optional[list[float]] = None,
+        options_policy: Optional["OptionsModePolicy"] = None,
     ) -> GateResult:
         """
         Run the full pre-trade checklist against a signal.
@@ -77,7 +81,7 @@ class SignalGate:
         self._check_ml_confidence(signal, passed, failed)
 
         # 3. Confirming indicators
-        self._check_confirming_indicators(signal, passed, failed)
+        self._check_confirming_indicators(signal, passed, failed, options_policy)
 
         # 4. Risk/reward ratio
         self._check_rr_ratio(signal, risk_state, passed, failed)
@@ -180,9 +184,14 @@ class SignalGate:
     def _check_confirming_indicators(
         self, signal: Signal,
         passed: list[str], failed: list[str],
+        options_policy: Optional["OptionsModePolicy"] = None,
     ) -> None:
         """Check minimum confirming indicators."""
-        min_required = settings.signals.min_confirming_indicators
+        min_required = (
+            options_policy.min_confirming_indicators
+            if options_policy is not None
+            else settings.signals.min_confirming_indicators
+        )
         count = len(signal.confirming_indicators)
 
         if count >= min_required:
