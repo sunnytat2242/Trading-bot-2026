@@ -41,6 +41,7 @@ from monitoring.reporting import (
     ScanSummaryView,
     format_operator_snapshot,
     render_position_heartbeat,
+    render_open_positions_block,
     render_scan_summary,
     render_shutdown_message,
     render_startup_message,
@@ -779,6 +780,11 @@ class TelegramAlerter:
             f"  Unrealized: {unrealized_icon}${unrealized:,.2f}\n"
             f"  <b>Total:     {pnl_icon}${total_pnl:,.2f}</b>\n"
         )
+        if summary.get("unrealized_pnl_source") == "broker_position_snapshots":
+            msg += "  Source: broker-truth (fresh)\n"
+        else:
+            status = summary.get("broker_truth_status", "unknown")
+            msg += f"  Source: daily_state fallback ({status})\n"
 
         # ── Part 2: Trade-by-Trade Breakdown ──
         trades = await monitoring_queries.get_todays_trades()
@@ -847,15 +853,7 @@ class TelegramAlerter:
         # ── Part 3: Open Positions ──
         open_positions = await monitoring_queries.get_open_positions()
         if open_positions:
-            msg += f"\n<b>Open Positions ({len(open_positions)}):</b>\n"
-            for p in open_positions:
-                opt = f" {p['option_type'].upper()[:1]}" if p["option_type"] else ""
-                strike = f"${p['strike']:.0f}" if p["strike"] else ""
-                msg += (
-                    f"  {p['ticker']}{opt} {strike} "
-                    f"{p['direction'].upper()[:1]} "
-                    f"{p['contracts']}x @ ${p['entry_price']:.2f}\n"
-                )
+            msg += "\n" + render_open_positions_block(open_positions) + "\n"
 
         # ── Part 4: Data Collection Stats ──
         msg += (

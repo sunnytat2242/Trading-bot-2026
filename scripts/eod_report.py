@@ -28,6 +28,10 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 from config.settings import settings
 from db.connection import db
 from core.clock import market_clock
+from execution.position_truth import (
+    load_resolved_live_positions_view,
+    summarize_latest_broker_positions,
+)
 from risk.pdt_counter import pdt_counter
 
 # ── Formatting helpers ──────────────────────────────────────────────
@@ -55,22 +59,63 @@ def metric(label: str, value: str, color: str = ""):
     print(f"  {label:<35} {color_code}{value}{reset}")
 
 
+def format_cli_open_position_line(position: dict) -> str:
+    opt = f" {position.get('option_type', '').upper()[:1]}" if position.get("option_type") else ""
+    strike_value = position.get("strike")
+    strike = f"${strike_value:.0f}" if strike_value else ""
+    direction = str(position.get("direction", "")).upper()[:1]
+    contracts = position.get("contracts", "?")
+    entry_price = float(position.get("entry_price") or 0)
+    text = (
+        f"{position.get('ticker', '')}{opt} {strike} "
+        f"{direction} {contracts}x @ ${entry_price:.2f}"
+    ).strip()
+
+    status = str(position.get("resolution_status", "")).strip()
+    if status:
+        text += f" [{status}]"
+
+    broker_qty = position.get("broker_qty")
+    db_qty = position.get("db_qty")
+    if status == "quantity_mismatch" and broker_qty is not None and db_qty is not None:
+        text += f" broker={abs(int(broker_qty))} db={abs(int(db_qty))}"
+
+    return text
+
+
 # ── Report 1: Daily P&L ────────────────────────────────────────────
 
 async def report_pnl():
     section("1. DAILY P&L SUMMARY")
 
     state = await db.fetchrow("SELECT * FROM daily_state WHERE state_date = CURRENT_DATE")
+    broker_summary = await summarize_latest_broker_positions("run_paper")
 
     if state:
         realized = state["realized_pnl"] or 0
-        unrealized = state["unrealized_pnl"] or 0
+        unrealized = (
+            broker_summary["unrealized_pnl"]
+            if broker_summary["available"]
+            else (state["unrealized_pnl"] or 0)
+        )
         kill_switch_pnl = state["kill_switch_pnl"] or 0
         total = realized + unrealized
 
         color = "green" if total >= 0 else "red"
         metric("Realized P&L", f"${realized:+,.2f}", color if realized != 0 else "")
         metric("Unrealized P&L", f"${unrealized:+,.2f}", "")
+        if broker_summary["available"]:
+            metric(
+                "Unrealized Source",
+                f"broker-truth ({broker_summary['position_count']} position(s))",
+                "yellow",
+            )
+        elif broker_summary["reason"]:
+            metric(
+                "Unrealized Source",
+                f"daily_state fallback (broker snapshots: {broker_summary['reason']})",
+                "yellow",
+            )
         metric("Total P&L", f"${total:+,.2f}", color)
         metric("Kill Switch P&L", f"${kill_switch_pnl:+,.2f}", "red" if kill_switch_pnl < 0 else "")
 
@@ -132,6 +177,21 @@ async def report_trades():
         print(f"\n  Fill details: {len(legs)} legs")
         for l in legs:
             print(f"    {l['ticker']:<6} {l['leg_type']:<10} {l['contracts']}x @ ${l['fill_price']:.2f} ({l['order_type']})")
+
+    resolved_view = await load_resolved_live_positions_view("run_paper")
+    positions = resolved_view["positions"]
+    print()
+    print(f"  {BOLD}Resolved Open Positions:{RESET}")
+    if positions:
+        if not resolved_view["available"]:
+            print(
+                f"    {YELLOW}broker-truth unavailable "
+                f"({resolved_view['reason']}) — showing DB fallback rows{RESET}"
+            )
+        for position in positions:
+            print(f"    {format_cli_open_position_line(position)}")
+    else:
+        print(f"    {DIM}none{RESET}")
 
 
 # ── Report 3: Data Collection ──────────────────────────────────────

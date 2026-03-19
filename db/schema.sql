@@ -324,6 +324,32 @@ CREATE TABLE IF NOT EXISTS position_reconciliation_items (
 CREATE INDEX IF NOT EXISTS idx_position_reconciliation_items_reconciliation
     ON position_reconciliation_items(reconciliation_id, created_at);
 
+CREATE TABLE IF NOT EXISTS broker_position_snapshots (
+    snapshot_id BIGSERIAL PRIMARY KEY,
+    captured_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    service_name TEXT NOT NULL,
+    mode TEXT NOT NULL DEFAULT 'runtime',
+    broker TEXT,
+    account_id TEXT,
+    symbol TEXT NOT NULL,
+    asset_class TEXT NOT NULL,
+    underlying TEXT NOT NULL,
+    option_type TEXT,
+    expiry DATE,
+    strike NUMERIC(12,4),
+    qty INTEGER NOT NULL,
+    avg_entry_price NUMERIC(12,4) NOT NULL DEFAULT 0,
+    market_value NUMERIC(14,4) NOT NULL DEFAULT 0,
+    unrealized_pl NUMERIC(14,4) NOT NULL DEFAULT 0,
+    unrealized_plpc NUMERIC(10,6) NOT NULL DEFAULT 0,
+    raw_payload JSONB NOT NULL DEFAULT '{}'::jsonb
+);
+
+CREATE INDEX IF NOT EXISTS idx_broker_position_snapshots_service_time
+    ON broker_position_snapshots(service_name, captured_at DESC);
+CREATE INDEX IF NOT EXISTS idx_broker_position_snapshots_symbol_time
+    ON broker_position_snapshots(symbol, captured_at DESC);
+
 CREATE TABLE IF NOT EXISTS scan_cycles (
     cycle_id BIGSERIAL PRIMARY KEY,
     service_name TEXT NOT NULL,

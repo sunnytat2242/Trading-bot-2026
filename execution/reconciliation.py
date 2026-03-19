@@ -112,6 +112,41 @@ def broker_identity(position: BrokerPosition) -> Optional[PositionIdentity]:
     return PositionIdentity(asset_class="us_equity", ticker=position.symbol)
 
 
+def normalize_broker_position_snapshot(
+    position: BrokerPosition,
+    *,
+    broker: str | None,
+    account_id: str | None,
+    service_name: str,
+) -> dict[str, Any]:
+    """Normalize a broker position into a persistable snapshot row."""
+    identity = broker_identity(position)
+
+    asset_class = identity.asset_class if identity is not None else position.asset_class
+    underlying = identity.ticker if identity is not None else position.symbol
+    option_type = identity.option_side if identity is not None else None
+    expiry = identity.expiry if identity is not None else None
+    strike = identity.strike if identity is not None else None
+
+    return {
+        "service_name": service_name,
+        "broker": broker,
+        "account_id": account_id,
+        "symbol": position.symbol,
+        "asset_class": asset_class,
+        "underlying": underlying,
+        "option_type": option_type,
+        "expiry": expiry,
+        "strike": strike,
+        "qty": int(position.qty),
+        "avg_entry_price": float(position.avg_entry_price),
+        "market_value": float(position.market_value),
+        "unrealized_pl": float(position.unrealized_pl),
+        "unrealized_plpc": float(position.unrealized_plpc),
+        "raw_payload": position.raw or {},
+    }
+
+
 def db_trade_identity(row: Any) -> PositionIdentity:
     option_type = (row["option_type"] or "").lower()
     if option_type == "stk" or not row["expiry"]:
@@ -283,6 +318,36 @@ class StartupReconciliationService:
             CREATE INDEX IF NOT EXISTS idx_position_reconciliation_items_reconciliation
             ON position_reconciliation_items(reconciliation_id, created_at)
             """,
+            """
+            CREATE TABLE IF NOT EXISTS broker_position_snapshots (
+                snapshot_id BIGSERIAL PRIMARY KEY,
+                captured_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                service_name TEXT NOT NULL,
+                mode TEXT NOT NULL DEFAULT 'runtime',
+                broker TEXT,
+                account_id TEXT,
+                symbol TEXT NOT NULL,
+                asset_class TEXT NOT NULL,
+                underlying TEXT NOT NULL,
+                option_type TEXT,
+                expiry DATE,
+                strike NUMERIC(12,4),
+                qty INTEGER NOT NULL,
+                avg_entry_price NUMERIC(12,4) NOT NULL DEFAULT 0,
+                market_value NUMERIC(14,4) NOT NULL DEFAULT 0,
+                unrealized_pl NUMERIC(14,4) NOT NULL DEFAULT 0,
+                unrealized_plpc NUMERIC(10,6) NOT NULL DEFAULT 0,
+                raw_payload JSONB NOT NULL DEFAULT '{}'::jsonb
+            )
+            """,
+            """
+            CREATE INDEX IF NOT EXISTS idx_broker_position_snapshots_service_time
+            ON broker_position_snapshots(service_name, captured_at DESC)
+            """,
+            """
+            CREATE INDEX IF NOT EXISTS idx_broker_position_snapshots_symbol_time
+            ON broker_position_snapshots(symbol, captured_at DESC)
+            """,
         ]
         for statement in statements:
             await db.execute(statement)
@@ -308,6 +373,14 @@ class StartupReconciliationService:
         adopt_broker_only: bool = True,
     ) -> ReconciliationReport:
         await self.ensure_schema()
+        try:
+            await self._persist_broker_position_snapshots(
+                broker_positions,
+                mode=mode,
+            )
+        except Exception as exc:
+            logger.warning("Failed to persist broker position snapshots: %s", exc)
+
         db_open_trades = await db.fetch(
             """
             SELECT
@@ -347,6 +420,64 @@ class StartupReconciliationService:
         if persist_if_clean or report.items or report.repair_actions_count:
             await self._persist_report(report, mode=mode)
         return report
+
+    async def _persist_broker_position_snapshots(
+        self,
+        broker_positions: list[BrokerPosition],
+        *,
+        mode: str,
+        broker: str | None = None,
+        account_id: str | None = None,
+    ) -> None:
+        if not broker_positions:
+            return
+
+        rows = [
+            normalize_broker_position_snapshot(
+                position,
+                broker=broker,
+                account_id=account_id,
+                service_name=self.service_name,
+            )
+            for position in broker_positions
+        ]
+
+        await db.executemany(
+            """
+            INSERT INTO broker_position_snapshots (
+                service_name, mode, broker, account_id, symbol,
+                asset_class, underlying, option_type, expiry, strike,
+                qty, avg_entry_price, market_value, unrealized_pl,
+                unrealized_plpc, raw_payload
+            ) VALUES (
+                $1, $2, $3, $4, $5,
+                $6, $7, $8, $9, $10,
+                $11, $12, $13, $14,
+                $15, $16::jsonb
+            )
+            """,
+            [
+                (
+                    row["service_name"],
+                    mode,
+                    row["broker"],
+                    row["account_id"],
+                    row["symbol"],
+                    row["asset_class"],
+                    row["underlying"],
+                    row["option_type"],
+                    row["expiry"],
+                    row["strike"],
+                    row["qty"],
+                    row["avg_entry_price"],
+                    row["market_value"],
+                    row["unrealized_pl"],
+                    row["unrealized_plpc"],
+                    json.dumps(row["raw_payload"], default=_json_default),
+                )
+                for row in rows
+            ],
+        )
 
     async def _ensure_instrument_id(self, ticker: str) -> int:
         instrument_id = await db.fetchval(
@@ -527,3 +658,9 @@ class StartupReconciliationService:
 
 
 startup_reconciliation_service = StartupReconciliationService()
+
+
+def _json_default(value: Any) -> Any:
+    if isinstance(value, (date, datetime)):
+        return value.isoformat()
+    return str(value)

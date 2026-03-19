@@ -3,6 +3,7 @@ from datetime import datetime
 from monitoring.reporting import (
     ScanSummaryView,
     format_operator_snapshot,
+    render_open_positions_block,
     render_position_heartbeat,
     render_scan_summary,
     render_shutdown_message,
@@ -142,3 +143,33 @@ def test_position_heartbeat_rendering():
     assert "Position Heartbeat" in text
     assert "PFE" in text
     assert "Day P&amp;L" in text
+
+
+def test_render_open_positions_block_includes_resolution_status():
+    text = render_open_positions_block(
+        [
+            {
+                "ticker": "MSFT",
+                "option_type": "put",
+                "strike": 390.0,
+                "direction": "long",
+                "contracts": 1,
+                "entry_price": 5.50,
+                "resolution_status": "matched",
+            },
+            {
+                "ticker": "XOM",
+                "option_type": "call",
+                "strike": 160.0,
+                "direction": "long",
+                "contracts": 4,
+                "entry_price": 2.18,
+                "resolution_status": "quantity_mismatch",
+                "broker_qty": 4,
+                "db_qty": 2,
+            },
+        ]
+    )
+    assert "Open Positions (2)" in text
+    assert "MSFT P $390 L 1x @ $5.50 [matched]" in text
+    assert "XOM C $160 L 4x @ $2.18 [quantity_mismatch] broker=4 db=2" in text

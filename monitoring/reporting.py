@@ -161,6 +161,16 @@ def format_operator_snapshot(snapshot: OperatorSnapshot) -> str:
     return "\n".join(lines)
 
 
+def render_open_positions_block(positions: list[dict[str, Any]]) -> str:
+    if not positions:
+        return "<b>Open Positions:</b>\n  - none"
+
+    lines = [f"<b>Open Positions ({len(positions)}):</b>"]
+    for position in positions:
+        lines.append(f"  - {_format_open_position_line(position)}")
+    return "\n".join(lines)
+
+
 def render_position_heartbeat(snapshot: OperatorSnapshot, now_et: datetime) -> str:
     summary = format_operator_snapshot(snapshot)
     return (
@@ -246,3 +256,27 @@ def _humanize_risk(value: str) -> str:
     if not value:
         return ""
     return value.replace("_", " ")
+
+
+def _format_open_position_line(position: dict[str, Any]) -> str:
+    opt = f" {position['option_type'].upper()[:1]}" if position.get("option_type") else ""
+    strike_value = position.get("strike")
+    strike = f"${strike_value:.0f}" if strike_value else ""
+    direction = str(position.get("direction", "")).upper()[:1]
+    contracts = position.get("contracts", "?")
+    entry_price = float(position.get("entry_price") or 0)
+    line = (
+        f"{position.get('ticker', '')}{opt} {strike} "
+        f"{direction} {contracts}x @ ${entry_price:.2f}"
+    ).strip()
+
+    status = str(position.get("resolution_status", "")).strip()
+    if status:
+        line += f" [{status}]"
+
+    broker_qty = position.get("broker_qty")
+    db_qty = position.get("db_qty")
+    if status == "quantity_mismatch" and broker_qty is not None and db_qty is not None:
+        line += f" broker={abs(int(broker_qty))} db={abs(int(db_qty))}"
+
+    return line

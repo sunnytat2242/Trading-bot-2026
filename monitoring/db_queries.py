@@ -18,6 +18,11 @@ from typing import Any, Optional
 import asyncpg
 
 from db.connection import db
+from execution.position_truth import (
+    load_latest_broker_positions_view,
+    load_resolved_live_positions_view,
+    summarize_latest_broker_positions,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -81,6 +86,7 @@ class MonitoringQueries:
             state = await db.fetchrow(
                 "SELECT * FROM daily_state WHERE state_date = CURRENT_DATE"
             )
+            broker_summary = await summarize_latest_broker_positions("run_paper")
 
             # Today's trades
             trade_count = await db.fetchval(
@@ -126,7 +132,18 @@ class MonitoringQueries:
                 "tickers_today": tickers_today,
                 "trade_count": trade_count,
                 "realized_pnl": state["realized_pnl"] if state else 0,
-                "unrealized_pnl": state["unrealized_pnl"] if state else 0,
+                "unrealized_pnl": (
+                    broker_summary["unrealized_pnl"]
+                    if broker_summary["available"]
+                    else (state["unrealized_pnl"] if state else 0)
+                ),
+                "unrealized_pnl_source": (
+                    "broker_position_snapshots"
+                    if broker_summary["available"]
+                    else "daily_state"
+                ),
+                "broker_truth_status": broker_summary["reason"] or "fresh",
+                "broker_position_count": broker_summary["position_count"],
                 "kill_switch_pnl": state["kill_switch_pnl"] if state else 0,
                 "protect_mode": state["protect_mode"] if state else False,
                 "swing_only": state["swing_only_mode"] if state else False,
@@ -183,29 +200,8 @@ class MonitoringQueries:
     async def get_open_positions(self) -> list[dict[str, Any]]:
         """Fetch currently open trades with unrealized P&L."""
         try:
-            positions = await db.fetch("""
-                SELECT t.trade_id, i.ticker, t.option_type, t.direction,
-                       t.strike, t.expiry, t.entry_price, t.contracts,
-                       t.status, t.entry_time
-                FROM trades t
-                JOIN instruments i ON t.instrument_id = i.instrument_id
-                WHERE t.status = 'open'
-                ORDER BY t.entry_time DESC
-            """)
-            return [
-                {
-                    "trade_id": p["trade_id"],
-                    "ticker": p["ticker"],
-                    "option_type": p["option_type"] or "",
-                    "direction": p["direction"],
-                    "strike": p["strike"] or 0,
-                    "expiry": str(p["expiry"] or ""),
-                    "entry_price": p["entry_price"],
-                    "contracts": p["contracts"],
-                    "entry_time": p["entry_time"],
-                }
-                for p in positions
-            ]
+            resolved_view = await load_resolved_live_positions_view("run_paper")
+            return resolved_view["positions"]
         except Exception as e:
             logger.error(f"get_open_positions failed: {e}")
             return []
