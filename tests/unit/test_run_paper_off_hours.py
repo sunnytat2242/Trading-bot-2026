@@ -46,6 +46,31 @@ async def test_run_off_hours_mode_routes_through_non_executing_scan_cycle():
     mock_shutdown.assert_awaited_once()
 
 
+@pytest.mark.asyncio
+async def test_run_off_hours_mode_sends_scan_error_alert_on_failure():
+    import scripts.run_paper as rp
+
+    fake_loop = Mock()
+    fake_loop.add_signal_handler = Mock()
+
+    with patch.object(rp, "startup", new_callable=AsyncMock, return_value=True), \
+        patch.object(rp, "shutdown", new_callable=AsyncMock) as mock_shutdown, \
+        patch.object(
+            rp,
+            "_run_full_scan_cycle",
+            new_callable=AsyncMock,
+            side_effect=RuntimeError("off-hours scan failed"),
+        ), \
+        patch.object(rp.telegram_alerter, "send_scan_error_alert", new_callable=AsyncMock) as mock_alert, \
+        patch.object(rp.asyncio, "get_event_loop", return_value=fake_loop):
+        with pytest.raises(RuntimeError, match="off-hours scan failed"):
+            await rp.run(off_hours_test=True)
+
+    mock_alert.assert_awaited_once()
+    assert "off-hours scan failed" in mock_alert.await_args.kwargs["error"]
+    mock_shutdown.assert_awaited_once()
+
+
 def test_cli_main_routes_off_hours_flag_to_run():
     import scripts.run_paper as rp
 

@@ -293,6 +293,36 @@ class TelegramAlerter:
 
         return await self.send_message(msg[:4000], "scan_summary")
 
+    async def send_trade_error_alert(
+        self,
+        *,
+        trade_id: int,
+        contracts: int,
+        reason: str,
+        error: str,
+    ) -> bool:
+        """Send a focused alert when a trade execution fails."""
+        msg = (
+            f"<b>Trade Execution Error</b>\n"
+            f"\n"
+            f"Time: {datetime.now(ET).strftime('%H:%M:%S ET')}\n"
+            f"Trade ID: {trade_id}\n"
+            f"Contracts: {contracts}\n"
+            f"Reason: {reason}\n"
+            f"Error: {error}"
+        )
+        return await self.send_message(msg, f"trade_error_{trade_id}")
+
+    async def send_scan_error_alert(self, *, error: str) -> bool:
+        """Send a focused alert when a scan cycle fails hard."""
+        msg = (
+            f"<b>Scan Cycle Error</b>\n"
+            f"\n"
+            f"Time: {datetime.now(ET).strftime('%H:%M:%S ET')}\n"
+            f"Error: {error}"
+        )
+        return await self.send_message(msg, "scan_cycle_error")
+
     def _get_field(self, obj: Any, key: str, default: Any = None) -> Any:
         """Support dict-like and attribute-style broker payloads."""
         if isinstance(obj, dict):

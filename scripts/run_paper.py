@@ -153,12 +153,36 @@ def _get_monitor_interval(open_trades: list) -> int:
 
 async def _exit_trade(trade_id: int, contracts: int, reason: str, is_partial: bool = False) -> bool:
     """Route exit to the appropriate broker method based on trade_mode."""
-    if settings.trade_mode == "options":
-        result = await order_manager.execute_option_exit(
-            trade_id=trade_id, contracts=contracts, reason=reason, is_partial=is_partial,
-        )
-    else:
-        result = await order_manager.execute_stock_exit(trade_id=trade_id)
+    try:
+        if settings.trade_mode == "options":
+            result = await order_manager.execute_option_exit(
+                trade_id=trade_id, contracts=contracts, reason=reason, is_partial=is_partial,
+            )
+        else:
+            result = await order_manager.execute_stock_exit(trade_id=trade_id)
+    except Exception as exc:
+        logger.error("Trade exit execution error for trade_id=%s: %s", trade_id, exc, exc_info=True)
+        try:
+            await telegram_alerter.send_trade_error_alert(
+                trade_id=trade_id,
+                contracts=contracts,
+                reason=reason,
+                error=str(exc),
+            )
+        except Exception as alert_error:
+            logger.warning("Failed to send trade execution error alert for trade_id=%s: %s", trade_id, alert_error)
+        return False
+    if not result.success:
+        try:
+            error_text = getattr(result, "reason", None) or getattr(result, "error", None) or "execution_failed"
+            await telegram_alerter.send_trade_error_alert(
+                trade_id=trade_id,
+                contracts=contracts,
+                reason=reason,
+                error=str(error_text),
+            )
+        except Exception as alert_error:
+            logger.warning("Failed to send trade execution error alert for trade_id=%s: %s", trade_id, alert_error)
     return result.success
 
 
@@ -1343,7 +1367,14 @@ async def main_loop():
             if market_clock.is_market_open():
                 if market_clock.is_tradeable():
                     append_bootstrap_log("main_loop: entering full scan cycle")
-                    await _run_full_scan_cycle()
+                    try:
+                        await _run_full_scan_cycle()
+                    except Exception as scan_error:
+                        try:
+                            await telegram_alerter.send_scan_error_alert(error=str(scan_error))
+                        except Exception as alert_error:
+                            logger.warning("Failed to send scan error alert: %s", alert_error)
+                        raise
                     append_bootstrap_log("main_loop: full scan cycle completed")
 
                 elif market_clock.is_first_n_minutes():
@@ -1433,7 +1464,14 @@ async def run(off_hours_test: bool = False):
     try:
         if off_hours_test:
             logger.info("=== OFF-HOURS TEST MODE — one scan cycle, no orders ===")
-            await _run_full_scan_cycle(allow_execution=False)
+            try:
+                await _run_full_scan_cycle(allow_execution=False)
+            except Exception as scan_error:
+                try:
+                    await telegram_alerter.send_scan_error_alert(error=str(scan_error))
+                except Exception as alert_error:
+                    logger.warning("Failed to send scan error alert: %s", alert_error)
+                raise
             logger.info("=== Off-hours test complete ===")
         else:
             await main_loop()
