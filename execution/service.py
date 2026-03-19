@@ -3,7 +3,10 @@ from __future__ import annotations
 import json
 import logging
 from datetime import datetime, timezone
+from decimal import Decimal
+from typing import Any
 
+from config.settings import settings
 from db.connection import db
 from execution.models import ExecutionIntent
 from execution.order_manager import OrderResult, order_manager
@@ -55,17 +58,7 @@ class ExecutionService:
         self._schema_ready = True
 
     async def _insert_attempt(self, intent: ExecutionIntent) -> int:
-        payload = {
-            "direction": intent.signal.direction.value,
-            "option_type": intent.signal.option_type.value if intent.signal.option_type else None,
-            "allocation_reason": intent.allocation_reason,
-            "risk_budget": intent.risk_budget,
-            "ai_conviction": intent.ai_conviction,
-            "leg": intent.leg,
-            "current_price": intent.current_price,
-            "strike": intent.signal.strike,
-            "expiry": intent.signal.expiry.isoformat() if intent.signal.expiry else None,
-        }
+        payload = self._build_attempt_payload(intent)
         return await db.fetchval(
             """
             INSERT INTO order_attempts (
@@ -81,8 +74,40 @@ class ExecutionService:
             "pending",
             intent.quantity,
             intent.option_quote.mid if intent.option_quote else intent.current_price,
-            json.dumps(payload),
+            json.dumps(payload, default=_json_default),
         )
+
+    def _build_attempt_payload(self, intent: ExecutionIntent) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "direction": intent.signal.direction.value,
+            "option_type": intent.signal.option_type.value if intent.signal.option_type else None,
+            "allocation_reason": intent.allocation_reason,
+            "risk_budget": intent.risk_budget,
+            "ai_conviction": intent.ai_conviction,
+            "leg": intent.leg,
+            "current_price": intent.current_price,
+            "strike": intent.signal.strike,
+            "expiry": intent.signal.expiry.isoformat() if intent.signal.expiry else None,
+            "trade_mode": settings.trade_mode,
+            "options_mode": settings.options.options_mode if settings.trade_mode == "options" else None,
+            "runtime_mode": settings.mode,
+            "regime": intent.signal.regime.value if intent.signal.regime else None,
+            "ml_confidence": float(intent.signal.ml_confidence) if intent.signal.ml_confidence is not None else None,
+        }
+        if intent.option_quote is not None:
+            payload["quote"] = {
+                "expiry": intent.option_quote.expiry.isoformat() if intent.option_quote.expiry else None,
+                "strike": intent.option_quote.strike,
+                "bid": intent.option_quote.bid,
+                "ask": intent.option_quote.ask,
+                "mid": intent.option_quote.mid,
+                "delta": intent.option_quote.delta,
+                "volume": intent.option_quote.volume,
+                "open_interest": intent.option_quote.open_interest,
+                "dte": intent.option_quote.dte,
+                "spread_pct": intent.option_quote.spread_pct,
+            }
+        return payload
 
     async def _finalize_attempt(
         self,
@@ -101,8 +126,9 @@ class ExecutionService:
                 filled_qty = $4,
                 fill_price = $5,
                 reason = $6,
-                updated_at = $7
-            WHERE attempt_id = $8
+                payload = COALESCE(payload, '{}'::jsonb) || $7::jsonb,
+                updated_at = $8
+            WHERE attempt_id = $9
             """,
             result.trade_id,
             result.broker_order_id,
@@ -110,6 +136,16 @@ class ExecutionService:
             result.filled_qty,
             result.fill_price if result.fill_price > 0 else None,
             result.reason,
+            json.dumps({
+                "success": result.success,
+                "action_taken": result.action_taken,
+                "result_reason": result.reason,
+                "requested_qty": result.requested_qty,
+                "filled_qty": result.filled_qty,
+                "fill_price": result.fill_price if result.fill_price > 0 else None,
+                "slippage": result.slippage,
+                "broker_order_id": result.broker_order_id,
+            }, default=_json_default),
             datetime.now(timezone.utc),
             attempt_id,
         )
@@ -155,3 +191,11 @@ class ExecutionService:
 
 
 execution_service = ExecutionService()
+
+
+def _json_default(value: Any) -> Any:
+    if isinstance(value, Decimal):
+        return float(value)
+    if isinstance(value, datetime):
+        return value.isoformat()
+    return value

@@ -2,7 +2,7 @@
 Order manager — places orders via IBKR with execution policy.
 
 Execution policy (Rule 6):
-- Spread <= 5%: marketable limit (mid + 0.02 offset toward ask)
+- Spread <= 5%: marketable limit crossing the inside market
 - Spread 5-10%: passive limit at mid, 30s timeout
 - Spread > 10%: don't trade (too illiquid)
 - Partial fill + edge decays: do not complete
@@ -16,7 +16,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -59,8 +59,9 @@ def _assert_paper_account() -> None:
 # Execution policy thresholds
 _MARKETABLE_SPREAD_PCT = 0.05   # <= 5%: marketable limit
 _PASSIVE_SPREAD_PCT = 0.10      # 5-10%: passive limit with timeout
-_MARKETABLE_OFFSET = 0.02       # offset toward ask for marketable orders
 _PASSIVE_TIMEOUT_SEC = 30       # seconds to wait for passive fill
+_PASSIVE_RETRY_MARKET_MAX_SPREAD_PCT = 0.09  # aggressive paper only
+_RETRY_MARKET_TIMEOUT_SEC = 15
 
 
 @dataclass
@@ -75,6 +76,14 @@ class OrderResult:
     reason: str
     broker_order_id: Optional[str] = None
     requested_qty: int = 0
+    filled_qty: int = 0
+
+
+@dataclass(frozen=True)
+class FillWaitResult:
+    """Result of waiting on a broker order to fill."""
+    filled: bool
+    fill_price: float
     filled_qty: int = 0
 
 
@@ -110,24 +119,60 @@ class OrderManager:
         Compute limit price based on execution action and trade direction.
 
         For BUY (entry long / exit short):
-            - Marketable: mid + offset toward ask
+            - Marketable: cross to ask
             - Passive: mid
         For SELL (exit long / entry short):
-            - Marketable: mid - offset toward bid
+            - Marketable: cross to bid
             - Passive: mid
         """
         if action == OrderAction.PASSIVE_LIMIT:
             return round(mid, 2)
 
-        # Marketable limit: offset toward the unfavorable side
+        # Marketable limit: cross the inside market so the order can execute
+        # immediately if the quoted ask/bid is still available.
         if direction == Direction.LONG:
-            # Buying: offset toward ask
-            price = mid + _MARKETABLE_OFFSET
-            return round(min(price, ask), 2)  # never exceed ask
+            return round(ask, 2)
         else:
-            # Selling: offset toward bid
-            price = mid - _MARKETABLE_OFFSET
-            return round(max(price, bid), 2)  # never go below bid
+            return round(bid, 2)
+
+    def _resolve_alpaca_option_entry_order(
+        self,
+        action: OrderAction,
+        spread_pct: float,
+        limit_price: float,
+    ) -> tuple[str, Optional[float]]:
+        """
+        Resolve Alpaca option entry order parameters.
+
+        In paper aggressive options mode, marketable entries use market orders
+        to avoid paper-simulator limit-order starvation on tight spreads.
+        All other paths keep the existing limit-order behavior.
+        """
+        del spread_pct  # reserved for future spread-sensitive routing
+
+        if (
+            settings.is_paper
+            and settings.trade_mode == "options"
+            and settings.options.options_mode == "aggressive"
+            and action == OrderAction.MARKETABLE_LIMIT
+        ):
+            return "market", None
+
+        return "limit", limit_price
+
+    def _should_retry_alpaca_option_entry_as_market(
+        self,
+        action: OrderAction,
+        spread_pct: float,
+    ) -> bool:
+        """Whether a passive Alpaca option entry should escalate once to market."""
+        return (
+            settings.is_paper
+            and settings.trade_mode == "options"
+            and settings.options.options_mode == "aggressive"
+            and action == OrderAction.PASSIVE_LIMIT
+            and spread_pct <= _PASSIVE_RETRY_MARKET_MAX_SPREAD_PCT
+        )
 
     def _build_ib_contract(self, signal: Signal) -> Option:
         """Build an ib_insync Option contract from a Signal."""
@@ -145,11 +190,11 @@ class OrderManager:
 
     async def _wait_for_fill(
         self, trade: Trade, timeout_sec: float
-    ) -> tuple[bool, float]:
+    ) -> FillWaitResult:
         """
         Wait for a trade to fill within timeout.
 
-        Returns (filled: bool, fill_price: float).
+        Returns fill status plus any partial quantity already executed.
         """
         elapsed = 0.0
         poll_interval = 0.5
@@ -158,22 +203,28 @@ class OrderManager:
             await asyncio.sleep(poll_interval)
             elapsed += poll_interval
 
+            filled_qty = int(trade.orderStatus.filled or 0)
+            fill_price = float(trade.orderStatus.avgFillPrice or 0.0)
+
             if trade.isDone():
                 if trade.orderStatus.status == "Filled":
-                    return True, trade.orderStatus.avgFillPrice
-                else:
-                    # Cancelled or error
-                    return False, 0.0
+                    return FillWaitResult(True, fill_price, filled_qty)
+                if filled_qty > 0:
+                    return FillWaitResult(False, fill_price, filled_qty)
+                # Cancelled or error
+                return FillWaitResult(False, 0.0, 0)
 
             # Check for partial fills
-            if trade.orderStatus.filled > 0:
+            if filled_qty > 0:
                 logger.info(
-                    f"Partial fill: {trade.orderStatus.filled}/"
+                    f"Partial fill: {filled_qty}/"
                     f"{trade.order.totalQuantity} @ "
-                    f"{trade.orderStatus.avgFillPrice}"
+                    f"{fill_price}"
                 )
 
-        return False, 0.0
+        filled_qty = int(trade.orderStatus.filled or 0)
+        fill_price = float(trade.orderStatus.avgFillPrice or 0.0)
+        return FillWaitResult(False, fill_price, filled_qty)
 
     async def _record_trade_entry(
         self,
@@ -280,7 +331,7 @@ class OrderManager:
         Execute entry using spread-based policy.
 
         Spread policy:
-            - spread <= 5%: marketable limit (mid + 0.02 offset toward ask)
+            - spread <= 5%: marketable limit at the quoted ask/bid
             - spread 5-10%: passive limit at mid, wait 30s, cancel if no fill
             - spread > 10%: don't trade (too illiquid)
 
@@ -362,9 +413,11 @@ class OrderManager:
                 10.0 if action == OrderAction.MARKETABLE_LIMIT
                 else _PASSIVE_TIMEOUT_SEC
             )
-            filled, fill_price = await self._wait_for_fill(trade, timeout)
+            fill_result = await self._wait_for_fill(trade, timeout)
 
-            if filled:
+            if fill_result.filled:
+                fill_price = fill_result.fill_price
+                filled_qty = fill_result.filled_qty or contracts
                 slippage = round(fill_price - option_quote.mid, 4)
                 # Remove from pending
                 self._pending_orders.pop(perm_id, None)
@@ -373,23 +426,68 @@ class OrderManager:
                 trade_id = await self._record_trade_entry(
                     signal=signal,
                     fill_price=fill_price,
-                    contracts=contracts,
+                    contracts=filled_qty,
                     slippage=slippage,
                     leg=leg,
                 )
 
                 logger.info(
-                    f"Entry filled: {ticker} {contracts}x @ {fill_price:.2f} "
+                    f"Entry filled: {ticker} {filled_qty}x @ {fill_price:.2f} "
                     f"(slippage={slippage:+.4f}, trade_id={trade_id})"
                 )
                 return OrderResult(
                     success=True,
                     trade_id=trade_id,
                     fill_price=fill_price,
-                    contracts=contracts,
+                    contracts=filled_qty,
                     slippage=slippage,
                     action_taken=action.value,
                     reason="filled",
+                    requested_qty=contracts,
+                    filled_qty=filled_qty,
+                )
+            elif fill_result.filled_qty > 0:
+                filled_qty = fill_result.filled_qty
+                fill_price = fill_result.fill_price or limit_price
+                slippage = round(fill_price - option_quote.mid, 4)
+
+                logger.warning(
+                    f"Entry partial fill for {ticker}: {filled_qty}/{contracts} "
+                    f"filled before timeout; cancelling remainder"
+                )
+                ibkr.ib.cancelOrder(order)
+                self._pending_orders.pop(perm_id, None)
+
+                await event_bus.publish(EventType.ORDER_TIMEOUT, {
+                    "ticker": ticker,
+                    "perm_id": perm_id,
+                    "action": action.value,
+                    "requested_qty": contracts,
+                    "filled_qty": filled_qty,
+                })
+
+                trade_id = await self._record_trade_entry(
+                    signal=signal,
+                    fill_price=fill_price,
+                    contracts=filled_qty,
+                    slippage=slippage,
+                    leg=leg,
+                )
+
+                logger.warning(
+                    f"Recorded partial entry: {ticker} {filled_qty}/{contracts}x @ "
+                    f"{fill_price:.2f} (trade_id={trade_id}); remainder cancelled"
+                )
+                return OrderResult(
+                    success=True,
+                    trade_id=trade_id,
+                    fill_price=fill_price,
+                    contracts=filled_qty,
+                    slippage=slippage,
+                    action_taken=action.value,
+                    reason=f"partial fill {filled_qty}/{contracts}; remainder cancelled after {timeout}s",
+                    requested_qty=contracts,
+                    filled_qty=filled_qty,
                 )
             else:
                 # Timeout — cancel the order
@@ -403,6 +501,8 @@ class OrderManager:
                     "ticker": ticker,
                     "perm_id": perm_id,
                     "action": action.value,
+                    "requested_qty": contracts,
+                    "filled_qty": 0,
                 })
 
                 return OrderResult(
@@ -413,6 +513,8 @@ class OrderManager:
                     slippage=0.0,
                     action_taken="cancelled",
                     reason=f"no fill within {timeout}s ({action.value})",
+                    requested_qty=contracts,
+                    filled_qty=0,
                 )
 
         except Exception as e:
@@ -516,9 +618,10 @@ class OrderManager:
             trade = ibkr.ib.placeOrder(contract, order)
 
             # Wait for fill (exits get more time)
-            filled, fill_price = await self._wait_for_fill(trade, timeout_sec=60.0)
+            fill_result = await self._wait_for_fill(trade, timeout_sec=60.0)
 
-            if filled:
+            if fill_result.filled:
+                fill_price = fill_result.fill_price
                 slippage = round(fill_price - mid, 4)
 
                 # Update DB
@@ -649,15 +752,32 @@ class OrderManager:
 
         right = "C" if signal.option_type == OptionType.CALL else "P"
         side = "buy" if signal.direction == Direction.LONG else "sell"
+        entry_signal = replace(
+            signal,
+            strike=option_quote.strike,
+            expiry=signal.expiry or option_quote.expiry,
+            dte=option_quote.dte if option_quote.dte >= 0 else signal.dte,
+            option_type=option_quote.option_type,
+        )
 
         # expiry is a date object (OptionQuote.expiry: date)
         expiry = option_quote.expiry
 
         try:
+            order_type, broker_limit_price = self._resolve_alpaca_option_entry_order(
+                action=action,
+                spread_pct=spread_pct,
+                limit_price=limit_price,
+            )
+            price_label = (
+                f"market ({action.value})"
+                if order_type == "market"
+                else f"limit={limit_price:.2f}"
+            )
             logger.info(
-                f"Placing {action.value} option entry via {execution_broker.__class__.__name__}: "
+                f"Placing {order_type}/{action.value} option entry via {execution_broker.__class__.__name__}: "
                 f"{side} {contracts}x {ticker} {right} ${option_quote.strike} "
-                f"exp={expiry} @ limit={limit_price:.2f} "
+                f"exp={expiry} @ {price_label} "
                 f"(mid={option_quote.mid:.2f} spread={spread_pct:.1%})"
             )
 
@@ -668,15 +788,18 @@ class OrderManager:
                 strike=option_quote.strike,
                 qty=contracts,
                 side=side,
-                order_type="limit",
-                limit_price=limit_price,
+                order_type=order_type,
+                limit_price=broker_limit_price,
             )
             order_id = broker_order.order_id
 
             await event_bus.publish(EventType.ORDER_PLACED, {
                 "ticker": ticker, "side": side.upper(), "contracts": contracts,
-                "limit_price": limit_price, "action": action.value,
-                "leg": leg, "order_id": order_id,
+                "limit_price": broker_limit_price,
+                "order_type": order_type,
+                "action": action.value,
+                "leg": leg,
+                "order_id": order_id,
             })
 
             filled, fill_price = await alpaca_conn.wait_for_fill(
@@ -686,7 +809,7 @@ class OrderManager:
             if filled:
                 slippage = round(fill_price - limit_price, 4)
                 trade_id = await self._record_trade_entry(
-                    signal=signal, fill_price=fill_price,
+                    signal=entry_signal, fill_price=fill_price,
                     contracts=contracts, slippage=slippage, leg=leg,
                 )
                 logger.info(
@@ -698,6 +821,80 @@ class OrderManager:
                     contracts=contracts, slippage=slippage,
                     action_taken=action.value, reason="filled",
                     broker_order_id=order_id, requested_qty=contracts, filled_qty=contracts,
+                )
+            elif self._should_retry_alpaca_option_entry_as_market(action, spread_pct):
+                await execution_broker.cancel_order(order_id)
+                logger.warning(
+                    f"Option entry timeout for {ticker} — retrying once as market "
+                    f"(spread={spread_pct:.1%})"
+                )
+
+                retry_order = await execution_broker.place_option_order(
+                    symbol=ticker,
+                    right=right,
+                    expiry=expiry,
+                    strike=option_quote.strike,
+                    qty=contracts,
+                    side=side,
+                    order_type="market",
+                    limit_price=None,
+                )
+                retry_order_id = retry_order.order_id
+
+                await event_bus.publish(EventType.ORDER_PLACED, {
+                    "ticker": ticker,
+                    "side": side.upper(),
+                    "contracts": contracts,
+                    "limit_price": None,
+                    "order_type": "market",
+                    "action": f"{action.value}_retry_market",
+                    "leg": leg,
+                    "order_id": retry_order_id,
+                })
+
+                retry_filled, retry_fill_price = await alpaca_conn.wait_for_fill(
+                    retry_order_id, timeout_sec=_RETRY_MARKET_TIMEOUT_SEC
+                )
+
+                if retry_filled:
+                    slippage = round(retry_fill_price - limit_price, 4)
+                    trade_id = await self._record_trade_entry(
+                        signal=entry_signal,
+                        fill_price=retry_fill_price,
+                        contracts=contracts,
+                        slippage=slippage,
+                        leg=leg,
+                    )
+                    logger.info(
+                        f"Option entry filled after passive->market retry: {ticker} "
+                        f"{contracts}x @ ${retry_fill_price:.2f} "
+                        f"(slippage={slippage:+.4f}, trade_id={trade_id})"
+                    )
+                    return OrderResult(
+                        success=True,
+                        trade_id=trade_id,
+                        fill_price=retry_fill_price,
+                        contracts=contracts,
+                        slippage=slippage,
+                        action_taken=f"{action.value}_retry_market",
+                        reason="filled_after_retry",
+                        broker_order_id=retry_order_id,
+                        requested_qty=contracts,
+                        filled_qty=contracts,
+                    )
+
+                await execution_broker.cancel_order(retry_order_id)
+                logger.warning(f"Option entry retry timeout for {ticker} — cancelled")
+                return OrderResult(
+                    success=False,
+                    trade_id=None,
+                    fill_price=0.0,
+                    contracts=0,
+                    slippage=0.0,
+                    action_taken="cancelled",
+                    reason="fill timeout after passive->market retry",
+                    broker_order_id=retry_order_id,
+                    requested_qty=contracts,
                 )
             else:
                 await execution_broker.cancel_order(order_id)
