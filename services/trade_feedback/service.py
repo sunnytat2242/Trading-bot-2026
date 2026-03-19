@@ -1,0 +1,61 @@
+from __future__ import annotations
+
+from typing import Any, Optional
+
+from services.trade_feedback.anomalies import detect_anomalies
+from services.trade_feedback.metrics import build_feedback_snapshot
+from services.trade_feedback.persistence import TradeFeedbackPersistence
+from services.trade_feedback.queries import TradeFeedbackQueries
+from services.trade_feedback.recommendations import build_recommendations
+from services.trade_feedback.reports import format_feedback_report
+
+
+class TradeFeedbackService:
+    """Read-only service wrapper for trade feedback analytics."""
+
+    def __init__(self, queries: Optional[TradeFeedbackQueries] = None) -> None:
+        self.queries = queries or TradeFeedbackQueries()
+        self.persistence = TradeFeedbackPersistence()
+
+    async def build_snapshot(self, days: int = 7) -> dict[str, Any]:
+        trades = await self.queries.get_recent_trades(days=days)
+        order_attempts = await self.queries.get_recent_order_attempts(days=days)
+        scan_cycles = await self.queries.get_recent_scan_cycles(days=days)
+        daily_state = await self.queries.get_latest_daily_state()
+        service_errors = await self.queries.get_recent_service_errors(days=days)
+        open_positions = await self.queries.get_open_positions_snapshot()
+
+        return build_feedback_snapshot(
+            trades=trades,
+            order_attempts=order_attempts,
+            scan_cycles=scan_cycles,
+            daily_state=daily_state,
+            service_errors=service_errors,
+            open_positions=open_positions,
+        )
+
+    async def build_report(self, days: int = 7) -> str:
+        snapshot = await self.build_snapshot(days=days)
+        anomalies = detect_anomalies(snapshot)
+        snapshot["recommendations"] = build_recommendations(snapshot, anomalies)
+        return format_feedback_report(snapshot, anomalies)
+
+    async def export(self, days: int = 7) -> dict[str, Any]:
+        snapshot = await self.build_snapshot(days=days)
+        anomalies = detect_anomalies(snapshot)
+        recommendations = build_recommendations(snapshot, anomalies)
+        snapshot["recommendations"] = recommendations
+        return {
+            "snapshot": snapshot,
+            "anomalies": anomalies,
+            "recommendations": recommendations,
+        }
+
+    async def save_snapshot(self, days: int = 7) -> int:
+        exported = await self.export(days=days)
+        return await self.persistence.save_snapshot(
+            lookback_days=days,
+            snapshot=exported["snapshot"],
+            anomalies=exported["anomalies"],
+            recommendations=exported["recommendations"],
+        )
