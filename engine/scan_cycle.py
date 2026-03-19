@@ -55,6 +55,14 @@ def _resolve_active_ai_conviction_threshold(
     return (options_policy or _resolve_active_options_policy()).min_ai_conviction
 
 
+def _resolve_active_options_position_size_multiplier(
+    options_policy: OptionsModePolicy | None = None,
+) -> float:
+    if settings.trade_mode != "options":
+        return 1.0
+    return (options_policy or _resolve_active_options_policy()).position_size_multiplier
+
+
 async def run_full_scan_cycle(deps: ScanCycleDependencies) -> None:
     """
     Full 10-step automated trading pipeline.
@@ -638,6 +646,9 @@ async def run_full_scan_cycle(deps: ScanCycleDependencies) -> None:
                     regime_multiplier=regime_mult,
                     streak_multiplier=risk_state.size_multiplier_streak,
                     drawdown_multiplier=risk_state.size_multiplier_drawdown,
+                    mode_multiplier=_resolve_active_options_position_size_multiplier(
+                        options_policy,
+                    ),
                     leg="entry_1",
                 )
 

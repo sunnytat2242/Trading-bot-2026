@@ -39,6 +39,8 @@ class OptionsModePolicy:
     delta_weight: float
     spread_pct_weight: float
     volume_penalty_no_print: float
+    position_size_multiplier: float
+    min_remaining_dte_exit: int
 
 
 def resolve_options_policy(
@@ -76,6 +78,8 @@ def resolve_options_policy(
             delta_weight=10,
             spread_pct_weight=10,
             volume_penalty_no_print=2.0,
+            position_size_multiplier=1.0,
+            min_remaining_dte_exit=5,
         )
 
     if resolved_mode == "stable":
@@ -101,6 +105,8 @@ def resolve_options_policy(
             delta_weight=12,
             spread_pct_weight=16,
             volume_penalty_no_print=4.0,
+            position_size_multiplier=0.85,
+            min_remaining_dte_exit=7,
         )
 
     raise ValueError(f"Unknown options mode: {resolved_mode}")

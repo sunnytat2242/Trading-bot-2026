@@ -44,6 +44,7 @@ class PositionSizeResult:
     streak_multiplier: float
     drawdown_multiplier: float
     regime_multiplier: float
+    mode_multiplier: float
     combined_multiplier: float
     reason: Optional[str] = None  # set when contracts=0
 
@@ -56,6 +57,7 @@ def calculate_position_size(
     regime_multiplier: float,
     streak_multiplier: float = 1.0,
     drawdown_multiplier: float = 1.0,
+    mode_multiplier: float = 1.0,
     leg: str = "entry_1",
 ) -> PositionSizeResult:
     """
@@ -94,6 +96,7 @@ def calculate_position_size(
             streak_multiplier=streak_multiplier,
             drawdown_multiplier=drawdown_multiplier,
             regime_multiplier=regime_multiplier,
+            mode_multiplier=mode_multiplier,
             combined_multiplier=0,
             reason="effective_stop <= 0 (stop too tight or invalid)",
         )
@@ -105,6 +108,7 @@ def calculate_position_size(
             streak_multiplier=streak_multiplier,
             drawdown_multiplier=drawdown_multiplier,
             regime_multiplier=regime_multiplier,
+            mode_multiplier=mode_multiplier,
             combined_multiplier=0,
             reason="account_value <= 0",
         )
@@ -122,6 +126,7 @@ def calculate_position_size(
         combined = drawdown_multiplier * regime_multiplier  # drawdown active, ignore streak
     else:
         combined = streak_multiplier * regime_multiplier
+    combined *= mode_multiplier
 
     # Apply multiplier and floor
     final_contracts = max(0, math.floor(raw_contracts * combined))
@@ -136,6 +141,7 @@ def calculate_position_size(
         streak_multiplier=streak_multiplier,
         drawdown_multiplier=drawdown_multiplier,
         regime_multiplier=regime_multiplier,
+        mode_multiplier=mode_multiplier,
         combined_multiplier=round(combined, 4),
     )
 

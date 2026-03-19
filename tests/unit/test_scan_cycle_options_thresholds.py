@@ -3,7 +3,10 @@ from __future__ import annotations
 from contextlib import contextmanager
 
 from config.settings import settings
-from engine.scan_cycle import _resolve_active_ai_conviction_threshold
+from engine.scan_cycle import (
+    _resolve_active_ai_conviction_threshold,
+    _resolve_active_options_position_size_multiplier,
+)
 from strategy.options_policy import resolve_options_policy
 
 
@@ -41,3 +44,17 @@ def test_explicit_options_policy_overrides_active_mode_threshold():
         )
 
     assert threshold == resolve_options_policy("stable").min_ai_conviction
+
+
+def test_scan_cycle_uses_neutral_size_multiplier_for_stocks():
+    with _temporary_trade_settings(trade_mode="stocks", options_mode="stable"):
+        multiplier = _resolve_active_options_position_size_multiplier()
+
+    assert multiplier == 1.0
+
+
+def test_scan_cycle_uses_options_policy_size_multiplier_for_options_mode():
+    with _temporary_trade_settings(trade_mode="options", options_mode="stable"):
+        multiplier = _resolve_active_options_position_size_multiplier()
+
+    assert multiplier == resolve_options_policy("stable").position_size_multiplier

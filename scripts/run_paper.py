@@ -341,6 +341,17 @@ async def _get_nearest_earnings_date(ticker: str) -> "date_type | None":
     return nearest
 
 
+def _should_force_option_exit_for_remaining_dte(
+    remaining_dte: int | None,
+    options_policy: "OptionsModePolicy | None" = None,
+) -> bool:
+    if settings.trade_mode != "options" or remaining_dte is None:
+        return False
+
+    policy = options_policy or resolve_options_policy(settings_obj=settings)
+    return int(remaining_dte) < policy.min_remaining_dte_exit
+
+
 def _is_pid_running(pid: int) -> bool:
     try:
         import os
@@ -509,6 +520,30 @@ async def _monitor_open_positions() -> None:
                     days_held = (today - entry_date).days
                     is_option = trade_row["option_type"] is not None
                     if is_option:
+                        if _should_force_option_exit_for_remaining_dte(
+                            remaining_dte=trade_dte,
+                        ):
+                            remaining_dte = int(trade_dte) if trade_dte is not None else 0
+                            hold_floor = resolve_options_policy(settings_obj=settings).min_remaining_dte_exit
+                            logger.warning(
+                                f"[monitor] REMAINING DTE FLOOR: {ticker} trade_id={trade_id} "
+                                f"remaining {remaining_dte}d < floor {hold_floor}d — forcing exit"
+                            )
+                            success = await _exit_trade(
+                                trade_id, remaining_contracts, "remaining_dte_floor", is_partial=False
+                            )
+                            if success:
+                                _profit_targets_hit.pop(trade_id, None)
+                                stop_manager.remove_stops(trade_id)
+                                pyramid_manager.remove(trade_id)
+                                try:
+                                    await telegram_alerter.send_message(
+                                        f"REMAINING DTE EXIT: {ticker} trade_id={trade_id}\n"
+                                        f"Remaining DTE {remaining_dte}d < floor {hold_floor}d"
+                                    )
+                                except Exception:
+                                    pass
+                            continue
                         if settings.risk.max_hold_days_options == 0 and trade_dte is not None:
                             hold_limit = max(1, int(trade_dte) // 2)
                         elif settings.risk.max_hold_days_options > 0:

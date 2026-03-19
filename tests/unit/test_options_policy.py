@@ -34,6 +34,8 @@ def test_default_aggressive_policy_matches_current_options_defaults():
     assert policy.delta_weight == 10
     assert policy.spread_pct_weight == 10
     assert policy.volume_penalty_no_print == 2.0
+    assert policy.position_size_multiplier == 1.0
+    assert policy.min_remaining_dte_exit == 5
 
 
 def test_stable_policy_is_defined_but_not_defaulted():
@@ -60,6 +62,8 @@ def test_stable_policy_is_defined_but_not_defaulted():
     assert policy.delta_weight == 12
     assert policy.spread_pct_weight == 16
     assert policy.volume_penalty_no_print == 4.0
+    assert policy.position_size_multiplier == 0.85
+    assert policy.min_remaining_dte_exit == 7
 
 
 def test_unknown_policy_mode_fails_clearly():

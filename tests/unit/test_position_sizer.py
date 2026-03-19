@@ -89,6 +89,28 @@ class TestMultipliers:
         )
         assert result.combined_multiplier == pytest.approx(0.50)
 
+    def test_mode_multiplier_reduces_contracts_when_enabled(self):
+        aggressive = calculate_position_size(
+            account_value=100_000,
+            entry_price=5.00,
+            stop_price=4.00,
+            spread_cost=0.10,
+            regime_multiplier=1.0,
+            mode_multiplier=1.0,
+        )
+        stable = calculate_position_size(
+            account_value=100_000,
+            entry_price=5.00,
+            stop_price=4.00,
+            spread_cost=0.10,
+            regime_multiplier=1.0,
+            mode_multiplier=0.85,
+        )
+
+        assert aggressive.contracts > stable.contracts
+        assert aggressive.mode_multiplier == pytest.approx(1.0)
+        assert stable.mode_multiplier == pytest.approx(0.85)
+
 
 class TestPyramiding:
     def test_entry_1_gets_50pct(self):
