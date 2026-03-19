@@ -67,6 +67,22 @@ class MonitoringStateService:
         self.service_name = service_name
         self._schema_ready = False
 
+    @staticmethod
+    def _normalize_details(details: Any) -> dict[str, Any]:
+        if isinstance(details, dict):
+            return dict(details)
+        if isinstance(details, str):
+            try:
+                parsed = json.loads(details)
+            except json.JSONDecodeError:
+                return {"raw_details": details}
+            if isinstance(parsed, dict):
+                return parsed
+            return {"raw_details": details}
+        if details is None:
+            return {}
+        return {"raw_details": details}
+
     async def ensure_schema(self) -> None:
         if not db.is_initialized:
             return
@@ -295,7 +311,9 @@ class MonitoringStateService:
             mode=settings.mode,
             broker=settings.broker,
             trade_mode=settings.trade_mode,
-            details=heartbeat["details"] if heartbeat and heartbeat["details"] else {},
+            details=self._normalize_details(
+                heartbeat["details"] if heartbeat and "details" in heartbeat else {}
+            ),
         )
         if reconciliation:
             snapshot.details["startup_reconciliation"] = {

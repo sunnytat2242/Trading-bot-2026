@@ -39,6 +39,7 @@ class ScanCycleDependencies:
     fetch_live_option_quote: Callable[[Signal, float], Awaitable]
     logger: object
     et: object
+    allow_execution: bool = True
 
 
 def _resolve_active_options_policy() -> OptionsModePolicy | None:
@@ -575,6 +576,26 @@ async def run_full_scan_cycle(deps: ScanCycleDependencies) -> None:
 
     logger.info(f"Step 9: {len(allocations)} trades allocated")
     scan_summary["trades_allocated"] = len(allocations)
+
+    if not deps.allow_execution:
+        logger.info("Step 10: Off-hours test mode — execution disabled")
+        await finalize_cycle("Execution disabled in off-hours test mode.")
+        await telegram_alerter.send_scan_summary(
+            scanner_count=int(scan_summary["scanner_count"]),
+            merged_count=int(scan_summary["merged_count"]),
+            minervini_passed=int(scan_summary["minervini_passed"]),
+            gate_passed=scan_summary["gate_passed"],
+            gate_blocked=scan_summary["gate_blocked"],
+            ai_approved=scan_summary["ai_approved"],
+            ai_rejected=scan_summary["ai_rejected"],
+            macro_blocked=scan_summary["macro_blocked"],
+            trades_allocated=int(scan_summary["trades_allocated"]),
+            ai_evaluated=int(scan_summary["ai_evaluated"]),
+            ai_timeouts=int(scan_summary["ai_timeouts"]),
+            skipped_reason="Execution disabled in off-hours test mode.",
+        )
+        logger.info("=== Scan cycle complete ===")
+        return
 
     logger.info("Step 10: Executing trades...")
     enrichment_lookup = {sig.ticker: enrichment for sig, _, enrichment, _ in macro_passed}

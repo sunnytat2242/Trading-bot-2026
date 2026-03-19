@@ -1082,7 +1082,7 @@ async def _fetch_live_option_quote(
         return None
 
 
-async def _run_full_scan_cycle():
+async def _run_full_scan_cycle(*, allow_execution: bool = True):
     await run_engine_scan_cycle(
         ScanCycleDependencies(
             ensure_db_ready=_ensure_db_ready,
@@ -1091,6 +1091,7 @@ async def _run_full_scan_cycle():
             fetch_live_option_quote=_fetch_live_option_quote,
             logger=logger,
             et=ET,
+            allow_execution=allow_execution,
         )
     )
 
@@ -1208,7 +1209,7 @@ async def run(off_hours_test: bool = False):
     try:
         if off_hours_test:
             logger.info("=== OFF-HOURS TEST MODE — one scan cycle, no orders ===")
-            await _run_full_scan_cycle()
+            await _run_full_scan_cycle(allow_execution=False)
             logger.info("=== Off-hours test complete ===")
         else:
             await main_loop()
@@ -1256,7 +1257,7 @@ async def _daily_reset_loop():
             await asyncio.sleep(3600)  # retry in 1 hour
 
 
-if __name__ == "__main__":
+def main(argv: list[str] | None = None) -> None:
     import argparse
 
     parser = argparse.ArgumentParser(description="Paper trading bot")
@@ -1265,7 +1266,7 @@ if __name__ == "__main__":
         action="store_true",
         help="Run one full scan cycle outside market hours (no orders executed) then exit",
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     project_root = Path(__file__).parent.parent
     log_dir = project_root / "logs"
@@ -1276,3 +1277,7 @@ if __name__ == "__main__":
     install_process_guards()
 
     asyncio.run(run(off_hours_test=args.off_hours_test))
+
+
+if __name__ == "__main__":
+    main()
