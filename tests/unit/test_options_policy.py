@@ -15,20 +15,25 @@ def test_default_aggressive_policy_matches_current_options_defaults():
 
     assert policy.mode_name == "aggressive"
     assert policy.min_dte == 7
-    assert policy.max_dte == 45
-    assert policy.preferred_dte_min == 14
-    assert policy.preferred_dte_max == 30
-    assert policy.delta_min == 0.30
-    assert policy.delta_max == 0.50
-    assert policy.target_delta == 0.40
-    assert policy.max_spread_pct == 0.10
-    assert policy.max_spread_abs_floor == 0.15
-    assert policy.max_spread_abs_mid_multiplier == 0.05
+    assert policy.max_dte == 35
+    assert policy.preferred_dte_min == 10
+    assert policy.preferred_dte_max == 24
+    assert policy.delta_min == 0.35
+    assert policy.delta_max == 0.60
+    assert policy.target_delta == 0.45
+    assert policy.max_spread_pct == 0.12
+    assert policy.max_spread_abs_floor == 0.20
+    assert policy.max_spread_abs_mid_multiplier == 0.06
     assert policy.min_open_interest == 500
     assert policy.min_daily_volume == 100
     assert policy.min_confirming_indicators == 2
     assert policy.min_ai_conviction == 50
     assert policy.max_strike_distance_pct == 0.10
+    assert policy.strike_distance_weight == 100
+    assert policy.dte_weight == 1.0
+    assert policy.delta_weight == 10
+    assert policy.spread_pct_weight == 10
+    assert policy.volume_penalty_no_print == 2.0
 
 
 def test_stable_policy_is_defined_but_not_defaulted():
@@ -50,6 +55,11 @@ def test_stable_policy_is_defined_but_not_defaulted():
     assert policy.min_confirming_indicators == 3
     assert policy.min_ai_conviction == 65
     assert policy.max_strike_distance_pct == 0.07
+    assert policy.strike_distance_weight == 120
+    assert policy.dte_weight == 1.5
+    assert policy.delta_weight == 12
+    assert policy.spread_pct_weight == 16
+    assert policy.volume_penalty_no_print == 4.0
 
 
 def test_unknown_policy_mode_fails_clearly():

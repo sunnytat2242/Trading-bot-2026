@@ -888,7 +888,11 @@ async def _enrich_candidate(ticker: str, price: float) -> dict:
         }
 
 
-async def _fetch_live_option_quote(sig: Signal, price: float) -> "OptionQuote | None":
+async def _fetch_live_option_quote(
+    sig: Signal,
+    price: float,
+    policy: "OptionsModePolicy | None" = None,
+) -> "OptionQuote | None":
     """
     Fetch a live option quote via the market-data provider for order execution.
 
@@ -904,7 +908,7 @@ async def _fetch_live_option_quote(sig: Signal, price: float) -> "OptionQuote | 
     try:
         right = "C" if sig.option_type == OptionType.CALL else "P"
         today = date.today()
-        policy = resolve_options_policy(settings_obj=settings)
+        policy = policy or resolve_options_policy(settings_obj=settings)
 
         snapshots = await market_data_provider.get_option_chain(sig.ticker)
         if not snapshots:
@@ -920,6 +924,13 @@ async def _fetch_live_option_quote(sig: Signal, price: float) -> "OptionQuote | 
 
         def reject(reason: str) -> None:
             rejection_counts[reason] = rejection_counts.get(reason, 0) + 1
+
+        def dte_penalty_for(dte_value: int) -> float:
+            if policy.preferred_dte_min <= dte_value <= policy.preferred_dte_max:
+                return 0.0
+            if dte_value < policy.preferred_dte_min:
+                return float(policy.preferred_dte_min - dte_value)
+            return float(dte_value - policy.preferred_dte_max)
 
         for snap in snapshots:
             c = snap.contract
@@ -937,11 +948,26 @@ async def _fetch_live_option_quote(sig: Signal, price: float) -> "OptionQuote | 
             spread = snap.ask - snap.bid
             spread_pct = spread / mid if mid > 0 else float("inf")
             delta = abs(snap.delta) if snap.delta is not None else None
+            raw_open_interest = getattr(snap, "open_interest", None)
+            open_interest = (
+                int(raw_open_interest) if raw_open_interest is not None else None
+            )
+            raw_volume = getattr(snap, "volume", None)
+            volume = int(raw_volume) if raw_volume is not None else None
             if delta is None:
                 reject("no_delta")
                 continue
             if not (policy.delta_min <= delta <= policy.delta_max):
                 reject("delta_range")
+                continue
+            if (
+                open_interest is not None
+                and open_interest < policy.min_open_interest
+            ):
+                reject("open_interest")
+                continue
+            if volume is not None and 0 < volume < policy.min_daily_volume:
+                reject("volume")
                 continue
             if spread_pct > policy.max_spread_pct:
                 reject("spread_pct")
@@ -957,18 +983,18 @@ async def _fetch_live_option_quote(sig: Signal, price: float) -> "OptionQuote | 
                 reject("spread_abs")
                 continue
 
-            dte_penalty = (
-                0
-                if policy.preferred_dte_min <= dte <= policy.preferred_dte_max
-                else abs(dte - 21)
-            )
+            dte_penalty = dte_penalty_for(dte)
             strike_dist = abs(c.strike - price)
             if strike_dist > price * policy.max_strike_distance_pct:
                 reject("strike_dist")
                 continue
-            delta_penalty = abs(delta - policy.target_delta) * 10
-            volume_penalty = 0 if (snap.volume or 0) > 0 else 2
-            score = strike_dist + dte_penalty + (spread_pct * 10) + delta_penalty + volume_penalty
+            score = (
+                (strike_dist / price) * policy.strike_distance_weight
+                + dte_penalty * policy.dte_weight
+                + abs(delta - policy.target_delta) * policy.delta_weight
+                + spread_pct * policy.spread_pct_weight
+                + (0.0 if (volume or 0) > 0 else policy.volume_penalty_no_print)
+            )
             if score < best_score:
                 best_score = score
                 best = snap

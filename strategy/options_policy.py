@@ -1,10 +1,8 @@
 """
 Options mode policy resolver.
 
-Step 1 goal:
-- centralize options-mode defaults behind a typed policy object
-- preserve current runtime behavior for the default aggressive mode
-- avoid touching the stock flow
+Owns the options-only mode tables that downstream runtime paths consume.
+Stocks flow must never depend on this module.
 """
 
 from __future__ import annotations
@@ -36,6 +34,11 @@ class OptionsModePolicy:
     min_confirming_indicators: int
     min_ai_conviction: int
     max_strike_distance_pct: float
+    strike_distance_weight: float
+    dte_weight: float
+    delta_weight: float
+    spread_pct_weight: float
+    volume_penalty_no_print: float
 
 
 def resolve_options_policy(
@@ -45,9 +48,7 @@ def resolve_options_policy(
     """
     Resolve the current options-mode policy.
 
-    Phase 1 behavior:
-    - default aggressive mode reproduces today's live options defaults
-    - stable mode is defined but not wired into runtime behavior yet
+    Returns the current policy table for an options mode.
     """
     cfg = settings_obj or settings
     resolved_mode = mode or cfg.options.options_mode
@@ -55,21 +56,26 @@ def resolve_options_policy(
     if resolved_mode == "aggressive":
         return OptionsModePolicy(
             mode_name="aggressive",
-            min_dte=cfg.options.min_dte,
-            max_dte=45,
-            preferred_dte_min=cfg.options.preferred_dte_min,
-            preferred_dte_max=cfg.options.preferred_dte_max,
-            delta_min=cfg.options.delta_min,
-            delta_max=cfg.options.delta_max,
-            target_delta=round((cfg.options.delta_min + cfg.options.delta_max) / 2, 2),
-            max_spread_pct=cfg.options.max_spread_pct,
-            max_spread_abs_floor=cfg.options.max_spread_abs,
-            max_spread_abs_mid_multiplier=0.05,
-            min_open_interest=cfg.options.min_open_interest,
-            min_daily_volume=cfg.options.min_daily_volume,
-            min_confirming_indicators=cfg.signals.min_confirming_indicators,
+            min_dte=7,
+            max_dte=35,
+            preferred_dte_min=10,
+            preferred_dte_max=24,
+            delta_min=0.35,
+            delta_max=0.60,
+            target_delta=0.45,
+            max_spread_pct=0.12,
+            max_spread_abs_floor=0.20,
+            max_spread_abs_mid_multiplier=0.06,
+            min_open_interest=500,
+            min_daily_volume=100,
+            min_confirming_indicators=2,
             min_ai_conviction=50,
             max_strike_distance_pct=0.10,
+            strike_distance_weight=100,
+            dte_weight=1.0,
+            delta_weight=10,
+            spread_pct_weight=10,
+            volume_penalty_no_print=2.0,
         )
 
     if resolved_mode == "stable":
@@ -90,6 +96,11 @@ def resolve_options_policy(
             min_confirming_indicators=3,
             min_ai_conviction=65,
             max_strike_distance_pct=0.07,
+            strike_distance_weight=120,
+            dte_weight=1.5,
+            delta_weight=12,
+            spread_pct_weight=16,
+            volume_penalty_no_print=4.0,
         )
 
     raise ValueError(f"Unknown options mode: {resolved_mode}")

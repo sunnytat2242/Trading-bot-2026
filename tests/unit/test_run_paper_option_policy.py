@@ -30,7 +30,70 @@ def _make_signal() -> Signal:
     )
 
 
-def _make_snapshot(*, strike: float, expiry: date, bid: float, ask: float, delta: float, volume: int = 1000, right: str = "C"):
+def _make_policy(mode_name: str, **overrides) -> OptionsModePolicy:
+    base = {
+        "aggressive": {
+            "mode_name": "aggressive",
+            "min_dte": 7,
+            "max_dte": 35,
+            "preferred_dte_min": 10,
+            "preferred_dte_max": 24,
+            "delta_min": 0.35,
+            "delta_max": 0.60,
+            "target_delta": 0.45,
+            "max_spread_pct": 0.12,
+            "max_spread_abs_floor": 0.20,
+            "max_spread_abs_mid_multiplier": 0.06,
+            "min_open_interest": 500,
+            "min_daily_volume": 100,
+            "min_confirming_indicators": 2,
+            "min_ai_conviction": 50,
+            "max_strike_distance_pct": 0.10,
+            "strike_distance_weight": 100,
+            "dte_weight": 1.0,
+            "delta_weight": 10,
+            "spread_pct_weight": 10,
+            "volume_penalty_no_print": 2.0,
+        },
+        "stable": {
+            "mode_name": "stable",
+            "min_dte": 14,
+            "max_dte": 30,
+            "preferred_dte_min": 18,
+            "preferred_dte_max": 28,
+            "delta_min": 0.30,
+            "delta_max": 0.45,
+            "target_delta": 0.35,
+            "max_spread_pct": 0.08,
+            "max_spread_abs_floor": 0.12,
+            "max_spread_abs_mid_multiplier": 0.04,
+            "min_open_interest": 1000,
+            "min_daily_volume": 250,
+            "min_confirming_indicators": 3,
+            "min_ai_conviction": 65,
+            "max_strike_distance_pct": 0.07,
+            "strike_distance_weight": 120,
+            "dte_weight": 1.5,
+            "delta_weight": 12,
+            "spread_pct_weight": 16,
+            "volume_penalty_no_print": 4.0,
+        },
+    }[mode_name].copy()
+    base.update(overrides)
+    return OptionsModePolicy(**base)
+
+
+def _make_snapshot(
+    *,
+    strike: float,
+    expiry: date,
+    bid: float,
+    ask: float,
+    delta: float,
+    volume: int = 1000,
+    open_interest: int | None = 2000,
+    right: str = "C",
+):
     return SimpleNamespace(
         contract=SimpleNamespace(
             strike=strike,
@@ -41,7 +104,7 @@ def _make_snapshot(*, strike: float, expiry: date, bid: float, ask: float, delta
         ask=ask,
         delta=delta,
         volume=volume,
-        open_interest=2000,
+        open_interest=open_interest,
         last=(bid + ask) / 2,
         iv=0.30,
         gamma=0.02,
@@ -56,9 +119,8 @@ async def test_fetch_live_option_quote_uses_policy_for_delta_and_dte(monkeypatch
 
     signal = _make_signal()
 
-    custom_policy = OptionsModePolicy(
-        mode_name="aggressive",
-        min_dte=7,
+    custom_policy = _make_policy(
+        "aggressive",
         max_dte=30,
         preferred_dte_min=18,
         preferred_dte_max=28,
@@ -68,11 +130,6 @@ async def test_fetch_live_option_quote_uses_policy_for_delta_and_dte(monkeypatch
         max_spread_pct=0.10,
         max_spread_abs_floor=0.15,
         max_spread_abs_mid_multiplier=0.05,
-        min_open_interest=500,
-        min_daily_volume=100,
-        min_confirming_indicators=2,
-        min_ai_conviction=50,
-        max_strike_distance_pct=0.10,
     )
 
     old_logic_winner_but_policy_rejects = _make_snapshot(
@@ -98,9 +155,7 @@ async def test_fetch_live_option_quote_uses_policy_for_delta_and_dte(monkeypatch
             get_option_chain=lambda ticker: _async_value([old_logic_winner_but_policy_rejects, selected]),
         ),
     )
-    monkeypatch.setattr(rp, "resolve_options_policy", lambda **_: custom_policy)
-
-    quote = await rp._fetch_live_option_quote(signal, 210.0)
+    quote = await rp._fetch_live_option_quote(signal, 210.0, policy=custom_policy)
 
     assert quote is not None
     assert quote.strike == selected.contract.strike
@@ -145,6 +200,282 @@ async def test_fetch_live_option_quote_preserves_current_default_behavior(monkey
     assert quote.bid == best.bid
     assert quote.ask == best.ask
     assert quote.delta == best.delta
+
+
+@pytest.mark.asyncio
+async def test_aggressive_and_stable_choose_different_contracts(monkeypatch):
+    import scripts.run_paper as rp
+
+    signal = _make_signal()
+    chain = [
+        _make_snapshot(
+            strike=210.0,
+            expiry=date.today().fromordinal(date.today().toordinal() + 12),
+            bid=3.00,
+            ask=3.18,
+            delta=0.48,
+            volume=500,
+        ),
+        _make_snapshot(
+            strike=210.0,
+            expiry=date.today().fromordinal(date.today().toordinal() + 22),
+            bid=3.00,
+            ask=3.12,
+            delta=0.35,
+            volume=500,
+        ),
+    ]
+
+    monkeypatch.setattr(
+        rp,
+        "market_data_provider",
+        SimpleNamespace(
+            provider_name="test-provider",
+            get_option_chain=lambda ticker: _async_value(chain),
+        ),
+    )
+
+    aggressive_quote = await rp._fetch_live_option_quote(
+        signal,
+        210.0,
+        policy=_make_policy("aggressive"),
+    )
+
+    stable_quote = await rp._fetch_live_option_quote(
+        signal,
+        210.0,
+        policy=_make_policy("stable"),
+    )
+
+    assert aggressive_quote is not None
+    assert stable_quote is not None
+    assert aggressive_quote.expiry != stable_quote.expiry
+    assert aggressive_quote.delta == 0.48
+    assert stable_quote.delta == 0.35
+
+
+@pytest.mark.asyncio
+async def test_aggressive_and_stable_weights_flip_winner_when_both_contracts_are_admissible(monkeypatch):
+    import scripts.run_paper as rp
+
+    signal = _make_signal()
+    chain = [
+        _make_snapshot(
+            strike=210.0,
+            expiry=date.today().fromordinal(date.today().toordinal() + 18),
+            bid=3.00,
+            ask=3.18,
+            delta=0.44,
+            volume=500,
+            open_interest=2000,
+        ),
+        _make_snapshot(
+            strike=210.0,
+            expiry=date.today().fromordinal(date.today().toordinal() + 24),
+            bid=3.00,
+            ask=3.03,
+            delta=0.35,
+            volume=500,
+            open_interest=2000,
+        ),
+    ]
+
+    monkeypatch.setattr(
+        rp,
+        "market_data_provider",
+        SimpleNamespace(
+            provider_name="test-provider",
+            get_option_chain=lambda ticker: _async_value(chain),
+        ),
+    )
+
+    aggressive_quote = await rp._fetch_live_option_quote(
+        signal,
+        210.0,
+        policy=_make_policy("aggressive"),
+    )
+
+    stable_quote = await rp._fetch_live_option_quote(
+        signal,
+        210.0,
+        policy=_make_policy("stable"),
+    )
+
+    assert aggressive_quote is not None
+    assert stable_quote is not None
+    assert aggressive_quote.expiry != stable_quote.expiry
+    assert aggressive_quote.delta == 0.44
+    assert stable_quote.delta == 0.35
+
+
+@pytest.mark.asyncio
+async def test_fetch_live_option_quote_tolerates_missing_open_interest(monkeypatch):
+    import scripts.run_paper as rp
+
+    signal = _make_signal()
+    near_expiry = date.today().fromordinal(date.today().toordinal() + 21)
+
+    missing_oi = _make_snapshot(
+        strike=210.0,
+        expiry=near_expiry,
+        bid=2.00,
+        ask=2.10,
+        delta=0.40,
+        volume=800,
+        open_interest=None,
+    )
+
+    monkeypatch.setattr(
+        rp,
+        "market_data_provider",
+        SimpleNamespace(
+            provider_name="test-provider",
+            get_option_chain=lambda ticker: _async_value([missing_oi]),
+        ),
+    )
+
+    quote = await rp._fetch_live_option_quote(signal, 210.0)
+
+    assert quote is not None
+    assert quote.open_interest == 0
+    assert quote.delta == missing_oi.delta
+
+
+@pytest.mark.asyncio
+async def test_fetch_live_option_quote_tolerates_missing_volume_with_penalty(monkeypatch):
+    import scripts.run_paper as rp
+
+    signal = _make_signal()
+    near_expiry = date.today().fromordinal(date.today().toordinal() + 21)
+
+    no_print = _make_snapshot(
+        strike=210.0,
+        expiry=near_expiry,
+        bid=2.00,
+        ask=2.10,
+        delta=0.40,
+        volume=None,
+        open_interest=2000,
+    )
+
+    monkeypatch.setattr(
+        rp,
+        "market_data_provider",
+        SimpleNamespace(
+            provider_name="test-provider",
+            get_option_chain=lambda ticker: _async_value([no_print]),
+        ),
+    )
+
+    quote = await rp._fetch_live_option_quote(signal, 210.0)
+
+    assert quote is not None
+    assert quote.volume == 0
+    assert quote.delta == no_print.delta
+
+
+@pytest.mark.asyncio
+async def test_fetch_live_option_quote_prefers_printed_volume_over_no_print(monkeypatch):
+    import scripts.run_paper as rp
+
+    signal = _make_signal()
+    near_expiry = date.today().fromordinal(date.today().toordinal() + 21)
+
+    no_print = _make_snapshot(
+        strike=210.0,
+        expiry=near_expiry,
+        bid=2.00,
+        ask=2.10,
+        delta=0.40,
+        volume=None,
+        open_interest=2000,
+    )
+    printed = _make_snapshot(
+        strike=210.0,
+        expiry=near_expiry,
+        bid=2.00,
+        ask=2.10,
+        delta=0.40,
+        volume=800,
+        open_interest=2000,
+    )
+
+    monkeypatch.setattr(
+        rp,
+        "market_data_provider",
+        SimpleNamespace(
+            provider_name="test-provider",
+            get_option_chain=lambda ticker: _async_value([no_print, printed]),
+        ),
+    )
+
+    quote = await rp._fetch_live_option_quote(signal, 210.0)
+
+    assert quote is not None
+    assert quote.volume == printed.volume
+    assert quote.delta == printed.delta
+
+
+@pytest.mark.asyncio
+async def test_fetch_live_option_quote_rejects_contract_with_low_open_interest(monkeypatch):
+    import scripts.run_paper as rp
+
+    signal = _make_signal()
+    near_expiry = date.today().fromordinal(date.today().toordinal() + 21)
+
+    low_oi = _make_snapshot(
+        strike=210.0,
+        expiry=near_expiry,
+        bid=2.00,
+        ask=2.10,
+        delta=0.40,
+        volume=800,
+        open_interest=100,
+    )
+
+    monkeypatch.setattr(
+        rp,
+        "market_data_provider",
+        SimpleNamespace(
+            provider_name="test-provider",
+            get_option_chain=lambda ticker: _async_value([low_oi]),
+        ),
+    )
+
+    quote = await rp._fetch_live_option_quote(signal, 210.0)
+
+    assert quote is None
+
+
+@pytest.mark.asyncio
+async def test_fetch_live_option_quote_rejects_contract_with_low_positive_volume(monkeypatch):
+    import scripts.run_paper as rp
+
+    signal = _make_signal()
+    near_expiry = date.today().fromordinal(date.today().toordinal() + 21)
+
+    low_volume = _make_snapshot(
+        strike=210.0,
+        expiry=near_expiry,
+        bid=2.00,
+        ask=2.10,
+        delta=0.40,
+        volume=50,
+        open_interest=2000,
+    )
+
+    monkeypatch.setattr(
+        rp,
+        "market_data_provider",
+        SimpleNamespace(
+            provider_name="test-provider",
+            get_option_chain=lambda ticker: _async_value([low_volume]),
+        ),
+    )
+
+    quote = await rp._fetch_live_option_quote(signal, 210.0)
+
+    assert quote is None
 
 
 async def _async_value(value):
