@@ -46,7 +46,7 @@ Environment variable references `${VAR}` are resolved from `secrets.env` or OS e
 | `TelegramConfig` | `telegram` | bot_token, chat_id, enabled |
 | `RiskConfig` | `risk` | max_risk_per_trade_pct (1%), daily_loss_cap_pct (1.5%), max_open_positions (5), pdt_limit (3) |
 | `SizingConfig` | `sizing` | streak_scale (loss/win multipliers), drawdown_ladder (5/8/10/15% thresholds) |
-| `OptionsConfig` | `options` | DTE range (7-30), min OI (500), max spread (10%/$0.15), delta range (0.30-0.50) |
+| `OptionsConfig` | `options` | `options_mode` (`aggressive` default), DTE range (7-30), min OI (500), max spread (10%/$0.15), delta range (0.30-0.50) |
 | `SignalConfig` | `signals` | ml_confidence_threshold (0.60), min_rr_ratio (3.0), min_edge_multiplier (2.0) |
 | `RegimeConfig` | `regime` | ADX/Hurst thresholds, VIX percentiles, update_interval_min (30) |
 | `MarketHoursConfig` | `market_hours` | no_trade_open_min (30), no_trade_close_min (15), timezone (US/Eastern) |

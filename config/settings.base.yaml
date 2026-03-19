@@ -76,6 +76,7 @@ sizing:
 
 # ---- Options ----
 options:
+  options_mode: aggressive
   min_dte: 7
   preferred_dte_min: 14
   preferred_dte_max: 30

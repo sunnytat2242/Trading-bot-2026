@@ -1,0 +1,80 @@
+"""
+Unit tests for the options policy resolver.
+
+Step 1 goal:
+- add options-mode scaffolding with no behavior change
+- prove the default policy reproduces the current options thresholds
+"""
+
+from config.settings import Settings
+from strategy.options_policy import resolve_options_policy
+
+
+def test_default_aggressive_policy_matches_current_options_defaults():
+    policy = resolve_options_policy()
+
+    assert policy.mode_name == "aggressive"
+    assert policy.min_dte == 7
+    assert policy.max_dte == 45
+    assert policy.preferred_dte_min == 14
+    assert policy.preferred_dte_max == 30
+    assert policy.delta_min == 0.30
+    assert policy.delta_max == 0.50
+    assert policy.target_delta == 0.40
+    assert policy.max_spread_pct == 0.10
+    assert policy.max_spread_abs_floor == 0.15
+    assert policy.max_spread_abs_mid_multiplier == 0.05
+    assert policy.min_open_interest == 500
+    assert policy.min_daily_volume == 100
+    assert policy.min_confirming_indicators == 2
+    assert policy.min_ai_conviction == 50
+    assert policy.max_strike_distance_pct == 0.10
+
+
+def test_stable_policy_is_defined_but_not_defaulted():
+    policy = resolve_options_policy("stable")
+
+    assert policy.mode_name == "stable"
+    assert policy.min_dte == 14
+    assert policy.max_dte == 30
+    assert policy.preferred_dte_min == 18
+    assert policy.preferred_dte_max == 28
+    assert policy.delta_min == 0.30
+    assert policy.delta_max == 0.45
+    assert policy.target_delta == 0.35
+    assert policy.max_spread_pct == 0.08
+    assert policy.max_spread_abs_floor == 0.12
+    assert policy.max_spread_abs_mid_multiplier == 0.04
+    assert policy.min_open_interest == 1000
+    assert policy.min_daily_volume == 250
+    assert policy.min_confirming_indicators == 3
+    assert policy.min_ai_conviction == 65
+    assert policy.max_strike_distance_pct == 0.07
+
+
+def test_unknown_policy_mode_fails_clearly():
+    try:
+        resolve_options_policy("unknown")
+    except ValueError as exc:
+        assert "unknown" in str(exc)
+    else:
+        raise AssertionError("resolve_options_policy should reject unknown mode")
+
+
+def test_policy_can_resolve_from_injected_settings(tmp_path):
+    (tmp_path / "settings.yaml").write_text(
+        """
+mode: paper
+broker: alpaca
+trade_mode: options
+options:
+  options_mode: stable
+risk:
+  max_risk_per_trade_pct: 0.01
+        """.strip()
+    )
+
+    settings_obj = Settings(config_path=tmp_path / "settings.yaml")
+    policy = resolve_options_policy(settings_obj=settings_obj)
+
+    assert policy.mode_name == "stable"

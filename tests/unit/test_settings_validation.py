@@ -57,6 +57,7 @@ class TestOptionsConfigValidation:
         config = OptionsConfig()
         assert config.preferred_dte_min == 14
         assert config.preferred_dte_max == 30
+        assert config.options_mode == "aggressive"
 
     def test_inverted_dte_range_rejected(self):
         with pytest.raises(ValidationError):
@@ -69,6 +70,10 @@ class TestOptionsConfigValidation:
     def test_min_dte_exceeds_preferred_rejected(self):
         with pytest.raises(ValidationError):
             OptionsConfig(min_dte=20, preferred_dte_min=14)
+
+    def test_invalid_options_mode_rejected(self):
+        with pytest.raises(ValidationError):
+            OptionsConfig(options_mode="scalper")
 
 
 class TestRegimeConfigValidation:
@@ -156,6 +161,7 @@ profiles:
         assert settings.trade_mode == "options"
         assert settings.active_profiles == ["paper", "alpaca-options"]
         assert settings.database.password == "secret"
+        assert settings.options.options_mode == "aggressive"
 
     def test_extra_profile_load(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         (tmp_path / "settings.base.yaml").write_text("risk:\n  max_risk_per_trade_pct: 0.01\n")

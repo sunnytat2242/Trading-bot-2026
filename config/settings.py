@@ -252,6 +252,7 @@ class SizingConfig(BaseModel):
 
 
 class OptionsConfig(BaseModel):
+    options_mode: Literal["aggressive", "stable"] = "aggressive"
     min_dte: int = Field(default=7, ge=0)
     preferred_dte_min: int = Field(default=14, ge=0)
     preferred_dte_max: int = Field(default=30, gt=0)
