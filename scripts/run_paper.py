@@ -61,6 +61,7 @@ from strategy.signal_gate import signal_gate
 from strategy.ai_verdict import ai_verdict
 from strategy.macro_filter import macro_filter
 from strategy.portfolio_constructor import portfolio_constructor
+from strategy.options_policy import resolve_options_policy
 from risk.portfolio_risk import portfolio_risk, OpenPosition
 from risk.pdt_counter import pdt_counter
 from risk.kill_switch import kill_switch
@@ -903,6 +904,7 @@ async def _fetch_live_option_quote(sig: Signal, price: float) -> "OptionQuote | 
     try:
         right = "C" if sig.option_type == OptionType.CALL else "P"
         today = date.today()
+        policy = resolve_options_policy(settings_obj=settings)
 
         snapshots = await market_data_provider.get_option_chain(sig.ticker)
         if not snapshots:
@@ -925,7 +927,7 @@ async def _fetch_live_option_quote(sig: Signal, price: float) -> "OptionQuote | 
                 reject("wrong_right")
                 continue
             dte = (c.expiry - today).days
-            if dte < settings.options.min_dte or dte > 45:
+            if dte < policy.min_dte or dte > policy.max_dte:
                 reject("dte")
                 continue
             if snap.bid is None or snap.ask is None or snap.bid <= 0 or snap.ask <= 0:
@@ -938,26 +940,33 @@ async def _fetch_live_option_quote(sig: Signal, price: float) -> "OptionQuote | 
             if delta is None:
                 reject("no_delta")
                 continue
-            if not (settings.options.delta_min <= delta <= settings.options.delta_max):
+            if not (policy.delta_min <= delta <= policy.delta_max):
                 reject("delta_range")
                 continue
-            if spread_pct > settings.options.max_spread_pct:
+            if spread_pct > policy.max_spread_pct:
                 reject("spread_pct")
                 continue
             # Keep the absolute spread cap for low-premium options where a few
             # cents matter materially, but avoid rejecting otherwise liquid
             # higher-premium contracts that already satisfy the pct-spread rule.
-            effective_max_spread_abs = max(settings.options.max_spread_abs, mid * 0.05)
+            effective_max_spread_abs = max(
+                policy.max_spread_abs_floor,
+                mid * policy.max_spread_abs_mid_multiplier,
+            )
             if spread > effective_max_spread_abs:
                 reject("spread_abs")
                 continue
 
-            dte_penalty = 0 if settings.options.preferred_dte_min <= dte <= settings.options.preferred_dte_max else abs(dte - 21)
+            dte_penalty = (
+                0
+                if policy.preferred_dte_min <= dte <= policy.preferred_dte_max
+                else abs(dte - 21)
+            )
             strike_dist = abs(c.strike - price)
-            if strike_dist > price * 0.10:
+            if strike_dist > price * policy.max_strike_distance_pct:
                 reject("strike_dist")
                 continue
-            delta_penalty = abs(delta - 0.40) * 10
+            delta_penalty = abs(delta - policy.target_delta) * 10
             volume_penalty = 0 if (snap.volume or 0) > 0 else 2
             score = strike_dist + dte_penalty + (spread_pct * 10) + delta_penalty + volume_penalty
             if score < best_score:
