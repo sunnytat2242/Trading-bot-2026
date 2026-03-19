@@ -4,6 +4,7 @@ from contextlib import contextmanager
 
 from config.settings import settings
 from scripts.run_paper import (
+    _resolve_trade_thesis_direction,
     _should_force_option_exit_for_remaining_dte,
     _should_force_stale_option_quote_exit,
 )
@@ -83,3 +84,19 @@ def test_stale_quote_exit_forces_short_option_near_expiry():
         )
 
     assert should_exit is True
+
+
+def test_resolve_trade_thesis_direction_maps_long_put_to_bearish_underlying():
+    trade_row = {"direction": "long", "option_type": "put"}
+
+    direction = _resolve_trade_thesis_direction(trade_row)
+
+    assert direction.name == "SHORT"
+
+
+def test_resolve_trade_thesis_direction_keeps_long_call_bullish():
+    trade_row = {"direction": "long", "option_type": "call"}
+
+    direction = _resolve_trade_thesis_direction(trade_row)
+
+    assert direction.name == "LONG"

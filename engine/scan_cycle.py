@@ -64,6 +64,45 @@ def _resolve_active_options_position_size_multiplier(
     return (options_policy or _resolve_active_options_policy()).position_size_multiplier
 
 
+def _extract_confirming_indicators(
+    features: dict,
+    *,
+    option_type: OptionType,
+    trade_mode: str | None = None,
+) -> list[str]:
+    active_trade_mode = trade_mode or settings.trade_mode
+    if active_trade_mode != "options":
+        return [
+            key
+            for key, value in features.items()
+            if key in ("rsi_14", "macd_histogram", "adx_14", "volume_surge") and value is not None
+        ]
+
+    confirming: list[str] = []
+    rsi = features.get("rsi_14")
+    macd_histogram = features.get("macd_histogram")
+    adx = features.get("adx_14")
+    volume_surge = features.get("volume_surge")
+
+    if option_type == OptionType.CALL:
+        if isinstance(rsi, (int, float)) and rsi >= 50:
+            confirming.append("rsi_bullish")
+        if isinstance(macd_histogram, (int, float)) and macd_histogram > 0:
+            confirming.append("macd_bullish")
+    else:
+        if isinstance(rsi, (int, float)) and rsi <= 50:
+            confirming.append("rsi_bearish")
+        if isinstance(macd_histogram, (int, float)) and macd_histogram < 0:
+            confirming.append("macd_bearish")
+
+    if isinstance(adx, (int, float)) and adx >= 20:
+        confirming.append("adx_trending")
+    if volume_surge:
+        confirming.append("volume_surge")
+
+    return confirming
+
+
 async def run_full_scan_cycle(deps: ScanCycleDependencies) -> None:
     """
     Full 10-step automated trading pipeline.
@@ -264,7 +303,11 @@ async def run_full_scan_cycle(deps: ScanCycleDependencies) -> None:
             logger.warning(f"Feature computation failed for {ticker}: {e}")
             features = {}
 
-        direction = Direction.LONG if s2_pass else Direction.SHORT
+        thesis_direction = Direction.LONG if s2_pass else Direction.SHORT
+        if settings.trade_mode == "options":
+            direction = Direction.LONG
+        else:
+            direction = thesis_direction
         option_type = OptionType.CALL if s2_pass else OptionType.PUT
 
         qualified.append({
@@ -272,6 +315,7 @@ async def run_full_scan_cycle(deps: ScanCycleDependencies) -> None:
             "bars": bar_list,
             "features": features,
             "direction": direction,
+            "thesis_direction": thesis_direction,
             "option_type": option_type,
             "stage2": s2_pass,
             "stage4": s4_pass,
@@ -334,15 +378,16 @@ async def run_full_scan_cycle(deps: ScanCycleDependencies) -> None:
             instrument_id=candidate.get("instrument_id", 0),
             ticker=ticker,
             direction=candidate["direction"],
+            thesis_direction=candidate["thesis_direction"],
             option_type=candidate["option_type"],
             strike=round(price),
             expiry=None,
             dte=21,
             ml_confidence=0.65,
-            confirming_indicators=[
-                k for k, v in features.items()
-                if k in ("rsi_14", "macd_histogram", "adx_14", "volume_surge") and v is not None
-            ],
+            confirming_indicators=_extract_confirming_indicators(
+                features,
+                option_type=candidate["option_type"],
+            ),
             expected_return=features.get("atr_14", 0.0) * 2 if features.get("atr_14") else None,
             risk_score=0.5,
             execution_cost=0.02,
@@ -400,7 +445,7 @@ async def run_full_scan_cycle(deps: ScanCycleDependencies) -> None:
             setup_label = "Stage 2" if sig.fingerprint.get("stage2") else "Stage 4"
             gate_passed_items.append({
                 "ticker": sig.ticker,
-                "direction": sig.direction.name,
+                "direction": sig.resolved_thesis_direction.name,
                 "setup": setup_label,
                 "rr_ratio": rr_check.replace("rr_ratio ", "", 1) if rr_check else "",
             })
@@ -453,6 +498,19 @@ async def run_full_scan_cycle(deps: ScanCycleDependencies) -> None:
                 earnings_calendar=enrichment.get("earnings_calendar", []),
                 regime=current_regime.name if current_regime else "UNKNOWN",
                 signal_gate_checks=gate_result.checks_passed,
+                trade_context={
+                    "trade_mode": settings.trade_mode,
+                    "options_mode": options_policy.mode_name if options_policy is not None else None,
+                    "thesis_direction": sig.resolved_thesis_direction.value,
+                    "position_side": sig.direction.value,
+                    "option_type": sig.option_type.value if sig.option_type is not None else "",
+                    "setup": "stage2" if sig.fingerprint.get("stage2") else "stage4",
+                    "rationale": (
+                        "bullish long premium call swing"
+                        if sig.option_type == OptionType.CALL
+                        else "bearish long premium put swing"
+                    ) if settings.trade_mode == "options" else "stock directional trade",
+                },
             )
 
             if verdict.conviction >= min_ai_conviction:
@@ -470,7 +528,7 @@ async def run_full_scan_cycle(deps: ScanCycleDependencies) -> None:
                 assert isinstance(ai_approved_items, list)
                 ai_approved_items.append({
                     "ticker": sig.ticker,
-                    "direction": sig.direction.name,
+                    "direction": sig.resolved_thesis_direction.name,
                     "conviction": verdict.conviction,
                     "recommendation": verdict.recommendation,
                     "key_risk": verdict.key_risk,
@@ -497,7 +555,7 @@ async def run_full_scan_cycle(deps: ScanCycleDependencies) -> None:
                     )
                 ai_rejected_items.append({
                     "ticker": sig.ticker,
-                    "direction": sig.direction.name,
+                    "direction": sig.resolved_thesis_direction.name,
                     "conviction": verdict.conviction,
                     "recommendation": verdict.recommendation,
                     "reason": rejection_reason,
@@ -712,7 +770,7 @@ async def run_full_scan_cycle(deps: ScanCycleDependencies) -> None:
                         atr = feat.get("atr_14") or (current_price * 0.02)
                         stop_manager.register_stop(
                             trade_id=order_result.trade_id,
-                            direction=sig.direction,
+                            direction=sig.resolved_thesis_direction,
                             entry_underlying=current_price,
                             atr=atr,
                             entry_premium=order_result.fill_price,
@@ -728,7 +786,7 @@ async def run_full_scan_cycle(deps: ScanCycleDependencies) -> None:
                         pyramid_manager.start_pyramid(
                             trade_id=order_result.trade_id,
                             ticker=sig.ticker,
-                            direction=sig.direction.name,
+                            direction=sig.resolved_thesis_direction.name,
                             entry_price=current_price,
                             total_contracts=order_result.contracts,
                         )

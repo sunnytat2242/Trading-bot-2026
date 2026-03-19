@@ -106,13 +106,13 @@ class SignalGate:
         if all_passed:
             reason = "all checks passed"
             logger.info(
-                f"Signal APPROVED: {signal.ticker} {signal.direction.value} "
+                f"Signal APPROVED: {signal.ticker} {signal.resolved_thesis_direction.value} "
                 f"({len(passed)} checks passed)"
             )
         else:
             reason = f"blocked: {failed[0]}"
             logger.info(
-                f"Signal BLOCKED: {signal.ticker} {signal.direction.value} — {reason}"
+                f"Signal BLOCKED: {signal.ticker} {signal.resolved_thesis_direction.value} — {reason}"
             )
             # Structured rejection log — one entry per failed check for analysis
             ts = datetime.now(timezone.utc).isoformat()
@@ -127,7 +127,7 @@ class SignalGate:
                 }))
             await event_bus.publish(EventType.SIGNAL_BLOCKED, {
                 "ticker": signal.ticker,
-                "direction": signal.direction.value,
+                "direction": signal.resolved_thesis_direction.value,
                 "reason": reason,
                 "all_failures": failed,
             })

@@ -3,7 +3,9 @@ from __future__ import annotations
 from contextlib import contextmanager
 
 from config.settings import settings
+from core.models import OptionType
 from engine.scan_cycle import (
+    _extract_confirming_indicators,
     _resolve_active_ai_conviction_threshold,
     _resolve_active_options_position_size_multiplier,
 )
@@ -58,3 +60,48 @@ def test_scan_cycle_uses_options_policy_size_multiplier_for_options_mode():
         multiplier = _resolve_active_options_position_size_multiplier()
 
     assert multiplier == resolve_options_policy("stable").position_size_multiplier
+
+
+def test_extract_confirming_indicators_uses_legacy_presence_logic_for_stocks():
+    indicators = _extract_confirming_indicators(
+        {
+            "rsi_14": 42.0,
+            "macd_histogram": -0.5,
+            "adx_14": 26.0,
+            "volume_surge": False,
+        },
+        option_type=None,
+        trade_mode="stocks",
+    )
+
+    assert indicators == ["rsi_14", "macd_histogram", "adx_14", "volume_surge"]
+
+
+def test_extract_confirming_indicators_uses_bearish_values_for_option_puts():
+    indicators = _extract_confirming_indicators(
+        {
+            "rsi_14": 41.0,
+            "macd_histogram": -0.3,
+            "adx_14": 28.0,
+            "volume_surge": True,
+        },
+        option_type=OptionType.PUT,
+        trade_mode="options",
+    )
+
+    assert indicators == ["rsi_bearish", "macd_bearish", "adx_trending", "volume_surge"]
+
+
+def test_extract_confirming_indicators_uses_bullish_values_for_option_calls():
+    indicators = _extract_confirming_indicators(
+        {
+            "rsi_14": 61.0,
+            "macd_histogram": 0.4,
+            "adx_14": 31.0,
+            "volume_surge": True,
+        },
+        option_type=OptionType.CALL,
+        trade_mode="options",
+    )
+
+    assert indicators == ["rsi_bullish", "macd_bullish", "adx_trending", "volume_surge"]

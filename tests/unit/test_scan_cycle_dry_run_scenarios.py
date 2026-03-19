@@ -340,5 +340,14 @@ async def test_off_hours_dry_run_scenario_matrix(scenario):
         mock_construct.assert_not_awaited()
     if direction_setup == "stage4" and stage not in {"no_candidates", "no_qualified"}:
         gated_signal = mock_signal_gate.await_args.args[0]
-        assert gated_signal.direction.name == "SHORT"
         assert gated_signal.option_type.name == "PUT"
+        if scenario["trade_mode"] == "options":
+            assert gated_signal.direction.name == "LONG"
+            assert gated_signal.thesis_direction.name == "SHORT"
+            if stage in {"ai_rejected", "macro_blocked", "allocated_off_hours"}:
+                trade_context = mock_ai_evaluate.await_args.kwargs["trade_context"]
+                assert trade_context["thesis_direction"] == "short"
+                assert trade_context["position_side"] == "long"
+                assert trade_context["option_type"] == "put"
+        else:
+            assert gated_signal.direction.name == "SHORT"

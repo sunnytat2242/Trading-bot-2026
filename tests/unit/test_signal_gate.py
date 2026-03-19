@@ -236,3 +236,34 @@ class TestGateResultStructure:
         assert isinstance(result.checks_passed, list)
         assert isinstance(result.checks_failed, list)
         assert isinstance(result.reason, str)
+
+
+@pytest.mark.asyncio
+async def test_signal_block_event_uses_bearish_thesis_for_long_put(gate):
+    downtrend_bars = [
+        Bar(
+            instrument_id=1, ticker="TEST", timeframe=Timeframe.D1,
+            bar_time=datetime(2025, 1, 1, tzinfo=timezone.utc),
+            open=130 - (i * 80 / 299), high=130 - (i * 80 / 299) * 0.99,
+            low=130 - (i * 80 / 299) * 1.01,
+            close=130 - (i * 80 / 299), volume=1000,
+        )
+        for i in range(300)
+    ]
+    signal = _make_signal(
+        direction=Direction.LONG,
+        option_type=OptionType.PUT,
+        thesis_direction=Direction.SHORT,
+        ml_confidence=0.40,
+    )
+    published: list[tuple[object, dict]] = []
+
+    async def fake_publish(event_type, payload):
+        published.append((event_type, payload))
+        return None
+
+    with patch("strategy.signal_gate.event_bus.publish", fake_publish):
+        result = await gate.evaluate(signal, downtrend_bars, _make_risk_state(), [])
+
+    assert not result.passed
+    assert any(payload["direction"] == "short" for _, payload in published)

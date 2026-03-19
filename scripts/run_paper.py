@@ -487,6 +487,20 @@ def _resolve_live_contracts(trade_row, broker_position_map: dict[tuple, object])
     return live_contracts
 
 
+def _resolve_trade_thesis_direction(trade_row) -> Direction:
+    """Resolve the underlying thesis direction for live trade management."""
+    option_type = (trade_row.get("option_type") or "").lower() if isinstance(trade_row, dict) else (
+        (trade_row["option_type"] or "").lower()
+    )
+    direction_value = trade_row.get("direction") if isinstance(trade_row, dict) else trade_row["direction"]
+
+    if direction_value == "long" and option_type in {"put", "p"}:
+        return Direction.SHORT
+    if direction_value == "long":
+        return Direction.LONG
+    return Direction.SHORT
+
+
 def _should_force_assignment_exit(*, trade_row, current_underlying: float, remaining_dte: int | None) -> bool:
     if remaining_dte is None or int(remaining_dte) > 3:
         return False
@@ -769,7 +783,7 @@ async def _monitor_open_positions() -> None:
                     and stop is None
                     and float(trade_row["entry_price"] or 0) > 0
                 ):
-                    direction = Direction.LONG if trade_row["direction"] == "long" else Direction.SHORT
+                    direction = _resolve_trade_thesis_direction(trade_row)
                     stop = stop_manager.register_stop(
                         trade_id=trade_id,
                         direction=direction,

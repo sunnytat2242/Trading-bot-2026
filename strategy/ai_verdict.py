@@ -54,7 +54,9 @@ class AIVerdictResult:
 _SYSTEM_PROMPT = (
     "You are a senior options trader with 20 years of experience. "
     "Analyze this pre-trade signal and decide if it's worth executing. "
-    "Consider technicals, fundamentals, sentiment, market regime, and risk. "
+    "Consider the actual trade expression, technicals, fundamentals, sentiment, "
+    "market regime, and risk. For options trades, judge the specific expression "
+    "(for example buy call vs buy put) rather than generic stock attractiveness. "
     "Return ONLY valid JSON with no markdown formatting, no code fences, "
     "and no extra text."
 )
@@ -62,6 +64,9 @@ _SYSTEM_PROMPT = (
 _USER_PROMPT_TEMPLATE = """\
 TICKER: {ticker}
 CURRENT PRICE: ${price:.2f}
+
+=== TRADE EXPRESSION ===
+{trade_expression_text}
 
 === TECHNICAL ANALYSIS ===
 {technicals_text}
@@ -149,6 +154,43 @@ def _format_earnings(earnings: list) -> str:
     return "\n".join(lines)
 
 
+def _format_trade_expression(trade_context: dict[str, Any] | None) -> str:
+    """Format the intended trade expression for the AI prompt."""
+    if not trade_context:
+        return "  No explicit trade expression provided"
+
+    lines = []
+    trade_mode = trade_context.get("trade_mode")
+    if trade_mode:
+        lines.append(f"  Trade Mode: {trade_mode}")
+
+    options_mode = trade_context.get("options_mode")
+    if options_mode:
+        lines.append(f"  Options Mode: {options_mode}")
+
+    thesis = trade_context.get("thesis_direction")
+    if thesis:
+        lines.append(f"  Underlying Thesis: {thesis}")
+
+    position_side = trade_context.get("position_side")
+    if position_side:
+        lines.append(f"  Position Side: {position_side}")
+
+    option_type = trade_context.get("option_type")
+    if option_type:
+        lines.append(f"  Option Type: {option_type}")
+
+    setup = trade_context.get("setup")
+    if setup:
+        lines.append(f"  Setup: {setup}")
+
+    rationale = trade_context.get("rationale")
+    if rationale:
+        lines.append(f"  Strategy Intent: {rationale}")
+
+    return "\n".join(lines) if lines else "  No explicit trade expression provided"
+
+
 # ---------------------------------------------------------------------------
 # JSON parsing with fallback
 # ---------------------------------------------------------------------------
@@ -233,6 +275,7 @@ class AIVerdict:
         earnings_calendar: list,
         regime: str,
         signal_gate_checks: list[str],
+        trade_context: dict[str, Any] | None = None,
     ) -> AIVerdictResult:
         """Score a trade signal that has already passed the mechanical gate.
 
@@ -261,6 +304,7 @@ class AIVerdict:
         user_prompt = _USER_PROMPT_TEMPLATE.format(
             ticker=ticker,
             price=price,
+            trade_expression_text=_format_trade_expression(trade_context),
             technicals_text=_format_dict(technicals),
             fundamentals_text=_format_dict(fundamentals),
             sentiment_score=sentiment_score,
