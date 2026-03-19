@@ -12,6 +12,7 @@ Personal AI/ML-powered trading bot for US stocks and options markets. Connects t
 - [Configuration](#configuration)
 - [Running the Bot](#running-the-bot)
 - [Architecture Overview](#architecture-overview)
+- [Agent Workflow Standard](#agent-workflow-standard)
 - [Project Structure](#project-structure)
 - [Build Phases](#build-phases)
 - [Key Constraints](#key-constraints)
@@ -224,6 +225,19 @@ All parameters live in `config/settings.yaml` — the single source of truth.
 | `pyramiding` | `config/settings.yaml` | Minervini 50/30/20 sizing |
 | `stops` | `config/settings.yaml` | ATR multipliers, gamma adjustment |
 | `ml` | `config/settings.yaml` | Retrain schedule, PSI/IC thresholds |
+
+---
+
+## Agent Workflow Standard
+
+Non-trivial agent work in this repo should follow the standard in [docs/agent_workflow_standard.md](/Users/sirichaparala/Desktop/Trading-bot-2026/docs/agent_workflow_standard.md).
+
+That means:
+- plan before editing
+- get secondary-agent review for runtime-sensitive work
+- prefer test-first safety fixes
+- rerun tests after acting on feedback
+- isolate commits from unrelated local changes
 
 ### Switching Modes
 

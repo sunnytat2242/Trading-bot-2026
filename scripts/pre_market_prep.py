@@ -42,6 +42,7 @@ from data.finnhub_client import finnhub
 from data.polygon_client import polygon
 from db.connection import db
 from features.technical import compute_technical_features
+from monitoring.telegram_text import sanitize_telegram_text
 from strategy.macro_filter import macro_filter
 from strategy.minervini_filter import check_stage2, check_stage4
 
@@ -122,7 +123,7 @@ async def _ensure_instrument(ticker: str) -> int | None:
 
 def _safe_text(text: str) -> str:
     """Remove Unicode surrogates that break Telegram's HTTP layer."""
-    return text.encode("utf-8", errors="replace").decode("utf-8")
+    return sanitize_telegram_text(text)
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -1221,30 +1222,31 @@ async def send_briefing(briefing: dict):
         return
 
     text = await format_briefing(briefing)
+    safe_text = sanitize_telegram_text(text)
 
     try:
         bot = telegram.Bot(token=settings.telegram.bot_token)
         # Telegram message limit is 4096 chars
-        if len(text) > 4000:
+        if len(safe_text) > 4000:
             # Split at a blank line near the middle
-            mid = len(text) // 2
-            split_pos = text.rfind("\n\n", 0, mid + 500)
+            mid = len(safe_text) // 2
+            split_pos = safe_text.rfind("\n\n", 0, mid + 500)
             if split_pos == -1:
                 split_pos = 4000
             await bot.send_message(
                 chat_id=settings.telegram.chat_id,
-                text=text[:split_pos],
+                text=safe_text[:split_pos],
                 parse_mode="HTML",
             )
             await bot.send_message(
                 chat_id=settings.telegram.chat_id,
-                text=text[split_pos:],
+                text=safe_text[split_pos:],
                 parse_mode="HTML",
             )
         else:
             await bot.send_message(
                 chat_id=settings.telegram.chat_id,
-                text=text,
+                text=safe_text,
                 parse_mode="HTML",
             )
         logger.info("Morning briefing sent via Telegram")

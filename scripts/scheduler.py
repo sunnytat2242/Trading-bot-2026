@@ -29,6 +29,7 @@ sys.path.insert(0, str(PROJECT_DIR))
 
 from config.settings import settings
 from core.clock import market_clock, ET
+from monitoring.telegram_text import sanitize_telegram_text
 
 logger = logging.getLogger("scheduler")
 
@@ -64,14 +65,15 @@ signal.signal(signal.SIGTERM, handle_sigterm)
 
 async def send_telegram(text: str) -> None:
     """Send a message to Telegram. Fire-and-forget, don't crash on failure."""
+    safe_text = sanitize_telegram_text(text)
     if not settings.telegram.enabled or not settings.telegram.bot_token:
-        logger.info(f"[telegram-skip] {text}")
+        logger.info(f"[telegram-skip] {safe_text}")
         return
     try:
         import telegram as tg
         bot = tg.Bot(token=settings.telegram.bot_token)
-        await bot.send_message(chat_id=settings.telegram.chat_id, text=text)
-        logger.debug(f"Telegram sent: {text[:80]}")
+        await bot.send_message(chat_id=settings.telegram.chat_id, text=safe_text)
+        logger.debug(f"Telegram sent: {safe_text[:80]}")
     except Exception as e:
         logger.warning(f"Telegram send failed: {e}")
 
