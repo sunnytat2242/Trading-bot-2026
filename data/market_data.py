@@ -29,10 +29,39 @@ from core.models import Bar, OptionQuote, Timeframe, MarketDataStage
 from data.brokers import BrokerCapabilityError, active_broker
 from data.ibkr_connector import ibkr
 from db.connection import db
+from strategy.options_policy import resolve_options_policy
 
 logger = logging.getLogger(__name__)
 
 _IBKR_ANALYSIS_CONNECT_COOLDOWN_SEC = 300
+
+
+def _resolve_active_option_scan_profile() -> dict[str, float | int]:
+    if settings.trade_mode == "options":
+        policy = resolve_options_policy(settings_obj=settings)
+        return {
+            "min_dte": policy.min_dte,
+            "max_dte": policy.max_dte,
+            "preferred_dte_min": policy.preferred_dte_min,
+            "preferred_dte_max": policy.preferred_dte_max,
+            "delta_min": policy.delta_min,
+            "delta_max": policy.delta_max,
+            "max_spread_pct": policy.max_spread_pct,
+            "max_spread_abs_floor": policy.max_spread_abs_floor,
+            "max_spread_abs_mid_multiplier": policy.max_spread_abs_mid_multiplier,
+        }
+
+    return {
+        "min_dte": settings.options.min_dte,
+        "max_dte": settings.options.preferred_dte_max,
+        "preferred_dte_min": settings.options.preferred_dte_min,
+        "preferred_dte_max": settings.options.preferred_dte_max,
+        "delta_min": settings.options.delta_min,
+        "delta_max": settings.options.delta_max,
+        "max_spread_pct": settings.options.max_spread_pct,
+        "max_spread_abs_floor": settings.options.max_spread_abs,
+        "max_spread_abs_mid_multiplier": 0.0,
+    }
 
 
 class MarketDataPipeline:
@@ -588,10 +617,11 @@ class MarketDataPipeline:
         direction = candidate.get("direction")
         right = "C" if str(direction) in ("Direction.LONG", "LONG") else "P"
 
-        min_dte = settings.options.min_dte        # 7
-        max_dte = settings.options.preferred_dte_max if hasattr(settings.options, "preferred_dte_max") else 45
-        preferred_min = 14
-        preferred_max = 30
+        profile = _resolve_active_option_scan_profile()
+        min_dte = int(profile["min_dte"])
+        max_dte = int(profile["max_dte"])
+        preferred_min = int(profile["preferred_dte_min"])
+        preferred_max = int(profile["preferred_dte_max"])
 
         today = date.today()
         results = []
@@ -666,13 +696,18 @@ class MarketDataPipeline:
 
     def _passes_qualification(self, quote: OptionQuote) -> bool:
         """Check if an option quote passes basic qualification filters."""
+        profile = _resolve_active_option_scan_profile()
+        effective_max_spread_abs = max(
+            float(profile["max_spread_abs_floor"]),
+            quote.mid * float(profile["max_spread_abs_mid_multiplier"]),
+        )
         return (
-            abs(quote.delta) >= settings.options.delta_min
-            and abs(quote.delta) <= settings.options.delta_max
-            and quote.dte >= settings.options.min_dte
-            and quote.dte <= settings.options.preferred_dte_max
-            and quote.spread_pct <= settings.options.max_spread_pct
-            and quote.spread <= settings.options.max_spread_abs
+            abs(quote.delta) >= float(profile["delta_min"])
+            and abs(quote.delta) <= float(profile["delta_max"])
+            and quote.dte >= int(profile["min_dte"])
+            and quote.dte <= int(profile["max_dte"])
+            and quote.spread_pct <= float(profile["max_spread_pct"])
+            and quote.spread <= effective_max_spread_abs
         )
 
     def _rank_candidates(self, snapshots: list[dict]) -> list[dict]:

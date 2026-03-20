@@ -249,6 +249,7 @@ class TelegramAlerter:
         scanner_count: int,
         merged_count: int,
         minervini_passed: int,
+        approval_mode: str = "ai",
         gate_passed: list[dict[str, Any]],
         gate_blocked: list[dict[str, Any]],
         ai_approved: list[dict[str, Any]],
@@ -274,9 +275,9 @@ class TelegramAlerter:
     ) -> bool:
         """Send a concise post-scan status update to Telegram."""
         now_et = datetime.now(ET)
-        if ai_approved:
+        if approval_mode == "ai" and ai_approved:
             self._last_ai_approval_at = now_et
-        if ai_evaluated > 0:
+        if approval_mode == "ai" and ai_evaluated > 0:
             self._ai_cycle_history.append({
                 "evaluated": ai_evaluated,
                 "timeouts": ai_timeouts,
@@ -289,6 +290,7 @@ class TelegramAlerter:
                 scanner_count=scanner_count,
                 merged_count=merged_count,
                 minervini_passed=minervini_passed,
+                approval_mode=approval_mode,
                 gate_passed=gate_passed,
                 gate_blocked=gate_blocked,
                 ai_approved=ai_approved,
@@ -907,6 +909,12 @@ class TelegramAlerter:
         msg += f"\n<b>Next trading day:</b> {tomorrow_str}"
         if latest_cycle:
             cycle_meta = latest_cycle.get("metadata") or {}
+            approval_mode = str(cycle_meta.get("approval_mode", "ai") or "ai")
+            approval_label = (
+                "Mechanical preflight"
+                if approval_mode == "mechanical_options"
+                else "AI"
+            )
             source_counts = cycle_meta.get("source_bucket_counts") or {}
             source_line = ""
             if source_counts:
@@ -914,7 +922,7 @@ class TelegramAlerter:
                     f"{label} {count}" for label, count in source_counts.items()
                 ) + "\n"
             ai_queue_line = (
-                f"AI queue {cycle_meta.get('ai_queue_count', 0)}/"
+                f"{approval_label} queue {cycle_meta.get('ai_queue_count', 0)}/"
                 f"{cycle_meta.get('ai_queue_cap', 0)} | "
             )
             if cycle_meta.get("ai_deferred_count", 0):
@@ -933,7 +941,7 @@ class TelegramAlerter:
                 f"Enriched {cycle_meta.get('enriched_count', 0)} | "
                 f"Built {cycle_meta.get('signals_built_count', 0)} | "
                 f"Gate {latest_cycle.get('gate_pass_count', 0)} | "
-                f"AI approved {latest_cycle.get('ai_approved_count', 0)} | "
+                f"{approval_label} approved {latest_cycle.get('ai_approved_count', 0)} | "
                 f"Executed {latest_cycle.get('trades_executed_count', 0)}\n"
                 f"  Duration {cycle_meta.get('scan_duration_ms', 0)} ms\n"
             )

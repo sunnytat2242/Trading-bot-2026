@@ -1,8 +1,29 @@
 """Tests for risk/portfolio_risk.py — sector, correlation, beta checks."""
 
+from contextlib import contextmanager
+
 import pytest
 import numpy as np
-from risk.portfolio_risk import PortfolioRisk, OpenPosition, _ewma_correlation
+from config.settings import settings
+from risk.portfolio_risk import (
+    PortfolioRisk,
+    OpenPosition,
+    _ewma_correlation,
+    resolve_active_portfolio_limits,
+)
+
+
+@contextmanager
+def _temporary_trade_settings(*, trade_mode: str, options_mode: str):
+    original_trade_mode = settings.trade_mode
+    original_options_mode = settings.options.options_mode
+    settings.trade_mode = trade_mode
+    settings.options.options_mode = options_mode
+    try:
+        yield
+    finally:
+        settings.trade_mode = original_trade_mode
+        settings.options.options_mode = original_options_mode
 
 
 class TestEWMACorrelation:
@@ -47,7 +68,8 @@ class TestSectorLimits:
             OpenPosition(ticker="AAPL", gics_sector="Technology", beta=1.2, contracts=1),
             OpenPosition(ticker="MSFT", gics_sector="Technology", beta=1.0, contracts=1),
         ]
-        result = pr.check_new_entry("NVDA", "Technology", 1.5)
+        with _temporary_trade_settings(trade_mode="stocks", options_mode="aggressive"):
+            result = pr.check_new_entry("NVDA", "Technology", 1.5)
         assert not result.allowed
         assert "sector" in result.reason.lower()
 
@@ -59,6 +81,18 @@ class TestSectorLimits:
         ]
         result = pr.check_new_entry("JPM", "Financials", 0.8)
         assert result.allowed
+
+    def test_aggressive_options_sector_override_allows_third_name_in_sector(self):
+        pr = PortfolioRisk()
+        pr.open_positions = [
+            OpenPosition(ticker="AAPL", gics_sector="Technology", beta=0.5, contracts=1),
+            OpenPosition(ticker="MSFT", gics_sector="Technology", beta=0.5, contracts=1),
+        ]
+
+        with _temporary_trade_settings(trade_mode="options", options_mode="aggressive"):
+            result = pr.check_new_entry("NVDA", "Technology", 0.8)
+
+        assert not result.allowed
 
 
 class TestCorrelationBlocking:
@@ -110,10 +144,23 @@ class TestBetaCap:
             OpenPosition(ticker=f"T{i}", gics_sector="Technology", beta=1.2, contracts=1)
             for i in range(4)
         ]
-        result = pr.check_new_entry("TSLA", "Consumer", 1.0)
+        with _temporary_trade_settings(trade_mode="stocks", options_mode="aggressive"):
+            result = pr.check_new_entry("TSLA", "Consumer", 1.0)
         # 4.8 + 1.0 = 5.8 > 5.0 cap
         assert not result.allowed
         assert "beta" in result.reason.lower()
+
+    def test_aggressive_options_beta_override_allows_moderately_higher_total_beta(self):
+        pr = PortfolioRisk()
+        pr.open_positions = [
+            OpenPosition(ticker=f"T{i}", gics_sector=f"Sector{i}", beta=1.2, contracts=1)
+            for i in range(4)
+        ]
+
+        with _temporary_trade_settings(trade_mode="options", options_mode="aggressive"):
+            result = pr.check_new_entry("TSLA", "Consumer", 1.0)
+
+        assert not result.allowed
 
 
 class TestMaxPositions:
@@ -124,9 +171,29 @@ class TestMaxPositions:
             OpenPosition(ticker=f"T{i}", gics_sector=f"Sector{i}", beta=0.3, contracts=1)
             for i in range(5)
         ]
-        result = pr.check_new_entry("NEW", "Other", 0.5)
+        with _temporary_trade_settings(trade_mode="stocks", options_mode="aggressive"):
+            result = pr.check_new_entry("NEW", "Other", 0.5)
         assert not result.allowed
         assert "max open positions" in result.reason
+
+    def test_aggressive_options_max_positions_override_allows_eighth_slot(self):
+        pr = PortfolioRisk()
+        pr.open_positions = [
+            OpenPosition(ticker=f"T{i}", gics_sector=f"Sector{i}", beta=0.3, contracts=1)
+            for i in range(7)
+        ]
+
+        with _temporary_trade_settings(trade_mode="options", options_mode="aggressive"):
+            result = pr.check_new_entry("NEW", "Other", 0.5)
+
+        assert result.allowed
+
+
+def test_resolve_active_portfolio_limits_uses_aggressive_option_overrides():
+    with _temporary_trade_settings(trade_mode="options", options_mode="aggressive"):
+        limits = resolve_active_portfolio_limits()
+
+    assert limits == (8, 2, 5.0)
 
 
 class TestPositionManagement:

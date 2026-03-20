@@ -19,6 +19,7 @@ class ScanSummaryView:
     ai_rejected: list[dict[str, Any]]
     macro_blocked: list[dict[str, Any]]
     trades_allocated: int
+    approval_mode: str = "ai"
     source_bucket_counts: dict[str, int] | None = None
     db_backed_count: int = 0
     priced_count: int = 0
@@ -71,6 +72,11 @@ def render_shutdown_message(snapshot: OperatorSnapshot, now_et: datetime) -> str
 
 
 def render_scan_summary(summary: ScanSummaryView, now_et: datetime) -> str:
+    approval_label = (
+        "Mechanical Preflight"
+        if summary.approval_mode == "mechanical_options"
+        else "AI"
+    )
     ai_health = _ai_health_label(summary.ai_evaluated, summary.ai_timeouts)
     total_eval = sum(item["evaluated"] for item in summary.ai_cycle_history)
     total_timeouts = sum(item["timeouts"] for item in summary.ai_cycle_history)
@@ -92,10 +98,12 @@ def render_scan_summary(summary: ScanSummaryView, now_et: datetime) -> str:
         f"<b>Scan Update</b>\n"
         f"{now_et.strftime('%Y-%m-%d %H:%M ET')}\n"
         f"\n"
-        f"AI Health: {ai_health}"
+        f"Approval Mode: {approval_label}"
     )
-    if summary.ai_evaluated > 0:
-        msg += f" ({summary.ai_timeouts}/{summary.ai_evaluated} timeouts this cycle)"
+    if summary.approval_mode == "ai":
+        msg += f"\nAI Health: {ai_health}"
+        if summary.ai_evaluated > 0:
+            msg += f" ({summary.ai_timeouts}/{summary.ai_evaluated} timeouts this cycle)"
     msg += (
         f"\n"
         f"Candidates: {summary.scanner_count} from scanner, "
@@ -105,7 +113,8 @@ def render_scan_summary(summary: ScanSummaryView, now_et: datetime) -> str:
         f"{summary.ready_count} ready, {summary.warming_count} warming, "
         f"{summary.unavailable_count} unavailable\n"
         f"Post-template: {summary.minervini_passed} passed, "
-        f"{summary.ai_queue_count}/{summary.ai_queue_cap} queued for AI"
+        f"{summary.ai_queue_count}/{summary.ai_queue_cap} queued for "
+        f"{'AI' if summary.approval_mode == 'ai' else 'mechanical preflight'}"
         + (
             f", {summary.ai_deferred_count} deferred"
             if summary.ai_deferred_count > 0 else ""
@@ -115,30 +124,33 @@ def render_scan_summary(summary: ScanSummaryView, now_et: datetime) -> str:
         f"{summary.signals_built_count} signals built\n"
         f"Rules Check: {len(summary.gate_passed)} passed gate / "
         f"{len(summary.gate_blocked)} blocked\n"
-        f"AI: {len(summary.ai_approved)} approved / {len(summary.ai_rejected)} rejected\n"
+        f"Selection: {len(summary.ai_approved)} approved / {len(summary.ai_rejected)} rejected\n"
         f"Trades allocated: {summary.trades_allocated}\n"
         f"Timing: {summary.scan_duration_ms} ms\n"
     )
-    if total_eval > 0:
+    if summary.approval_mode == "ai" and total_eval > 0:
         msg += (
             f"AI trend: {completed_eval}/{total_eval} completed, "
             f"{total_timeouts} timed out (last 20 cycles)\n"
         )
-    msg += f"Last successful AI approval: {last_ai_approval}\n"
+    if summary.approval_mode == "ai":
+        msg += f"Last successful AI approval: {last_ai_approval}\n"
 
     awaiting_review = _awaiting_ai_review(summary)
-    if awaiting_review:
+    if summary.approval_mode == "ai" and awaiting_review:
         msg += "\n<b>Awaiting AI Review:</b>\n"
         for item in awaiting_review[:4]:
             msg += f"  - {_format_candidate_line(item)}\n"
 
     if summary.ai_approved:
-        msg += "\n<b>AI Trade Ideas:</b>\n"
+        section_label = "Trade Ideas" if summary.approval_mode != "ai" else "AI Trade Ideas"
+        msg += f"\n<b>{section_label}:</b>\n"
         for item in summary.ai_approved[:4]:
             msg += f"  - {_format_ai_decision_line(item, include_reason=False)}\n"
 
     if summary.ai_rejected:
-        msg += "\n<b>AI Passed On:</b>\n"
+        section_label = "Rejected in Preflight" if summary.approval_mode != "ai" else "AI Passed On"
+        msg += f"\n<b>{section_label}:</b>\n"
         for item in summary.ai_rejected[:3]:
             msg += f"  - {_format_ai_decision_line(item, include_reason=True)}\n"
 

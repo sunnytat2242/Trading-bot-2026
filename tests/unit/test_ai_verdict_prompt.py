@@ -9,6 +9,8 @@ from strategy.ai_verdict import (
     AIVerdict,
     _format_options_semantics,
     _format_trade_expression,
+    is_ai_trade_approved,
+    is_approving_recommendation,
 )
 
 
@@ -98,6 +100,7 @@ async def test_ai_verdict_prompt_includes_trade_expression_for_puts():
     assert "Strategy Intent: bearish long premium put swing" in prompt
     assert "BUY PUT = bearish long-premium expression." in prompt
     assert "Actual Trade: BUY PUT" in prompt
+    assert "For BUY PUT, 'buy' means buy the put" in prompt
 
 
 @pytest.mark.asyncio
@@ -263,3 +266,29 @@ async def test_ai_verdict_does_not_retry_when_long_put_is_described_correctly():
 
     assert len(calls) == 1
     assert result.conviction == 45
+
+
+def test_is_approving_recommendation_only_accepts_buy_labels():
+    assert is_approving_recommendation("buy") is True
+    assert is_approving_recommendation("strong_buy") is True
+    assert is_approving_recommendation("neutral") is False
+    assert is_approving_recommendation("avoid") is False
+
+
+def test_is_ai_trade_approved_requires_conviction_and_buy_label():
+    assert is_ai_trade_approved(
+        SimpleNamespace(conviction=72, recommendation="buy"),
+        35,
+    ) is True
+    assert is_ai_trade_approved(
+        SimpleNamespace(conviction=72, recommendation="strong_buy"),
+        35,
+    ) is True
+    assert is_ai_trade_approved(
+        SimpleNamespace(conviction=72, recommendation="avoid"),
+        35,
+    ) is False
+    assert is_ai_trade_approved(
+        SimpleNamespace(conviction=34, recommendation="buy"),
+        35,
+    ) is False

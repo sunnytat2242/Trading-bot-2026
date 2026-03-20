@@ -20,8 +20,24 @@ from typing import Optional
 import numpy as np
 
 from config.settings import settings
+from strategy.options_policy import resolve_options_policy
 
 logger = logging.getLogger(__name__)
+
+
+def resolve_active_portfolio_limits() -> tuple[int, int, float]:
+    """Return the portfolio caps for the active trade mode."""
+    max_open = settings.risk.max_open_positions
+    max_sector = settings.risk.max_per_sector
+    beta_cap = settings.risk.portfolio_beta_cap
+
+    if settings.trade_mode == "options":
+        policy = resolve_options_policy(settings_obj=settings)
+        max_open = policy.max_open_positions
+        max_sector = policy.max_per_sector
+        beta_cap = policy.portfolio_beta_cap
+
+    return max_open, max_sector, beta_cap
 
 
 @dataclass
@@ -176,7 +192,7 @@ class PortfolioRisk:
             )
 
         # 1. Max open positions
-        max_pos = settings.risk.max_open_positions
+        max_pos, max_sector, beta_cap = resolve_active_portfolio_limits()
         if len(self.open_positions) >= max_pos:
             return PortfolioCheckResult(
                 allowed=False,
@@ -187,7 +203,6 @@ class PortfolioRisk:
 
         # 2. Sector limit
         sector_count = self.get_sector_count(gics_sector)
-        max_sector = settings.risk.max_per_sector
         if sector_count >= max_sector:
             return PortfolioCheckResult(
                 allowed=False,
@@ -215,12 +230,12 @@ class PortfolioRisk:
 
         # 4. Portfolio beta cap
         current_beta = self.get_portfolio_beta()
-        if current_beta + abs(beta) > settings.risk.portfolio_beta_cap:
+        if current_beta + abs(beta) > beta_cap:
             return PortfolioCheckResult(
                 allowed=False,
                 reason=(
                     f"portfolio beta {current_beta:.2f} + {abs(beta):.2f} "
-                    f"would exceed cap {settings.risk.portfolio_beta_cap}"
+                    f"would exceed cap {beta_cap}"
                 ),
                 sector_count=sector_count,
                 max_correlation=max_corr,

@@ -6,12 +6,12 @@ passed the mechanical 9-check signal gate. Replaces ML models with LLM
 judgment for nuanced, context-aware trade evaluation.
 
 Usage:
-    from strategy.ai_verdict import ai_verdict
+    from strategy.ai_verdict import ai_verdict, is_ai_trade_approved
 
     result = await ai_verdict.evaluate(
         ticker="AAPL", price=185.50, technicals={...}, ...
     )
-    if result.conviction >= settings.ai_verdict.min_conviction:
+    if is_ai_trade_approved(result, settings.ai_verdict.min_conviction):
         # proceed with trade
 """
 
@@ -30,6 +30,8 @@ from config.settings import settings
 from core.ai_budget import check_daily_budget, compute_cost, log_api_usage
 
 logger = logging.getLogger(__name__)
+
+APPROVING_RECOMMENDATIONS = {"buy", "strong_buy"}
 
 # ---------------------------------------------------------------------------
 # Result dataclass
@@ -63,7 +65,14 @@ _SYSTEM_PROMPT = (
     "coherent, not contradictory. A bullish thesis paired with a long call is "
     "coherent, not contradictory. Analyst consensus and long-term fundamentals "
     "are context, not automatic vetoes, for short-horizon technical options "
-    "swings. "
+    "swings. Recommendation labels refer to the proposed trade expression, not "
+    "to bullishness or bearishness of the underlying. For BUY PUT, a 'buy' or "
+    "'strong_buy' recommendation means approve buying the put, not bullishness "
+    "on the stock. Use 'buy' or 'strong_buy' only when you would execute the "
+    "exact described option trade. Use 'neutral' or 'avoid' when you would not "
+    "execute the exact described trade. Prioritize near-term technical setup and "
+    "option tradeability over long-term fundamental disagreement for short-horizon "
+    "options swings. "
     "Return ONLY valid JSON with no markdown formatting, no code fences, "
     "and no extra text."
 )
@@ -102,6 +111,8 @@ Current Regime: {regime}
 {gate_checks_text}
 
 Based on ALL the above data, evaluate this trade signal.
+Recommendation labels approve or reject the proposed trade expression.
+For BUY PUT, 'buy' means buy the put, not bullish on the underlying.
 Return JSON exactly like this (no other text):
 {{"conviction": <0-100>, "recommendation": "<strong_buy|buy|neutral|avoid>", "reasoning": "<2-3 sentences>", "key_risk": "<single biggest risk>"}}
 """
@@ -331,6 +342,19 @@ def _parse_verdict_json(text: str) -> dict[str, Any]:
 
     # Complete failure
     raise ValueError(f"Could not parse verdict from response: {text[:200]}")
+
+
+def is_approving_recommendation(recommendation: str | None) -> bool:
+    """Return True when the model explicitly approves the trade expression."""
+    return str(recommendation or "").lower() in APPROVING_RECOMMENDATIONS
+
+
+def is_ai_trade_approved(result: "AIVerdictResult", min_conviction: int) -> bool:
+    """Return True when conviction and recommendation both approve the trade."""
+    return (
+        result.conviction >= min_conviction
+        and is_approving_recommendation(result.recommendation)
+    )
 
 
 # ---------------------------------------------------------------------------

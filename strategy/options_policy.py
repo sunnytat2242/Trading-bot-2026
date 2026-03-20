@@ -21,6 +21,9 @@ class OptionsModePolicy:
     mode_name: str
     max_risk_per_trade_pct: float
     force_market_entry: bool
+    max_open_positions: int
+    max_per_sector: int
+    portfolio_beta_cap: float
     min_dte: int
     max_dte: int
     preferred_dte_min: int
@@ -35,6 +38,8 @@ class OptionsModePolicy:
     min_daily_volume: int
     min_confirming_indicators: int
     min_ai_conviction: int
+    min_underlying_price: float
+    min_underlying_adv20: float
     max_strike_distance_pct: float
     strike_distance_weight: float
     dte_weight: float
@@ -67,23 +72,28 @@ def resolve_options_policy(
     if resolved_mode == "aggressive":
         return OptionsModePolicy(
             mode_name="aggressive",
-            max_risk_per_trade_pct=0.05,
-            force_market_entry=True,
-            min_dte=7,
-            max_dte=35,
+            max_risk_per_trade_pct=0.02,
+            force_market_entry=False,
+            max_open_positions=8,
+            max_per_sector=2,
+            portfolio_beta_cap=5.0,
+            min_dte=5,
+            max_dte=45,
             preferred_dte_min=10,
-            preferred_dte_max=24,
-            delta_min=0.35,
-            delta_max=0.60,
+            preferred_dte_max=30,
+            delta_min=0.25,
+            delta_max=0.70,
             target_delta=0.45,
-            max_spread_pct=0.12,
-            max_spread_abs_floor=0.20,
-            max_spread_abs_mid_multiplier=0.06,
-            min_open_interest=500,
-            min_daily_volume=100,
+            max_spread_pct=0.10,
+            max_spread_abs_floor=0.25,
+            max_spread_abs_mid_multiplier=0.08,
+            min_open_interest=250,
+            min_daily_volume=50,
             min_confirming_indicators=1,
-            min_ai_conviction=50,
-            max_strike_distance_pct=0.10,
+            min_ai_conviction=35,
+            min_underlying_price=15.0,
+            min_underlying_adv20=50_000_000.0,
+            max_strike_distance_pct=0.15,
             strike_distance_weight=100,
             dte_weight=1.0,
             delta_weight=10,
@@ -106,6 +116,9 @@ def resolve_options_policy(
             mode_name="stable",
             max_risk_per_trade_pct=cfg.risk.max_risk_per_trade_pct,
             force_market_entry=False,
+            max_open_positions=cfg.risk.max_open_positions,
+            max_per_sector=cfg.risk.max_per_sector,
+            portfolio_beta_cap=cfg.risk.portfolio_beta_cap,
             min_dte=14,
             max_dte=30,
             preferred_dte_min=18,
@@ -120,6 +133,8 @@ def resolve_options_policy(
             min_daily_volume=250,
             min_confirming_indicators=3,
             min_ai_conviction=65,
+            min_underlying_price=20.0,
+            min_underlying_adv20=100_000_000.0,
             max_strike_distance_pct=0.07,
             strike_distance_weight=120,
             dte_weight=1.5,
@@ -138,3 +153,13 @@ def resolve_options_policy(
         )
 
     raise ValueError(f"Unknown options mode: {resolved_mode}")
+
+
+def is_aggressive_paper_options_mode(
+    settings_obj: Optional["Settings"] = None,
+) -> bool:
+    """Return True when the active lane is paper + aggressive options."""
+    cfg = settings_obj or settings
+    if not cfg.is_paper or cfg.trade_mode != "options":
+        return False
+    return resolve_options_policy(settings_obj=cfg).mode_name == "aggressive"

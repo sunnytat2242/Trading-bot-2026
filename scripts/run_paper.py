@@ -1318,8 +1318,9 @@ async def _fetch_live_option_quote(
     """
     Fetch a live option quote via the market-data provider for order execution.
 
-    Uses market_data_provider.get_option_chain() to find the best ATM contract
-    in the 14-30 DTE window, then returns a structured OptionQuote.
+    Uses market_data_provider.get_option_chain() to find the best tradeable
+    contract inside the active options policy window, then returns a structured
+    OptionQuote.
 
     Works with both Alpaca (/v1beta1/options/snapshots) and IBKR
     (reqSecDefOptParams + reqMktData). Broker is selected at runtime.
@@ -1331,15 +1332,16 @@ async def _fetch_live_option_quote(
         right = "C" if sig.option_type == OptionType.CALL else "P"
         today = date.today()
         policy = policy or resolve_options_policy(settings_obj=settings)
+        effective_underlying_price = max(float(price or 0.0), 0.01)
 
         snapshots = await market_data_provider.get_option_chain(sig.ticker)
         if not snapshots:
             logger.warning(f"No option chain for {sig.ticker} from {market_data_provider.provider_name}")
             return None
 
-        # Select the best contract using practical liquidity constraints. We keep
-        # the percentage spread limit strict, but avoid over-penalizing expensive
-        # contracts with the same flat absolute-spread cap used for cheap options.
+        # Select the best contract using practical liquidity constraints. Restrict
+        # to the nearest valid expiries first, then score candidates with soft
+        # penalties instead of hard-rejecting every near-miss on delta/OI/volume.
         best = None
         best_score = float("inf")
         rejection_counts: dict[str, int] = {}
@@ -1354,6 +1356,8 @@ async def _fetch_live_option_quote(
                 return float(policy.preferred_dte_min - dte_value)
             return float(dte_value - policy.preferred_dte_max)
 
+        target_dte = (policy.preferred_dte_min + policy.preferred_dte_max) / 2
+        right_filtered: list[tuple[object, int]] = []
         for snap in snapshots:
             c = snap.contract
             if c.right.upper() != right:
@@ -1362,6 +1366,28 @@ async def _fetch_live_option_quote(
             dte = (c.expiry - today).days
             if dte < policy.min_dte or dte > policy.max_dte:
                 reject("dte")
+                continue
+            right_filtered.append((snap, dte))
+
+        if not right_filtered:
+            logger.warning(
+                "No suitable ATM option contract found for %s %s (rejections=%s)",
+                sig.ticker,
+                right,
+                rejection_counts,
+            )
+            return None
+
+        preferred_expiries = sorted(
+            {snap.contract.expiry for snap, _dte in right_filtered},
+            key=lambda expiry: abs((expiry - today).days - target_dte),
+        )[:3]
+        preferred_expiry_set = set(preferred_expiries)
+
+        for snap, dte in right_filtered:
+            c = snap.contract
+            if c.expiry not in preferred_expiry_set:
+                reject("expiry_rank")
                 continue
             if snap.bid is None or snap.ask is None or snap.bid <= 0 or snap.ask <= 0:
                 reject("bad_bidask")
@@ -1376,21 +1402,6 @@ async def _fetch_live_option_quote(
             )
             raw_volume = getattr(snap, "volume", None)
             volume = int(raw_volume) if raw_volume is not None else None
-            if delta is None:
-                reject("no_delta")
-                continue
-            if not (policy.delta_min <= delta <= policy.delta_max):
-                reject("delta_range")
-                continue
-            if (
-                open_interest is not None
-                and open_interest < policy.min_open_interest
-            ):
-                reject("open_interest")
-                continue
-            if volume is not None and 0 < volume < policy.min_daily_volume:
-                reject("volume")
-                continue
             if spread_pct > policy.max_spread_pct:
                 reject("spread_pct")
                 continue
@@ -1404,18 +1415,48 @@ async def _fetch_live_option_quote(
             if spread > effective_max_spread_abs:
                 reject("spread_abs")
                 continue
+            if (volume or 0) <= 0 and (open_interest or 0) <= 0:
+                reject("no_liquidity_signal")
+                continue
+            min_volume_floor = max(1, policy.min_daily_volume // 5)
+            min_open_interest_floor = max(1, policy.min_open_interest // 4)
+            if (volume or 0) < min_volume_floor and (open_interest or 0) < min_open_interest_floor:
+                reject("insufficient_liquidity_floor")
+                continue
 
             dte_penalty = dte_penalty_for(dte)
-            strike_dist = abs(c.strike - price)
-            if strike_dist > price * policy.max_strike_distance_pct:
+            strike_dist = abs(c.strike - effective_underlying_price)
+            if strike_dist > effective_underlying_price * policy.max_strike_distance_pct:
                 reject("strike_dist")
                 continue
+            delta_penalty = 0.0
+            if delta is None:
+                delta_penalty += policy.delta_weight * 0.5
+            else:
+                delta_penalty += abs(delta - policy.target_delta) * policy.delta_weight
+                if delta < policy.delta_min or delta > policy.delta_max:
+                    delta_penalty += policy.delta_weight * 0.5
+
+            liquidity_penalty = 0.0
+            if volume is None or volume <= 0:
+                liquidity_penalty += policy.volume_penalty_no_print
+            elif volume < policy.min_daily_volume:
+                liquidity_penalty += (
+                    (policy.min_daily_volume - volume)
+                    / max(policy.min_daily_volume, 1)
+                )
+            if open_interest is not None and open_interest < policy.min_open_interest:
+                liquidity_penalty += (
+                    (policy.min_open_interest - open_interest)
+                    / max(policy.min_open_interest, 1)
+                )
+
             score = (
-                (strike_dist / price) * policy.strike_distance_weight
+                (strike_dist / effective_underlying_price) * policy.strike_distance_weight
                 + dte_penalty * policy.dte_weight
-                + abs(delta - policy.target_delta) * policy.delta_weight
+                + delta_penalty
                 + spread_pct * policy.spread_pct_weight
-                + (0.0 if (volume or 0) > 0 else policy.volume_penalty_no_print)
+                + liquidity_penalty
             )
             if score < best_score:
                 best_score = score

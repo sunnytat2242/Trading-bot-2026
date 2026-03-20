@@ -17,6 +17,7 @@ from typing import Any, Optional
 
 from config.settings import settings
 from core.models import Signal, RiskState, Direction
+from strategy.options_policy import is_aggressive_paper_options_mode, resolve_options_policy
 
 logger = logging.getLogger(__name__)
 
@@ -115,9 +116,7 @@ class PortfolioConstructor:
             )
             return []
 
-        max_open = settings.risk.max_open_positions
-        max_sector = settings.risk.max_per_sector
-        beta_cap = settings.risk.portfolio_beta_cap
+        max_open, max_sector, beta_cap = resolve_active_portfolio_limits()
         resolved_max_risk_pct = (
             settings.risk.max_risk_per_trade_pct
             if max_risk_pct is None
@@ -143,6 +142,8 @@ class PortfolioConstructor:
                 continue
 
         scored.sort(key=lambda x: x[0], reverse=True)
+        if is_aggressive_paper_options_mode(settings_obj=settings):
+            scored = _interleave_by_thesis_direction(scored)
         logger.info(
             f"Portfolio constructor: {len(scored)} candidates scored, "
             f"{current_open}/{max_open} positions open"
@@ -230,3 +231,36 @@ class PortfolioConstructor:
 
 # ---- Singleton ----
 portfolio_constructor = PortfolioConstructor()
+
+
+def resolve_active_portfolio_limits() -> tuple[int, int, float]:
+    """Return the portfolio caps for the active trade mode."""
+    max_open = settings.risk.max_open_positions
+    max_sector = settings.risk.max_per_sector
+    beta_cap = settings.risk.portfolio_beta_cap
+
+    if settings.trade_mode == "options":
+        policy = resolve_options_policy(settings_obj=settings)
+        max_open = policy.max_open_positions
+        max_sector = policy.max_per_sector
+        beta_cap = policy.portfolio_beta_cap
+
+    return max_open, max_sector, beta_cap
+
+
+def _interleave_by_thesis_direction(
+    scored: list[tuple[float, Signal, int]],
+) -> list[tuple[float, Signal, int]]:
+    """Alternate bullish and bearish candidates to avoid one-sided clustering."""
+    bullish = [item for item in scored if item[1].resolved_thesis_direction == Direction.LONG]
+    bearish = [item for item in scored if item[1].resolved_thesis_direction == Direction.SHORT]
+    if not bullish or not bearish:
+        return scored
+
+    interleaved: list[tuple[float, Signal, int]] = []
+    while bullish or bearish:
+        if bullish:
+            interleaved.append(bullish.pop(0))
+        if bearish:
+            interleaved.append(bearish.pop(0))
+    return interleaved
