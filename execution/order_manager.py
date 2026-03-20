@@ -20,7 +20,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Optional
 
-from ib_insync import LimitOrder, Option, Trade
+from ib_insync import LimitOrder, MarketOrder, Option, Trade
 
 from config.settings import settings
 from core.events import event_bus, EventType
@@ -32,6 +32,7 @@ from data.brokers.alpaca import AlpacaBroker
 from data.execution import execution_broker
 from data.ibkr_connector import ibkr
 from db.connection import db
+from strategy.options_policy import resolve_options_policy
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +41,27 @@ logger = logging.getLogger(__name__)
 # This prevents accidental real-money trades when connected to a live TWS
 # session for market data access.
 PAPER_ACCOUNT_PREFIX = "DU"
+
+
+def _aggressive_options_force_market_entry() -> bool:
+    return (
+        settings.trade_mode == "options"
+        and resolve_options_policy().force_market_entry
+    )
+
+
+def _extract_alpaca_filled_quantity(order: dict) -> int:
+    try:
+        return int(float(order.get("filled_qty", 0) or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _extract_alpaca_fill_price(order: dict) -> float:
+    try:
+        return float(order.get("filled_avg_price", 0) or 0)
+    except (TypeError, ValueError):
+        return 0.0
 
 
 def _assert_paper_account() -> None:
@@ -144,18 +166,13 @@ class OrderManager:
         """
         Resolve Alpaca option entry order parameters.
 
-        In paper aggressive options mode, marketable entries use market orders
-        to avoid paper-simulator limit-order starvation on tight spreads.
-        All other paths keep the existing limit-order behavior.
+        Aggressive options entries always route as market orders.
+        Stable options keep the existing limit-order behavior.
         """
         del spread_pct  # reserved for future spread-sensitive routing
 
-        if (
-            settings.is_paper
-            and settings.trade_mode == "options"
-            and settings.options.options_mode == "aggressive"
-            and action == OrderAction.MARKETABLE_LIMIT
-        ):
+        if _aggressive_options_force_market_entry():
+            del action
             return "market", None
 
         return "limit", limit_price
@@ -168,10 +185,56 @@ class OrderManager:
         """Whether a passive Alpaca option entry should escalate once to market."""
         return (
             settings.is_paper
-            and settings.trade_mode == "options"
             and settings.options.options_mode == "aggressive"
+            and not _aggressive_options_force_market_entry()
+            and settings.trade_mode == "options"
             and action == OrderAction.PASSIVE_LIMIT
             and spread_pct <= _PASSIVE_RETRY_MARKET_MAX_SPREAD_PCT
+        )
+
+    async def _record_alpaca_partial_option_fill(
+        self,
+        *,
+        order_id: str,
+        requested_contracts: int,
+        limit_price: float,
+        signal: Signal,
+        leg: str,
+        action_taken: str,
+        reason: str,
+    ) -> Optional[OrderResult]:
+        if not hasattr(alpaca_conn, "get_order"):
+            return None
+        order = await alpaca_conn.get_order(order_id)
+        filled_qty = _extract_alpaca_filled_quantity(order)
+        fill_price = _extract_alpaca_fill_price(order)
+        if filled_qty <= 0 or fill_price <= 0:
+            return None
+
+        slippage = round(fill_price - limit_price, 4)
+        trade_id = await self._record_trade_entry(
+            signal=signal,
+            fill_price=fill_price,
+            contracts=filled_qty,
+            slippage=slippage,
+            leg=leg,
+        )
+        logger.warning(
+            f"Option entry partially filled before timeout: {signal.ticker} "
+            f"{filled_qty}/{requested_contracts}x @ ${fill_price:.2f} "
+            f"(trade_id={trade_id})"
+        )
+        return OrderResult(
+            success=True,
+            trade_id=trade_id,
+            fill_price=fill_price,
+            contracts=filled_qty,
+            slippage=slippage,
+            action_taken=action_taken,
+            reason=reason,
+            broker_order_id=order_id,
+            requested_qty=requested_contracts,
+            filled_qty=filled_qty,
         )
 
     def _build_ib_contract(self, signal: Signal) -> Option:
@@ -372,7 +435,11 @@ class OrderManager:
         # Build contract and order
         contract = self._build_ib_contract(signal)
         side = "BUY" if signal.direction == Direction.LONG else "SELL"
-        order = LimitOrder(side, contracts, limit_price)
+        order = (
+            MarketOrder(side, contracts)
+            if _aggressive_options_force_market_entry()
+            else LimitOrder(side, contracts, limit_price)
+        )
 
         try:
             # SAFETY: Block orders on live accounts
@@ -380,8 +447,10 @@ class OrderManager:
 
             # Place order via IBKR
             logger.info(
-                f"Placing {action.value} entry: {side} {contracts}x "
-                f"{ticker} @ {limit_price:.2f} (mid={option_quote.mid:.2f} "
+                f"Placing {order.__class__.__name__}/{action.value} entry: {side} {contracts}x "
+                f"{ticker} @ "
+                f"{'market' if isinstance(order, MarketOrder) else f'{limit_price:.2f}'} "
+                f"(mid={option_quote.mid:.2f} "
                 f"spread={spread_pct:.1%})"
             )
             trade = ibkr.ib.placeOrder(contract, order)
@@ -822,6 +891,18 @@ class OrderManager:
                     action_taken=action.value, reason="filled",
                     broker_order_id=order_id, requested_qty=contracts, filled_qty=contracts,
                 )
+            partial_fill_result = await self._record_alpaca_partial_option_fill(
+                order_id=order_id,
+                requested_contracts=contracts,
+                limit_price=limit_price,
+                signal=entry_signal,
+                leg=leg,
+                action_taken=action.value,
+                reason="partial_fill_timeout",
+            )
+            if partial_fill_result is not None:
+                await execution_broker.cancel_order(order_id)
+                return partial_fill_result
             elif self._should_retry_alpaca_option_entry_as_market(action, spread_pct):
                 await execution_broker.cancel_order(order_id)
                 logger.warning(
@@ -882,6 +963,18 @@ class OrderManager:
                         requested_qty=contracts,
                         filled_qty=contracts,
                     )
+                partial_retry_fill = await self._record_alpaca_partial_option_fill(
+                    order_id=retry_order_id,
+                    requested_contracts=contracts,
+                    limit_price=limit_price,
+                    signal=entry_signal,
+                    leg=leg,
+                    action_taken=f"{action.value}_retry_market",
+                    reason="partial_fill_timeout_after_retry",
+                )
+                if partial_retry_fill is not None:
+                    await execution_broker.cancel_order(retry_order_id)
+                    return partial_retry_fill
 
                 await execution_broker.cancel_order(retry_order_id)
                 logger.warning(f"Option entry retry timeout for {ticker} — cancelled")

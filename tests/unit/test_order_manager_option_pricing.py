@@ -71,7 +71,7 @@ def test_passive_option_limit_stays_at_mid():
     assert limit_price == 3.14
 
 
-def test_marketable_alpaca_option_entry_uses_market_in_aggressive_paper_mode():
+def test_marketable_alpaca_option_entry_uses_market_in_aggressive_mode():
     om = OrderManager()
 
     with _temporary_trade_settings(mode="paper", trade_mode="options", options_mode="aggressive"):
@@ -99,7 +99,7 @@ def test_marketable_alpaca_option_entry_keeps_limit_in_stable_mode():
     assert limit_price == 5.63
 
 
-def test_passive_alpaca_option_entry_keeps_limit_in_aggressive_mode():
+def test_passive_alpaca_option_entry_uses_market_in_aggressive_mode():
     om = OrderManager()
 
     with _temporary_trade_settings(mode="paper", trade_mode="options", options_mode="aggressive"):
@@ -109,11 +109,11 @@ def test_passive_alpaca_option_entry_keeps_limit_in_aggressive_mode():
             limit_price=4.56,
         )
 
-    assert order_type == "limit"
-    assert limit_price == 4.56
+    assert order_type == "market"
+    assert limit_price is None
 
 
-def test_marketable_alpaca_option_entry_keeps_limit_outside_paper_mode():
+def test_marketable_alpaca_option_entry_uses_market_in_live_aggressive_mode():
     om = OrderManager()
 
     with _temporary_trade_settings(mode="live", trade_mode="options", options_mode="aggressive"):
@@ -123,8 +123,8 @@ def test_marketable_alpaca_option_entry_keeps_limit_outside_paper_mode():
             limit_price=5.63,
         )
 
-    assert order_type == "limit"
-    assert limit_price == 5.63
+    assert order_type == "market"
+    assert limit_price is None
 
 
 def _make_signal(
@@ -354,7 +354,7 @@ async def test_execute_option_entry_enriches_missing_signal_expiry_from_option_q
 
 
 @pytest.mark.asyncio
-async def test_execute_option_entry_retries_passive_aggressive_paper_as_market(monkeypatch):
+async def test_execute_option_entry_does_not_retry_when_aggressive_already_uses_market(monkeypatch):
     import execution.order_manager as om_mod
 
     om = OrderManager()
@@ -371,11 +371,8 @@ async def test_execute_option_entry_retries_passive_aggressive_paper_as_market(m
         return True
 
     async def fake_wait_for_fill(order_id, timeout_sec):
-        if order_id == "order-1":
-            return False, 0.0
-        if order_id == "order-2":
-            return True, 1.10
-        raise AssertionError(f"unexpected order id {order_id}")
+        assert order_id == "order-1"
+        return False, 0.0
 
     async def fake_record_trade_entry(**kwargs):
         return 105
@@ -396,10 +393,70 @@ async def test_execute_option_entry_retries_passive_aggressive_paper_as_market(m
     with _temporary_trade_settings(mode="paper", trade_mode="options", options_mode="aggressive"):
         result = await om.execute_option_entry(signal, 2, quote)
 
+    assert result.success is False
+    assert [p["order_type"] for p in placements] == ["market"]
+    assert placements[0]["limit_price"] is None
+    assert cancellations == ["order-1"]
+
+
+@pytest.mark.asyncio
+async def test_execute_option_entry_records_partial_fill_on_market_timeout(monkeypatch):
+    import execution.order_manager as om_mod
+
+    om = OrderManager()
+    broker = AlpacaBroker()
+    placements: list[dict[str, object]] = []
+    cancellations: list[str] = []
+
+    async def fake_place_option_order(**kwargs):
+        placements.append(dict(kwargs))
+        return SimpleNamespace(order_id="order-1")
+
+    async def fake_cancel_order(order_id):
+        cancellations.append(order_id)
+        return True
+
+    async def fake_wait_for_fill(order_id, timeout_sec):
+        assert order_id == "order-1"
+        return False, 0.0
+
+    async def fake_get_order(order_id):
+        assert order_id == "order-1"
+        return {
+            "status": "partially_filled",
+            "filled_qty": "1",
+            "filled_avg_price": "1.12",
+        }
+
+    async def fake_record_trade_entry(**kwargs):
+        return 106
+
+    async def fake_publish(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(broker, "place_option_order", fake_place_option_order)
+    monkeypatch.setattr(broker, "cancel_order", fake_cancel_order)
+    monkeypatch.setattr(om_mod, "execution_broker", broker)
+    monkeypatch.setattr(
+        om_mod,
+        "alpaca_conn",
+        SimpleNamespace(wait_for_fill=fake_wait_for_fill, get_order=fake_get_order),
+    )
+    monkeypatch.setattr(om_mod.event_bus, "publish", fake_publish)
+    monkeypatch.setattr(om, "_record_trade_entry", fake_record_trade_entry)
+
+    signal = _make_signal(direction=Direction.LONG)
+    quote = _make_option_quote(bid=1.02, ask=1.10, option_type=OptionType.CALL)
+
+    with _temporary_trade_settings(mode="paper", trade_mode="options", options_mode="aggressive"):
+        result = await om.execute_option_entry(signal, 2, quote)
+
     assert result.success is True
-    assert [p["order_type"] for p in placements] == ["limit", "market"]
-    assert placements[0]["limit_price"] == 1.06
-    assert placements[1]["limit_price"] is None
+    assert result.contracts == 1
+    assert result.filled_qty == 1
+    assert result.requested_qty == 2
+    assert result.reason == "partial_fill_timeout"
+    assert [p["order_type"] for p in placements] == ["market"]
     assert cancellations == ["order-1"]
 
 

@@ -55,6 +55,7 @@ def calculate_position_size(
     stop_price: float,
     spread_cost: float,
     regime_multiplier: float,
+    max_risk_pct: float | None = None,
     streak_multiplier: float = 1.0,
     drawdown_multiplier: float = 1.0,
     mode_multiplier: float = 1.0,
@@ -77,8 +78,12 @@ def calculate_position_size(
         PositionSizeResult with contract count and breakdown.
     """
     # Risk budget: 1% of account (configurable)
-    max_risk_pct = settings.risk.max_risk_per_trade_pct
-    full_risk_budget = account_value * max_risk_pct
+    resolved_max_risk_pct = (
+        settings.risk.max_risk_per_trade_pct
+        if max_risk_pct is None
+        else max_risk_pct
+    )
+    full_risk_budget = account_value * resolved_max_risk_pct
 
     # Apply pyramid allocation
     allocation = PYRAMID_ALLOCATION.get(leg, 1.0)

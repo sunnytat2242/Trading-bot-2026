@@ -111,6 +111,27 @@ class TestMultipliers:
         assert aggressive.mode_multiplier == pytest.approx(1.0)
         assert stable.mode_multiplier == pytest.approx(0.85)
 
+    def test_max_risk_pct_override_increases_contract_budget(self):
+        base = calculate_position_size(
+            account_value=100_000,
+            entry_price=5.00,
+            stop_price=4.00,
+            spread_cost=0.10,
+            regime_multiplier=1.0,
+            max_risk_pct=0.01,
+        )
+        aggressive = calculate_position_size(
+            account_value=100_000,
+            entry_price=5.00,
+            stop_price=4.00,
+            spread_cost=0.10,
+            regime_multiplier=1.0,
+            max_risk_pct=0.05,
+        )
+
+        assert aggressive.risk_budget == pytest.approx(base.risk_budget * 5)
+        assert aggressive.contracts > base.contracts
+
 
 class TestPyramiding:
     def test_entry_1_gets_50pct(self):

@@ -633,8 +633,16 @@ async def run_full_scan_cycle(deps: ScanCycleDependencies) -> None:
     logger.info("Step 9: Portfolio construction...")
     account_value = (await execution_broker.get_account()).equity
     approved_for_constructor = [(sig, verdict) for sig, verdict, _, _ in macro_passed]
+    active_options_policy = options_policy or _resolve_active_options_policy()
     allocations = await portfolio_constructor.construct(
-        approved_for_constructor, risk_state, account_value,
+        approved_for_constructor,
+        risk_state,
+        account_value,
+        max_risk_pct=(
+            active_options_policy.max_risk_per_trade_pct
+            if settings.trade_mode == "options"
+            else None
+        ),
     )
 
     logger.info(f"Step 9: {len(allocations)} trades allocated")
@@ -728,6 +736,7 @@ async def run_full_scan_cycle(deps: ScanCycleDependencies) -> None:
                     stop_price=option_quote.ask * (1 - settings.options.premium_decay_stop_pct),
                     spread_cost=option_quote.ask - option_quote.bid,
                     regime_multiplier=regime_mult,
+                    max_risk_pct=active_options_policy.max_risk_per_trade_pct,
                     streak_multiplier=risk_state.size_multiplier_streak,
                     drawdown_multiplier=risk_state.size_multiplier_drawdown,
                     mode_multiplier=_resolve_active_options_position_size_multiplier(
@@ -747,7 +756,7 @@ async def run_full_scan_cycle(deps: ScanCycleDependencies) -> None:
                         quantity=size_result.contracts,
                         current_price=current_price,
                         option_quote=option_quote,
-                        risk_budget=alloc.allocated_risk_budget,
+                        risk_budget=size_result.risk_budget,
                         ai_conviction=alloc.ai_conviction,
                         allocation_reason=alloc.reason,
                         leg="entry_1",

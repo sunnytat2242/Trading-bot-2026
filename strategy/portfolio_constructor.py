@@ -74,6 +74,7 @@ class PortfolioConstructor:
         approved_signals: list[tuple],  # list of (Signal, AIVerdictResult) tuples
         risk_state: RiskState,
         account_value: float,
+        max_risk_pct: Optional[float] = None,
     ) -> list[AllocationResult]:
         """
         Rank and allocate capital to AI-approved signals.
@@ -117,7 +118,11 @@ class PortfolioConstructor:
         max_open = settings.risk.max_open_positions
         max_sector = settings.risk.max_per_sector
         beta_cap = settings.risk.portfolio_beta_cap
-        max_risk_pct = settings.risk.max_risk_per_trade_pct
+        resolved_max_risk_pct = (
+            settings.risk.max_risk_per_trade_pct
+            if max_risk_pct is None
+            else max_risk_pct
+        )
 
         # Track constraints as we allocate
         current_open = risk_state.open_positions
@@ -182,7 +187,7 @@ class PortfolioConstructor:
                 continue
 
             # Constraint 4: available capital
-            risk_budget = account_value * max_risk_pct * size_mult
+            risk_budget = account_value * resolved_max_risk_pct * size_mult
             if total_allocated + risk_budget > account_value:
                 logger.debug(
                     f"Skip {ticker}: insufficient capital "

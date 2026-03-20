@@ -19,6 +19,8 @@ if TYPE_CHECKING:
 @dataclass(frozen=True)
 class OptionsModePolicy:
     mode_name: str
+    max_risk_per_trade_pct: float
+    force_market_entry: bool
     min_dte: int
     max_dte: int
     preferred_dte_min: int
@@ -65,6 +67,8 @@ def resolve_options_policy(
     if resolved_mode == "aggressive":
         return OptionsModePolicy(
             mode_name="aggressive",
+            max_risk_per_trade_pct=0.05,
+            force_market_entry=True,
             min_dte=7,
             max_dte=35,
             preferred_dte_min=10,
@@ -100,6 +104,8 @@ def resolve_options_policy(
     if resolved_mode == "stable":
         return OptionsModePolicy(
             mode_name="stable",
+            max_risk_per_trade_pct=cfg.risk.max_risk_per_trade_pct,
+            force_market_entry=False,
             min_dte=14,
             max_dte=30,
             preferred_dte_min=18,
