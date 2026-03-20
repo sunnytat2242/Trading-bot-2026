@@ -41,6 +41,13 @@ class OptionsModePolicy:
     volume_penalty_no_print: float
     position_size_multiplier: float
     min_remaining_dte_exit: int
+    first_profit_trim_gain_pct: float
+    first_profit_trim_fraction: float
+    second_profit_trim_gain_pct: float
+    second_profit_trim_fraction: float
+    final_profit_exit_gain_pct: float
+    post_trim_giveback_exit_pct: float
+    low_dte_post_trim_giveback_exit_pct: float
 
 
 def resolve_options_policy(
@@ -80,6 +87,14 @@ def resolve_options_policy(
             volume_penalty_no_print=2.0,
             position_size_multiplier=1.0,
             min_remaining_dte_exit=5,
+            # Strategy C: realize profits quickly instead of running a ladder.
+            first_profit_trim_gain_pct=0.15,
+            first_profit_trim_fraction=1.0,
+            second_profit_trim_gain_pct=0.35,
+            second_profit_trim_fraction=0.50,
+            final_profit_exit_gain_pct=1.00,
+            post_trim_giveback_exit_pct=0.10,
+            low_dte_post_trim_giveback_exit_pct=0.05,
         )
 
     if resolved_mode == "stable":
@@ -107,6 +122,13 @@ def resolve_options_policy(
             volume_penalty_no_print=4.0,
             position_size_multiplier=0.85,
             min_remaining_dte_exit=7,
+            first_profit_trim_gain_pct=0.25,
+            first_profit_trim_fraction=0.25,
+            second_profit_trim_gain_pct=0.50,
+            second_profit_trim_fraction=0.50,
+            final_profit_exit_gain_pct=1.00,
+            post_trim_giveback_exit_pct=0.12,
+            low_dte_post_trim_giveback_exit_pct=0.08,
         )
 
     raise ValueError(f"Unknown options mode: {resolved_mode}")

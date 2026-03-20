@@ -94,6 +94,7 @@ _BROKER_NAME: str = settings.broker or ("alpaca" if settings.alpaca.enabled else
 # multiplier strings already hit ("1x", "2x", "3x", "5x").
 _profit_targets_hit: dict[int, set] = {}
 _premium_quote_miss_counts: dict[int, int] = {}
+_option_peak_premiums: dict[int, float] = {}
 
 # Earnings proximity cache — ticker → (nearest_earnings_date | None, fetched_at)
 # TTL: 4 hours. Prevents hammering Finnhub once per monitor loop iteration.
@@ -278,6 +279,7 @@ async def _check_option_profit_targets(
     current_premium: float,
     remaining_contracts: int,
     *,
+    remaining_dte: int | None = None,
     options_policy: "OptionsModePolicy | None" = None,
 ) -> None:
     """Option-aware profit ladder for long-premium options."""
@@ -293,38 +295,116 @@ async def _check_option_profit_targets(
     gain_pct = (current_premium / stop.entry_premium) - 1.0
     hits = _profit_targets_hit.setdefault(trade_id, set())
 
-    if gain_pct >= 0.25 and "opt_25" not in hits:
-        hits.add("opt_25")
+    first_hit_key = "opt_first_trim"
+    second_hit_key = "opt_second_trim"
+    final_hit_key = "opt_final_exit"
+    effective_giveback_exit_pct = policy.post_trim_giveback_exit_pct
+    if remaining_dte is not None and int(remaining_dte) <= (policy.min_remaining_dte_exit + 2):
+        effective_giveback_exit_pct = min(
+            effective_giveback_exit_pct,
+            policy.low_dte_post_trim_giveback_exit_pct,
+        )
+
+    # Strategy C for aggressive mode is a full exit on the first profit hit,
+    # so single-lot trades never enter runner logic.
+    if remaining_contracts == 1 and gain_pct >= policy.first_profit_trim_gain_pct and first_hit_key not in hits:
+        hits.add(first_hit_key)
+        success = await _exit_trade(
+            trade_id,
+            1,
+            "premium_profit_full_exit",
+            is_partial=False,
+        )
+        if success:
+            _profit_targets_hit.pop(trade_id, None)
+            _premium_quote_miss_counts.pop(trade_id, None)
+            _option_peak_premiums.pop(trade_id, None)
+            stop_manager.remove_stops(trade_id)
+            pyramid_manager.remove(trade_id)
+        else:
+            hits.discard(first_hit_key)
+        return
+
+    # Multi-lot aggressive trades also fully exit on the first profit hit when
+    # the mode policy sets first_profit_trim_fraction to 1.0.
+    if gain_pct >= policy.first_profit_trim_gain_pct and first_hit_key not in hits:
+        hits.add(first_hit_key)
         if remaining_contracts >= 2:
-            contracts_to_exit = max(1, int(math.ceil(remaining_contracts * 0.25)))
+            contracts_to_exit = max(
+                1,
+                int(math.ceil(remaining_contracts * policy.first_profit_trim_fraction)),
+            )
+            is_full_exit = contracts_to_exit >= remaining_contracts
             success = await _exit_trade(
-                trade_id, contracts_to_exit, "premium_profit_25pct", is_partial=True
+                trade_id,
+                contracts_to_exit,
+                "premium_profit_first_trim" if not is_full_exit else "premium_profit_full_exit",
+                is_partial=not is_full_exit,
             )
             if not success:
-                hits.discard("opt_25")
+                hits.discard(first_hit_key)
+            elif is_full_exit:
+                _profit_targets_hit.pop(trade_id, None)
+                _premium_quote_miss_counts.pop(trade_id, None)
+                _option_peak_premiums.pop(trade_id, None)
+                stop_manager.remove_stops(trade_id)
+                pyramid_manager.remove(trade_id)
+                return
+            else:
+                _option_peak_premiums[trade_id] = max(
+                    current_premium,
+                    _option_peak_premiums.get(trade_id, current_premium),
+                )
+    elif first_hit_key in hits:
+        peak_premium = max(_option_peak_premiums.get(trade_id, current_premium), current_premium)
+        _option_peak_premiums[trade_id] = peak_premium
+        if peak_premium > 0:
+            giveback_pct = 1.0 - (current_premium / peak_premium)
+            if (
+                giveback_pct >= effective_giveback_exit_pct
+                and gain_pct > 0
+                and remaining_contracts > 0
+            ):
+                success = await _exit_trade(
+                    trade_id,
+                    remaining_contracts,
+                    "premium_giveback_after_trim",
+                    is_partial=False,
+                )
+                if success:
+                    _profit_targets_hit.pop(trade_id, None)
+                    _premium_quote_miss_counts.pop(trade_id, None)
+                    _option_peak_premiums.pop(trade_id, None)
+                    stop_manager.remove_stops(trade_id)
+                    pyramid_manager.remove(trade_id)
+                    return
 
-    if gain_pct >= 0.50 and "opt_50" not in hits:
-        hits.add("opt_50")
-        contracts_to_exit = max(1, int(math.ceil(remaining_contracts * 0.50)))
+    if gain_pct >= policy.second_profit_trim_gain_pct and second_hit_key not in hits:
+        hits.add(second_hit_key)
+        contracts_to_exit = max(
+            1,
+            int(math.ceil(remaining_contracts * policy.second_profit_trim_fraction)),
+        )
         success = await _exit_trade(
             trade_id,
             min(contracts_to_exit, remaining_contracts),
-            "premium_profit_50pct",
+            "premium_profit_second_trim",
             is_partial=remaining_contracts > 1,
         )
         if not success:
-            hits.discard("opt_50")
+            hits.discard(second_hit_key)
 
-    if gain_pct >= 1.00 and "opt_100" not in hits:
-        hits.add("opt_100")
+    if gain_pct >= policy.final_profit_exit_gain_pct and final_hit_key not in hits:
+        hits.add(final_hit_key)
         success = await _exit_trade(trade_id, remaining_contracts, "premium_profit_100pct", is_partial=False)
         if success:
             _profit_targets_hit.pop(trade_id, None)
             _premium_quote_miss_counts.pop(trade_id, None)
+            _option_peak_premiums.pop(trade_id, None)
             stop_manager.remove_stops(trade_id)
             pyramid_manager.remove(trade_id)
         else:
-            hits.discard("opt_100")
+            hits.discard(final_hit_key)
 
 
 async def _execute_pyramid_add(
@@ -905,6 +985,7 @@ async def _monitor_open_positions() -> None:
                             stop,
                             current_premium,
                             remaining_contracts,
+                            remaining_dte=int(trade_dte) if trade_dte is not None else None,
                             options_policy=resolve_options_policy(settings_obj=settings),
                         )
 

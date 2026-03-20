@@ -36,6 +36,13 @@ def test_default_aggressive_policy_matches_current_options_defaults():
     assert policy.volume_penalty_no_print == 2.0
     assert policy.position_size_multiplier == 1.0
     assert policy.min_remaining_dte_exit == 5
+    assert policy.first_profit_trim_gain_pct == 0.15
+    assert policy.first_profit_trim_fraction == 1.0
+    assert policy.second_profit_trim_gain_pct == 0.35
+    assert policy.second_profit_trim_fraction == 0.50
+    assert policy.final_profit_exit_gain_pct == 1.00
+    assert policy.post_trim_giveback_exit_pct == 0.10
+    assert policy.low_dte_post_trim_giveback_exit_pct == 0.05
 
 
 def test_stable_policy_is_defined_but_not_defaulted():
@@ -64,6 +71,13 @@ def test_stable_policy_is_defined_but_not_defaulted():
     assert policy.volume_penalty_no_print == 4.0
     assert policy.position_size_multiplier == 0.85
     assert policy.min_remaining_dte_exit == 7
+    assert policy.first_profit_trim_gain_pct == 0.25
+    assert policy.first_profit_trim_fraction == 0.25
+    assert policy.second_profit_trim_gain_pct == 0.50
+    assert policy.second_profit_trim_fraction == 0.50
+    assert policy.final_profit_exit_gain_pct == 1.00
+    assert policy.post_trim_giveback_exit_pct == 0.12
+    assert policy.low_dte_post_trim_giveback_exit_pct == 0.08
 
 
 def test_unknown_policy_mode_fails_clearly():
