@@ -41,6 +41,7 @@ SEED_INSTRUMENTS = [
     ("MSFT", "Microsoft Corp.", "Information Technology", "Systems Software"),
     ("AMZN", "Amazon.com Inc.", "Consumer Discretionary", "Internet & Direct Marketing"),
     ("NVDA", "NVIDIA Corp.", "Information Technology", "Semiconductors"),
+    ("GOOG", "Alphabet Inc. Class C", "Communication Services", "Interactive Media"),
     ("GOOGL", "Alphabet Inc. Class A", "Communication Services", "Interactive Media"),
     ("META", "Meta Platforms Inc.", "Communication Services", "Interactive Media"),
     ("TSLA", "Tesla Inc.", "Consumer Discretionary", "Automobile Manufacturers"),
@@ -62,6 +63,10 @@ SEED_INSTRUMENTS = [
     ("SHOP", "Shopify Inc.", "Information Technology", "Application Software"),
     ("UBER", "Uber Technologies", "Industrials", "Ground Transportation"),
     ("COIN", "Coinbase Global", "Financials", "Financial Exchanges"),
+    ("MSTR", "Strategy Inc.", "Information Technology", "Application Software"),
+    ("ORCL", "Oracle Corp.", "Information Technology", "Application Software"),
+    ("PLTR", "Palantir Technologies Inc.", "Information Technology", "Application Software"),
+    ("ASML", "ASML Holding N.V.", "Information Technology", "Semiconductor Equipment"),
     ("XOM", "Exxon Mobil Corp.", "Energy", "Integrated Oil & Gas"),
     ("CVX", "Chevron Corp.", "Energy", "Integrated Oil & Gas"),
     ("LLY", "Eli Lilly and Co.", "Health Care", "Pharmaceuticals"),
@@ -90,6 +95,13 @@ SEED_INSTRUMENTS = [
 ]
 
 
+async def _missing_seed_tickers() -> set[str]:
+    seeded = {ticker for ticker, *_ in SEED_INSTRUMENTS}
+    rows = await db.fetch("SELECT ticker FROM instruments WHERE ticker = ANY($1::text[])", list(seeded))
+    present = {row["ticker"] for row in rows}
+    return seeded - present
+
+
 async def seed_instruments():
     """Ensure all 49 instruments are in the database."""
     await db.executemany(
@@ -100,8 +112,11 @@ async def seed_instruments():
         """,
         [(t, n, s, i) for t, n, s, i in SEED_INSTRUMENTS],
     )
+    missing_after_seed = await _missing_seed_tickers()
+    if missing_after_seed:
+        raise RuntimeError(f"Seed verification failed; still missing: {sorted(missing_after_seed)}")
     count = await db.fetchval("SELECT COUNT(*) FROM instruments")
-    logger.info(f"Instruments seeded: {count} total")
+    logger.info(f"Instruments seeded/verified: {count} total")
     return count
 
 
