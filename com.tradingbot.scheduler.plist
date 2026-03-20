@@ -14,33 +14,33 @@
     <key>WorkingDirectory</key>
     <string>/Users/sirichaparala/Desktop/Trading-bot-2026</string>
 
-    <!-- Run at 7:45 AM local time, Monday-Friday -->
+    <!-- Run at 6:20 AM local time, Monday-Friday -->
     <key>StartCalendarInterval</key>
     <array>
         <dict>
             <key>Weekday</key><integer>1</integer>
-            <key>Hour</key><integer>7</integer>
-            <key>Minute</key><integer>45</integer>
+            <key>Hour</key><integer>6</integer>
+            <key>Minute</key><integer>20</integer>
         </dict>
         <dict>
             <key>Weekday</key><integer>2</integer>
-            <key>Hour</key><integer>7</integer>
-            <key>Minute</key><integer>45</integer>
+            <key>Hour</key><integer>6</integer>
+            <key>Minute</key><integer>20</integer>
         </dict>
         <dict>
             <key>Weekday</key><integer>3</integer>
-            <key>Hour</key><integer>7</integer>
-            <key>Minute</key><integer>45</integer>
+            <key>Hour</key><integer>6</integer>
+            <key>Minute</key><integer>20</integer>
         </dict>
         <dict>
             <key>Weekday</key><integer>4</integer>
-            <key>Hour</key><integer>7</integer>
-            <key>Minute</key><integer>45</integer>
+            <key>Hour</key><integer>6</integer>
+            <key>Minute</key><integer>20</integer>
         </dict>
         <dict>
             <key>Weekday</key><integer>5</integer>
-            <key>Hour</key><integer>7</integer>
-            <key>Minute</key><integer>45</integer>
+            <key>Hour</key><integer>6</integer>
+            <key>Minute</key><integer>20</integer>
         </dict>
     </array>
 

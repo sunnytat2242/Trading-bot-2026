@@ -224,7 +224,7 @@ alpaca:
 
 # ---- Scheduler ----
 scheduler:
-  pre_market_start: "07:50"
+  pre_market_start: "07:30"
   trading_start_buffer_min: 5
   post_close_buffer_min: 20
   max_restart_attempts: 3

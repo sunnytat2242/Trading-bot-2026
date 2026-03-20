@@ -430,7 +430,7 @@ class ProfitTakingConfig(BaseModel):
 
 
 class SchedulerConfig(BaseModel):
-    pre_market_start: str = "07:50"
+    pre_market_start: str = "07:30"
     trading_start_buffer_min: int = Field(default=5, ge=1)
     post_close_buffer_min: int = Field(default=20, ge=5)
     max_restart_attempts: int = Field(default=3, ge=1)

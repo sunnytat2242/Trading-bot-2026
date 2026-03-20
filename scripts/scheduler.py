@@ -1,7 +1,7 @@
 """
 Master scheduler — daily lifecycle orchestrator for the trading bot.
 
-Launched by macOS launchd at 7:45 AM local time on weekdays.
+Launched by macOS launchd before 6:30 AM local time on weekdays.
 Manages: pre-market prep → launch trading bot → monitor → shutdown.
 
 Usage (standalone):
