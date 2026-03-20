@@ -57,6 +57,13 @@ _SYSTEM_PROMPT = (
     "Consider the actual trade expression, technicals, fundamentals, sentiment, "
     "market regime, and risk. For options trades, judge the specific expression "
     "(for example buy call vs buy put) rather than generic stock attractiveness. "
+    "Options semantics are authoritative: BUY CALL expresses a bullish view, "
+    "BUY PUT expresses a bearish view, and 'long' refers to owning premium, "
+    "not bullishness by itself. A bearish thesis paired with a long put is "
+    "coherent, not contradictory. A bullish thesis paired with a long call is "
+    "coherent, not contradictory. Analyst consensus and long-term fundamentals "
+    "are context, not automatic vetoes, for short-horizon technical options "
+    "swings. "
     "Return ONLY valid JSON with no markdown formatting, no code fences, "
     "and no extra text."
 )
@@ -67,6 +74,9 @@ CURRENT PRICE: ${price:.2f}
 
 === TRADE EXPRESSION ===
 {trade_expression_text}
+
+=== OPTIONS SEMANTICS ===
+{options_semantics_text}
 
 === TECHNICAL ANALYSIS ===
 {technicals_text}
@@ -191,6 +201,91 @@ def _format_trade_expression(trade_context: dict[str, Any] | None) -> str:
     return "\n".join(lines) if lines else "  No explicit trade expression provided"
 
 
+def _format_options_semantics(trade_context: dict[str, Any] | None) -> str:
+    """Format authoritative option-direction semantics for the prompt."""
+    if not trade_context or trade_context.get("trade_mode") != "options":
+        return "  Not an options trade"
+
+    position_side = str(trade_context.get("position_side") or "").lower()
+    option_type = str(trade_context.get("option_type") or "").lower()
+    thesis = str(trade_context.get("thesis_direction") or "").lower()
+
+    lines = [
+        "  BUY CALL = bullish long-premium expression.",
+        "  BUY PUT = bearish long-premium expression.",
+        "  'Long' means owning option premium, not bullishness by itself.",
+    ]
+
+    if position_side == "long" and option_type == "call":
+        lines.append("  Actual Trade: BUY CALL")
+        lines.append("  Directional Meaning: bullish exposure via owned call premium.")
+        if thesis == "long":
+            lines.append("  Semantic Check: bullish thesis + BUY CALL is coherent.")
+    elif position_side == "long" and option_type == "put":
+        lines.append("  Actual Trade: BUY PUT")
+        lines.append("  Directional Meaning: bearish exposure via owned put premium.")
+        if thesis == "short":
+            lines.append("  Semantic Check: bearish thesis + BUY PUT is coherent.")
+
+    return "\n".join(lines)
+
+
+def _needs_semantic_retry(
+    trade_context: dict[str, Any] | None,
+    result: "AIVerdictResult",
+) -> bool:
+    """Detect the known AI failure mode that misreads options semantics."""
+    if not trade_context or trade_context.get("trade_mode") != "options":
+        return False
+
+    position_side = str(trade_context.get("position_side") or "").lower()
+    option_type = str(trade_context.get("option_type") or "").lower()
+    thesis = str(trade_context.get("thesis_direction") or "").lower()
+    reasoning = f"{result.reasoning} {result.key_risk}".lower()
+
+    if position_side != "long":
+        return False
+
+    if "not contradictory" in reasoning or "is coherent" in reasoning:
+        return False
+
+    if option_type == "put" and thesis == "short":
+        references_put = (
+            "long put" in reasoning
+            or "long premium put" in reasoning
+            or "buy put" in reasoning
+            or "put position" in reasoning
+        )
+        explicit_misread = (
+            "actually bullish" in reasoning
+            or (
+                "bullish" in reasoning
+                and ("contradiction" in reasoning or "contradictory" in reasoning)
+            )
+            or "bearish thesis paired with a long put" in reasoning
+            or "bearish thesis with a long put" in reasoning
+        )
+        return references_put and explicit_misread
+    if option_type == "call" and thesis == "long":
+        references_call = (
+            "long call" in reasoning
+            or "long premium call" in reasoning
+            or "buy call" in reasoning
+            or "call position" in reasoning
+        )
+        explicit_misread = (
+            "actually bearish" in reasoning
+            or (
+                "bearish" in reasoning
+                and ("contradiction" in reasoning or "contradictory" in reasoning)
+            )
+            or "bullish thesis paired with a long call" in reasoning
+            or "bullish thesis with a long call" in reasoning
+        )
+        return references_call and explicit_misread
+    return False
+
+
 # ---------------------------------------------------------------------------
 # JSON parsing with fallback
 # ---------------------------------------------------------------------------
@@ -305,6 +400,7 @@ class AIVerdict:
             ticker=ticker,
             price=price,
             trade_expression_text=_format_trade_expression(trade_context),
+            options_semantics_text=_format_options_semantics(trade_context),
             technicals_text=_format_dict(technicals),
             fundamentals_text=_format_dict(fundamentals),
             sentiment_score=sentiment_score,
@@ -381,12 +477,54 @@ class AIVerdict:
             cost_usd=cost,
         )
 
+        if _needs_semantic_retry(trade_context, result):
+            logger.warning(
+                "Retrying AI verdict for %s after options-semantics misread",
+                ticker,
+            )
+            retry_prompt = (
+                user_prompt
+                + "\n\nIMPORTANT CORRECTION:\n"
+                + _format_options_semantics(trade_context)
+                + "\n  Re-evaluate using the authoritative mapping above. "
+                  "Do not treat BUY PUT as bullish or contradictory to a bearish thesis. "
+                  "Do not treat BUY CALL as bearish or contradictory to a bullish thesis."
+            )
+            try:
+                retry_response = await asyncio.wait_for(
+                    asyncio.to_thread(self._call_claude, model, max_tokens, retry_prompt),
+                    timeout=timeout_sec,
+                )
+                retry_input_tokens = retry_response.usage.input_tokens
+                retry_output_tokens = retry_response.usage.output_tokens
+                retry_cost = compute_cost(model, retry_input_tokens, retry_output_tokens)
+                retry_parsed = _parse_verdict_json(retry_response.content[0].text)
+                retry_conviction = max(0, min(100, int(retry_parsed.get("conviction", 0))))
+                retry_recommendation = retry_parsed.get("recommendation", "neutral")
+                if retry_recommendation not in ("strong_buy", "buy", "neutral", "avoid"):
+                    retry_recommendation = "neutral"
+                result = AIVerdictResult(
+                    conviction=retry_conviction,
+                    recommendation=retry_recommendation,
+                    reasoning=str(retry_parsed.get("reasoning", "")),
+                    key_risk=str(retry_parsed.get("key_risk", "")),
+                    input_tokens=input_tokens + retry_input_tokens,
+                    output_tokens=output_tokens + retry_output_tokens,
+                    cost_usd=cost + retry_cost,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "AI semantic retry failed for %s: %s -- keeping original verdict",
+                    ticker,
+                    exc,
+                )
+
         # ---- Log usage to DB ---------------------------------------------
         try:
             await log_api_usage(
                 model=model,
-                input_tokens=input_tokens,
-                output_tokens=output_tokens,
+                input_tokens=result.input_tokens,
+                output_tokens=result.output_tokens,
                 command="ai_verdict",
                 ticker=ticker,
             )

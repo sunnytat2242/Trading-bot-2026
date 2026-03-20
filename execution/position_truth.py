@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
@@ -84,9 +85,24 @@ JOIN instruments i ON t.instrument_id = i.instrument_id
 WHERE t.status = 'open'
 """
 
+_LATEST_RECONCILIATION_SUMMARY_QUERY = """
+SELECT
+    started_at,
+    broker_position_count,
+    metadata
+FROM position_reconciliations
+WHERE service_name = $1
+ORDER BY started_at DESC
+LIMIT 1
+"""
+
 
 async def get_latest_broker_positions(service_name: str = "run_paper") -> list[Any]:
     return await db.fetch(_LATEST_BROKER_POSITIONS_QUERY, service_name)
+
+
+async def get_latest_reconciliation_summary(service_name: str = "run_paper") -> Any:
+    return await db.fetchrow(_LATEST_RECONCILIATION_SUMMARY_QUERY, service_name)
 
 
 def _as_utc(value: datetime | None) -> datetime | None:
@@ -95,6 +111,59 @@ def _as_utc(value: datetime | None) -> datetime | None:
     if value.tzinfo is None:
         return value.replace(tzinfo=timezone.utc)
     return value.astimezone(timezone.utc)
+
+
+def filter_latest_snapshot_batch(positions: list[Any]) -> list[Any]:
+    """Treat the newest captured snapshot set as authoritative.
+
+    broker_position_snapshots only stores non-zero rows, so older positions can linger
+    historically after they are closed at the broker. Restricting reporting to the most
+    recent capture batch prevents stale broker-only rows from surviving indefinitely.
+    """
+    if not positions:
+        return []
+
+    latest_captured_at = _as_utc(max(row["captured_at"] for row in positions))
+    assert latest_captured_at is not None
+    return [
+        row for row in positions
+        if _as_utc(row["captured_at"]) == latest_captured_at
+    ]
+
+
+def _empty_snapshot_view_for_timestamp(captured_at: datetime | None) -> dict[str, Any]:
+    normalized = _as_utc(captured_at)
+    if normalized is None:
+        return {
+            "available": False,
+            "fresh": False,
+            "reason": "missing",
+            "error": None,
+            "positions": [],
+            "captured_at": None,
+        }
+    freshness_cutoff = datetime.now(timezone.utc) - BROKER_SNAPSHOT_FRESHNESS
+    fresh = normalized >= freshness_cutoff
+    return {
+        "available": fresh,
+        "fresh": fresh,
+        "reason": None if fresh else "stale",
+        "error": None,
+        "positions": [],
+        "captured_at": normalized,
+    }
+
+
+def _normalize_reconciliation_metadata(metadata: Any) -> dict[str, Any]:
+    if isinstance(metadata, dict):
+        return dict(metadata)
+    if isinstance(metadata, str):
+        try:
+            parsed = json.loads(metadata)
+        except json.JSONDecodeError:
+            return {}
+        return dict(parsed) if isinstance(parsed, dict) else {}
+    return {}
 
 
 async def load_latest_broker_positions_view(service_name: str = "run_paper") -> dict[str, Any]:
@@ -110,7 +179,34 @@ async def load_latest_broker_positions_view(service_name: str = "run_paper") -> 
             "captured_at": None,
         }
 
+    latest_reconciliation = await get_latest_reconciliation_summary(service_name)
+    latest_flat_book_at = None
+    latest_snapshot_persisted = None
+    latest_snapshot_captured_at = None
+    if latest_reconciliation:
+        reconciliation_metadata = _normalize_reconciliation_metadata(
+            latest_reconciliation.get("metadata")
+        )
+        latest_snapshot_persisted = reconciliation_metadata.get("snapshot_persisted")
+        latest_snapshot_captured_at = _as_utc(
+            datetime.fromisoformat(reconciliation_metadata["snapshot_captured_at"])
+        ) if reconciliation_metadata.get("snapshot_captured_at") else None
+
+    if latest_reconciliation and int(latest_reconciliation["broker_position_count"] or 0) == 0:
+        latest_flat_book_at = _as_utc(latest_reconciliation["started_at"])
+
     if not positions:
+        if latest_flat_book_at is not None:
+            return _empty_snapshot_view_for_timestamp(latest_flat_book_at)
+        if latest_reconciliation and latest_snapshot_persisted is False:
+            return {
+                "available": False,
+                "fresh": False,
+                "reason": "incomplete",
+                "error": None,
+                "positions": [],
+                "captured_at": None,
+            }
         return {
             "available": False,
             "fresh": False,
@@ -120,8 +216,36 @@ async def load_latest_broker_positions_view(service_name: str = "run_paper") -> 
             "captured_at": None,
         }
 
+    positions = list(positions)
+    if latest_snapshot_captured_at is not None:
+        positions = [
+            row for row in positions
+            if _as_utc(row["captured_at"]) == latest_snapshot_captured_at
+        ]
+        if latest_reconciliation and int(latest_reconciliation["broker_position_count"] or 0) > 0 and not positions:
+            return {
+                "available": False,
+                "fresh": False,
+                "reason": "missing",
+                "error": None,
+                "positions": [],
+                "captured_at": latest_snapshot_captured_at,
+            }
+    else:
+        positions = filter_latest_snapshot_batch(positions)
     latest_captured_at = _as_utc(max(row["captured_at"] for row in positions))
     assert latest_captured_at is not None
+    if latest_flat_book_at is not None and latest_flat_book_at > latest_captured_at:
+        return _empty_snapshot_view_for_timestamp(latest_flat_book_at)
+    if latest_reconciliation and int(latest_reconciliation["broker_position_count"] or 0) > 0 and latest_snapshot_persisted is False:
+        return {
+            "available": False,
+            "fresh": False,
+            "reason": "incomplete",
+            "error": None,
+            "positions": [],
+            "captured_at": latest_captured_at,
+        }
     freshness_cutoff = datetime.now(timezone.utc) - BROKER_SNAPSHOT_FRESHNESS
     fresh = latest_captured_at >= freshness_cutoff
     return {

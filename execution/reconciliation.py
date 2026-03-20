@@ -373,11 +373,17 @@ class StartupReconciliationService:
         adopt_broker_only: bool = True,
     ) -> ReconciliationReport:
         await self.ensure_schema()
+        snapshot_persisted = False
+        snapshot_captured_at: datetime | None = None
         try:
-            await self._persist_broker_position_snapshots(
-                broker_positions,
-                mode=mode,
-            )
+            if broker_positions:
+                snapshot_captured_at = await self._persist_broker_position_snapshots(
+                    broker_positions,
+                    mode=mode,
+                )
+                snapshot_persisted = True
+            else:
+                snapshot_persisted = True
         except Exception as exc:
             logger.warning("Failed to persist broker position snapshots: %s", exc)
 
@@ -417,8 +423,15 @@ class StartupReconciliationService:
             item.action = "adopted_into_db"
             report.repair_actions_count += 1
 
-        if persist_if_clean or report.items or report.repair_actions_count:
-            await self._persist_report(report, mode=mode)
+        if persist_if_clean or report.items or report.repair_actions_count or report.broker_position_count == 0:
+            await self._persist_report(
+                report,
+                mode=mode,
+                metadata={
+                    "snapshot_persisted": snapshot_persisted,
+                    "snapshot_captured_at": snapshot_captured_at.isoformat() if snapshot_captured_at else None,
+                },
+            )
         return report
 
     async def _persist_broker_position_snapshots(
@@ -428,10 +441,11 @@ class StartupReconciliationService:
         mode: str,
         broker: str | None = None,
         account_id: str | None = None,
-    ) -> None:
+    ) -> datetime | None:
         if not broker_positions:
-            return
+            return None
 
+        batch_captured_at = datetime.now(timezone.utc)
         rows = [
             normalize_broker_position_snapshot(
                 position,
@@ -445,19 +459,20 @@ class StartupReconciliationService:
         await db.executemany(
             """
             INSERT INTO broker_position_snapshots (
-                service_name, mode, broker, account_id, symbol,
+                captured_at, service_name, mode, broker, account_id, symbol,
                 asset_class, underlying, option_type, expiry, strike,
                 qty, avg_entry_price, market_value, unrealized_pl,
                 unrealized_plpc, raw_payload
             ) VALUES (
-                $1, $2, $3, $4, $5,
-                $6, $7, $8, $9, $10,
-                $11, $12, $13, $14,
-                $15, $16::jsonb
+                $1, $2, $3, $4, $5, $6,
+                $7, $8, $9, $10, $11,
+                $12, $13, $14, $15,
+                $16, $17::jsonb
             )
             """,
             [
                 (
+                    batch_captured_at,
                     row["service_name"],
                     mode,
                     row["broker"],
@@ -478,6 +493,7 @@ class StartupReconciliationService:
                 for row in rows
             ],
         )
+        return batch_captured_at
 
     async def _ensure_instrument_id(self, ticker: str) -> int:
         instrument_id = await db.fetchval(
@@ -596,7 +612,16 @@ class StartupReconciliationService:
         )
         return int(trade_id)
 
-    async def _persist_report(self, report: ReconciliationReport, *, mode: str = "startup") -> None:
+    async def _persist_report(
+        self,
+        report: ReconciliationReport,
+        *,
+        mode: str = "startup",
+        metadata: dict[str, Any] | None = None,
+    ) -> None:
+        payload = report.summary()
+        if metadata:
+            payload.update(metadata)
         reconciliation_id = await db.fetchval(
             """
             INSERT INTO position_reconciliations (
@@ -620,7 +645,7 @@ class StartupReconciliationService:
             report.qty_mismatch_count,
             report.unsupported_count,
             report.repair_actions_count,
-            json.dumps(report.summary()),
+            json.dumps(payload),
         )
 
         if report.items:

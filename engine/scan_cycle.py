@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import math
+import re
 import time
 from collections import Counter
 from dataclasses import dataclass
@@ -13,6 +14,7 @@ from core.clock import market_clock
 from core.events import event_bus, EventType
 from core.models import Bar, Direction, OptionType, Regime, Signal, Timeframe
 from data.execution import execution_broker
+from data.historical import backfill
 from data.market import market_data_provider
 from db.connection import db
 from execution.models import ExecutionIntent
@@ -36,6 +38,9 @@ from strategy.signal_gate import signal_gate
 
 _scan_cycle_lock = asyncio.Lock()
 _READINESS_MAX_BAR_AGE_DAYS = 10
+_LIVE_SCAN_WARMUP_BUDGET_SEC = 20
+_LIVE_SCAN_WARMUP_CONCURRENCY = 4
+_LIVE_SCAN_ELIGIBLE_TICKER_RE = re.compile(r"^[A-Z]{1,5}(?:\.[A-Z])?$")
 
 
 @dataclass
@@ -118,12 +123,168 @@ async def _load_local_daily_bars(instrument_id: int) -> list[dict]:
     )
 
 
+async def _load_local_daily_bar_coverage(instrument_id: int):
+    return await db.fetchrow(
+        "SELECT COUNT(*) AS cnt, MAX(bar_time) AS last_bar "
+        "FROM bars WHERE instrument_id = $1 AND timeframe = '1d'",
+        instrument_id,
+    )
+
+
+def _build_instrument_map(rows: list[dict]) -> dict[str, dict]:
+    return {
+        r["ticker"]: {
+            "instrument_id": r["instrument_id"],
+            "ticker": r["ticker"],
+            "gics_sector": r["gics_sector"] or "",
+            "beta_to_spy": float(r["beta_to_spy"] or 1.0),
+        }
+        for r in rows
+    }
+
+
+async def _ensure_instrument_row(ticker: str) -> tuple[int | None, bool]:
+    existing_id = await db.fetchval(
+        "SELECT instrument_id FROM instruments WHERE ticker = $1",
+        ticker,
+    )
+    if existing_id is not None:
+        return int(existing_id), False
+
+    try:
+        created_id = await db.fetchval(
+            "INSERT INTO instruments (ticker, name, gics_sector, gics_industry, in_watchlist) "
+            "VALUES ($1, $1, 'Unknown', 'Unknown', false) "
+            "ON CONFLICT (ticker) DO UPDATE SET name = EXCLUDED.name "
+            "RETURNING instrument_id",
+            ticker,
+        )
+        return (int(created_id), True) if created_id is not None else (None, False)
+    except Exception:
+        row = await db.fetchrow(
+            "SELECT instrument_id FROM instruments WHERE ticker = $1",
+            ticker,
+        )
+        if row and row.get("instrument_id") is not None:
+            return int(row["instrument_id"]), False
+        return None, False
+
+
+def _is_live_scan_warmup_eligible_ticker(ticker: str) -> bool:
+    if not _LIVE_SCAN_ELIGIBLE_TICKER_RE.fullmatch(ticker):
+        return False
+    if len(ticker) == 5 and ticker.endswith("W"):
+        return False
+    return True
+
+
+def _needs_same_cycle_warmup(
+    coverage_row,
+    *,
+    now_utc: datetime,
+) -> bool:
+    count = int(coverage_row["cnt"] or 0) if coverage_row else 0
+    last_bar = coverage_row["last_bar"] if coverage_row else None
+    if count < settings.data.feature_warmup_bars:
+        return True
+    if last_bar is None:
+        return True
+    return last_bar < now_utc - timedelta(days=_READINESS_MAX_BAR_AGE_DAYS)
+
+
+async def _prepare_priced_tickers_for_scan(
+    tickers: list[str],
+    instrument_map: dict[str, dict],
+    *,
+    now_utc: datetime,
+    logger,
+) -> tuple[dict[str, dict], dict[str, int]]:
+    prep_stats = {
+        "instrument_created": 0,
+        "backfill_requested": 0,
+        "backfilled_tickers": 0,
+        "backfilled_bars": 0,
+        "backfill_errors": 0,
+        "backfill_deferred": 0,
+    }
+    if not tickers:
+        return instrument_map, prep_stats
+
+    deadline = time.monotonic() + _LIVE_SCAN_WARMUP_BUDGET_SEC
+    backfill_targets: list[str] = []
+    for ticker in tickers:
+        inst_row = instrument_map.get(ticker)
+        inst_id = int(inst_row["instrument_id"]) if inst_row is not None else None
+        if inst_id is None:
+            if not _is_live_scan_warmup_eligible_ticker(ticker):
+                continue
+            inst_id, created = await _ensure_instrument_row(ticker)
+            if created:
+                prep_stats["instrument_created"] += 1
+        if inst_id is None:
+            continue
+        coverage_row = await _load_local_daily_bar_coverage(inst_id)
+        if _needs_same_cycle_warmup(coverage_row, now_utc=now_utc):
+            backfill_targets.append(ticker)
+
+    if backfill_targets:
+        prep_stats["backfill_requested"] = len(backfill_targets)
+        logger.info(
+            "Same-cycle scan prep: enrolling/warming %s priced tickers",
+            len(backfill_targets),
+        )
+        batch_size = max(1, settings.scheduler.scan_prep_backfill_batch_size)
+        for start in range(0, len(backfill_targets), batch_size):
+            remaining_budget = deadline - time.monotonic()
+            if remaining_budget <= 0:
+                prep_stats["backfill_deferred"] = len(backfill_targets) - start
+                logger.info(
+                    "Same-cycle scan prep hit %ss budget; deferring %s tickers",
+                    _LIVE_SCAN_WARMUP_BUDGET_SEC,
+                    prep_stats["backfill_deferred"],
+                )
+                break
+            batch = backfill_targets[start:start + batch_size]
+            try:
+                batch_stats = await asyncio.wait_for(
+                    backfill.backfill_daily(
+                        batch,
+                        concurrency=min(_LIVE_SCAN_WARMUP_CONCURRENCY, len(batch)),
+                    ),
+                    timeout=remaining_budget,
+                )
+            except asyncio.TimeoutError:
+                prep_stats["backfill_deferred"] = len(backfill_targets) - start
+                logger.warning(
+                    "Same-cycle scan prep timed out after %.1fs; deferring %s tickers",
+                    max(0.0, remaining_budget),
+                    prep_stats["backfill_deferred"],
+                )
+                break
+            except Exception as e:
+                prep_stats["backfill_errors"] += len(batch)
+                logger.warning(
+                    "Same-cycle scan prep batch failed for %s tickers: %s",
+                    len(batch),
+                    e,
+                )
+                continue
+            prep_stats["backfilled_tickers"] += int(batch_stats.get("tickers", 0) or 0)
+            prep_stats["backfilled_bars"] += int(batch_stats.get("bars", 0) or 0)
+            prep_stats["backfill_errors"] += int(batch_stats.get("errors", 0) or 0)
+
+    refreshed_rows = await db.fetch(
+        "SELECT instrument_id, ticker, gics_sector, beta_to_spy FROM instruments"
+    )
+    return _build_instrument_map(refreshed_rows), prep_stats
+
+
 def _classify_local_readiness(
     bars: list[dict],
     *,
     now_utc: datetime,
 ) -> tuple[str, str]:
-    if len(bars) < 252:
+    if len(bars) < settings.data.feature_warmup_bars:
         return "warming", f"only_{len(bars)}_bars"
 
     latest_bar_time = bars[0].get("bar_time")
@@ -219,6 +380,12 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
         "ready_count": 0,
         "warming_count": 0,
         "unavailable_count": 0,
+        "inline_instrument_created": 0,
+        "inline_backfill_requested": 0,
+        "inline_backfilled_tickers": 0,
+        "inline_backfilled_bars": 0,
+        "inline_backfill_errors": 0,
+        "inline_backfill_deferred": 0,
         "minervini_passed": 0,
         "ai_queue_count": 0,
         "ai_queue_cap": settings.ai_verdict.max_calls_per_cycle,
@@ -366,15 +533,7 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
     db_instruments = await db.fetch(
         "SELECT instrument_id, ticker, gics_sector, beta_to_spy FROM instruments"
     )
-    instrument_map = {
-        r["ticker"]: {
-            "instrument_id": r["instrument_id"],
-            "ticker": r["ticker"],
-            "gics_sector": r["gics_sector"] or "",
-            "beta_to_spy": float(r["beta_to_spy"] or 1.0),
-        }
-        for r in db_instruments
-    }
+    instrument_map = _build_instrument_map(db_instruments)
     scan_summary["db_backed_count"] = sum(1 for t in scanner_tickers if t in instrument_map)
     logger.info(
         f"Known-instrument candidates before readiness filter: {int(scan_summary['db_backed_count'])}"
@@ -387,6 +546,28 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
 
     qualified = []
     now_utc = datetime.now(timezone.utc)
+    instrument_map, prep_stats = await _prepare_priced_tickers_for_scan(
+        list(snap_prices.keys()),
+        instrument_map,
+        now_utc=now_utc,
+        logger=logger,
+    )
+    scan_summary["inline_instrument_created"] = prep_stats["instrument_created"]
+    scan_summary["inline_backfill_requested"] = prep_stats["backfill_requested"]
+    scan_summary["inline_backfilled_tickers"] = prep_stats["backfilled_tickers"]
+    scan_summary["inline_backfilled_bars"] = prep_stats["backfilled_bars"]
+    scan_summary["inline_backfill_errors"] = prep_stats["backfill_errors"]
+    scan_summary["inline_backfill_deferred"] = prep_stats["backfill_deferred"]
+    if prep_stats["instrument_created"] or prep_stats["backfill_requested"]:
+        logger.info(
+            "Same-cycle scan prep complete: created=%s, requested=%s, backfilled=%s, deferred=%s, errors=%s",
+            prep_stats["instrument_created"],
+            prep_stats["backfill_requested"],
+            prep_stats["backfilled_tickers"],
+            prep_stats["backfill_deferred"],
+            prep_stats["backfill_errors"],
+        )
+
     for ticker, snap in snap_prices.items():
         price = snap.get("last", 0.0)
         if not price or price <= 0:
@@ -596,11 +777,10 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
         key=lambda item: item[0].fingerprint.get("snapshot_volume", 0),
         reverse=True,
     )
-    max_ai_candidates = max(1, settings.ai_verdict.max_calls_per_cycle)
-    ai_queue = ranked_for_ai[:max_ai_candidates]
-    ai_deferred = ranked_for_ai[max_ai_candidates:]
+    ai_queue = ranked_for_ai
+    ai_deferred = []
     scan_summary["ai_queue_count"] = len(ai_queue)
-    scan_summary["ai_queue_cap"] = max_ai_candidates
+    scan_summary["ai_queue_cap"] = len(ai_queue)
     scan_summary["ai_deferred_count"] = len(ai_deferred)
     scan_summary["top_candidates_count"] = len(ranked_for_ai)
     logger.info(

@@ -1,8 +1,11 @@
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 import pytest
 
-from execution.position_truth import load_resolved_live_positions_view
+from execution.position_truth import (
+    load_latest_broker_positions_view,
+    load_resolved_live_positions_view,
+)
 
 
 def _db_trade(
@@ -85,6 +88,188 @@ async def test_resolved_live_positions_matches_broker_and_db(monkeypatch):
     assert row["trade_id"] == 3
     assert row["broker_qty"] == 4
     assert row["db_qty"] == 4
+
+
+@pytest.mark.asyncio
+async def test_latest_broker_positions_view_ignores_stale_historical_snapshots(monkeypatch):
+    fresh_batch_at = datetime.now().astimezone().replace(microsecond=0)
+    older_batch_at = fresh_batch_at - timedelta(minutes=10)
+
+    async def fake_get_latest_broker_positions(service_name: str = "run_paper"):
+        assert service_name == "run_paper"
+        return [
+            {
+                "snapshot_id": 11,
+                "captured_at": older_batch_at,
+                "symbol": "XOM260327C00157500",
+                "asset_class": "option",
+                "underlying": "XOM",
+                "option_type": "C",
+                "expiry": date(2026, 3, 27),
+                "strike": 157.5,
+                "qty": 2,
+                "avg_entry_price": 3.825,
+                "unrealized_pl": 55.0,
+            },
+            {
+                "snapshot_id": 12,
+                "captured_at": older_batch_at,
+                "symbol": "XOM260327C00160000",
+                "asset_class": "option",
+                "underlying": "XOM",
+                "option_type": "C",
+                "expiry": date(2026, 3, 27),
+                "strike": 160.0,
+                "qty": 4,
+                "avg_entry_price": 2.18,
+                "unrealized_pl": 312.0,
+            },
+            {
+                "snapshot_id": 13,
+                "captured_at": fresh_batch_at,
+                "symbol": "MSFT260327P00390000",
+                "asset_class": "option",
+                "underlying": "MSFT",
+                "option_type": "P",
+                "expiry": date(2026, 3, 27),
+                "strike": 390.0,
+                "qty": 2,
+                "avg_entry_price": 7.35,
+                "unrealized_pl": -240.0,
+            },
+        ]
+
+    monkeypatch.setattr(
+        "execution.position_truth.get_latest_broker_positions",
+        fake_get_latest_broker_positions,
+    )
+    async def fake_reconciliation_summary(service_name: str = "run_paper"):
+        assert service_name == "run_paper"
+        return None
+    monkeypatch.setattr(
+        "execution.position_truth.get_latest_reconciliation_summary",
+        fake_reconciliation_summary,
+    )
+
+    view = await load_latest_broker_positions_view()
+
+    assert view["available"] is True
+    assert len(view["positions"]) == 1
+    assert view["positions"][0]["symbol"] == "MSFT260327P00390000"
+
+
+@pytest.mark.asyncio
+async def test_latest_broker_positions_view_respects_newer_flat_book_reconciliation(monkeypatch):
+    async def fake_get_latest_broker_positions(service_name: str = "run_paper"):
+        assert service_name == "run_paper"
+        return [
+            {
+                "snapshot_id": 12,
+                "captured_at": datetime(2026, 3, 20, 13, 33, 18),
+                "symbol": "XOM260327C00160000",
+                "asset_class": "option",
+                "underlying": "XOM",
+                "option_type": "C",
+                "expiry": date(2026, 3, 27),
+                "strike": 160.0,
+                "qty": 4,
+                "avg_entry_price": 2.18,
+                "unrealized_pl": 312.0,
+            },
+        ]
+
+    async def fake_reconciliation_summary(service_name: str = "run_paper"):
+        assert service_name == "run_paper"
+        return {
+            "started_at": datetime.now().astimezone(),
+            "broker_position_count": 0,
+        }
+
+    monkeypatch.setattr(
+        "execution.position_truth.get_latest_broker_positions",
+        fake_get_latest_broker_positions,
+    )
+    monkeypatch.setattr(
+        "execution.position_truth.get_latest_reconciliation_summary",
+        fake_reconciliation_summary,
+    )
+
+    view = await load_latest_broker_positions_view()
+
+    assert view["available"] is True
+    assert view["positions"] == []
+
+
+@pytest.mark.asyncio
+async def test_latest_broker_positions_view_returns_fresh_empty_view_for_flat_book_without_snapshots(monkeypatch):
+    async def fake_get_latest_broker_positions(service_name: str = "run_paper"):
+        assert service_name == "run_paper"
+        return []
+
+    async def fake_reconciliation_summary(service_name: str = "run_paper"):
+        assert service_name == "run_paper"
+        return {
+            "started_at": datetime.now().astimezone(),
+            "broker_position_count": 0,
+        }
+
+    monkeypatch.setattr(
+        "execution.position_truth.get_latest_broker_positions",
+        fake_get_latest_broker_positions,
+    )
+    monkeypatch.setattr(
+        "execution.position_truth.get_latest_reconciliation_summary",
+        fake_reconciliation_summary,
+    )
+
+    view = await load_latest_broker_positions_view()
+
+    assert view["available"] is True
+    assert view["fresh"] is True
+    assert view["positions"] == []
+
+
+@pytest.mark.asyncio
+async def test_latest_broker_positions_view_marks_incomplete_when_snapshot_persist_failed(monkeypatch):
+    async def fake_get_latest_broker_positions(service_name: str = "run_paper"):
+        assert service_name == "run_paper"
+        return [
+            {
+                "snapshot_id": 12,
+                "captured_at": datetime(2026, 3, 20, 13, 33, 18),
+                "symbol": "XOM260327C00160000",
+                "asset_class": "option",
+                "underlying": "XOM",
+                "option_type": "C",
+                "expiry": date(2026, 3, 27),
+                "strike": 160.0,
+                "qty": 4,
+                "avg_entry_price": 2.18,
+                "unrealized_pl": 312.0,
+            },
+        ]
+
+    async def fake_reconciliation_summary(service_name: str = "run_paper"):
+        assert service_name == "run_paper"
+        return {
+            "started_at": datetime.now().astimezone(),
+            "broker_position_count": 1,
+            "metadata": {"snapshot_persisted": False},
+        }
+
+    monkeypatch.setattr(
+        "execution.position_truth.get_latest_broker_positions",
+        fake_get_latest_broker_positions,
+    )
+    monkeypatch.setattr(
+        "execution.position_truth.get_latest_reconciliation_summary",
+        fake_reconciliation_summary,
+    )
+
+    view = await load_latest_broker_positions_view()
+
+    assert view["available"] is False
+    assert view["reason"] == "incomplete"
 
 
 @pytest.mark.asyncio

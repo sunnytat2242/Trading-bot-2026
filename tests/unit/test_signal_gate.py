@@ -145,8 +145,8 @@ class TestConfirmingIndicators:
         assert any("confirming_indicators" in f for f in result.checks_failed)
 
     @pytest.mark.asyncio
-    async def test_aggressive_options_policy_allows_two_confirmations(self, gate, bars):
-        signal = _make_signal(confirming_indicators=["rsi_bullish", "macd_cross"])
+    async def test_aggressive_options_policy_allows_one_confirmation(self, gate, bars):
+        signal = _make_signal(confirming_indicators=["rsi_bullish"])
 
         result = await gate.evaluate(
             signal,
@@ -157,6 +157,21 @@ class TestConfirmingIndicators:
         )
 
         assert result.passed, f"Expected aggressive pass but got: {result.checks_failed}"
+
+    @pytest.mark.asyncio
+    async def test_aggressive_options_policy_blocks_zero_confirmations(self, gate, bars):
+        signal = _make_signal(confirming_indicators=[])
+
+        result = await gate.evaluate(
+            signal,
+            bars,
+            _make_risk_state(),
+            [],
+            options_policy=resolve_options_policy("aggressive"),
+        )
+
+        assert not result.passed
+        assert any("confirming_indicators" in f for f in result.checks_failed)
 
     @pytest.mark.asyncio
     async def test_stable_options_policy_blocks_two_confirmations(self, gate, bars):

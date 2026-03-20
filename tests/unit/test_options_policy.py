@@ -28,7 +28,7 @@ def test_default_aggressive_policy_matches_current_options_defaults():
     assert policy.max_spread_abs_mid_multiplier == 0.06
     assert policy.min_open_interest == 500
     assert policy.min_daily_volume == 100
-    assert policy.min_confirming_indicators == 2
+    assert policy.min_confirming_indicators == 1
     assert policy.min_ai_conviction == 50
     assert policy.max_strike_distance_pct == 0.10
     assert policy.strike_distance_weight == 100

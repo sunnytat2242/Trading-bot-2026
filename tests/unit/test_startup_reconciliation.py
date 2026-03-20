@@ -316,7 +316,7 @@ class TestStartupReconciliation:
             adopt_calls.append(item.identity.ticker)
             return 77
 
-        async def fake_persist(_report, mode="startup"):
+        async def fake_persist(_report, mode="startup", metadata=None):
             return None
 
         monkeypatch.setattr(service, "ensure_schema", fake_ensure_schema)
@@ -358,7 +358,7 @@ class TestStartupReconciliation:
             adopt_calls.append((item.identity.ticker, mode))
             return 77
 
-        async def fake_persist(_report, mode="runtime"):
+        async def fake_persist(_report, mode="runtime", metadata=None):
             return None
 
         monkeypatch.setattr(service, "ensure_schema", fake_ensure_schema)
@@ -404,7 +404,7 @@ class TestStartupReconciliation:
         async def fake_fetch(_query):
             return []
 
-        async def fake_persist(_report, mode="startup"):
+        async def fake_persist(_report, mode="startup", metadata=None):
             return None
 
         async def fake_persist_snapshots(positions, **kwargs):
@@ -441,6 +441,16 @@ class TestStartupReconciliation:
                 asset_class="us_option",
                 raw={"source": "alpaca"},
             ),
+            BrokerPosition(
+                symbol="AMZN",
+                qty=230,
+                avg_entry_price=214.16,
+                market_value=48000,
+                unrealized_pl=-500,
+                unrealized_plpc=-0.01,
+                asset_class="us_equity",
+                raw={"source": "alpaca"},
+            ),
         ]
         captured = {}
 
@@ -460,17 +470,20 @@ class TestStartupReconciliation:
 
         assert "broker_position_snapshots" in captured["query"]
         row = captured["rows"][0]
-        assert row[0] == "run_paper"
-        assert row[1] == "startup"
-        assert row[2] == "alpaca"
-        assert row[3] == "acct-1"
-        assert row[4] == "MSFT260327P00390000"
-        assert row[5] == "option"
-        assert row[6] == "MSFT"
-        assert row[7] == "P"
-        assert row[8] == date(2026, 3, 27)
-        assert row[9] == 390.0
-        assert row[10] == -1
+        assert isinstance(row[0], datetime)
+        assert row[0].tzinfo is not None
+        assert captured["rows"][1][0] == row[0]
+        assert row[1] == "run_paper"
+        assert row[2] == "startup"
+        assert row[3] == "alpaca"
+        assert row[4] == "acct-1"
+        assert row[5] == "MSFT260327P00390000"
+        assert row[6] == "option"
+        assert row[7] == "MSFT"
+        assert row[8] == "P"
+        assert row[9] == date(2026, 3, 27)
+        assert row[10] == 390.0
+        assert row[11] == -1
 
     @pytest.mark.asyncio
     async def test_reconcile_positions_continues_when_snapshot_persist_fails(self, monkeypatch):
@@ -496,7 +509,7 @@ class TestStartupReconciliation:
         async def fake_fetch(_query):
             return []
 
-        async def fake_persist(_report, mode="runtime"):
+        async def fake_persist(_report, mode="runtime", metadata=None):
             return None
 
         monkeypatch.setattr(service, "ensure_schema", fake_ensure_schema)
@@ -564,9 +577,9 @@ class TestStartupReconciliation:
 
         assert "broker_position_snapshots" in captured["query"]
         row = captured["rows"][0]
-        assert row[4] == "NOT_A_VALID_OPTION"
-        assert row[5] == "us_option"
-        assert row[6] == "NOT_A_VALID_OPTION"
-        assert row[7] is None
+        assert row[5] == "NOT_A_VALID_OPTION"
+        assert row[6] == "us_option"
+        assert row[7] == "NOT_A_VALID_OPTION"
         assert row[8] is None
         assert row[9] is None
+        assert row[10] is None

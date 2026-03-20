@@ -118,6 +118,32 @@ async def _ensure_db_ready(context: str) -> bool:
     return True
 
 
+def _collect_db_only_open_trade_ids(
+    reconciliation_items: list,
+    *,
+    source: str,
+) -> set[int]:
+    """Collect DB-only open trade ids so runtime logic can avoid managing ghost positions."""
+    trade_ids: set[int] = set()
+
+    for item in reconciliation_items:
+        if getattr(item, "issue_type", None) != "db_only_open_trade":
+            continue
+        trade_id = getattr(item, "db_trade_id", None)
+        if trade_id is None:
+            continue
+        trade_id = int(trade_id)
+        identity = getattr(item, "identity", None)
+        logger.warning(
+            "[reconcile] Ignoring db-only open trade for live management: trade_id=%s label=%s source=%s",
+            trade_id,
+            identity.label() if identity is not None else f"trade_id={trade_id}",
+            source,
+        )
+        trade_ids.add(trade_id)
+    return trade_ids
+
+
 def _bootstrap_options_regime_cache() -> float | None:
     """Seed cached VIX history for options mode so regime sizing can classify on first scan."""
     if settings.trade_mode != "options":
@@ -620,15 +646,20 @@ async def _run_startup_reconciliation() -> dict:
     report = await startup_reconciliation_service.reconcile_startup_positions(live_positions)
 
     summary = report.summary()
+    summary["db_only_unmanaged_count"] = len(_collect_db_only_open_trade_ids(
+        report.items,
+        source="startup_reconciliation",
+    ))
     logger.info(
         "[reconcile] Startup reconciliation: matched=%s broker_only=%s db_only=%s "
-        "qty_mismatch=%s repaired=%s unsupported=%s",
+        "qty_mismatch=%s repaired=%s unsupported=%s unmanaged=%s",
         summary["matched_count"],
         summary["broker_only_count"],
         summary["db_only_count"],
         summary["qty_mismatch_count"],
         summary["repair_actions_count"],
         summary["unsupported_count"],
+        summary["db_only_unmanaged_count"],
     )
 
     for item in report.items:
@@ -702,17 +733,22 @@ async def _monitor_open_positions() -> None:
 
         broker_positions = await execution_broker.get_positions()
         runtime_report = await startup_reconciliation_service.reconcile_runtime_positions(broker_positions)
+        ignored_db_only_trade_ids = _collect_db_only_open_trade_ids(
+            runtime_report.items,
+            source="runtime_reconciliation",
+        )
         if runtime_report.items or runtime_report.repair_actions_count:
             summary = runtime_report.summary()
             logger.warning(
                 "[monitor] Runtime reconciliation: matched=%s broker_only=%s db_only=%s "
-                "qty_mismatch=%s repaired=%s unsupported=%s",
+                "qty_mismatch=%s repaired=%s unsupported=%s unmanaged=%s",
                 summary["matched_count"],
                 summary["broker_only_count"],
                 summary["db_only_count"],
                 summary["qty_mismatch_count"],
                 summary["repair_actions_count"],
                 summary["unsupported_count"],
+                len(ignored_db_only_trade_ids),
             )
         broker_position_map = _build_broker_position_map(broker_positions)
 
@@ -733,15 +769,23 @@ async def _monitor_open_positions() -> None:
         if not open_trades:
             return
 
+        managed_open_trades = [
+            trade_row
+            for trade_row in open_trades
+            if trade_row["trade_id"] not in ignored_db_only_trade_ids
+        ]
+        if not managed_open_trades:
+            return
+
         # Update sleep interval for next loop based on current open position DTEs
         global _current_monitor_interval
-        _current_monitor_interval = _get_monitor_interval(open_trades)
+        _current_monitor_interval = _get_monitor_interval(managed_open_trades)
         logger.debug(
-            f"[monitor] Checking {len(open_trades)} open trade(s) "
+            f"[monitor] Checking {len(managed_open_trades)}/{len(open_trades)} managed open trade(s) "
             f"(next interval={_current_monitor_interval}s)"
         )
 
-        for trade_row in open_trades:
+        for trade_row in managed_open_trades:
             trade_id = trade_row["trade_id"]
             ticker = trade_row["ticker"]
             remaining_contracts = _resolve_live_contracts(trade_row, broker_position_map)

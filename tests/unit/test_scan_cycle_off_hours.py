@@ -44,6 +44,28 @@ def _make_bar_rows(instrument_id: int, count: int) -> list[dict]:
     return rows
 
 
+def _scan_fetchrow_mock(*, cnt: int = 252, last_bar: datetime | None = None):
+    coverage_last_bar = last_bar or datetime.now(timezone.utc)
+
+    async def _side_effect(query: str, *args):
+        if query == "SELECT instrument_id FROM instruments WHERE ticker = 'SPY'":
+            return {"instrument_id": 999}
+        if query.startswith("SELECT COUNT(*) AS cnt, MAX(bar_time) AS last_bar"):
+            return {"cnt": cnt, "last_bar": coverage_last_bar}
+        raise AssertionError(f"Unexpected query: {query}")
+
+    return AsyncMock(side_effect=_side_effect)
+
+
+def test_live_scan_warmup_symbol_hygiene_accepts_common_class_shares_only():
+    import engine.scan_cycle as sc
+
+    assert sc._is_live_scan_warmup_eligible_ticker("AAPL")
+    assert sc._is_live_scan_warmup_eligible_ticker("BRK.B")
+    assert not sc._is_live_scan_warmup_eligible_ticker("GAB.RT")
+    assert not sc._is_live_scan_warmup_eligible_ticker("ANNAW")
+
+
 @pytest.mark.asyncio
 async def test_scan_cycle_skips_live_execution_when_allow_execution_is_false():
     import engine.scan_cycle as sc
@@ -109,7 +131,7 @@ async def test_scan_cycle_skips_live_execution_when_allow_execution_is_false():
                 AsyncMock(return_value=[{"ticker": "PFE", "last": 120.0, "volume": 2_000_000}]),
             ))
             stack.enter_context(patch.object(sc.db, "fetch", AsyncMock(side_effect=fetch_side_effect)))
-            stack.enter_context(patch.object(sc.db, "fetchrow", AsyncMock(return_value={"instrument_id": 999})))
+            stack.enter_context(patch.object(sc.db, "fetchrow", _scan_fetchrow_mock()))
             stack.enter_context(patch.object(
                 sc.regime_classifier,
                 "classify",
@@ -247,7 +269,7 @@ async def test_scan_cycle_uses_cached_vix_for_regime_classification():
                 AsyncMock(return_value=[]),
             ))
             stack.enter_context(patch.object(sc.db, "fetch", AsyncMock(side_effect=fetch_side_effect)))
-            stack.enter_context(patch.object(sc.db, "fetchrow", AsyncMock(return_value={"instrument_id": 999})))
+            stack.enter_context(patch.object(sc.db, "fetchrow", _scan_fetchrow_mock()))
             stack.enter_context(patch.object(
                 sc,
                 "compute_technical_features",
@@ -287,13 +309,10 @@ async def test_scan_cycle_uses_cached_vix_for_regime_classification():
 
 
 @pytest.mark.asyncio
-async def test_scan_cycle_limits_ai_queue_by_budget_and_reports_deferred():
+async def test_scan_cycle_sends_all_gate_passed_signals_to_ai():
     import engine.scan_cycle as sc
 
     original_regime = sc.regime_classifier._current_regime
-    original_max_ai_calls = settings.ai_verdict.max_calls_per_cycle
-    settings.ai_verdict.max_calls_per_cycle = 3
-
     tickers = ["AAPL", "MSFT", "NVDA", "TSLA", "SPY", "AMD"]
 
     async def classify_side_effect(*args, **kwargs):
@@ -362,7 +381,7 @@ async def test_scan_cycle_limits_ai_queue_by_budget_and_reports_deferred():
                 AsyncMock(return_value=snapshots),
             ))
             stack.enter_context(patch.object(sc.db, "fetch", AsyncMock(side_effect=fetch_side_effect)))
-            stack.enter_context(patch.object(sc.db, "fetchrow", AsyncMock(return_value={"instrument_id": 999})))
+            stack.enter_context(patch.object(sc.db, "fetchrow", _scan_fetchrow_mock()))
             stack.enter_context(patch.object(
                 sc.regime_classifier,
                 "classify",
@@ -440,20 +459,19 @@ async def test_scan_cycle_limits_ai_queue_by_budget_and_reports_deferred():
 
             await run_full_scan_cycle(deps)
     finally:
-        settings.ai_verdict.max_calls_per_cycle = original_max_ai_calls
         sc.regime_classifier._current_regime = original_regime
 
     assert mock_signal_gate.await_count == len(tickers)
-    assert deps.enrich_candidate.await_count == 3
-    assert mock_ai_evaluate.await_count == 3
+    assert deps.enrich_candidate.await_count == len(tickers)
+    assert mock_ai_evaluate.await_count == len(tickers)
     assert mock_send_summary.await_args.kwargs["source_bucket_counts"] == {"top_perc_gain": len(tickers), "db_watchlist": 0}
     assert mock_send_summary.await_args.kwargs["ready_count"] == len(tickers)
     assert mock_send_summary.await_args.kwargs["warming_count"] == 0
     assert mock_send_summary.await_args.kwargs["unavailable_count"] == 0
     assert mock_send_summary.await_args.kwargs["signals_built_count"] == len(tickers)
-    assert mock_send_summary.await_args.kwargs["ai_queue_count"] == 3
-    assert mock_send_summary.await_args.kwargs["ai_queue_cap"] == 3
-    assert mock_send_summary.await_args.kwargs["ai_deferred_count"] == 3
+    assert mock_send_summary.await_args.kwargs["ai_queue_count"] == len(tickers)
+    assert mock_send_summary.await_args.kwargs["ai_queue_cap"] == len(tickers)
+    assert mock_send_summary.await_args.kwargs["ai_deferred_count"] == 0
 
 
 @pytest.mark.asyncio
@@ -541,7 +559,7 @@ async def test_scan_cycle_normalizes_option_holdings_to_underlying_slots():
                 AsyncMock(return_value=snapshots),
             ))
             stack.enter_context(patch.object(sc.db, "fetch", AsyncMock(side_effect=fetch_side_effect)))
-            stack.enter_context(patch.object(sc.db, "fetchrow", AsyncMock(return_value={"instrument_id": 999})))
+            stack.enter_context(patch.object(sc.db, "fetchrow", _scan_fetchrow_mock()))
             stack.enter_context(patch.object(
                 sc.regime_classifier,
                 "classify",
@@ -640,20 +658,45 @@ def test_build_live_portfolio_state_counts_unknown_sector():
 
 
 @pytest.mark.asyncio
-async def test_scan_cycle_marks_missing_instrument_as_warming_without_auto_insert():
+async def test_scan_cycle_enrolls_missing_instrument_into_same_cycle():
     import engine.scan_cycle as sc
 
     original_regime = sc.regime_classifier._current_regime
+    instrument_rows: list[dict] = []
 
     async def fetch_side_effect(query: str, *args):
         if query == "SELECT ticker FROM instruments WHERE in_watchlist = true":
             return []
         if query == "SELECT instrument_id, ticker, gics_sector, beta_to_spy FROM instruments":
-            return []
+            return list(instrument_rows)
         if query == "SELECT ticker, gics_sector FROM instruments":
             return []
         if "SELECT * FROM bars WHERE instrument_id = $1 AND timeframe = '1d'" in query:
             return _make_bar_rows(args[0], 260)
+        raise AssertionError(f"Unexpected query: {query}")
+
+    async def fetchval_side_effect(query: str, *args):
+        if query == "SELECT instrument_id FROM instruments WHERE ticker = $1":
+            ticker = args[0]
+            for row in instrument_rows:
+                if row["ticker"] == ticker:
+                    return row["instrument_id"]
+            return None
+        if query.startswith("INSERT INTO instruments"):
+            instrument_rows.append({
+                "instrument_id": 101,
+                "ticker": args[0],
+                "gics_sector": "Unknown",
+                "beta_to_spy": 1.0,
+            })
+            return 101
+        raise AssertionError(f"Unexpected query: {query}")
+
+    async def fetchrow_side_effect(query: str, *args):
+        if query == "SELECT instrument_id FROM instruments WHERE ticker = 'SPY'":
+            return {"instrument_id": 999}
+        if query.startswith("SELECT COUNT(*) AS cnt, MAX(bar_time) AS last_bar"):
+            return {"cnt": 0, "last_bar": None}
         raise AssertionError(f"Unexpected query: {query}")
 
     logger = Mock()
@@ -663,8 +706,14 @@ async def test_scan_cycle_marks_missing_instrument_as_warming_without_auto_inser
 
     deps = ScanCycleDependencies(
         ensure_db_ready=AsyncMock(return_value=True),
-        enrich_candidate=AsyncMock(),
-        build_risk_state=AsyncMock(),
+        enrich_candidate=AsyncMock(return_value={
+            "price": 120.0,
+            "analyst_consensus": {},
+            "news_headlines": [],
+            "sentiment_score": 0.0,
+            "earnings_calendar": [],
+        }),
+        build_risk_state=AsyncMock(return_value=RiskState(account_value=100000.0, account_peak=100000.0)),
         fetch_live_option_quote=AsyncMock(),
         logger=logger,
         et=timezone.utc,
@@ -678,21 +727,27 @@ async def test_scan_cycle_marks_missing_instrument_as_warming_without_auto_inser
                 sc.market_data_provider,
                 "stage0_scanner_discovery_details",
                 AsyncMock(return_value={
-                    "tickers": ["NEW1"],
+                    "tickers": ["NEWA"],
                     "source_bucket_counts": {"top_perc_gain": 1},
                 }),
             ))
             stack.enter_context(patch.object(
                 sc.market_data_provider,
                 "stage1_snapshot_scan",
-                AsyncMock(return_value=[{"ticker": "NEW1", "last": 120.0, "volume": 500_000}]),
+                AsyncMock(return_value=[{"ticker": "NEWA", "last": 120.0, "volume": 500_000}]),
             ))
             stack.enter_context(patch.object(sc.db, "fetch", AsyncMock(side_effect=fetch_side_effect)))
-            stack.enter_context(patch.object(sc.db, "fetchrow", AsyncMock(return_value={"instrument_id": 999})))
+            stack.enter_context(patch.object(sc.db, "fetchval", AsyncMock(side_effect=fetchval_side_effect)))
+            stack.enter_context(patch.object(sc.db, "fetchrow", AsyncMock(side_effect=fetchrow_side_effect)))
+            mock_backfill = stack.enter_context(patch.object(
+                sc.backfill,
+                "backfill_daily",
+                AsyncMock(return_value={"tickers": 1, "bars": 252, "errors": 0}),
+            ))
             stack.enter_context(patch.object(
                 sc,
                 "compute_technical_features",
-                return_value={"adx_14": 31.0, "hurst_exp": 0.61},
+                return_value={"atr_14": 5.0, "rsi_14": 60.0, "adx_14": 31.0, "hurst_exp": 0.61},
             ))
             stack.enter_context(patch.object(sc.regime_classifier, "get_latest_vix", return_value=22.0))
             stack.enter_context(patch.object(
@@ -700,10 +755,47 @@ async def test_scan_cycle_marks_missing_instrument_as_warming_without_auto_inser
                 "classify",
                 AsyncMock(return_value=Regime.TRENDING),
             ))
+            stack.enter_context(patch.object(sc, "check_stage2", return_value=(True, [])))
+            stack.enter_context(patch.object(sc, "check_stage4", return_value=(False, ["not bearish"])))
+            stack.enter_context(patch.object(sc.execution_broker, "get_positions", AsyncMock(return_value=[])))
+            stack.enter_context(patch.object(
+                sc.execution_broker,
+                "get_account",
+                AsyncMock(return_value=SimpleNamespace(equity=100000.0)),
+            ))
             mock_signal_gate = stack.enter_context(patch.object(
                 sc.signal_gate,
                 "evaluate",
-                AsyncMock(),
+                AsyncMock(return_value=SimpleNamespace(
+                    passed=True,
+                    checks_passed=["minervini_stage2", "rr_ratio (2.0:1)"],
+                    checks_failed=[],
+                )),
+            ))
+            stack.enter_context(patch.object(
+                sc.ai_verdict,
+                "evaluate",
+                AsyncMock(return_value=SimpleNamespace(
+                    conviction=72,
+                    recommendation="buy",
+                    cost_usd=0.001,
+                    reasoning="trend confirmed",
+                    key_risk="none",
+                )),
+            ))
+            stack.enter_context(patch.object(
+                sc.macro_filter,
+                "check",
+                AsyncMock(return_value=SimpleNamespace(
+                    allowed=True,
+                    reason="",
+                    size_multiplier=1.0,
+                )),
+            ))
+            stack.enter_context(patch.object(
+                sc.portfolio_constructor,
+                "construct",
+                AsyncMock(return_value=[object()]),
             ))
             stack.enter_context(patch.object(
                 sc.monitoring_state,
@@ -720,16 +812,147 @@ async def test_scan_cycle_marks_missing_instrument_as_warming_without_auto_inser
                 "send_scan_summary",
                 AsyncMock(),
             ))
+            stack.enter_context(patch.object(sc.event_bus, "publish", AsyncMock()))
+            stack.enter_context(patch.object(sc.portfolio_risk, "update_positions", Mock()))
+            stack.enter_context(patch.object(sc.execution_service, "execute", AsyncMock()))
 
             await run_full_scan_cycle(deps)
     finally:
         sc.regime_classifier._current_regime = original_regime
 
-    mock_signal_gate.assert_not_awaited()
+    mock_backfill.assert_awaited_once()
+    mock_signal_gate.assert_awaited_once()
     assert mock_send_summary.await_args.kwargs["priced_count"] == 1
-    assert mock_send_summary.await_args.kwargs["ready_count"] == 0
-    assert mock_send_summary.await_args.kwargs["warming_count"] == 1
+    assert mock_send_summary.await_args.kwargs["ready_count"] == 1
+    assert mock_send_summary.await_args.kwargs["warming_count"] == 0
     assert mock_send_summary.await_args.kwargs["unavailable_count"] == 0
+
+
+@pytest.mark.asyncio
+async def test_prepare_priced_tickers_backfills_known_underwarmed_ticker():
+    import engine.scan_cycle as sc
+
+    async def fetch_side_effect(query: str, *args):
+        if query == "SELECT instrument_id, ticker, gics_sector, beta_to_spy FROM instruments":
+            return [{
+                "instrument_id": 7,
+                "ticker": "WARM",
+                "gics_sector": "Tech",
+                "beta_to_spy": 1.1,
+            }]
+        raise AssertionError(f"Unexpected query: {query}")
+
+    with ExitStack() as stack:
+        stack.enter_context(patch.object(sc.db, "fetch", AsyncMock(side_effect=fetch_side_effect)))
+        stack.enter_context(patch.object(
+            sc,
+            "_load_local_daily_bar_coverage",
+            AsyncMock(return_value={"cnt": 10, "last_bar": datetime.now(timezone.utc)}),
+        ))
+        mock_backfill = stack.enter_context(patch.object(
+            sc.backfill,
+            "backfill_daily",
+            AsyncMock(return_value={"tickers": 1, "bars": 252, "errors": 0}),
+        ))
+
+        instrument_map, prep_stats = await sc._prepare_priced_tickers_for_scan(
+            ["WARM"],
+            {"WARM": {"instrument_id": 7, "ticker": "WARM", "gics_sector": "Tech", "beta_to_spy": 1.1}},
+            now_utc=datetime.now(timezone.utc),
+            logger=Mock(),
+        )
+
+    mock_backfill.assert_awaited_once()
+    assert prep_stats["backfill_requested"] == 1
+    assert instrument_map["WARM"]["instrument_id"] == 7
+
+
+@pytest.mark.asyncio
+async def test_prepare_priced_tickers_isolates_backfill_batch_failure():
+    import engine.scan_cycle as sc
+
+    async def fetch_side_effect(query: str, *args):
+        if query == "SELECT instrument_id, ticker, gics_sector, beta_to_spy FROM instruments":
+            return []
+        raise AssertionError(f"Unexpected query: {query}")
+
+    async def fetchval_side_effect(query: str, *args):
+        if query == "SELECT instrument_id FROM instruments WHERE ticker = $1":
+            return None
+        if query.startswith("INSERT INTO instruments"):
+            return 11
+        raise AssertionError(f"Unexpected query: {query}")
+
+    with ExitStack() as stack:
+        stack.enter_context(patch.object(sc.db, "fetch", AsyncMock(side_effect=fetch_side_effect)))
+        stack.enter_context(patch.object(sc.db, "fetchval", AsyncMock(side_effect=fetchval_side_effect)))
+        stack.enter_context(patch.object(sc.db, "fetchrow", AsyncMock(return_value=None)))
+        stack.enter_context(patch.object(
+            sc,
+            "_load_local_daily_bar_coverage",
+            AsyncMock(return_value={"cnt": 0, "last_bar": None}),
+        ))
+        mock_backfill = stack.enter_context(patch.object(
+            sc.backfill,
+            "backfill_daily",
+            AsyncMock(side_effect=RuntimeError("boom")),
+        ))
+
+        instrument_map, prep_stats = await sc._prepare_priced_tickers_for_scan(
+            ["NEWA"],
+            {},
+            now_utc=datetime.now(timezone.utc),
+            logger=Mock(),
+        )
+
+    mock_backfill.assert_awaited_once()
+    assert prep_stats["instrument_created"] == 1
+    assert prep_stats["backfill_requested"] == 1
+    assert prep_stats["backfill_errors"] == 1
+    assert "NEWA" not in instrument_map or instrument_map["NEWA"]["instrument_id"] == 11
+
+
+@pytest.mark.asyncio
+async def test_prepare_priced_tickers_reports_deferred_when_budget_is_exhausted():
+    import engine.scan_cycle as sc
+
+    async def fetch_side_effect(query: str, *args):
+        if query == "SELECT instrument_id, ticker, gics_sector, beta_to_spy FROM instruments":
+            return []
+        raise AssertionError(f"Unexpected query: {query}")
+
+    async def fetchval_side_effect(query: str, *args):
+        if query == "SELECT instrument_id FROM instruments WHERE ticker = $1":
+            return None
+        if query.startswith("INSERT INTO instruments"):
+            return 21
+        raise AssertionError(f"Unexpected query: {query}")
+
+    with ExitStack() as stack:
+        stack.enter_context(patch.object(sc.db, "fetch", AsyncMock(side_effect=fetch_side_effect)))
+        stack.enter_context(patch.object(sc.db, "fetchval", AsyncMock(side_effect=fetchval_side_effect)))
+        stack.enter_context(patch.object(
+            sc,
+            "_load_local_daily_bar_coverage",
+            AsyncMock(return_value={"cnt": 0, "last_bar": None}),
+        ))
+        mock_backfill = stack.enter_context(patch.object(
+            sc.backfill,
+            "backfill_daily",
+            AsyncMock(return_value={"tickers": 1, "bars": 252, "errors": 0}),
+        ))
+        stack.enter_context(patch.object(sc, "_LIVE_SCAN_WARMUP_BUDGET_SEC", 0))
+
+        _, prep_stats = await sc._prepare_priced_tickers_for_scan(
+            ["NEWA"],
+            {},
+            now_utc=datetime.now(timezone.utc),
+            logger=Mock(),
+        )
+
+    mock_backfill.assert_not_awaited()
+    assert prep_stats["backfill_requested"] == 1
+    assert prep_stats["backfill_deferred"] == 1
 
 
 @pytest.mark.asyncio
@@ -788,7 +1011,7 @@ async def test_scan_cycle_marks_invalid_bars_as_unavailable():
                 AsyncMock(return_value=[{"ticker": "BROKEN", "last": 120.0, "volume": 500_000}]),
             ))
             stack.enter_context(patch.object(sc.db, "fetch", AsyncMock(side_effect=fetch_side_effect)))
-            stack.enter_context(patch.object(sc.db, "fetchrow", AsyncMock(return_value={"instrument_id": 999})))
+            stack.enter_context(patch.object(sc.db, "fetchrow", _scan_fetchrow_mock()))
             stack.enter_context(patch.object(
                 sc,
                 "compute_technical_features",
@@ -837,25 +1060,26 @@ async def test_scan_cycle_reports_readiness_partition_invariant():
     import engine.scan_cycle as sc
 
     original_regime = sc.regime_classifier._current_regime
+    instrument_rows = [
+        {
+            "instrument_id": 1,
+            "ticker": "READY",
+            "gics_sector": "Tech",
+            "beta_to_spy": 1.0,
+        },
+        {
+            "instrument_id": 2,
+            "ticker": "BAD",
+            "gics_sector": "Tech",
+            "beta_to_spy": 1.0,
+        },
+    ]
 
     async def fetch_side_effect(query: str, *args):
         if query == "SELECT ticker FROM instruments WHERE in_watchlist = true":
             return []
         if query == "SELECT instrument_id, ticker, gics_sector, beta_to_spy FROM instruments":
-            return [
-                {
-                    "instrument_id": 1,
-                    "ticker": "READY",
-                    "gics_sector": "Tech",
-                    "beta_to_spy": 1.0,
-                },
-                {
-                    "instrument_id": 2,
-                    "ticker": "BAD",
-                    "gics_sector": "Tech",
-                    "beta_to_spy": 1.0,
-                },
-            ]
+            return list(instrument_rows)
         if query == "SELECT ticker, gics_sector FROM instruments":
             return [{"ticker": "READY", "gics_sector": "Tech"}]
         if "SELECT * FROM bars WHERE instrument_id = $1 AND timeframe = '1d'" in query:
@@ -864,6 +1088,30 @@ async def test_scan_cycle_reports_readiness_partition_invariant():
             if instrument_id == 2:
                 rows[0]["close"] = float("nan")
             return rows
+        raise AssertionError(f"Unexpected query: {query}")
+
+    async def fetchval_side_effect(query: str, *args):
+        if query == "SELECT instrument_id FROM instruments WHERE ticker = $1":
+            ticker = args[0]
+            for row in instrument_rows:
+                if row["ticker"] == ticker:
+                    return row["instrument_id"]
+            return None
+        if query.startswith("INSERT INTO instruments"):
+            instrument_rows.append({
+                "instrument_id": 3,
+                "ticker": args[0],
+                "gics_sector": "Unknown",
+                "beta_to_spy": 1.0,
+            })
+            return 3
+        raise AssertionError(f"Unexpected query: {query}")
+
+    async def fetchrow_side_effect(query: str, *args):
+        if query == "SELECT instrument_id FROM instruments WHERE ticker = 'SPY'":
+            return {"instrument_id": 999}
+        if query.startswith("SELECT COUNT(*) AS cnt, MAX(bar_time) AS last_bar"):
+            return {"cnt": 0, "last_bar": None}
         raise AssertionError(f"Unexpected query: {query}")
 
     logger = Mock()
@@ -908,7 +1156,13 @@ async def test_scan_cycle_reports_readiness_partition_invariant():
                 ]),
             ))
             stack.enter_context(patch.object(sc.db, "fetch", AsyncMock(side_effect=fetch_side_effect)))
-            stack.enter_context(patch.object(sc.db, "fetchrow", AsyncMock(return_value={"instrument_id": 999})))
+            stack.enter_context(patch.object(sc.db, "fetchval", AsyncMock(side_effect=fetchval_side_effect)))
+            stack.enter_context(patch.object(sc.db, "fetchrow", AsyncMock(side_effect=fetchrow_side_effect)))
+            stack.enter_context(patch.object(
+                sc.backfill,
+                "backfill_daily",
+                AsyncMock(return_value={"tickers": 1, "bars": 252, "errors": 0}),
+            ))
             stack.enter_context(patch.object(
                 sc.regime_classifier,
                 "classify",
@@ -991,11 +1245,11 @@ async def test_scan_cycle_reports_readiness_partition_invariant():
 
     kwargs = mock_send_summary.await_args.kwargs
     assert kwargs["priced_count"] == 3
-    assert kwargs["ready_count"] == 1
-    assert kwargs["warming_count"] == 1
+    assert kwargs["ready_count"] == 2
+    assert kwargs["warming_count"] == 0
     assert kwargs["unavailable_count"] == 1
     assert kwargs["ready_count"] + kwargs["warming_count"] + kwargs["unavailable_count"] == kwargs["priced_count"]
-    assert mock_signal_gate.await_count == 1
+    assert mock_signal_gate.await_count == 2
 
 
 @pytest.mark.asyncio

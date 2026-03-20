@@ -81,7 +81,7 @@ def resolve_options_policy(
             max_spread_abs_mid_multiplier=0.06,
             min_open_interest=500,
             min_daily_volume=100,
-            min_confirming_indicators=2,
+            min_confirming_indicators=1,
             min_ai_conviction=50,
             max_strike_distance_pct=0.10,
             strike_distance_weight=100,
