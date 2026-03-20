@@ -20,7 +20,7 @@ from typing import Optional
 import numpy as np
 
 from config.settings import settings
-from strategy.options_policy import resolve_options_policy
+from strategy.options_policy import is_aggressive_paper_options_mode, resolve_options_policy
 
 logger = logging.getLogger(__name__)
 
@@ -123,8 +123,15 @@ class PortfolioRisk:
         return sum(1 for p in self.open_positions if p.gics_sector == sector)
 
     def get_portfolio_beta(self) -> float:
-        """Sum of absolute betas across all open positions."""
-        return sum(abs(p.beta) * p.contracts for p in self.open_positions)
+        """
+        Sum of absolute underlying betas across open names.
+
+        For options, raw contract count is a poor proxy for directional beta
+        because premium, delta, and strike all matter. Using one beta weight
+        per underlying keeps the portfolio-level signal bounded and avoids
+        exaggerated blocking from multi-contract paper positions.
+        """
+        return sum(abs(p.beta) for p in self.open_positions)
 
     def get_max_correlation(
         self, new_returns: list[float], span: int = None
@@ -187,6 +194,18 @@ class PortfolioRisk:
             return PortfolioCheckResult(
                 allowed=False,
                 reason=f"duplicate ticker: {ticker} already open",
+                sector_count=self.get_sector_count(gics_sector),
+                portfolio_beta=self.get_portfolio_beta(),
+            )
+
+        # Aggressive paper options intentionally keeps the gate broad.
+        # We still let later allocation / premium checks shape the book,
+        # but we do not want beta/correlation/sector to suppress fresh ideas
+        # before they can even reach selection.
+        if is_aggressive_paper_options_mode(settings_obj=settings):
+            return PortfolioCheckResult(
+                allowed=True,
+                reason="ok_aggressive_paper_options",
                 sector_count=self.get_sector_count(gics_sector),
                 portfolio_beta=self.get_portfolio_beta(),
             )

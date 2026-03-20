@@ -460,8 +460,11 @@ def _build_live_portfolio_state(
         )
         for item in holdings.values()
     ]
+    # For options, raw contract count is not a stable portfolio-beta proxy.
+    # Count one beta contribution per underlying exposure so the live risk
+    # snapshot stays interpretable and does not explode on multi-contract lots.
     portfolio_beta = sum(
-        abs(float(item["beta"])) * int(item.get("contracts", 1) or 1)
+        abs(float(item["beta"]))
         for item in holdings.values()
     )
     return set(holdings.keys()), open_positions, portfolio_positions, dict(sector_counts), portfolio_beta

@@ -134,7 +134,7 @@ async def test_portfolio_constructor_paper_aggressive_still_respects_open_positi
 
 
 @pytest.mark.asyncio
-async def test_portfolio_constructor_paper_aggressive_respects_duplicates_and_sector_cap():
+async def test_portfolio_constructor_paper_aggressive_skips_sector_cap_but_keeps_duplicates():
     portfolio_constructor.update_held_tickers({"QQQ"})
     approved = [
         (_make_signal("QQQ"), type("Verdict", (), {"conviction": 70})()),
@@ -156,7 +156,30 @@ async def test_portfolio_constructor_paper_aggressive_respects_duplicates_and_se
             max_risk_pct=0.02,
         )
 
-    assert results == []
+    assert [result.ticker for result in results] == ["IWM"]
+
+
+@pytest.mark.asyncio
+async def test_portfolio_constructor_paper_aggressive_skips_beta_cap():
+    portfolio_constructor.update_held_tickers(set())
+    approved = [(_make_signal("QQQ"), type("Verdict", (), {"conviction": 70})())]
+    risk_state = RiskState(
+        account_value=100_000,
+        account_peak=100_000,
+        open_positions=1,
+        portfolio_beta=9.0,
+        sector_exposure={"ETF": 1},
+    )
+
+    with _temporary_trade_settings(trade_mode="options", options_mode="aggressive", mode="paper"):
+        results = await portfolio_constructor.construct(
+            approved,
+            risk_state,
+            account_value=100_000,
+            max_risk_pct=0.02,
+        )
+
+    assert [result.ticker for result in results] == ["QQQ"]
 
 
 @pytest.mark.asyncio

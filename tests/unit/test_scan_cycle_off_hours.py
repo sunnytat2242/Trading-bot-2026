@@ -562,7 +562,7 @@ async def test_scan_cycle_normalizes_option_holdings_to_underlying_slots():
     async def construct_side_effect(approved_signals, risk_state, account_value, max_risk_pct=None):
         assert risk_state.open_positions == 2
         assert risk_state.sector_exposure == {"Energy": 1, "Information Technology": 1}
-        assert risk_state.portfolio_beta == pytest.approx(7.0)
+        assert risk_state.portfolio_beta == pytest.approx(2.0)
         return [object(), object(), object()]
 
     live_positions = [

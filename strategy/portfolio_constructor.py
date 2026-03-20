@@ -142,7 +142,8 @@ class PortfolioConstructor:
                 continue
 
         scored.sort(key=lambda x: x[0], reverse=True)
-        if is_aggressive_paper_options_mode(settings_obj=settings):
+        relaxed_aggressive_paper = is_aggressive_paper_options_mode(settings_obj=settings)
+        if relaxed_aggressive_paper:
             scored = _interleave_by_thesis_direction(scored)
         logger.info(
             f"Portfolio constructor: {len(scored)} candidates scored, "
@@ -171,7 +172,7 @@ class PortfolioConstructor:
             # Use the regime fingerprint sector if available, else "Unknown"
             sector = signal.fingerprint.get("gics_sector", "Unknown")
             sector_count = sector_counts.get(sector, 0)
-            if sector_count >= max_sector:
+            if not relaxed_aggressive_paper and sector_count >= max_sector:
                 logger.debug(
                     f"Skip {ticker}: sector '{sector}' at limit "
                     f"({sector_count}/{max_sector})"
@@ -180,7 +181,7 @@ class PortfolioConstructor:
 
             # Constraint 3: portfolio beta cap
             candidate_beta = signal.fingerprint.get("beta", 1.0)
-            if current_beta + abs(candidate_beta) > beta_cap:
+            if not relaxed_aggressive_paper and current_beta + abs(candidate_beta) > beta_cap:
                 logger.debug(
                     f"Skip {ticker}: portfolio beta {current_beta:.2f} + "
                     f"{abs(candidate_beta):.2f} would exceed cap {beta_cap}"

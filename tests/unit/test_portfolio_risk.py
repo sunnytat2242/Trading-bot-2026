@@ -14,16 +14,20 @@ from risk.portfolio_risk import (
 
 
 @contextmanager
-def _temporary_trade_settings(*, trade_mode: str, options_mode: str):
+def _temporary_trade_settings(*, trade_mode: str, options_mode: str, mode: str | None = None):
     original_trade_mode = settings.trade_mode
     original_options_mode = settings.options.options_mode
+    original_mode = settings.mode
     settings.trade_mode = trade_mode
     settings.options.options_mode = options_mode
+    if mode is not None:
+        settings.mode = mode
     try:
         yield
     finally:
         settings.trade_mode = original_trade_mode
         settings.options.options_mode = original_options_mode
+        settings.mode = original_mode
 
 
 class TestEWMACorrelation:
@@ -82,17 +86,17 @@ class TestSectorLimits:
         result = pr.check_new_entry("JPM", "Financials", 0.8)
         assert result.allowed
 
-    def test_aggressive_options_sector_override_allows_third_name_in_sector(self):
+    def test_aggressive_paper_options_skips_sector_block(self):
         pr = PortfolioRisk()
         pr.open_positions = [
             OpenPosition(ticker="AAPL", gics_sector="Technology", beta=0.5, contracts=1),
             OpenPosition(ticker="MSFT", gics_sector="Technology", beta=0.5, contracts=1),
         ]
 
-        with _temporary_trade_settings(trade_mode="options", options_mode="aggressive"):
+        with _temporary_trade_settings(trade_mode="options", options_mode="aggressive", mode="paper"):
             result = pr.check_new_entry("NVDA", "Technology", 0.8)
 
-        assert not result.allowed
+        assert result.allowed
 
 
 class TestCorrelationBlocking:
@@ -108,7 +112,8 @@ class TestCorrelationBlocking:
                 contracts=1, daily_returns=base,
             ),
         ]
-        result = pr.check_new_entry("MSFT", "Software", 1.0, daily_returns=similar)
+        with _temporary_trade_settings(trade_mode="stocks", options_mode="aggressive"):
+            result = pr.check_new_entry("MSFT", "Software", 1.0, daily_returns=similar)
         assert not result.allowed
         assert "correlation" in result.reason.lower()
 
@@ -150,17 +155,17 @@ class TestBetaCap:
         assert not result.allowed
         assert "beta" in result.reason.lower()
 
-    def test_aggressive_options_beta_override_allows_moderately_higher_total_beta(self):
+    def test_aggressive_paper_options_skips_beta_cap(self):
         pr = PortfolioRisk()
         pr.open_positions = [
             OpenPosition(ticker=f"T{i}", gics_sector=f"Sector{i}", beta=1.2, contracts=1)
             for i in range(4)
         ]
 
-        with _temporary_trade_settings(trade_mode="options", options_mode="aggressive"):
+        with _temporary_trade_settings(trade_mode="options", options_mode="aggressive", mode="paper"):
             result = pr.check_new_entry("TSLA", "Consumer", 1.0)
 
-        assert not result.allowed
+        assert result.allowed
 
 
 class TestMaxPositions:
@@ -187,6 +192,18 @@ class TestMaxPositions:
             result = pr.check_new_entry("NEW", "Other", 0.5)
 
         assert result.allowed
+
+    def test_aggressive_paper_options_still_blocks_duplicate_ticker(self):
+        pr = PortfolioRisk()
+        pr.open_positions = [
+            OpenPosition(ticker="QQQ", gics_sector="ETF", beta=1.0, contracts=4),
+        ]
+
+        with _temporary_trade_settings(trade_mode="options", options_mode="aggressive", mode="paper"):
+            result = pr.check_new_entry("QQQ", "ETF", 1.0)
+
+        assert not result.allowed
+        assert "duplicate ticker" in result.reason
 
 
 def test_resolve_active_portfolio_limits_uses_aggressive_option_overrides():

@@ -382,11 +382,6 @@ cmd_trade_start() {
         return 0
     fi
 
-    # Check IBKR TWS
-    if ! nc -z 127.0.0.1 7497 2>/dev/null; then
-        echo -e "${RED}IBKR TWS not reachable on port 7497. Start TWS first.${NC}"
-        return 1
-    fi
 
     echo -e "${CYAN}Starting trading bot (paper mode)...${NC}"
     rotate_log "$PAPER_LOG"
