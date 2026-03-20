@@ -19,8 +19,21 @@ class ScanSummaryView:
     ai_rejected: list[dict[str, Any]]
     macro_blocked: list[dict[str, Any]]
     trades_allocated: int
+    source_bucket_counts: dict[str, int] | None = None
+    db_backed_count: int = 0
+    priced_count: int = 0
+    ready_count: int = 0
+    warming_count: int = 0
+    unavailable_count: int = 0
+    ai_queue_count: int = 0
+    ai_queue_cap: int = 0
+    ai_deferred_count: int = 0
+    top_candidates_count: int = 0
+    enriched_count: int = 0
+    signals_built_count: int = 0
     ai_evaluated: int = 0
     ai_timeouts: int = 0
+    scan_duration_ms: int = 0
     skipped_reason: str | None = None
     last_ai_approval_at: Optional[datetime] = None
     ai_cycle_history: tuple[dict[str, int], ...] = ()
@@ -68,6 +81,13 @@ def render_scan_summary(summary: ScanSummaryView, now_et: datetime) -> str:
     else:
         last_ai_approval = summary.last_ai_approval_at.strftime("%Y-%m-%d %H:%M ET")
 
+    source_counts = summary.source_bucket_counts or {}
+    source_parts = [
+        f"{label}={count}"
+        for label, count in source_counts.items()
+    ]
+    source_line = ", ".join(source_parts) if source_parts else "n/a"
+
     msg = (
         f"<b>Scan Update</b>\n"
         f"{now_et.strftime('%Y-%m-%d %H:%M ET')}\n"
@@ -80,11 +100,24 @@ def render_scan_summary(summary: ScanSummaryView, now_et: datetime) -> str:
         f"\n"
         f"Candidates: {summary.scanner_count} from scanner, "
         f"{summary.merged_count} after universe merge\n"
-        f"Template Match: {summary.minervini_passed} passed\n"
-        f"Rules Check: {len(summary.gate_passed)} passed pre-AI / "
+        f"Sources: {source_line}\n"
+        f"Funnel: {summary.db_backed_count} known instruments, {summary.priced_count} priced, "
+        f"{summary.ready_count} ready, {summary.warming_count} warming, "
+        f"{summary.unavailable_count} unavailable\n"
+        f"Post-template: {summary.minervini_passed} passed, "
+        f"{summary.ai_queue_count}/{summary.ai_queue_cap} queued for AI"
+        + (
+            f", {summary.ai_deferred_count} deferred"
+            if summary.ai_deferred_count > 0 else ""
+        )
+        + ", "
+        f"{summary.enriched_count} enriched, "
+        f"{summary.signals_built_count} signals built\n"
+        f"Rules Check: {len(summary.gate_passed)} passed gate / "
         f"{len(summary.gate_blocked)} blocked\n"
         f"AI: {len(summary.ai_approved)} approved / {len(summary.ai_rejected)} rejected\n"
         f"Trades allocated: {summary.trades_allocated}\n"
+        f"Timing: {summary.scan_duration_ms} ms\n"
     )
     if total_eval > 0:
         msg += (

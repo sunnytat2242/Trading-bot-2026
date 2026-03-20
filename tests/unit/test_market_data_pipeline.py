@@ -4,6 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from config.settings import settings
 from data.market_data import MarketDataPipeline
 
 
@@ -48,6 +49,35 @@ async def test_stage0_prefers_ibkr_scanner_when_available(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_stage0_scanner_details_include_per_source_counts(monkeypatch):
+    pipeline = MarketDataPipeline()
+
+    class _AnalysisBroker:
+        async def scan(self, scan_type: str, number_of_rows: int):
+            if scan_type == "TOP_PERC_GAIN":
+                return [_FakeScannerResult("AAPL"), _FakeScannerResult("MSFT")]
+            if scan_type == "HIGH_VS_13W_HL":
+                return [_FakeScannerResult("AAPL"), _FakeScannerResult("NVDA")]
+            if scan_type == "HOT_BY_VOLUME":
+                return [_FakeScannerResult("TSLA")]
+            return []
+
+    async def _analysis_broker():
+        return _AnalysisBroker()
+
+    monkeypatch.setattr(pipeline, "_get_ibkr_analysis_broker", _analysis_broker)
+
+    details = await pipeline.stage0_scanner_discovery_details()
+
+    assert details["tickers"] == ["AAPL", "MSFT", "NVDA", "TSLA"]
+    assert details["source_bucket_counts"] == {
+        "top_perc_gain": 2,
+        "high_vs_13w_hl": 2,
+        "hot_by_volume": 1,
+    }
+
+
+@pytest.mark.asyncio
 async def test_stage1_hybrid_uses_ibkr_then_alpaca_fallback(monkeypatch):
     pipeline = MarketDataPipeline()
     monkeypatch.setattr(pipeline, "_is_alpaca_execution_broker", lambda: True)
@@ -85,6 +115,106 @@ async def test_stage1_hybrid_uses_ibkr_then_alpaca_fallback(monkeypatch):
     assert rows[0]["spread"] == pytest.approx(0.2)
     assert rows[1]["last"] == 300.0
     assert rows[1]["volume"] == 2_000_000
+
+
+@pytest.mark.asyncio
+async def test_stage1_hybrid_scans_all_tickers_in_batches(monkeypatch):
+    pipeline = MarketDataPipeline()
+    original_scan_size = settings.ibkr.snapshot_scan_size
+    settings.ibkr.snapshot_scan_size = 2
+
+    calls: list[list[str]] = []
+
+    class _AnalysisBroker:
+        async def get_snapshots(self, symbols: list[str]):
+            calls.append(list(symbols))
+            return {
+                symbols[0]: _FakeSnapshot(symbols[0], 200.0, 199.9, 200.1, 500_000),
+            }
+
+    async def _analysis_broker():
+        return _AnalysisBroker()
+
+    monkeypatch.setattr(pipeline, "_get_ibkr_analysis_broker", _analysis_broker)
+    monkeypatch.setattr(
+        pipeline,
+        "_stage1_alpaca",
+        lambda tickers: _async_value([
+            {
+                "ticker": ticker,
+                "last": 300.0 + idx,
+                "bid": 299.9 + idx,
+                "ask": 300.1 + idx,
+                "volume": 2_000_000,
+                "spread": 0.2,
+            }
+            for idx, ticker in enumerate(tickers)
+        ]),
+    )
+
+    try:
+        rows = await pipeline.stage1_snapshot_scan(["AAPL", "MSFT", "NVDA", "TSLA", "SPY"])
+    finally:
+        settings.ibkr.snapshot_scan_size = original_scan_size
+
+    assert calls == [["AAPL", "MSFT"], ["NVDA", "TSLA"], ["SPY"]]
+    assert [row["ticker"] for row in rows] == ["AAPL", "MSFT", "NVDA", "TSLA", "SPY"]
+
+
+@pytest.mark.asyncio
+async def test_stage1_alpaca_scans_all_tickers_in_batches(monkeypatch):
+    pipeline = MarketDataPipeline()
+    original_scan_size = settings.ibkr.snapshot_scan_size
+    settings.ibkr.snapshot_scan_size = 2
+
+    calls: list[list[str]] = []
+
+    class _ActiveBroker:
+        async def get_snapshots(self, symbols: list[str]):
+            calls.append(list(symbols))
+            return {
+                symbol: _FakeSnapshot(symbol, 100.0 + idx, 99.9 + idx, 100.1 + idx, 1_000_000)
+                for idx, symbol in enumerate(symbols)
+            }
+
+    monkeypatch.setattr("data.market_data.active_broker", _ActiveBroker())
+
+    try:
+        rows = await pipeline._stage1_alpaca(["AAPL", "MSFT", "NVDA", "TSLA", "SPY"])
+    finally:
+        settings.ibkr.snapshot_scan_size = original_scan_size
+
+    assert calls == [["AAPL", "MSFT"], ["NVDA", "TSLA"], ["SPY"]]
+    assert [row["ticker"] for row in rows] == ["AAPL", "MSFT", "NVDA", "TSLA", "SPY"]
+
+
+@pytest.mark.asyncio
+async def test_stage1_alpaca_continues_after_batch_failure(monkeypatch):
+    pipeline = MarketDataPipeline()
+    original_scan_size = settings.ibkr.snapshot_scan_size
+    settings.ibkr.snapshot_scan_size = 2
+
+    calls: list[list[str]] = []
+
+    class _ActiveBroker:
+        async def get_snapshots(self, symbols: list[str]):
+            calls.append(list(symbols))
+            if symbols == ["AAPL", "MSFT"]:
+                raise RuntimeError("temporary batch failure")
+            return {
+                symbol: _FakeSnapshot(symbol, 100.0 + idx, 99.9 + idx, 100.1 + idx, 1_000_000)
+                for idx, symbol in enumerate(symbols)
+            }
+
+    monkeypatch.setattr("data.market_data.active_broker", _ActiveBroker())
+
+    try:
+        rows = await pipeline._stage1_alpaca(["AAPL", "MSFT", "NVDA", "TSLA"])
+    finally:
+        settings.ibkr.snapshot_scan_size = original_scan_size
+
+    assert calls == [["AAPL", "MSFT"], ["NVDA", "TSLA"]]
+    assert [row["ticker"] for row in rows] == ["NVDA", "TSLA"]
 
 
 async def _async_value(value):

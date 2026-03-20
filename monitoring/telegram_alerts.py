@@ -255,8 +255,21 @@ class TelegramAlerter:
         ai_rejected: list[dict[str, Any]],
         macro_blocked: list[dict[str, Any]],
         trades_allocated: int,
+        source_bucket_counts: dict[str, int] | None = None,
+        db_backed_count: int = 0,
+        priced_count: int = 0,
+        ready_count: int = 0,
+        warming_count: int = 0,
+        unavailable_count: int = 0,
+        ai_queue_count: int = 0,
+        ai_queue_cap: int = 0,
+        ai_deferred_count: int = 0,
+        top_candidates_count: int = 0,
+        enriched_count: int = 0,
+        signals_built_count: int = 0,
         ai_evaluated: int = 0,
         ai_timeouts: int = 0,
+        scan_duration_ms: int = 0,
         skipped_reason: str | None = None,
     ) -> bool:
         """Send a concise post-scan status update to Telegram."""
@@ -282,8 +295,21 @@ class TelegramAlerter:
                 ai_rejected=ai_rejected,
                 macro_blocked=macro_blocked,
                 trades_allocated=trades_allocated,
+                source_bucket_counts=source_bucket_counts,
+                db_backed_count=db_backed_count,
+                priced_count=priced_count,
+                ready_count=ready_count,
+                warming_count=warming_count,
+                unavailable_count=unavailable_count,
+                ai_queue_count=ai_queue_count,
+                ai_queue_cap=ai_queue_cap,
+                ai_deferred_count=ai_deferred_count,
+                top_candidates_count=top_candidates_count,
+                enriched_count=enriched_count,
+                signals_built_count=signals_built_count,
                 ai_evaluated=ai_evaluated,
                 ai_timeouts=ai_timeouts,
+                scan_duration_ms=scan_duration_ms,
                 skipped_reason=skipped_reason,
                 last_ai_approval_at=self._last_ai_approval_at,
                 ai_cycle_history=tuple(self._ai_cycle_history),
@@ -880,13 +906,36 @@ class TelegramAlerter:
 
         msg += f"\n<b>Next trading day:</b> {tomorrow_str}"
         if latest_cycle:
+            cycle_meta = latest_cycle.get("metadata") or {}
+            source_counts = cycle_meta.get("source_bucket_counts") or {}
+            source_line = ""
+            if source_counts:
+                source_line = "  Sources " + " | ".join(
+                    f"{label} {count}" for label, count in source_counts.items()
+                ) + "\n"
+            ai_queue_line = (
+                f"AI queue {cycle_meta.get('ai_queue_count', 0)}/"
+                f"{cycle_meta.get('ai_queue_cap', 0)} | "
+            )
+            if cycle_meta.get("ai_deferred_count", 0):
+                ai_queue_line += f"Deferred {cycle_meta.get('ai_deferred_count', 0)} | "
             msg += (
                 f"\n<b>Latest Cycle:</b>\n"
                 f"  Scanner {latest_cycle.get('scanner_count', 0)} | "
-                f"Priced {latest_cycle.get('priced_count', 0)} | "
+                f"Merged {cycle_meta.get('merged_count', 0)} | "
+                f"Priced {latest_cycle.get('priced_count', 0)}\n"
+                f"{source_line}"
+                f"  Ready {cycle_meta.get('ready_count', 0)} | "
+                f"Warming {cycle_meta.get('warming_count', 0)} | "
+                f"Unavailable {cycle_meta.get('unavailable_count', 0)}\n"
+                f"  Minervini {latest_cycle.get('minervini_pass_count', 0)} | "
+                f"{ai_queue_line}"
+                f"Enriched {cycle_meta.get('enriched_count', 0)} | "
+                f"Built {cycle_meta.get('signals_built_count', 0)} | "
                 f"Gate {latest_cycle.get('gate_pass_count', 0)} | "
                 f"AI approved {latest_cycle.get('ai_approved_count', 0)} | "
                 f"Executed {latest_cycle.get('trades_executed_count', 0)}\n"
+                f"  Duration {cycle_meta.get('scan_duration_ms', 0)} ms\n"
             )
 
         # ── Part 6: Action Items ──

@@ -355,6 +355,7 @@ class DataConfig(BaseModel):
     historical_daily_years: int = Field(default=2, gt=0)
     historical_1h_months: int = Field(default=6, gt=0)
     historical_5m_days: int = Field(default=30, gt=0)
+    daily_backfill_timeout_sec: int = Field(default=15, gt=0)
     iv_surface_tickers: int = Field(default=20, gt=0)
     iv_surface_history_weeks: int = Field(default=52, gt=0)
     bar_partition_months: int = Field(default=12, gt=0)
@@ -394,6 +395,7 @@ class EarningsConfig(BaseModel):
 class AIVerdictConfig(BaseModel):
     min_conviction: int = Field(default=70, ge=0, le=100)
     max_calls_per_cycle: int = Field(default=5, gt=0)
+    max_parallel_calls: int = Field(default=3, gt=0)
     max_latency_ms: int = Field(default=3000, gt=0)
     ai_unavailable_policy: str = Field(default="reject")  # "reject" | "skip"
 
@@ -433,6 +435,8 @@ class SchedulerConfig(BaseModel):
     pre_market_start: str = "07:30"
     trading_start_buffer_min: int = Field(default=5, ge=1)
     post_close_buffer_min: int = Field(default=20, ge=5)
+    scan_prep_budget_min: int = Field(default=20, ge=1)
+    scan_prep_backfill_batch_size: int = Field(default=10, ge=1)
     max_restart_attempts: int = Field(default=3, ge=1)
     pre_market_client_id: int = Field(default=2, ge=0)
     news_scan_top_n: int = Field(default=20, ge=5)

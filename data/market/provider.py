@@ -52,6 +52,9 @@ class BrokerBackedMarketDataProvider:
     async def stage0_scanner_discovery(self) -> list[str]:
         return await self._pipeline.stage0_scanner_discovery()
 
+    async def stage0_scanner_discovery_details(self) -> dict[str, object]:
+        return await self._pipeline.stage0_scanner_discovery_details()
+
     async def stage1_snapshot_scan(self, tickers: list[str]) -> list[dict]:
         return await self._pipeline.stage1_snapshot_scan(tickers)
 

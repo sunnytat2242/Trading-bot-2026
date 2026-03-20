@@ -26,7 +26,7 @@ def _temporary_trade_settings(*, trade_mode: str, options_mode: str):
 
 
 def _make_bar_rows(instrument_id: int, count: int) -> list[dict]:
-    start = datetime(2025, 1, 1, tzinfo=timezone.utc)
+    start = datetime.now(timezone.utc) - timedelta(days=count)
     rows: list[dict] = []
     for index in range(count):
         close = 100.0 + index
@@ -39,6 +39,7 @@ def _make_bar_rows(instrument_id: int, count: int) -> list[dict]:
             "close": close,
             "volume": 1_000_000,
         })
+    rows.reverse()
     return rows
 
 
@@ -144,7 +145,7 @@ async def test_off_hours_dry_run_scenario_matrix(scenario):
         return Regime.TRENDING
 
     async def fetch_side_effect(query: str, *args):
-        if query == "SELECT ticker FROM instruments":
+        if query == "SELECT ticker FROM instruments WHERE in_watchlist = true":
             if stage == "no_candidates":
                 return []
             return [{"ticker": "PFE"}]
@@ -219,8 +220,11 @@ async def test_off_hours_dry_run_scenario_matrix(scenario):
             ))
             stack.enter_context(patch.object(
                 sc.market_data_provider,
-                "stage0_scanner_discovery",
-                AsyncMock(return_value=stage0_tickers),
+                "stage0_scanner_discovery_details",
+                AsyncMock(return_value={
+                    "tickers": stage0_tickers,
+                    "source_bucket_counts": {"top_perc_gain": len(stage0_tickers)},
+                }),
             ))
             stack.enter_context(patch.object(
                 sc.market_data_provider,
@@ -314,7 +318,7 @@ async def test_off_hours_dry_run_scenario_matrix(scenario):
         mock_ai_evaluate.assert_not_awaited()
         mock_macro_check.assert_not_awaited()
     elif stage == "gate_blocked":
-        deps.enrich_candidate.assert_awaited_once()
+        deps.enrich_candidate.assert_not_awaited()
         mock_signal_gate.assert_awaited_once()
         mock_ai_evaluate.assert_not_awaited()
         mock_macro_check.assert_not_awaited()

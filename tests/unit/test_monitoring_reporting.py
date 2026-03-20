@@ -81,7 +81,23 @@ def test_scan_summary_rendering():
         ScanSummaryView(
             scanner_count=91,
             merged_count=135,
+            source_bucket_counts={
+                "top_perc_gain": 20,
+                "hot_by_volume": 30,
+                "db_watchlist": 18,
+            },
+            db_backed_count=55,
+            priced_count=50,
+            ready_count=32,
+            warming_count=15,
+            unavailable_count=3,
             minervini_passed=46,
+            ai_queue_count=5,
+            ai_queue_cap=8,
+            ai_deferred_count=3,
+            top_candidates_count=8,
+            enriched_count=5,
+            signals_built_count=5,
             gate_passed=[
                 {
                     "ticker": "PFE",
@@ -116,6 +132,7 @@ def test_scan_summary_rendering():
             trades_allocated=0,
             ai_evaluated=2,
             ai_timeouts=1,
+            scan_duration_ms=1842,
             last_ai_approval_at=datetime(2026, 3, 19, 9, 42),
             ai_cycle_history=({"evaluated": 2, "timeouts": 1, "approved": 1},),
             positions_summary="Account block here",
@@ -125,7 +142,11 @@ def test_scan_summary_rendering():
     assert "Scan Update" in text
     assert "AI Health: DEGRADED" in text
     assert "Candidates: 91 from scanner, 135 after universe merge" in text
-    assert "Rules Check: 2 passed pre-AI / 1 blocked" in text
+    assert "Sources: top_perc_gain=20, hot_by_volume=30, db_watchlist=18" in text
+    assert "Funnel: 55 known instruments, 50 priced, 32 ready, 15 warming, 3 unavailable" in text
+    assert "Post-template: 46 passed, 5/8 queued for AI, 3 deferred, 5 enriched, 5 signals built" in text
+    assert "Rules Check: 2 passed gate / 1 blocked" in text
+    assert "Timing: 1842 ms" in text
     assert "Awaiting AI Review" in text
     assert "MU | LONG | Stage 2 | R/R 2493.0:1" in text
     assert "AI Trade Ideas" in text

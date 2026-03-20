@@ -236,12 +236,25 @@ class MonitoringStateService:
         await self.ensure_schema()
         payload = {
             "merged_count": int(summary.get("merged_count", 0) or 0),
+            "source_bucket_counts": summary.get("source_bucket_counts", {}),
+            "db_backed_count": int(summary.get("db_backed_count", 0) or 0),
+            "priced_count": int(summary.get("priced_count", 0) or 0),
+            "ready_count": int(summary.get("ready_count", 0) or 0),
+            "warming_count": int(summary.get("warming_count", 0) or 0),
+            "unavailable_count": int(summary.get("unavailable_count", 0) or 0),
+            "ai_queue_count": int(summary.get("ai_queue_count", 0) or 0),
+            "ai_queue_cap": int(summary.get("ai_queue_cap", 0) or 0),
+            "ai_deferred_count": int(summary.get("ai_deferred_count", 0) or 0),
+            "top_candidates_count": int(summary.get("top_candidates_count", 0) or 0),
+            "enriched_count": int(summary.get("enriched_count", 0) or 0),
+            "signals_built_count": int(summary.get("signals_built_count", 0) or 0),
             "gate_passed": summary.get("gate_passed", []),
             "gate_blocked": summary.get("gate_blocked", []),
             "ai_approved": summary.get("ai_approved", []),
             "ai_rejected": summary.get("ai_rejected", []),
             "macro_blocked": summary.get("macro_blocked", []),
             "ai_timeouts": int(summary.get("ai_timeouts", 0) or 0),
+            "scan_duration_ms": int(summary.get("scan_duration_ms", 0) or 0),
         }
         if metadata:
             payload.update(metadata)

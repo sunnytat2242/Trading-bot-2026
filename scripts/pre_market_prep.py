@@ -27,7 +27,8 @@ import json
 import logging
 import re as _re
 import socket
-from datetime import date, datetime, timedelta
+import time as time_module
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -39,6 +40,8 @@ from core.ai_budget import check_daily_budget, compute_cost, log_api_usage
 from core.clock import market_clock
 from core.models import Bar
 from data.finnhub_client import finnhub
+from data.historical import backfill
+from data.market import market_data_provider
 from data.polygon_client import polygon
 from db.connection import db
 from features.technical import compute_technical_features
@@ -50,6 +53,7 @@ logger = logging.getLogger(__name__)
 
 ET = ZoneInfo("US/Eastern")
 PROJECT_ROOT = Path(__file__).parent.parent
+_READINESS_MAX_BAR_AGE_DAYS = 10
 
 # ── Expanded universe for Top 10 scanning ─────────────────────────
 # When watchlist is small, we scan these major tickers for trending signals.
@@ -95,6 +99,16 @@ async def _get_scan_tickers() -> list[str]:
     return expanded
 
 
+def _dedupe_tickers(tickers: list[str]) -> list[str]:
+    seen: set[str] = set()
+    deduped: list[str] = []
+    for ticker in tickers:
+        if ticker and ticker not in seen:
+            deduped.append(ticker)
+            seen.add(ticker)
+    return deduped
+
+
 async def _get_instrument_id(ticker: str) -> int | None:
     """Resolve ticker to instrument_id."""
     return await db.fetchval(
@@ -109,9 +123,9 @@ async def _ensure_instrument(ticker: str) -> int | None:
         return inst_id
     try:
         inst_id = await db.fetchval(
-            "INSERT INTO instruments (ticker, name, asset_type, in_watchlist) "
-            "VALUES ($1, $1, 'stock', false) "
-            "ON CONFLICT (ticker) DO UPDATE SET ticker = $1 "
+            "INSERT INTO instruments (ticker, name, gics_sector, gics_industry, in_watchlist) "
+            "VALUES ($1, $1, 'Unknown', 'Unknown', false) "
+            "ON CONFLICT (ticker) DO UPDATE SET name = EXCLUDED.name "
             "RETURNING instrument_id",
             ticker,
         )
@@ -535,6 +549,96 @@ async def _phase_watchlist_readiness(watchlist: list[str]) -> dict:
         "stale": stale,
         "insufficient": insufficient,
         "bar_counts": bar_counts,
+    }
+
+
+async def _phase_prepare_scan_readiness(
+    scan_tickers: list[str],
+    *,
+    source_bucket_counts: dict[str, int] | None = None,
+    time_budget_sec: int | None = None,
+) -> dict:
+    """Ensure discovered scan names exist locally and have daily bars before the open."""
+    warmup_bars = settings.data.feature_warmup_bars
+    stale_cutoff = datetime.now(timezone.utc) - timedelta(days=_READINESS_MAX_BAR_AGE_DAYS)
+    instrument_created = 0
+    backfill_targets: list[str] = []
+    instrument_ids: dict[str, int] = {}
+
+    for ticker in scan_tickers:
+        existing_id = await _get_instrument_id(ticker)
+        inst_id = existing_id
+        if inst_id is None:
+            inst_id = await _ensure_instrument(ticker)
+            if inst_id is not None:
+                instrument_created += 1
+        if inst_id is None:
+            continue
+        instrument_ids[ticker] = inst_id
+
+        row = await db.fetchrow(
+            "SELECT COUNT(*) AS cnt, MAX(bar_time) AS last_bar "
+            "FROM bars WHERE instrument_id = $1 AND timeframe = '1d'",
+            inst_id,
+        )
+        count = int(row["cnt"] or 0) if row else 0
+        last_bar = row["last_bar"] if row else None
+        if count < warmup_bars or last_bar is None or last_bar < stale_cutoff:
+            backfill_targets.append(ticker)
+
+    backfill_targets = _dedupe_tickers(backfill_targets)
+    backfill_stats = {"tickers": 0, "bars": 0, "errors": 0}
+    backfill_deferred = 0
+    deadline = (
+        time_module.monotonic() + max(0, time_budget_sec)
+        if time_budget_sec is not None else None
+    )
+    backfill_batch_size = max(1, settings.scheduler.scan_prep_backfill_batch_size)
+    for start in range(0, len(backfill_targets), backfill_batch_size):
+        if deadline is not None and time_module.monotonic() >= deadline:
+            backfill_deferred = len(backfill_targets) - start
+            break
+        batch = backfill_targets[start:start + backfill_batch_size]
+        batch_stats = await backfill.backfill_daily(batch, concurrency=4)
+        backfill_stats["tickers"] += int(batch_stats.get("tickers", 0) or 0)
+        backfill_stats["bars"] += int(batch_stats.get("bars", 0) or 0)
+        backfill_stats["errors"] += int(batch_stats.get("errors", 0) or 0)
+
+    ready_after = 0
+    warming_examples: list[str] = []
+    for ticker in scan_tickers:
+        inst_id = instrument_ids.get(ticker)
+        if inst_id is None:
+            warming_examples.append(f"{ticker}(instrument_missing)")
+            continue
+
+        row = await db.fetchrow(
+            "SELECT COUNT(*) AS cnt, MAX(bar_time) AS last_bar "
+            "FROM bars WHERE instrument_id = $1 AND timeframe = '1d'",
+            inst_id,
+        )
+        count = int(row["cnt"] or 0) if row else 0
+        last_bar = row["last_bar"] if row else None
+        if count < warmup_bars:
+            warming_examples.append(f"{ticker}({count}d)")
+            continue
+        if last_bar is None or last_bar < stale_cutoff:
+            warming_examples.append(f"{ticker}(stale)")
+            continue
+        ready_after += 1
+
+    return {
+        "total": len(scan_tickers),
+        "source_bucket_counts": dict(source_bucket_counts or {}),
+        "instrument_created": instrument_created,
+        "backfill_requested": len(backfill_targets),
+        "backfilled_tickers": int(backfill_stats.get("tickers", 0) or 0),
+        "backfilled_bars": int(backfill_stats.get("bars", 0) or 0),
+        "backfill_errors": int(backfill_stats.get("errors", 0) or 0),
+        "backfill_deferred": backfill_deferred,
+        "ready_after": ready_after,
+        "warming_after": len(warming_examples),
+        "warming_examples": warming_examples[:8],
     }
 
 
@@ -973,85 +1077,142 @@ async def run() -> dict:
     Returns a structured briefing dict. Each phase is independent —
     partial failures are logged and do not block other phases.
     """
-    briefing: dict = {
-        "timestamp": datetime.now(ET).isoformat(),
-        "date": datetime.now(ET).strftime("%A %b %d, %Y"),
-    }
+    owns_db = False
+    if not db.is_initialized:
+        await db.init()
+        owns_db = True
 
-    # Phase 1: System Health
     try:
-        briefing["health"] = await _phase_system_health()
-        logger.info("Phase 1 (System Health) complete")
-    except Exception as e:
-        logger.warning(f"Phase 1 (System Health) failed: {e}")
-        briefing["health"] = {"db": "fail", "ibkr": "fail", "polygon": "fail", "finnhub": "fail"}
+        briefing: dict = {
+            "timestamp": datetime.now(ET).isoformat(),
+            "date": datetime.now(ET).strftime("%A %b %d, %Y"),
+        }
 
-    # Phase 2: Macro Context + Futures
-    try:
-        briefing["macro"] = await _phase_macro_context()
-        logger.info("Phase 2 (Macro Context) complete")
-    except Exception as e:
-        logger.warning(f"Phase 2 (Macro Context) failed: {e}")
-        briefing["macro"] = {"fomc_today": False, "early_close": False, "vix": 0.0, "futures": {}}
+        # Phase 1: System Health
+        try:
+            briefing["health"] = await _phase_system_health()
+            logger.info("Phase 1 (System Health) complete")
+        except Exception as e:
+            logger.warning(f"Phase 1 (System Health) failed: {e}")
+            briefing["health"] = {"db": "fail", "ibkr": "fail", "polygon": "fail", "finnhub": "fail"}
 
-    # Get scan tickers (watchlist + expanded universe)
-    try:
-        watchlist = await _get_watchlist_tickers()
-        scan_tickers = await _get_scan_tickers()
-    except Exception as e:
-        logger.warning(f"Failed to fetch tickers: {e}")
-        watchlist = []
-        scan_tickers = SCAN_UNIVERSE[:20]
+        # Phase 2: Macro Context + Futures
+        try:
+            briefing["macro"] = await _phase_macro_context()
+            logger.info("Phase 2 (Macro Context) complete")
+        except Exception as e:
+            logger.warning(f"Phase 2 (Macro Context) failed: {e}")
+            briefing["macro"] = {"fomc_today": False, "early_close": False, "vix": 0.0, "futures": {}}
 
-    # Phase 3: Earnings Today (watchlist only)
-    try:
-        briefing["earnings"] = await _phase_earnings_today(watchlist)
-        logger.info(f"Phase 3 (Earnings) complete — {len(briefing['earnings'])} tickers reporting")
-    except Exception as e:
-        logger.warning(f"Phase 3 (Earnings) failed: {e}")
-        briefing["earnings"] = []
+        try:
+            scanner_details = await market_data_provider.stage0_scanner_discovery_details()
+            scanner_tickers = list(scanner_details.get("tickers", []))
+            source_bucket_counts = dict(scanner_details.get("source_bucket_counts", {}))
+        except Exception as e:
+            logger.warning(f"Failed to load scanner universe for prep: {e}")
+            scanner_tickers = []
+            source_bucket_counts = {}
 
-    # Phase 4: Overnight News (expanded scan)
-    try:
-        briefing["news"] = await _phase_overnight_news(scan_tickers)
-        logger.info(f"Phase 4 (News) complete — {len(briefing['news'])} tickers with news")
-    except Exception as e:
-        logger.warning(f"Phase 4 (News) failed: {e}")
-        briefing["news"] = []
+        # Get scan tickers (watchlist first, then live actives, then seeded expansion)
+        watchlist: list[str] = []
+        seeded_scan_tickers: list[str] = []
+        try:
+            watchlist = await _get_watchlist_tickers()
+        except Exception as e:
+            logger.warning(f"Failed to fetch watchlist tickers: {e}")
+        try:
+            seeded_scan_tickers = await _get_scan_tickers()
+        except Exception as e:
+            logger.warning(f"Failed to fetch seeded scan tickers: {e}")
 
-    # Phase 5: Analyst Consensus (expanded scan)
-    try:
-        briefing["analysts"] = await _phase_analyst_consensus(scan_tickers)
-        logger.info(f"Phase 5 (Analysts) complete — {len(briefing['analysts'])} tickers")
-    except Exception as e:
-        logger.warning(f"Phase 5 (Analysts) failed: {e}")
-        briefing["analysts"] = []
+        if watchlist or seeded_scan_tickers or scanner_tickers:
+            scan_tickers = _dedupe_tickers(watchlist + scanner_tickers + seeded_scan_tickers)
+        else:
+            scan_tickers = _dedupe_tickers(SCAN_UNIVERSE[:20])
 
-    # Phase 6: Pre-Market Gaps (expanded scan)
-    try:
-        briefing["gaps"] = await _phase_pre_market_gaps(scan_tickers)
-        logger.info(f"Phase 6 (Gaps) complete — {len(briefing['gaps'])} significant gaps")
-    except Exception as e:
-        logger.warning(f"Phase 6 (Gaps) failed: {e}")
-        briefing["gaps"] = []
+        # Phase 2B: Scan readiness prep for all likely live-scan names
+        try:
+            briefing["scan_prep"] = await _phase_prepare_scan_readiness(
+                scan_tickers,
+                source_bucket_counts=source_bucket_counts,
+                time_budget_sec=settings.scheduler.scan_prep_budget_min * 60,
+            )
+            logger.info(
+                "Phase 2B (Scan Prep) complete — %s/%s ready after prep",
+                briefing["scan_prep"]["ready_after"],
+                briefing["scan_prep"]["total"],
+            )
+        except Exception as e:
+            logger.warning(f"Phase 2B (Scan Prep) failed: {e}")
+            briefing["scan_prep"] = {
+                "total": len(scan_tickers),
+                "source_bucket_counts": source_bucket_counts,
+                "instrument_created": 0,
+                "backfill_requested": 0,
+                "backfilled_tickers": 0,
+                "backfilled_bars": 0,
+                "backfill_errors": 1,
+                "backfill_deferred": 0,
+                "ready_after": 0,
+                "warming_after": len(scan_tickers),
+                "warming_examples": [],
+            }
 
-    # Phase 7: Watchlist Readiness (watchlist only)
-    try:
-        briefing["readiness"] = await _phase_watchlist_readiness(watchlist)
-        logger.info(f"Phase 7 (Readiness) complete — {briefing['readiness']['ready']}/{briefing['readiness']['total']} ready")
-    except Exception as e:
-        logger.warning(f"Phase 7 (Readiness) failed: {e}")
-        briefing["readiness"] = {"total": len(watchlist), "ready": 0, "stale": [], "insufficient": [], "bar_counts": {}}
+        # Phase 3: Earnings Today (watchlist only)
+        try:
+            briefing["earnings"] = await _phase_earnings_today(watchlist)
+            logger.info(f"Phase 3 (Earnings) complete — {len(briefing['earnings'])} tickers reporting")
+        except Exception as e:
+            logger.warning(f"Phase 3 (Earnings) failed: {e}")
+            briefing["earnings"] = []
 
-    # Phase 8: Top 10 Trending Stocks (expanded scan)
-    try:
-        briefing["top10"] = await _phase_top10_trending(scan_tickers, briefing)
-        logger.info(f"Phase 8 (Top 10) complete — {len(briefing['top10'])} trending stocks ranked")
-    except Exception as e:
-        logger.warning(f"Phase 8 (Top 10) failed: {e}")
-        briefing["top10"] = []
+        # Phase 4: Overnight News (expanded scan)
+        try:
+            briefing["news"] = await _phase_overnight_news(scan_tickers)
+            logger.info(f"Phase 4 (News) complete — {len(briefing['news'])} tickers with news")
+        except Exception as e:
+            logger.warning(f"Phase 4 (News) failed: {e}")
+            briefing["news"] = []
 
-    return briefing
+        # Phase 5: Analyst Consensus (expanded scan)
+        try:
+            briefing["analysts"] = await _phase_analyst_consensus(scan_tickers)
+            logger.info(f"Phase 5 (Analysts) complete — {len(briefing['analysts'])} tickers")
+        except Exception as e:
+            logger.warning(f"Phase 5 (Analysts) failed: {e}")
+            briefing["analysts"] = []
+
+        # Phase 6: Pre-Market Gaps (expanded scan)
+        try:
+            briefing["gaps"] = await _phase_pre_market_gaps(scan_tickers)
+            logger.info(f"Phase 6 (Gaps) complete — {len(briefing['gaps'])} significant gaps")
+        except Exception as e:
+            logger.warning(f"Phase 6 (Gaps) failed: {e}")
+            briefing["gaps"] = []
+
+        # Phase 7: Watchlist Readiness (watchlist only)
+        try:
+            briefing["readiness"] = await _phase_watchlist_readiness(watchlist)
+            logger.info(f"Phase 7 (Readiness) complete — {briefing['readiness']['ready']}/{briefing['readiness']['total']} ready")
+        except Exception as e:
+            logger.warning(f"Phase 7 (Readiness) failed: {e}")
+            briefing["readiness"] = {"total": len(watchlist), "ready": 0, "stale": [], "insufficient": [], "bar_counts": {}}
+
+        # Phase 8: Top 10 Trending Stocks (expanded scan)
+        try:
+            briefing["top10"] = await _phase_top10_trending(scan_tickers, briefing)
+            logger.info(f"Phase 8 (Top 10) complete — {len(briefing['top10'])} trending stocks ranked")
+        except Exception as e:
+            logger.warning(f"Phase 8 (Top 10) failed: {e}")
+            briefing["top10"] = []
+
+        return briefing
+    finally:
+        if owns_db:
+            try:
+                await db.close()
+            except Exception:
+                pass
 
 
 async def format_briefing(briefing: dict) -> str:
@@ -1206,6 +1367,20 @@ async def format_briefing(briefing: dict) -> str:
     if stale:
         line += f" | Stale: {', '.join(stale[:3])}"
     lines.append(line)
+
+    prep = briefing.get("scan_prep", {})
+    if prep:
+        prep_line = (
+            f"  Scan prep: {prep.get('ready_after', 0)}/{prep.get('total', 0)} ready"
+            f" | Created {prep.get('instrument_created', 0)}"
+            f" | Backfilled {prep.get('backfilled_tickers', 0)}/{prep.get('backfill_requested', 0)}"
+        )
+        if prep.get("backfill_deferred", 0):
+            prep_line += f" | Deferred {prep.get('backfill_deferred', 0)}"
+        warming_examples = prep.get("warming_examples", [])
+        if warming_examples:
+            prep_line += f" | Still warming: {', '.join(warming_examples[:4])}"
+        lines.append(prep_line)
 
     text = "\n".join(lines)
     return _safe_text(text)

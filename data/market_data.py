@@ -135,6 +135,10 @@ class MarketDataPipeline:
     ]
 
     async def stage0_scanner_discovery(self) -> list[str]:
+        details = await self.stage0_scanner_discovery_details()
+        return details["tickers"]
+
+    async def stage0_scanner_discovery_details(self) -> dict[str, object]:
         """
         Use IBKR reqScannerSubscription() to discover candidates.
 
@@ -151,10 +155,12 @@ class MarketDataPipeline:
         watchlist instead.
         """
         all_tickers: set[str] = set()
+        source_bucket_counts: dict[str, int] = {}
         scanner_broker = await self._get_ibkr_analysis_broker() or active_broker
 
         for cfg in self._SCANNER_CONFIGS:
             scan_code = cfg["scanCode"]
+            source_key = scan_code.lower()
             try:
                 logger.info(
                     f"Stage 0: requesting scanner '{scan_code}' "
@@ -166,23 +172,28 @@ class MarketDataPipeline:
                     number_of_rows=cfg["numberOfRows"],
                 )
 
-                count = 0
+                source_tickers: set[str] = set()
                 for item in results:
                     if item.symbol:
                         all_tickers.add(item.symbol)
-                        count += 1
+                        source_tickers.add(item.symbol)
+
+                count = len(source_tickers)
+                source_bucket_counts[source_key] = count
 
                 logger.info(
                     f"Stage 0: scanner '{scan_code}' returned {count} tickers"
                 )
 
             except BrokerCapabilityError as e:
+                source_bucket_counts[source_key] = 0
                 logger.warning(
                     f"Stage 0: scanner '{scan_code}' not supported by "
                     f"{scanner_broker.__class__.__name__}: {e}"
                 )
                 continue
             except Exception as e:
+                source_bucket_counts[source_key] = 0
                 logger.error(
                     f"Stage 0: scanner '{scan_code}' failed via "
                     f"{scanner_broker.__class__.__name__}: {e}"
@@ -194,7 +205,10 @@ class MarketDataPipeline:
             f"Stage 0 complete: {len(ticker_list)} unique tickers "
             f"from {len(self._SCANNER_CONFIGS)} scanners"
         )
-        return ticker_list
+        return {
+            "tickers": ticker_list,
+            "source_bucket_counts": source_bucket_counts,
+        }
 
     # ================================================================
     # Stage 1 — Snapshot scan
@@ -219,45 +233,71 @@ class MarketDataPipeline:
     async def _stage1_ibkr_preferred(self, tickers: list[str], analysis_broker) -> list[dict]:
         """Prefer IBKR snapshots for analysis, then fill gaps from Alpaca."""
         scan_size = settings.ibkr.snapshot_scan_size
-        symbols = tickers[:scan_size]
+        merged: dict[str, dict] = {}
 
         logger.info(
-            f"Stage 1 (Hybrid): Prefer IBKR snapshots for {len(symbols)} tickers, "
-            "fallback to Alpaca for misses"
+            f"Stage 1 (Hybrid): Prefer IBKR snapshots for {len(tickers)} tickers, "
+            f"fallback to Alpaca for misses, in batches of {scan_size}"
         )
 
-        ibkr_rows: list[dict] = []
-        try:
-            ibkr_raw = await analysis_broker.get_snapshots(symbols)
-            ibkr_rows = self._build_snapshot_rows(ibkr_raw)
-        except Exception as e:
-            logger.warning(f"Stage 1 (Hybrid): IBKR snapshot fetch failed: {e}")
+        for start in range(0, len(tickers), scan_size):
+            symbols = tickers[start:start + scan_size]
+            ibkr_rows: list[dict] = []
+            try:
+                ibkr_raw = await analysis_broker.get_snapshots(symbols)
+                ibkr_rows = self._build_snapshot_rows(ibkr_raw)
+            except Exception as e:
+                logger.warning(f"Stage 1 (Hybrid): IBKR snapshot fetch failed: {e}")
 
-        merged = {row["ticker"]: row for row in ibkr_rows if row.get("last") and row["last"] > 0}
-        missing = [symbol for symbol in symbols if symbol not in merged]
+            batch_rows = {
+                row["ticker"]: row for row in ibkr_rows if row.get("last") and row["last"] > 0
+            }
+            missing = [symbol for symbol in symbols if symbol not in batch_rows]
 
-        if missing:
-            logger.info(f"Stage 1 (Hybrid): {len(missing)} tickers missing from IBKR, falling back to Alpaca")
-            alpaca_rows = await self._stage1_alpaca(missing)
-            for row in alpaca_rows:
-                if row.get("last") and row["last"] > 0:
-                    merged[row["ticker"]] = row
+            if missing:
+                logger.info(
+                    f"Stage 1 (Hybrid): {len(missing)} tickers missing from IBKR, "
+                    "falling back to Alpaca"
+                )
+                alpaca_rows = await self._stage1_alpaca(missing)
+                for row in alpaca_rows:
+                    if row.get("last") and row["last"] > 0:
+                        batch_rows[row["ticker"]] = row
 
-        results = [merged[symbol] for symbol in symbols if symbol in merged]
+            for symbol in symbols:
+                if symbol in batch_rows:
+                    merged[symbol] = batch_rows[symbol]
+
+        results = [merged[symbol] for symbol in tickers if symbol in merged]
         logger.info(
-            f"Stage 1 complete: {len(results)}/{len(symbols)} snapshots "
+            f"Stage 1 complete: {len(results)}/{len(tickers)} snapshots "
             "(IBKR preferred, Alpaca fallback)"
         )
         return results
 
     async def _stage1_alpaca(self, tickers: list[str]) -> list[dict]:
-        """Alpaca REST snapshot — single batch call, no streaming needed."""
+        """Alpaca REST snapshots in batches so all candidates get priced."""
         scan_size = settings.ibkr.snapshot_scan_size
-        symbols = tickers[:scan_size]
+        results: list[dict] = []
 
-        logger.info(f"Stage 1 (Alpaca): Scanning {len(symbols)} tickers via REST snapshots")
-        raw = await active_broker.get_snapshots(symbols)
-        results = self._build_snapshot_rows(raw)
+        logger.info(
+            f"Stage 1 (Alpaca): Scanning {len(tickers)} tickers via REST snapshots "
+            f"in batches of {scan_size}"
+        )
+        for start in range(0, len(tickers), scan_size):
+            symbols = tickers[start:start + scan_size]
+            try:
+                raw = await active_broker.get_snapshots(symbols)
+            except Exception as e:
+                logger.warning(
+                    "Stage 1 (Alpaca): snapshot batch failed for %s tickers starting at %s: %s",
+                    len(symbols),
+                    start,
+                    e,
+                )
+                continue
+            results.extend(self._build_snapshot_rows(raw))
+
         logger.info(f"Stage 1 complete: {len(results)}/{len(tickers)} snapshots (Alpaca)")
         return results
 

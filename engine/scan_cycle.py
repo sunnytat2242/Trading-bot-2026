@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import asyncio
 import math
+import time
+from collections import Counter
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Awaitable, Callable
 
 from config.settings import settings
@@ -16,6 +19,7 @@ from execution.models import ExecutionIntent
 from execution.service import execution_service
 from execution.order_manager import order_manager
 from execution.pyramid_manager import pyramid_manager
+from execution.reconciliation import broker_identity
 from execution.stop_manager import stop_manager
 from features.technical import compute_technical_features
 from monitoring.service_health import monitoring_state
@@ -29,6 +33,9 @@ from strategy.options_policy import OptionsModePolicy, resolve_options_policy
 from strategy.portfolio_constructor import portfolio_constructor
 from strategy.regime_classifier import regime_classifier
 from strategy.signal_gate import signal_gate
+
+_scan_cycle_lock = asyncio.Lock()
+_READINESS_MAX_BAR_AGE_DAYS = 10
 
 
 @dataclass
@@ -103,7 +110,96 @@ def _extract_confirming_indicators(
     return confirming
 
 
+async def _load_local_daily_bars(instrument_id: int) -> list[dict]:
+    return await db.fetch(
+        "SELECT * FROM bars WHERE instrument_id = $1 AND timeframe = '1d' "
+        "ORDER BY bar_time DESC LIMIT 260",
+        instrument_id,
+    )
+
+
+def _classify_local_readiness(
+    bars: list[dict],
+    *,
+    now_utc: datetime,
+) -> tuple[str, str]:
+    if len(bars) < 252:
+        return "warming", f"only_{len(bars)}_bars"
+
+    latest_bar_time = bars[0].get("bar_time")
+    if latest_bar_time is None:
+        return "unavailable", "missing_latest_bar_time"
+    if latest_bar_time < now_utc - timedelta(days=_READINESS_MAX_BAR_AGE_DAYS):
+        return "warming", "stale_daily_bars"
+
+    invalid_bar = next(
+        (
+            b for b in bars
+            if any(
+                not math.isfinite(float(b[field]))
+                for field in ("open", "high", "low", "close")
+            )
+        ),
+        None,
+    )
+    if invalid_bar is not None:
+        return "unavailable", "invalid_daily_bars"
+
+    return "ready", ""
+
+
+def _build_live_portfolio_state(
+    live_broker_positions: list,
+    instrument_map: dict[str, dict],
+) -> tuple[set[str], list[dict], list[OpenPosition], dict[str, int], float]:
+    """Normalize live broker positions into underlying-level portfolio state."""
+    holdings: dict[str, dict[str, float | str]] = {}
+
+    for position in live_broker_positions:
+        identity = broker_identity(position)
+        ticker = identity.ticker if identity is not None else position.symbol
+        instrument = instrument_map.get(ticker, {})
+        holdings.setdefault(
+            ticker,
+            {
+                "ticker": ticker,
+                "sector": instrument.get("gics_sector") or "Unknown",
+                "beta": float(instrument.get("beta_to_spy", 1.0) or 1.0),
+            },
+        )
+
+    sector_counts = Counter(str(item["sector"]) for item in holdings.values())
+    open_positions = [
+        {"ticker": str(item["ticker"]), "sector": str(item["sector"])}
+        for item in holdings.values()
+    ]
+    portfolio_positions = [
+        OpenPosition(
+            ticker=str(item["ticker"]),
+            gics_sector=str(item["sector"]),
+            beta=float(item["beta"]),
+            contracts=1,
+        )
+        for item in holdings.values()
+    ]
+    portfolio_beta = sum(abs(float(item["beta"])) for item in holdings.values())
+    return set(holdings.keys()), open_positions, portfolio_positions, dict(sector_counts), portfolio_beta
+
+
 async def run_full_scan_cycle(deps: ScanCycleDependencies) -> None:
+    try:
+        await asyncio.wait_for(_scan_cycle_lock.acquire(), timeout=0.001)
+    except TimeoutError:
+        deps.logger.warning("Scan cycle already running — skipping overlapping invocation")
+        return
+
+    try:
+        await _run_full_scan_cycle_impl(deps)
+    finally:
+        _scan_cycle_lock.release()
+
+
+async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
     """
     Full 10-step automated trading pipeline.
 
@@ -112,12 +208,24 @@ async def run_full_scan_cycle(deps: ScanCycleDependencies) -> None:
     """
     logger = deps.logger
     ET = deps.et
+    cycle_started_at = time.perf_counter()
 
     scan_summary: dict[str, object] = {
         "scanner_count": 0,
         "merged_count": 0,
+        "source_bucket_counts": {},
+        "db_backed_count": 0,
         "priced_count": 0,
+        "ready_count": 0,
+        "warming_count": 0,
+        "unavailable_count": 0,
         "minervini_passed": 0,
+        "ai_queue_count": 0,
+        "ai_queue_cap": settings.ai_verdict.max_calls_per_cycle,
+        "ai_deferred_count": 0,
+        "top_candidates_count": 0,
+        "enriched_count": 0,
+        "signals_built_count": 0,
         "gate_passed": [],
         "gate_blocked": [],
         "ai_approved": [],
@@ -127,6 +235,7 @@ async def run_full_scan_cycle(deps: ScanCycleDependencies) -> None:
         "trades_executed": 0,
         "ai_evaluated": 0,
         "ai_timeouts": 0,
+        "scan_duration_ms": 0,
     }
 
     if not await deps.ensure_db_ready("scan cycle"):
@@ -148,6 +257,7 @@ async def run_full_scan_cycle(deps: ScanCycleDependencies) -> None:
     )
 
     async def finalize_cycle(skipped_reason: str | None = None) -> None:
+        scan_summary["scan_duration_ms"] = int((time.perf_counter() - cycle_started_at) * 1000)
         await monitoring_state.finish_scan_cycle(
             cycle_id,
             scan_summary,
@@ -155,20 +265,55 @@ async def run_full_scan_cycle(deps: ScanCycleDependencies) -> None:
             trades_executed_count=int(scan_summary["trades_executed"]),
         )
 
+    async def send_scan_summary(skipped_reason: str | None = None) -> None:
+        await telegram_alerter.send_scan_summary(
+            scanner_count=int(scan_summary["scanner_count"]),
+            merged_count=int(scan_summary["merged_count"]),
+            source_bucket_counts=scan_summary["source_bucket_counts"],
+            db_backed_count=int(scan_summary["db_backed_count"]),
+            priced_count=int(scan_summary["priced_count"]),
+            ready_count=int(scan_summary["ready_count"]),
+            warming_count=int(scan_summary["warming_count"]),
+            unavailable_count=int(scan_summary["unavailable_count"]),
+            minervini_passed=int(scan_summary["minervini_passed"]),
+            ai_queue_count=int(scan_summary["ai_queue_count"]),
+            ai_queue_cap=int(scan_summary["ai_queue_cap"]),
+            ai_deferred_count=int(scan_summary["ai_deferred_count"]),
+            top_candidates_count=int(scan_summary["top_candidates_count"]),
+            enriched_count=int(scan_summary["enriched_count"]),
+            signals_built_count=int(scan_summary["signals_built_count"]),
+            gate_passed=scan_summary["gate_passed"],
+            gate_blocked=scan_summary["gate_blocked"],
+            ai_approved=scan_summary["ai_approved"],
+            ai_rejected=scan_summary["ai_rejected"],
+            macro_blocked=scan_summary["macro_blocked"],
+            trades_allocated=int(scan_summary["trades_allocated"]),
+            ai_evaluated=int(scan_summary["ai_evaluated"]),
+            ai_timeouts=int(scan_summary["ai_timeouts"]),
+            scan_duration_ms=int(scan_summary["scan_duration_ms"]),
+            skipped_reason=skipped_reason,
+        )
+
     logger.info("Step 1: Running IBKR scanner discovery...")
     try:
-        scanner_tickers = await market_data_provider.stage0_scanner_discovery()
+        scanner_details = await market_data_provider.stage0_scanner_discovery_details()
+        scanner_tickers = list(scanner_details.get("tickers", []))
+        scan_summary["source_bucket_counts"] = dict(scanner_details.get("source_bucket_counts", {}))
         logger.info(f"Scanner found {len(scanner_tickers)} candidates")
         scan_summary["scanner_count"] = len(scanner_tickers)
     except Exception as e:
         logger.warning(f"Scanner failed: {e}")
         scanner_tickers = []
+        scan_summary["source_bucket_counts"] = {}
 
-    db_rows = await db.fetch("SELECT ticker FROM instruments")
+    db_rows = await db.fetch("SELECT ticker FROM instruments WHERE in_watchlist = true")
     db_tickers = [r["ticker"] for r in db_rows]
+    source_bucket_counts = dict(scan_summary["source_bucket_counts"])
+    source_bucket_counts["db_watchlist"] = len(db_tickers)
+    scan_summary["source_bucket_counts"] = source_bucket_counts
     merged = list(dict.fromkeys(db_tickers + scanner_tickers))
     logger.info(
-        f"Merged candidates: {len(db_tickers)} DB (priority) + "
+        f"Merged candidates: {len(db_tickers)} DB watchlist + "
         f"{len(scanner_tickers)} scanner = {len(merged)} unique"
     )
     scanner_tickers = merged
@@ -177,20 +322,7 @@ async def run_full_scan_cycle(deps: ScanCycleDependencies) -> None:
     if not scanner_tickers:
         logger.info("No candidates at all — skipping cycle")
         await finalize_cycle("No candidates were available for this cycle.")
-        await telegram_alerter.send_scan_summary(
-            scanner_count=int(scan_summary["scanner_count"]),
-            merged_count=int(scan_summary["merged_count"]),
-            minervini_passed=0,
-            gate_passed=[],
-            gate_blocked=[],
-            ai_approved=[],
-            ai_rejected=[],
-            macro_blocked=[],
-            trades_allocated=0,
-            ai_evaluated=0,
-            ai_timeouts=0,
-            skipped_reason="No candidates were available for this cycle.",
-        )
+        await send_scan_summary("No candidates were available for this cycle.")
         return
 
     try:
@@ -234,15 +366,27 @@ async def run_full_scan_cycle(deps: ScanCycleDependencies) -> None:
     db_instruments = await db.fetch(
         "SELECT instrument_id, ticker, gics_sector, beta_to_spy FROM instruments"
     )
-    instrument_map = {r["ticker"]: r for r in db_instruments}
-    db_tickers_for_scan = [t for t in scanner_tickers if t in instrument_map]
+    instrument_map = {
+        r["ticker"]: {
+            "instrument_id": r["instrument_id"],
+            "ticker": r["ticker"],
+            "gics_sector": r["gics_sector"] or "",
+            "beta_to_spy": float(r["beta_to_spy"] or 1.0),
+        }
+        for r in db_instruments
+    }
+    scan_summary["db_backed_count"] = sum(1 for t in scanner_tickers if t in instrument_map)
+    logger.info(
+        f"Known-instrument candidates before readiness filter: {int(scan_summary['db_backed_count'])}"
+    )
 
-    snapshots = await market_data_provider.stage1_snapshot_scan(db_tickers_for_scan)
+    snapshots = await market_data_provider.stage1_snapshot_scan(scanner_tickers)
     snap_prices = {s["ticker"]: s for s in snapshots if s.get("last") and s["last"] > 0}
     logger.info(f"Snapshots with valid price: {len(snap_prices)}")
     scan_summary["priced_count"] = len(snap_prices)
 
     qualified = []
+    now_utc = datetime.now(timezone.utc)
     for ticker, snap in snap_prices.items():
         price = snap.get("last", 0.0)
         if not price or price <= 0:
@@ -250,34 +394,32 @@ async def run_full_scan_cycle(deps: ScanCycleDependencies) -> None:
 
         inst_row = instrument_map.get(ticker)
         if not inst_row:
+            scan_summary["warming_count"] = int(scan_summary["warming_count"]) + 1
+            logger.info(f"  {ticker}: warming — instrument missing")
             continue
 
         inst_id = inst_row["instrument_id"]
-        bars = await db.fetch(
-            "SELECT * FROM bars WHERE instrument_id = $1 AND timeframe = '1d' "
-            "ORDER BY bar_time DESC LIMIT 260",
-            inst_id,
-        )
-        if len(bars) < 252:
-            logger.info(f"  {ticker}: skip — only {len(bars)} bars (need 252)")
+        try:
+            bars = await _load_local_daily_bars(inst_id)
+        except Exception as e:
+            scan_summary["unavailable_count"] = int(scan_summary["unavailable_count"]) + 1
+            logger.warning(f"  {ticker}: unavailable — local daily bar query failed: {e}")
             continue
 
-        invalid_bar = next(
-            (
-                b for b in bars
-                if any(
-                    not math.isfinite(float(b[field]))
-                    for field in ("open", "high", "low", "close")
-                )
-            ),
-            None,
+        readiness_state, readiness_reason = _classify_local_readiness(
+            bars,
+            now_utc=now_utc,
         )
-        if invalid_bar is not None:
-            logger.warning(
-                f"  {ticker}: skip — non-finite daily bar values at "
-                f"{invalid_bar['bar_time']}"
-            )
+        if readiness_state == "warming":
+            scan_summary["warming_count"] = int(scan_summary["warming_count"]) + 1
+            logger.info(f"  {ticker}: warming — {readiness_reason}")
             continue
+        if readiness_state == "unavailable":
+            scan_summary["unavailable_count"] = int(scan_summary["unavailable_count"]) + 1
+            logger.warning(f"  {ticker}: unavailable — {readiness_reason}")
+            continue
+
+        scan_summary["ready_count"] = int(scan_summary["ready_count"]) + 1
 
         bar_list = [
             Bar(
@@ -322,54 +464,31 @@ async def run_full_scan_cycle(deps: ScanCycleDependencies) -> None:
             "instrument_id": inst_id,
             "gics_sector": inst_row["gics_sector"] or "",
             "beta_to_spy": float(inst_row["beta_to_spy"] or 1.0),
+            "snapshot_volume": int(snap.get("volume", 0) or 0),
         })
 
+    logger.info(
+        "Step 2 readiness: "
+        f"{int(scan_summary['ready_count'])} ready, "
+        f"{int(scan_summary['warming_count'])} warming, "
+        f"{int(scan_summary['unavailable_count'])} unavailable"
+    )
     logger.info(f"Step 2: {len(qualified)} pass Minervini template")
     scan_summary["minervini_passed"] = len(qualified)
 
     if not qualified:
         logger.info("No Minervini-qualified candidates — skipping cycle")
         await finalize_cycle("No candidates passed the Minervini template.")
-        await telegram_alerter.send_scan_summary(
-            scanner_count=int(scan_summary["scanner_count"]),
-            merged_count=int(scan_summary["merged_count"]),
-            minervini_passed=int(scan_summary["minervini_passed"]),
-            gate_passed=[],
-            gate_blocked=[],
-            ai_approved=[],
-            ai_rejected=[],
-            macro_blocked=[],
-            trades_allocated=0,
-            ai_evaluated=0,
-            ai_timeouts=0,
-            skipped_reason="No candidates passed the Minervini template.",
-        )
+        await send_scan_summary("No candidates passed the Minervini template.")
         return
 
-    logger.info(f"Step 3: Greeks streaming for top {min(len(qualified), 8)} candidates...")
-    ranked = sorted(qualified, key=lambda x: x["snap"].get("volume", 0), reverse=True)
-    top_candidates = ranked[:8]
-
-    max_to_enrich = settings.ai_verdict.max_calls_per_cycle
-    enrich_candidates = top_candidates[:max_to_enrich]
-    logger.info(f"Step 4: Enriching top {len(enrich_candidates)} candidates (Polygon + Finnhub)...")
-    enrichments = []
-    for c in enrich_candidates:
-        result = await deps.enrich_candidate(c["snap"]["ticker"], c["snap"].get("last", 0.0))
-        enrichments.append(result)
-    top_candidates = enrich_candidates
-
-    logger.info("Step 5: Building signals...")
+    logger.info("Step 3: Building signals for all Minervini-qualified candidates...")
     risk_state = await deps.build_risk_state()
     current_regime = regime_classifier.current_regime or Regime.UNKNOWN
     options_policy = _resolve_active_options_policy()
 
     signals_with_data = []
-    for candidate, enrichment in zip(top_candidates, enrichments):
-        if isinstance(enrichment, Exception):
-            logger.warning(f"Enrichment exception: {enrichment}")
-            continue
-
+    for candidate in qualified:
         ticker = candidate["snap"]["ticker"]
         price = candidate["snap"].get("last", 0.0)
         features = candidate["features"]
@@ -398,34 +517,37 @@ async def run_full_scan_cycle(deps: ScanCycleDependencies) -> None:
                 "stage4": candidate["stage4"],
                 "gics_sector": candidate.get("gics_sector", ""),
                 "beta": candidate.get("beta_to_spy", 1.0),
+                "snapshot_volume": candidate.get("snapshot_volume", 0),
             },
             signal_time=datetime.now(ET),
         )
-        signals_with_data.append((sig, candidate["bars"], enrichment, features))
+        signals_with_data.append((sig, candidate["bars"], features))
 
-    logger.info(f"Step 5: {len(signals_with_data)} signals built")
+    logger.info(f"Step 3: {len(signals_with_data)} signals built")
+    scan_summary["signals_built_count"] = len(signals_with_data)
 
-    logger.info("Step 6: Running signal gate...")
+    logger.info("Step 4: Running signal gate on all built signals...")
     live_broker_positions = await execution_broker.get_positions()
-    _sector_rows = await db.fetch("SELECT ticker, gics_sector FROM instruments")
-    _sector_map = {r["ticker"]: (r["gics_sector"] or "") for r in _sector_rows}
-
-    open_positions = [
-        {"ticker": p.symbol, "sector": _sector_map.get(p.symbol, "")}
-        for p in live_broker_positions
-    ]
-    portfolio_risk.update_positions([
-        OpenPosition(
-            ticker=p.symbol,
-            gics_sector=_sector_map.get(p.symbol, ""),
-            beta=1.0,
-            contracts=1,
-        )
-        for p in live_broker_positions
-    ])
+    (
+        held_tickers,
+        open_positions,
+        normalized_portfolio_positions,
+        sector_counts,
+        portfolio_beta,
+    ) = _build_live_portfolio_state(live_broker_positions, instrument_map)
+    portfolio_constructor.update_held_tickers(held_tickers)
+    portfolio_risk.update_positions(normalized_portfolio_positions)
+    risk_state.open_positions = len(held_tickers)
+    risk_state.sector_exposure = sector_counts
+    risk_state.portfolio_beta = portfolio_beta
+    logger.info(
+        "Live portfolio state: %s broker positions -> %s underlying exposures",
+        len(live_broker_positions),
+        len(held_tickers),
+    )
 
     gate_passed = []
-    for sig, bars, enrichment, features in signals_with_data:
+    for sig, bars, features in signals_with_data:
         result = await signal_gate.evaluate(
             sig,
             bars,
@@ -435,7 +557,7 @@ async def run_full_scan_cycle(deps: ScanCycleDependencies) -> None:
         )
         if result.passed:
             logger.info(f"  PASS: {sig.ticker} — {result.checks_passed}")
-            gate_passed.append((sig, bars, enrichment, features, result))
+            gate_passed.append((sig, bars, features, result))
             gate_passed_items = scan_summary["gate_passed"]
             assert isinstance(gate_passed_items, list)
             rr_check = next(
@@ -458,35 +580,46 @@ async def run_full_scan_cycle(deps: ScanCycleDependencies) -> None:
                 "reason": ", ".join(result.checks_failed[:2]),
             })
 
-    logger.info(f"Step 6: {len(gate_passed)} signals pass gate")
+    logger.info(f"Step 4: {len(gate_passed)} signals pass gate")
 
     if not gate_passed:
         logger.info("No signals passed gate — skipping cycle")
         await finalize_cycle("No signals passed the mechanical gate.")
-        await telegram_alerter.send_scan_summary(
-            scanner_count=int(scan_summary["scanner_count"]),
-            merged_count=int(scan_summary["merged_count"]),
-            minervini_passed=int(scan_summary["minervini_passed"]),
-            gate_passed=scan_summary["gate_passed"],
-            gate_blocked=scan_summary["gate_blocked"],
-            ai_approved=[],
-            ai_rejected=[],
-            macro_blocked=[],
-            trades_allocated=0,
-            ai_evaluated=0,
-            ai_timeouts=0,
-            skipped_reason="No signals passed the mechanical gate.",
-        )
+        await send_scan_summary("No signals passed the mechanical gate.")
         return
 
-    logger.info("Step 7: Running AI verdict...")
-    max_ai_calls = settings.ai_verdict.max_calls_per_cycle
+    logger.info("Step 5: Ranking gated signals for AI queue...")
     min_ai_conviction = _resolve_active_ai_conviction_threshold(options_policy)
     ai_approved = []
+    ranked_for_ai = sorted(
+        gate_passed,
+        key=lambda item: item[0].fingerprint.get("snapshot_volume", 0),
+        reverse=True,
+    )
+    max_ai_candidates = max(1, settings.ai_verdict.max_calls_per_cycle)
+    ai_queue = ranked_for_ai[:max_ai_candidates]
+    ai_deferred = ranked_for_ai[max_ai_candidates:]
+    scan_summary["ai_queue_count"] = len(ai_queue)
+    scan_summary["ai_queue_cap"] = max_ai_candidates
+    scan_summary["ai_deferred_count"] = len(ai_deferred)
+    scan_summary["top_candidates_count"] = len(ranked_for_ai)
+    logger.info(
+        "Step 5: Enriching %s/%s gated candidates for AI%s...",
+        len(ai_queue),
+        len(ranked_for_ai),
+        (
+            f" ({len(ai_deferred)} deferred by AI cycle budget)"
+            if ai_deferred else ""
+        ),
+    )
 
-    for sig, bars, enrichment, features, gate_result in gate_passed[:max_ai_calls]:
-        try:
-            scan_summary["ai_evaluated"] = int(scan_summary["ai_evaluated"]) + 1
+    ai_semaphore = asyncio.Semaphore(max(1, settings.ai_verdict.max_parallel_calls))
+
+    async def _evaluate_ai_candidate(sig, bars, features, gate_result):
+        async with ai_semaphore:
+            enrichment = await deps.enrich_candidate(sig.ticker, bars[-1].close if bars else 0.0)
+            if isinstance(enrichment, Exception):
+                return ("enrichment_error", sig, enrichment)
             verdict = await ai_verdict.evaluate(
                 ticker=sig.ticker,
                 price=enrichment.get("price", 0.0),
@@ -512,88 +645,99 @@ async def run_full_scan_cycle(deps: ScanCycleDependencies) -> None:
                     ) if settings.trade_mode == "options" else "stock directional trade",
                 },
             )
+            return ("ok", sig, verdict, enrichment)
 
-            if verdict.conviction >= min_ai_conviction:
-                sig.ml_confidence = verdict.conviction / 100.0
-                logger.info(
-                    f"  AI APPROVE: {sig.ticker} — conviction {verdict.conviction}%, "
-                    f"rec={verdict.recommendation}, cost=${verdict.cost_usd:.4f}"
-                )
-                await event_bus.publish(EventType.AI_VERDICT_APPROVED, {
-                    "ticker": sig.ticker, "conviction": verdict.conviction,
-                    "recommendation": verdict.recommendation,
-                })
-                ai_approved.append((sig, verdict, enrichment))
-                ai_approved_items = scan_summary["ai_approved"]
-                assert isinstance(ai_approved_items, list)
-                ai_approved_items.append({
-                    "ticker": sig.ticker,
-                    "direction": sig.resolved_thesis_direction.name,
-                    "conviction": verdict.conviction,
-                    "recommendation": verdict.recommendation,
-                    "key_risk": verdict.key_risk,
-                })
-            else:
-                logger.info(
-                    f"  AI REJECT: {sig.ticker} — conviction {verdict.conviction}% "
-                    f"(min={min_ai_conviction}%), reason: {verdict.reasoning[:100]}"
-                )
-                await event_bus.publish(EventType.AI_VERDICT_REJECTED, {
-                    "ticker": sig.ticker, "conviction": verdict.conviction,
-                    "reason": verdict.reasoning,
-                })
-                ai_rejected_items = scan_summary["ai_rejected"]
-                assert isinstance(ai_rejected_items, list)
-                rejection_reason = (verdict.reasoning or "AI rejected")[:80]
-                if verdict.key_risk == "ai_timeout":
-                    scan_summary["ai_timeouts"] = int(scan_summary["ai_timeouts"]) + 1
-                    rejection_reason = "timeout -> reject (threshold 50%)"
-                elif verdict.conviction >= 0:
-                    rejection_reason = (
-                        f"{verdict.conviction}% conviction < "
-                        f"{min_ai_conviction}% threshold"
-                    )
-                ai_rejected_items.append({
-                    "ticker": sig.ticker,
-                    "direction": sig.resolved_thesis_direction.name,
-                    "conviction": verdict.conviction,
-                    "recommendation": verdict.recommendation,
-                    "reason": rejection_reason,
-                    "key_risk": verdict.key_risk,
-                })
+    ai_results = await asyncio.gather(
+        *(_evaluate_ai_candidate(sig, bars, features, gate_result) for sig, bars, features, gate_result in ai_queue),
+        return_exceptions=True,
+    )
 
-        except Exception as e:
-            logger.error(f"AI verdict failed for {sig.ticker}: {e}", exc_info=True)
+    for result in ai_results:
+        if isinstance(result, Exception):
+            logger.error(f"AI verdict task failed: {result}", exc_info=True)
+            ai_rejected_items = scan_summary["ai_rejected"]
+            assert isinstance(ai_rejected_items, list)
+            ai_rejected_items.append({
+                "ticker": "unknown",
+                "reason": f"AI task error: {str(result)[:60]}",
+            })
+            continue
+
+        status = result[0]
+        if status == "enrichment_error":
+            _, sig, enrichment_error = result
+            logger.warning(f"Enrichment exception for {sig.ticker}: {enrichment_error}")
             ai_rejected_items = scan_summary["ai_rejected"]
             assert isinstance(ai_rejected_items, list)
             ai_rejected_items.append({
                 "ticker": sig.ticker,
-                "reason": f"AI error: {str(e)[:60]}",
+                "reason": f"Enrichment error: {str(enrichment_error)[:60]}",
+            })
+            continue
+
+        _, sig, verdict, enrichment = result
+        scan_summary["enriched_count"] = int(scan_summary["enriched_count"]) + 1
+        scan_summary["ai_evaluated"] = int(scan_summary["ai_evaluated"]) + 1
+
+        if verdict.conviction >= min_ai_conviction:
+            sig.ml_confidence = verdict.conviction / 100.0
+            logger.info(
+                f"  AI APPROVE: {sig.ticker} — conviction {verdict.conviction}%, "
+                f"rec={verdict.recommendation}, cost=${verdict.cost_usd:.4f}"
+            )
+            await event_bus.publish(EventType.AI_VERDICT_APPROVED, {
+                "ticker": sig.ticker, "conviction": verdict.conviction,
+                "recommendation": verdict.recommendation,
+            })
+            ai_approved.append((sig, verdict, enrichment))
+            ai_approved_items = scan_summary["ai_approved"]
+            assert isinstance(ai_approved_items, list)
+            ai_approved_items.append({
+                "ticker": sig.ticker,
+                "direction": sig.resolved_thesis_direction.name,
+                "conviction": verdict.conviction,
+                "recommendation": verdict.recommendation,
+                "key_risk": verdict.key_risk,
+            })
+        else:
+            logger.info(
+                f"  AI REJECT: {sig.ticker} — conviction {verdict.conviction}% "
+                f"(min={min_ai_conviction}%), reason: {verdict.reasoning[:100]}"
+            )
+            await event_bus.publish(EventType.AI_VERDICT_REJECTED, {
+                "ticker": sig.ticker, "conviction": verdict.conviction,
+                "reason": verdict.reasoning,
+            })
+            ai_rejected_items = scan_summary["ai_rejected"]
+            assert isinstance(ai_rejected_items, list)
+            rejection_reason = (verdict.reasoning or "AI rejected")[:80]
+            if verdict.key_risk == "ai_timeout":
+                scan_summary["ai_timeouts"] = int(scan_summary["ai_timeouts"]) + 1
+                rejection_reason = "timeout -> reject (threshold 50%)"
+            elif verdict.conviction >= 0:
+                rejection_reason = (
+                    f"{verdict.conviction}% conviction < "
+                    f"{min_ai_conviction}% threshold"
+                )
+            ai_rejected_items.append({
+                "ticker": sig.ticker,
+                "direction": sig.resolved_thesis_direction.name,
+                "conviction": verdict.conviction,
+                "recommendation": verdict.recommendation,
+                "reason": rejection_reason,
+                "key_risk": verdict.key_risk,
             })
 
-    logger.info(f"Step 7: {len(ai_approved)} signals AI-approved")
+    logger.info(f"Step 5: {len(ai_approved)} signals AI-approved")
 
     if not ai_approved:
         logger.info("No AI-approved signals — skipping cycle")
         await finalize_cycle("AI did not approve any gated signals.")
-        await telegram_alerter.send_scan_summary(
-            scanner_count=int(scan_summary["scanner_count"]),
-            merged_count=int(scan_summary["merged_count"]),
-            minervini_passed=int(scan_summary["minervini_passed"]),
-            gate_passed=scan_summary["gate_passed"],
-            gate_blocked=scan_summary["gate_blocked"],
-            ai_approved=scan_summary["ai_approved"],
-            ai_rejected=scan_summary["ai_rejected"],
-            macro_blocked=[],
-            trades_allocated=0,
-            ai_evaluated=int(scan_summary["ai_evaluated"]),
-            ai_timeouts=int(scan_summary["ai_timeouts"]),
-            skipped_reason="AI did not approve any gated signals.",
-        )
+        await send_scan_summary("AI did not approve any gated signals.")
         return
 
     logger.info("Step 8: Running macro filter...")
-    _sig_features = {sig.ticker: feat for sig, _, _, feat in signals_with_data}
+    _sig_features = {sig.ticker: feat for sig, _, feat in signals_with_data}
     _features_lookup = _sig_features
     macro_passed = []
     for sig, verdict, enrichment in ai_approved:
@@ -614,20 +758,7 @@ async def run_full_scan_cycle(deps: ScanCycleDependencies) -> None:
     if not macro_passed:
         logger.info("All signals blocked by macro filter — skipping cycle")
         await finalize_cycle("Macro filter blocked all AI-approved signals.")
-        await telegram_alerter.send_scan_summary(
-            scanner_count=int(scan_summary["scanner_count"]),
-            merged_count=int(scan_summary["merged_count"]),
-            minervini_passed=int(scan_summary["minervini_passed"]),
-            gate_passed=scan_summary["gate_passed"],
-            gate_blocked=scan_summary["gate_blocked"],
-            ai_approved=scan_summary["ai_approved"],
-            ai_rejected=scan_summary["ai_rejected"],
-            macro_blocked=scan_summary["macro_blocked"],
-            trades_allocated=0,
-            ai_evaluated=int(scan_summary["ai_evaluated"]),
-            ai_timeouts=int(scan_summary["ai_timeouts"]),
-            skipped_reason="Macro filter blocked all AI-approved signals.",
-        )
+        await send_scan_summary("Macro filter blocked all AI-approved signals.")
         return
 
     logger.info("Step 9: Portfolio construction...")
@@ -651,20 +782,7 @@ async def run_full_scan_cycle(deps: ScanCycleDependencies) -> None:
     if not deps.allow_execution:
         logger.info("Step 10: Off-hours test mode — execution disabled")
         await finalize_cycle("Execution disabled in off-hours test mode.")
-        await telegram_alerter.send_scan_summary(
-            scanner_count=int(scan_summary["scanner_count"]),
-            merged_count=int(scan_summary["merged_count"]),
-            minervini_passed=int(scan_summary["minervini_passed"]),
-            gate_passed=scan_summary["gate_passed"],
-            gate_blocked=scan_summary["gate_blocked"],
-            ai_approved=scan_summary["ai_approved"],
-            ai_rejected=scan_summary["ai_rejected"],
-            macro_blocked=scan_summary["macro_blocked"],
-            trades_allocated=int(scan_summary["trades_allocated"]),
-            ai_evaluated=int(scan_summary["ai_evaluated"]),
-            ai_timeouts=int(scan_summary["ai_timeouts"]),
-            skipped_reason="Execution disabled in off-hours test mode.",
-        )
+        await send_scan_summary("Execution disabled in off-hours test mode.")
         logger.info("=== Scan cycle complete ===")
         return
 
@@ -810,19 +928,6 @@ async def run_full_scan_cycle(deps: ScanCycleDependencies) -> None:
             logger.error(f"Execution failed for {sig.ticker}: {e}", exc_info=True)
 
     await finalize_cycle(None if allocations else "No trades were allocated for execution.")
-    await telegram_alerter.send_scan_summary(
-        scanner_count=int(scan_summary["scanner_count"]),
-        merged_count=int(scan_summary["merged_count"]),
-        minervini_passed=int(scan_summary["minervini_passed"]),
-        gate_passed=scan_summary["gate_passed"],
-        gate_blocked=scan_summary["gate_blocked"],
-        ai_approved=scan_summary["ai_approved"],
-        ai_rejected=scan_summary["ai_rejected"],
-        macro_blocked=scan_summary["macro_blocked"],
-        trades_allocated=int(scan_summary["trades_allocated"]),
-        ai_evaluated=int(scan_summary["ai_evaluated"]),
-        ai_timeouts=int(scan_summary["ai_timeouts"]),
-        skipped_reason=None if allocations else "No trades were allocated for execution.",
-    )
+    await send_scan_summary(None if allocations else "No trades were allocated for execution.")
 
     logger.info("=== Scan cycle complete ===")

@@ -210,7 +210,8 @@ earnings:
 # ---- AI Verdict ----
 ai_verdict:
   min_conviction: 50
-  max_calls_per_cycle: 5
+  max_calls_per_cycle: 8
+  max_parallel_calls: 3
   max_latency_ms: 7000
   ai_unavailable_policy: reject
 
@@ -227,6 +228,8 @@ scheduler:
   pre_market_start: "07:30"
   trading_start_buffer_min: 5
   post_close_buffer_min: 20
+  scan_prep_budget_min: 20
+  scan_prep_backfill_batch_size: 10
   max_restart_attempts: 3
   pre_market_client_id: 2
   news_scan_top_n: 20
@@ -237,6 +240,7 @@ data:
   historical_daily_years: 2
   historical_1h_months: 6
   historical_5m_days: 30
+  daily_backfill_timeout_sec: 15
   iv_surface_tickers: 20
   iv_surface_history_weeks: 52
   bar_partition_months: 12
