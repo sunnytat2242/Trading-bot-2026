@@ -66,6 +66,7 @@ from execution.reconciliation import (
     startup_reconciliation_service,
 )
 from execution.order_manager import order_manager
+from execution.fill_tracker import fill_tracker
 from monitoring.telegram_alerts import telegram_alerter
 from monitoring.service_health import monitoring_state
 
@@ -917,6 +918,7 @@ async def _run_options_scan_cycle(*, allow_execution: bool = True) -> None:
         regime_multiplier=regime_multiplier,
         streak_multiplier=risk_state.size_multiplier_streak,
         drawdown_multiplier=risk_state.size_multiplier_drawdown,
+        mode_multiplier=fill_tracker.size_multiplier,
     )
 
     if size_result.contracts <= 0:
@@ -1147,6 +1149,7 @@ async def _daily_reset_loop():
                 continue
             await kill_switch.daily_reset()
             await pdt_counter.daily_reset()
+            await fill_tracker.daily_reset()
             await event_bus.publish(EventType.DAILY_RESET, {
                 "date": datetime.now(ET).date().isoformat(),
             })

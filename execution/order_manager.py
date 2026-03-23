@@ -32,6 +32,7 @@ from data.brokers.alpaca import AlpacaBroker
 from data.execution import execution_broker
 from data.ibkr_connector import ibkr
 from db.connection import db
+from execution.fill_tracker import fill_tracker
 from strategy.options_policy import resolve_options_policy
 
 logger = logging.getLogger(__name__)
@@ -500,6 +501,15 @@ class OrderManager:
                     leg=leg,
                 )
 
+                # Track execution quality
+                if trade_id:
+                    await fill_tracker.record_fill(
+                        trade_id=trade_id,
+                        expected_fill=option_quote.mid,
+                        actual_fill=fill_price,
+                        spread_at_signal=option_quote.ask - option_quote.bid,
+                    )
+
                 logger.info(
                     f"Entry filled: {ticker} {filled_qty}x @ {fill_price:.2f} "
                     f"(slippage={slippage:+.4f}, trade_id={trade_id})"
@@ -952,6 +962,13 @@ class OrderManager:
                     await self._record_partial_exit(trade_id, fill_price, contracts, reason)
                 else:
                     await self._record_trade_exit(trade_id, fill_price, contracts, reason)
+
+                # Track execution quality on exits too
+                await fill_tracker.record_fill(
+                    trade_id=trade_id,
+                    expected_fill=current_mid,
+                    actual_fill=fill_price,
+                )
 
                 logger.info(
                     f"Option exit filled: {ticker} {contracts}x @ ${fill_price:.2f} "

@@ -78,6 +78,10 @@ class EventType(Enum):
     TRADE_EXECUTED = auto()
     PYRAMID_ADD = auto()
 
+    # ---- Execution quality ----
+    SLIPPAGE_ALERT = auto()    # avg slippage >= 1.5x baseline → reduce size 25%
+    SLIPPAGE_HALT = auto()     # avg slippage >= 2.0x baseline → block new sizing
+
     # ---- Monitoring ----
     ALERT_SENT = auto()
 
