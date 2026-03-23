@@ -269,10 +269,9 @@ class TestAIVerdictTimeout:
 
         verdict = AIVerdict()
 
-        async def _slow_thread(*args, **kwargs):
-            raise asyncio.TimeoutError()
-
-        with patch("asyncio.wait_for", side_effect=asyncio.TimeoutError()):
+        # Patch to_thread with side_effect so it raises before creating a coroutine,
+        # avoiding any orphaned coroutine warnings.
+        with patch("asyncio.to_thread", side_effect=asyncio.TimeoutError()):
             result = await verdict.evaluate(
                 ticker="AAPL", price=150.0,
                 technicals={}, fundamentals={},
@@ -291,7 +290,7 @@ class TestAIVerdictTimeout:
 
         verdict = AIVerdict()
 
-        with patch("asyncio.wait_for", side_effect=RuntimeError("connection refused")):
+        with patch("asyncio.to_thread", side_effect=RuntimeError("connection refused")):
             result = await verdict.evaluate(
                 ticker="AAPL", price=150.0,
                 technicals={}, fundamentals={},
