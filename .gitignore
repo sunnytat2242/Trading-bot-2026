@@ -48,3 +48,5 @@ htmlcov/
 # Data artifacts (too large for git)
 data_cache/
 backfill_cache/
+data/
+*.parquet

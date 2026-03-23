@@ -1,0 +1,185 @@
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import date, datetime, timezone
+from enum import Enum
+
+from core.models import Direction, OptionQuote, OptionType, Regime, RiskState, Signal
+from data.brokers.base import OptionContract, OptionSnapshot
+
+
+class MarketBias(str, Enum):
+    BULLISH = "bullish"
+    BEARISH = "bearish"
+    NEUTRAL = "neutral"
+
+
+@dataclass(frozen=True)
+class DirectionDecision:
+    bias: MarketBias
+    confidence: float
+    reasons: list[str] = field(default_factory=list)
+
+    @property
+    def option_type(self) -> OptionType | None:
+        if self.bias == MarketBias.BULLISH:
+            return OptionType.CALL
+        if self.bias == MarketBias.BEARISH:
+            return OptionType.PUT
+        return None
+
+    @property
+    def thesis_direction(self) -> Direction | None:
+        if self.bias == MarketBias.BULLISH:
+            return Direction.LONG
+        if self.bias == MarketBias.BEARISH:
+            return Direction.SHORT
+        return None
+
+
+@dataclass(frozen=True)
+class FilterThresholds:
+    min_underlying_price: float = 20.0
+    min_underlying_volume: int = 1_000_000
+    min_trend_bars: int = 50
+    min_setup_score: float = 0.55
+    min_dte: int = 7
+    max_dte: int = 21
+    min_abs_delta: float = 0.30
+    max_abs_delta: float = 0.50
+    target_abs_delta: float = 0.40
+    min_open_interest: int = 500
+    min_volume: int = 100
+    max_spread_pct: float = 0.10
+    max_ask_price: float = 8.0
+
+
+@dataclass(frozen=True)
+class OptionCandidate:
+    ticker: str
+    contract: OptionContract
+    snapshot: OptionSnapshot
+    underlying_price: float
+    score: float
+    reasons: list[str] = field(default_factory=list)
+
+    @property
+    def spread_pct(self) -> float:
+        bid = float(self.snapshot.bid or 0.0)
+        ask = float(self.snapshot.ask or 0.0)
+        mid = (bid + ask) / 2 if bid > 0 and ask > 0 else 0.0
+        if mid <= 0:
+            return float("inf")
+        return (ask - bid) / mid
+
+    @property
+    def dte(self) -> int:
+        return (self.contract.expiry - date.today()).days
+
+
+@dataclass(frozen=True)
+class ScanResult:
+    decision: DirectionDecision
+    candidates: list[OptionCandidate] = field(default_factory=list)
+    rejected: dict[str, list[str]] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class EntryPlan:
+    signal: Signal
+    option_quote: OptionQuote
+    quantity: int
+    reason: str
+
+
+@dataclass(frozen=True)
+class MonitoredPosition:
+    trade_id: int
+    ticker: str
+    option_type: OptionType
+    expiry: date
+    strike: float
+    contracts: int
+    entry_price: float
+    current_price: float
+    underlying_price: float
+    quote_time: datetime
+    unrealized_pnl_pct: float
+    dte: int
+    spread_pct: float
+    trend_reversal: bool = False
+
+
+@dataclass(frozen=True)
+class ExitDecision:
+    action: str
+    reason: str
+    confidence: float = 1.0
+
+
+def build_signal_from_candidate(
+    *,
+    candidate: OptionCandidate,
+    decision: DirectionDecision,
+    regime: Regime = Regime.UNKNOWN,
+) -> Signal:
+    thesis_direction = decision.thesis_direction or Direction.LONG
+    return Signal(
+        instrument_id=0,
+        ticker=candidate.ticker,
+        direction=Direction.LONG,
+        option_type=decision.option_type or (
+            OptionType.CALL if candidate.contract.right == "C" else OptionType.PUT
+        ),
+        strike=candidate.contract.strike,
+        expiry=candidate.contract.expiry,
+        dte=(candidate.contract.expiry - date.today()).days,
+        ml_confidence=max(0.0, min(1.0, candidate.score)),
+        confirming_indicators=list(candidate.reasons[:3]),
+        expected_return=None,
+        risk_score=max(0.0, 1.0 - candidate.score),
+        execution_cost=max(0.01, candidate.spread_pct),
+        alpha_score=candidate.score,
+        regime=regime,
+        fingerprint={
+            "contract_id": candidate.contract.contract_id,
+            "underlying_price": candidate.underlying_price,
+            "open_interest": candidate.snapshot.open_interest or 0,
+            "option_volume": candidate.snapshot.volume or 0,
+            "delta": candidate.snapshot.delta,
+            "iv": candidate.snapshot.iv,
+        },
+        signal_time=datetime.now(timezone.utc),
+        thesis_direction=thesis_direction,
+    )
+
+
+def build_option_quote_from_candidate(candidate: OptionCandidate) -> OptionQuote:
+    bid = float(candidate.snapshot.bid or 0.0)
+    ask = float(candidate.snapshot.ask or 0.0)
+    mid = (bid + ask) / 2 if bid > 0 and ask > 0 else 0.0
+    return OptionQuote(
+        instrument_id=0,
+        ticker=candidate.ticker,
+        snapshot_time=datetime.now(timezone.utc),
+        expiry=candidate.contract.expiry,
+        strike=candidate.contract.strike,
+        option_type=OptionType.CALL if candidate.contract.right == "C" else OptionType.PUT,
+        bid=bid,
+        ask=ask,
+        mid=mid,
+        last=float(candidate.snapshot.last or 0.0) or None,
+        volume=int(candidate.snapshot.volume or 0),
+        open_interest=int(candidate.snapshot.open_interest or 0),
+        implied_vol=float(candidate.snapshot.iv or 0.0),
+        delta=float(candidate.snapshot.delta or 0.0),
+        gamma=float(candidate.snapshot.gamma or 0.0),
+        theta=float(candidate.snapshot.theta or 0.0),
+        vega=float(candidate.snapshot.vega or 0.0),
+        underlying_price=float(candidate.underlying_price),
+        source="alpaca",
+    )
+
+
+def default_risk_state() -> RiskState:
+    return RiskState(account_value=0.0, account_peak=0.0)
