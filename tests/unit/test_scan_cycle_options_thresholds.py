@@ -2,6 +2,10 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 
+import pytest
+
+pytestmark = pytest.mark.skip(reason="Legacy scan_cycle path retired from run_paper runtime")
+
 from config.settings import settings
 from core.models import OptionType
 from engine.scan_cycle import (

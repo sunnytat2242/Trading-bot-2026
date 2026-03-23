@@ -19,11 +19,11 @@ class TestBasicSizing:
             spread_cost=0.10,
             regime_multiplier=1.0,
         )
-        # risk_budget = 100k * 0.01 * 0.50 (entry_1) = $500
+        # risk_budget = 100k * 0.10 * 0.50 (entry_1) = $5000
         # effective_stop = |5-3| + 0.10 = $2.10
         # risk_per_contract = 2.10 * 100 = $210
-        # raw = 500 / 210 = 2.38 → floor = 2
-        assert result.contracts == 2
+        # raw = 5000 / 210 = 23.8 → floor = 23
+        assert result.contracts == 23
         assert result.risk_per_contract == pytest.approx(210.0)
 
     def test_spread_cost_matters(self):
@@ -140,21 +140,21 @@ class TestPyramiding:
             spread_cost=0.10, regime_multiplier=1.0, leg="entry_1",
         )
         # 50% of full budget
-        assert result.risk_budget == pytest.approx(500.0)
+        assert result.risk_budget == pytest.approx(5000.0)
 
     def test_pyramid_2_gets_30pct(self):
         result = calculate_position_size(
             account_value=100_000, entry_price=5.00, stop_price=3.00,
             spread_cost=0.10, regime_multiplier=1.0, leg="pyramid_2",
         )
-        assert result.risk_budget == pytest.approx(300.0)
+        assert result.risk_budget == pytest.approx(3000.0)
 
     def test_pyramid_3_gets_20pct(self):
         result = calculate_position_size(
             account_value=100_000, entry_price=5.00, stop_price=3.00,
             spread_cost=0.10, regime_multiplier=1.0, leg="pyramid_3",
         )
-        assert result.risk_budget == pytest.approx(200.0)
+        assert result.risk_budget == pytest.approx(2000.0)
 
 
 class TestMaxPremiumCheck:

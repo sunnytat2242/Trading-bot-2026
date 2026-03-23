@@ -9,22 +9,43 @@ import pytest
 async def test_off_hours_scan_cycle_disables_execution():
     import scripts.run_paper as rp
 
-    with patch.object(rp, "run_engine_scan_cycle", new_callable=AsyncMock) as mock_cycle:
-        await rp._run_full_scan_cycle(allow_execution=False)
+    original_trade_mode = rp.settings.trade_mode
+    rp.settings.trade_mode = "options"
+    try:
+        with patch.object(rp, "_run_options_scan_cycle", new_callable=AsyncMock) as mock_cycle:
+            await rp._run_full_scan_cycle(allow_execution=False)
+    finally:
+        rp.settings.trade_mode = original_trade_mode
 
-    deps = mock_cycle.await_args.args[0]
-    assert deps.allow_execution is False
+    mock_cycle.assert_awaited_once_with(allow_execution=False)
 
 
 @pytest.mark.asyncio
 async def test_main_scan_cycle_keeps_execution_enabled():
     import scripts.run_paper as rp
 
-    with patch.object(rp, "run_engine_scan_cycle", new_callable=AsyncMock) as mock_cycle:
-        await rp._run_full_scan_cycle()
+    original_trade_mode = rp.settings.trade_mode
+    rp.settings.trade_mode = "options"
+    try:
+        with patch.object(rp, "_run_options_scan_cycle", new_callable=AsyncMock) as mock_cycle:
+            await rp._run_full_scan_cycle()
+    finally:
+        rp.settings.trade_mode = original_trade_mode
 
-    deps = mock_cycle.await_args.args[0]
-    assert deps.allow_execution is True
+    mock_cycle.assert_awaited_once_with(allow_execution=True)
+
+
+@pytest.mark.asyncio
+async def test_non_options_mode_is_rejected():
+    import scripts.run_paper as rp
+
+    original_trade_mode = rp.settings.trade_mode
+    rp.settings.trade_mode = "stocks"
+    try:
+        with pytest.raises(RuntimeError, match="options mode only"):
+            await rp._run_full_scan_cycle()
+    finally:
+        rp.settings.trade_mode = original_trade_mode
 
 
 @pytest.mark.asyncio

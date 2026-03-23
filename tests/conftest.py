@@ -145,6 +145,7 @@ async def seeded_db(test_db):
             """
             INSERT INTO instruments (ticker, name, gics_sector, beta_to_spy, in_watchlist)
             VALUES ($1, $2, $3, $4, true)
+            ON CONFLICT (ticker) DO NOTHING
             """,
             inst["ticker"],
             inst["name"],
@@ -163,6 +164,7 @@ async def db_with_bars(seeded_db):
             """
             INSERT INTO bars (instrument_id, timeframe, bar_time, open, high, low, close, volume, vwap)
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+            ON CONFLICT DO NOTHING
             """,
             bar.instrument_id,
             bar.timeframe.value,

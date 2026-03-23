@@ -40,6 +40,7 @@ logger = logging.getLogger("scheduler")
 _shutdown_requested = False
 _trading_proc: subprocess.Popen | None = None
 _monitor_proc: subprocess.Popen | None = None
+_zero_dte_proc: subprocess.Popen | None = None
 
 
 class _AdoptedProcessHandle:
@@ -295,6 +296,43 @@ async def launch_trading_bot() -> subprocess.Popen:
     return proc
 
 
+async def launch_zero_dte_session(*, dry_run: bool = True) -> subprocess.Popen:
+    """Launch run_zero_dte_session.py as a subprocess.
+
+    Runs with --dry-run by default: evaluates signals and persists candidates
+    but does not place real orders. The script self-terminates after 15:30 ET.
+    """
+    global _zero_dte_proc
+
+    python = PROJECT_DIR / ".venv" / "bin" / "python"
+    script = PROJECT_DIR / "scripts" / "run_zero_dte_session.py"
+    log_dir = PROJECT_DIR / "logs"
+    log_dir.mkdir(exist_ok=True)
+    log_file = log_dir / "zero_dte_session.log"
+
+    cmd = [
+        str(python), str(script),
+        "--symbols", "SPY,QQQ,IWM,TSLA,NVDA,AAPL,META,AMD,SOFI,SMCI,MU,COIN",
+        "--max-positions", "2",
+    ]
+    if dry_run:
+        cmd.append("--dry-run")
+
+    logger.info(f"Launching 0DTE session: {' '.join(cmd)}")
+    logger.info(f"0DTE log file: {log_file}")
+
+    fh = open(log_file, "a")
+    proc = subprocess.Popen(
+        cmd,
+        stdout=fh,
+        stderr=subprocess.STDOUT,
+        cwd=str(PROJECT_DIR),
+    )
+    _zero_dte_proc = proc
+    logger.info(f"0DTE session started — PID {proc.pid}")
+    return proc
+
+
 async def launch_monitor_agent() -> subprocess.Popen:
     """Launch the read-only monitor agent as a subprocess."""
     global _monitor_proc
@@ -429,10 +467,11 @@ async def main() -> None:
     if _shutdown_requested:
         return
 
-    # 7. Launch trading bot + read-only monitor agent
+    # 7. Launch trading bot + read-only monitor agent + 0DTE session (dry-run)
     await send_telegram("\ud83d\ude80 Launching trading bot...")
     proc = await launch_trading_bot()
     monitor_proc = await launch_monitor_agent()
+    zero_dte_proc = await launch_zero_dte_session(dry_run=False)
 
     # 8. Monitor subprocesses during market hours
     restart_count = 0
@@ -483,6 +522,13 @@ async def main() -> None:
             )
             monitor_proc = subprocess.Popen(["/usr/bin/true"])
 
+        if zero_dte_proc.poll() is not None:
+            logger.info(
+                "0DTE session exited with code %s (self-terminates after 15:30 ET)",
+                zero_dte_proc.returncode,
+            )
+            zero_dte_proc = subprocess.Popen(["/usr/bin/true"])
+
         await asyncio.sleep(60)
 
     # 9. Graceful shutdown of trading bot + monitor agent
@@ -508,6 +554,17 @@ async def main() -> None:
             logger.warning("Monitor agent did not exit within 15s — killing")
             monitor_proc.kill()
             monitor_proc.wait()
+
+    if zero_dte_proc.poll() is None:
+        logger.info("Terminating 0DTE session subprocess")
+        zero_dte_proc.terminate()
+        try:
+            zero_dte_proc.wait(timeout=15)
+            logger.info(f"0DTE session exited cleanly (code {zero_dte_proc.returncode})")
+        except subprocess.TimeoutExpired:
+            logger.warning("0DTE session did not exit within 15s — killing")
+            zero_dte_proc.kill()
+            zero_dte_proc.wait()
 
     # 10. Day complete
     await send_telegram("\u2705 Day complete. Scheduler shutting down.")

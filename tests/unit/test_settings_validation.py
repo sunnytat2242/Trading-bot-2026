@@ -21,7 +21,7 @@ from config.settings import (
 class TestRiskConfigValidation:
     def test_valid_defaults(self):
         config = RiskConfig()
-        assert config.max_risk_per_trade_pct == 0.01
+        assert config.max_risk_per_trade_pct == 0.10
         assert config.daily_loss_cap_pct == 0.015
 
     def test_negative_loss_cap_rejected(self):

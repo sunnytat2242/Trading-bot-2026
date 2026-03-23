@@ -43,7 +43,7 @@ telegram:
 
 # ---- Risk Parameters ----
 risk:
-  max_risk_per_trade_pct: 0.01
+  max_risk_per_trade_pct: 0.10
   daily_loss_cap_pct: 0.015
   daily_protect_trigger_usd: 500
   max_open_positions: 5

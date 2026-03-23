@@ -19,7 +19,6 @@ from data.market import market_data_provider
 from db.connection import db
 from execution.models import ExecutionIntent
 from execution.service import execution_service
-from execution.order_manager import order_manager
 from execution.pyramid_manager import pyramid_manager
 from execution.reconciliation import broker_identity
 from execution.stop_manager import stop_manager
@@ -225,7 +224,38 @@ def _extract_confirming_indicators(
     return confirming
 
 
-async def _load_local_daily_bars(instrument_id: int) -> list[dict]:
+async def _load_local_daily_bars(instrument_id: int, ticker: str | None = None) -> list[dict]:
+    """Load daily bars for a symbol.
+
+    Tries Alpaca live adjusted bars first (no local data needed, works for any
+    symbol immediately). Falls back to the local DB `bars` table if Alpaca
+    is unavailable or returns insufficient data.
+    """
+    if ticker:
+        try:
+            from datetime import timedelta, timezone
+            from data.execution import execution_broker
+            end = datetime.now(timezone.utc)
+            start = end - timedelta(days=380)  # 380 calendar days ≈ 265 trading days
+            broker_bars = await execution_broker.get_bars(
+                ticker, "1Day", start, end, limit=280
+            )
+            if len(broker_bars) >= 30:
+                return [
+                    {
+                        "instrument_id": instrument_id,
+                        "bar_time": b.timestamp,
+                        "open": b.open,
+                        "high": b.high,
+                        "low": b.low,
+                        "close": b.close,
+                        "volume": b.volume,
+                    }
+                    for b in reversed(broker_bars)  # most recent first to match DB order
+                ]
+        except Exception as exc:
+            logger.debug("Alpaca bars fetch failed for %s, falling back to DB: %s", ticker, exc)
+
     return await db.fetch(
         "SELECT * FROM bars WHERE instrument_id = $1 AND timeframe = '1d' "
         "ORDER BY bar_time DESC LIMIT 260",
@@ -731,10 +761,10 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
 
         inst_id = inst_row["instrument_id"]
         try:
-            bars = await _load_local_daily_bars(inst_id)
+            bars = await _load_local_daily_bars(inst_id, ticker=ticker)
         except Exception as e:
             scan_summary["unavailable_count"] = int(scan_summary["unavailable_count"]) + 1
-            logger.warning(f"  {ticker}: unavailable — local daily bar query failed: {e}")
+            logger.warning(f"  {ticker}: unavailable — daily bar load failed: {e}")
             continue
 
         readiness_state, readiness_reason = _classify_local_readiness(
@@ -978,21 +1008,24 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                 })
                 continue
 
-            option_quote = await deps.fetch_live_option_quote(sig, snapshot_price)
-            if not option_quote:
-                logger.info(
-                    "  MECH REJECT: %s — no tradable live option contract/quote",
-                    sig.ticker,
-                )
-                ai_rejected_items.append({
-                    "ticker": sig.ticker,
-                    "direction": sig.resolved_thesis_direction.name,
-                    "conviction": 0,
-                    "recommendation": "avoid",
-                    "reason": "no tradable live option contract/quote",
-                    "key_risk": "contract_unavailable",
-                })
-                continue
+            if deps.allow_execution:
+                option_quote = await deps.fetch_live_option_quote(sig, snapshot_price)
+                if not option_quote:
+                    logger.info(
+                        "  MECH REJECT: %s — no tradable live option contract/quote",
+                        sig.ticker,
+                    )
+                    ai_rejected_items.append({
+                        "ticker": sig.ticker,
+                        "direction": sig.resolved_thesis_direction.name,
+                        "conviction": 0,
+                        "recommendation": "avoid",
+                        "reason": "no tradable live option contract/quote",
+                        "key_risk": "contract_unavailable",
+                    })
+                    continue
+            else:
+                option_quote = None
 
             verdict = _build_mechanical_approval_verdict(
                 sig,
@@ -1033,9 +1066,9 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                 "  MECH APPROVE: %s — conviction %s, spread %.1f%%, oi=%s, vol=%s",
                 sig.ticker,
                 verdict.conviction,
-                option_quote.spread_pct * 100.0,
-                option_quote.open_interest,
-                option_quote.volume,
+                (option_quote.spread_pct * 100.0) if option_quote is not None else 0.0,
+                option_quote.open_interest if option_quote is not None else 0,
+                option_quote.volume if option_quote is not None else 0,
             )
     else:
         scan_summary["approval_mode"] = "ai"

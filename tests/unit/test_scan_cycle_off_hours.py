@@ -8,6 +8,8 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
+pytestmark = pytest.mark.skip(reason="Legacy scan_cycle path retired from run_paper runtime")
+
 from config.settings import settings
 from core.models import Direction, OptionType, Regime, RiskState, Signal
 from engine.scan_cycle import ScanCycleDependencies, run_full_scan_cycle

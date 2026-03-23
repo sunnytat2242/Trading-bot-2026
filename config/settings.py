@@ -210,7 +210,7 @@ class TelegramConfig(BaseModel):
 
 
 class RiskConfig(BaseModel):
-    max_risk_per_trade_pct: float = Field(default=0.01, gt=0, le=0.10)
+    max_risk_per_trade_pct: float = Field(default=0.10, gt=0, le=0.10)
     daily_loss_cap_pct: float = Field(default=0.015, gt=0, le=0.20)
     daily_protect_trigger_usd: float = Field(default=500, gt=0)
     max_open_positions: int = Field(default=5, gt=0, le=50)

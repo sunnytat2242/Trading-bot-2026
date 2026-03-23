@@ -15,13 +15,13 @@ def test_default_aggressive_policy_matches_current_options_defaults():
 
     assert policy.mode_name == "aggressive"
     assert policy.max_risk_per_trade_pct == 0.02
-    assert policy.force_market_entry is False
+    assert policy.force_market_entry is True
     assert policy.max_open_positions == 8
     assert policy.max_per_sector == 2
     assert policy.portfolio_beta_cap == 5.0
-    assert policy.min_dte == 5
+    assert policy.min_dte == 14
     assert policy.max_dte == 45
-    assert policy.preferred_dte_min == 10
+    assert policy.preferred_dte_min == 14
     assert policy.preferred_dte_max == 30
     assert policy.delta_min == 0.25
     assert policy.delta_max == 0.70
@@ -43,20 +43,26 @@ def test_default_aggressive_policy_matches_current_options_defaults():
     assert policy.volume_penalty_no_print == 2.0
     assert policy.position_size_multiplier == 1.0
     assert policy.min_remaining_dte_exit == 5
-    assert policy.first_profit_trim_gain_pct == 0.15
-    assert policy.first_profit_trim_fraction == 1.0
-    assert policy.second_profit_trim_gain_pct == 0.35
-    assert policy.second_profit_trim_fraction == 0.50
+    # Profit ladder (optimised)
+    assert policy.first_profit_trim_gain_pct == 0.30
+    assert policy.first_profit_trim_fraction == 0.25
+    assert policy.second_profit_trim_gain_pct == 0.60
+    assert policy.second_profit_trim_fraction == 0.25
     assert policy.final_profit_exit_gain_pct == 1.00
-    assert policy.post_trim_giveback_exit_pct == 0.10
-    assert policy.low_dte_post_trim_giveback_exit_pct == 0.05
+    assert policy.post_trim_giveback_exit_pct == 0.12
+    assert policy.low_dte_post_trim_giveback_exit_pct == 0.06
+    # Time stop + DTE-tiered decay stop (optimised)
+    assert policy.time_stop_days == 10
+    assert policy.time_stop_min_gain_pct == 0.10
+    assert policy.decay_stop_short_dte_pct == 0.20
+    assert policy.decay_stop_mid_dte_pct == 0.35
 
 
 def test_stable_policy_is_defined_but_not_defaulted():
     policy = resolve_options_policy("stable")
 
     assert policy.mode_name == "stable"
-    assert policy.max_risk_per_trade_pct == 0.01
+    assert policy.max_risk_per_trade_pct == 0.10
     assert policy.force_market_entry is False
     assert policy.max_open_positions == 5
     assert policy.max_per_sector == 2
@@ -92,6 +98,10 @@ def test_stable_policy_is_defined_but_not_defaulted():
     assert policy.final_profit_exit_gain_pct == 1.00
     assert policy.post_trim_giveback_exit_pct == 0.12
     assert policy.low_dte_post_trim_giveback_exit_pct == 0.08
+    assert policy.time_stop_days == 14
+    assert policy.time_stop_min_gain_pct == 0.10
+    assert policy.decay_stop_short_dte_pct == 0.25
+    assert policy.decay_stop_mid_dte_pct == 0.40
 
 
 def test_unknown_policy_mode_fails_clearly():

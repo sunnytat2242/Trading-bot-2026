@@ -48,6 +48,7 @@ class OptionsModePolicy:
     volume_penalty_no_print: float
     position_size_multiplier: float
     min_remaining_dte_exit: int
+    # Profit ladder exits
     first_profit_trim_gain_pct: float
     first_profit_trim_fraction: float
     second_profit_trim_gain_pct: float
@@ -55,6 +56,12 @@ class OptionsModePolicy:
     final_profit_exit_gain_pct: float
     post_trim_giveback_exit_pct: float
     low_dte_post_trim_giveback_exit_pct: float
+    # Time stop: exit if not up time_stop_min_gain_pct after time_stop_days
+    time_stop_days: int
+    time_stop_min_gain_pct: float
+    # DTE-tiered premium decay stops
+    decay_stop_short_dte_pct: float   # DTE <= 14
+    decay_stop_mid_dte_pct: float     # DTE 15-30
 
 
 def resolve_options_policy(
@@ -73,13 +80,13 @@ def resolve_options_policy(
         return OptionsModePolicy(
             mode_name="aggressive",
             max_risk_per_trade_pct=0.02,
-            force_market_entry=False,
+            force_market_entry=True,
             max_open_positions=8,
             max_per_sector=2,
             portfolio_beta_cap=5.0,
-            min_dte=5,
+            min_dte=14,            # optimised: 14 beats 10 and 21
             max_dte=45,
-            preferred_dte_min=10,
+            preferred_dte_min=14,
             preferred_dte_max=30,
             delta_min=0.25,
             delta_max=0.70,
@@ -101,14 +108,20 @@ def resolve_options_policy(
             volume_penalty_no_print=2.0,
             position_size_multiplier=1.0,
             min_remaining_dte_exit=5,
-            # Strategy C: realize profits quickly instead of running a ladder.
-            first_profit_trim_gain_pct=0.15,
-            first_profit_trim_fraction=1.0,
-            second_profit_trim_gain_pct=0.35,
-            second_profit_trim_fraction=0.50,
-            final_profit_exit_gain_pct=1.00,
-            post_trim_giveback_exit_pct=0.10,
-            low_dte_post_trim_giveback_exit_pct=0.05,
+            # Profit ladder: ride winners in stages, not a quick 100% exit.
+            first_profit_trim_gain_pct=0.30,   # optimised: +30% → trim 25%
+            first_profit_trim_fraction=0.25,
+            second_profit_trim_gain_pct=0.60,  # +60% → trim another 25%
+            second_profit_trim_fraction=0.25,
+            final_profit_exit_gain_pct=1.00,   # +100% → exit remainder
+            post_trim_giveback_exit_pct=0.12,
+            low_dte_post_trim_giveback_exit_pct=0.06,
+            # Time stop: kill theta bleeders after 10 days if < +10%
+            time_stop_days=10,               # optimised: 10 > 7 > 5
+            time_stop_min_gain_pct=0.10,
+            # DTE-tiered premium decay stops
+            decay_stop_short_dte_pct=0.20,   # DTE <= 14 (tight: less room)
+            decay_stop_mid_dte_pct=0.35,     # DTE 15-30
         )
 
     if resolved_mode == "stable":
@@ -150,6 +163,10 @@ def resolve_options_policy(
             final_profit_exit_gain_pct=1.00,
             post_trim_giveback_exit_pct=0.12,
             low_dte_post_trim_giveback_exit_pct=0.08,
+            time_stop_days=14,
+            time_stop_min_gain_pct=0.10,
+            decay_stop_short_dte_pct=0.25,
+            decay_stop_mid_dte_pct=0.40,
         )
 
     raise ValueError(f"Unknown options mode: {resolved_mode}")
