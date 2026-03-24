@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from enum import Enum
+from typing import Optional
 
 from core.models import Direction, OptionQuote, OptionType, Regime, RiskState, Signal
 from data.brokers.base import OptionContract, OptionSnapshot
@@ -15,10 +16,39 @@ class MarketBias(str, Enum):
 
 
 @dataclass(frozen=True)
+class ReversalInfo:
+    """Metadata attached to a DirectionDecision when a counter-trend setup is detected.
+
+    reversal_type:
+        "bounce" — structural bias is BEARISH, intraday tape is bullish → trade CALL.
+        "fade"   — structural bias is BULLISH, intraday tape is bearish → trade PUT.
+    strength: confluence score 0.0–1.0 (≥0.40 required to fire).
+    signals: human-readable list of confirming indicators.
+    """
+    reversal_type: str
+    strength: float
+    signals: list[str] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
 class DirectionDecision:
     bias: MarketBias
     confidence: float
     reasons: list[str] = field(default_factory=list)
+    # True when structural daily bias conflicts with today's intraday tape.
+    # The policy layer gates on this rather than having the direction engine
+    # silently return NEUTRAL, which would hide the conflict from sizing/debugging.
+    intraday_conflict: bool = False
+    # The raw structural bias before any intraday override (same as bias when
+    # no conflict exists; useful for logging and downstream sizing logic).
+    structural_bias: MarketBias = MarketBias.NEUTRAL
+    # Non-None when the direction engine detected a counter-trend reversal setup.
+    # Downstream consumers check .is_reversal to apply reduced sizing and tighter exits.
+    reversal_info: Optional[ReversalInfo] = None
+
+    @property
+    def is_reversal(self) -> bool:
+        return self.reversal_info is not None
 
     @property
     def option_type(self) -> OptionType | None:
@@ -41,6 +71,7 @@ class DirectionDecision:
 class FilterThresholds:
     min_underlying_price: float = 20.0
     min_underlying_volume: int = 1_000_000
+    min_underlying_volume_iex: int = 250_000
     min_trend_bars: int = 50
     min_setup_score: float = 0.55
     min_dte: int = 7
@@ -108,6 +139,9 @@ class MonitoredPosition:
     dte: int
     spread_pct: float
     trend_reversal: bool = False
+    # True when this position was entered as a counter-trend reversal trade.
+    # Used by ExitStrategy to apply tighter TP/SL thresholds.
+    is_reversal_trade: bool = False
 
 
 @dataclass(frozen=True)

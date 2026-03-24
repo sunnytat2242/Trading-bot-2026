@@ -22,6 +22,7 @@ class MonitoringEngine:
         bid: float,
         ask: float,
         trend_reversal: bool = False,
+        is_reversal_trade: bool = False,
     ) -> MonitoredPosition:
         pnl_pct = 0.0
         if entry_price > 0:
@@ -44,4 +45,5 @@ class MonitoringEngine:
             dte=dte,
             spread_pct=spread_pct,
             trend_reversal=trend_reversal,
+            is_reversal_trade=is_reversal_trade,
         )

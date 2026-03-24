@@ -407,6 +407,7 @@ class AlpacaConfig(BaseModel):
     api_secret: str = ""
     base_url: str = "https://paper-api.alpaca.markets/v2"
     data_url: str = "https://data.alpaca.markets"
+    stock_feed: Literal["iex", "sip"] = "iex"
     enabled: bool = False
 
     model_config = {"frozen": False}
@@ -427,6 +428,29 @@ class ProfitTakingConfig(BaseModel):
     take_25pct_at_2x: bool = True
     take_25pct_at_3x: bool = True
     take_50pct_at_5x: bool = True
+
+    model_config = {"frozen": False}
+
+
+class ReversalConfig(BaseModel):
+    """Parameters governing the counter-trend reversal trading mode.
+
+    When DirectionEngine.assess() detects a structural-vs-tape conflict with
+    sufficient confluence (RSI extreme + intraday magnitude + QQQ confirmation),
+    it fires reversal_info on the DirectionDecision.  These settings control
+    what happens next: sizing, DTE window, max concurrent, and thresholds.
+    """
+    enabled: bool = True
+    min_strength: float = Field(default=0.40, ge=0.0, le=1.0)
+    rsi_oversold_threshold: float = Field(default=30.0, ge=5.0, le=50.0)
+    rsi_overbought_threshold: float = Field(default=70.0, ge=50.0, le=95.0)
+    min_intraday_move_pct: float = Field(default=0.015, ge=0.0)
+    position_size_multiplier: float = Field(default=0.40, ge=0.0, le=1.0)
+    min_dte: int = Field(default=5, ge=0)
+    max_dte: int = Field(default=14, ge=0)
+    take_profit_pct: float = Field(default=0.20, ge=0.0, le=1.0)
+    stop_loss_pct: float = Field(default=0.12, ge=0.0, le=1.0)
+    max_concurrent: int = Field(default=1, ge=1)
 
     model_config = {"frozen": False}
 
@@ -498,6 +522,7 @@ class Settings:
         self.scheduler = SchedulerConfig(**raw.get("scheduler", {}))
         self.stops = StopsConfig(**raw.get("stops", {}))
         self.profit_taking = ProfitTakingConfig(**raw.get("profit_taking", {}))
+        self.reversal = ReversalConfig(**raw.get("reversal", {}))
 
     @property
     def is_live(self) -> bool:

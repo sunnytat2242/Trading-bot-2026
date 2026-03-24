@@ -74,8 +74,13 @@ class SignalGate:
         passed = []
         failed = []
 
-        # 1. Minervini trend template
-        self._check_minervini(signal, bars, passed, failed)
+        # 1. Minervini trend template (skipped for reversal trades — they are by
+        #    definition counter-trend and will always fail Minervini checks)
+        is_reversal = bool(signal.fingerprint and signal.fingerprint.get("is_reversal_trade"))
+        if not is_reversal:
+            self._check_minervini(signal, bars, passed, failed)
+        else:
+            passed.append("minervini_skipped (reversal trade)")
 
         # 2. ML confidence
         self._check_ml_confidence(signal, passed, failed)
@@ -100,6 +105,10 @@ class SignalGate:
 
         # 9. PDT
         self._check_pdt(signal, risk_state, passed, failed)
+
+        # 10. Reversal-specific constraints (time window, max concurrent, enabled flag)
+        if is_reversal:
+            self._check_reversal_constraints(signal, open_positions, options_policy, passed, failed)
 
         all_passed = len(failed) == 0
 
@@ -284,6 +293,65 @@ class SignalGate:
             passed.append("drawdown_ok")
         else:
             failed.append(f"drawdown: {reason}")
+
+    def _check_reversal_constraints(
+        self,
+        signal: Signal,
+        open_positions: list[dict],
+        options_policy: Optional["OptionsModePolicy"],
+        passed: list[str],
+        failed: list[str],
+    ) -> None:
+        """Reversal-specific guardrails: enabled flag, time window, max concurrent, regime."""
+        # Guard: reversal must be enabled for this mode
+        if options_policy is not None and not options_policy.reversal_enabled:
+            failed.append("reversal_disabled: reversal trades off in stable mode")
+            return
+
+        # Guard: only trade reversals in the first hour (9:30-10:30 ET).
+        # Research finding: first-hour reversals have the best volume confirmation
+        # and lowest spread-widening risk. Last-hour reversals are avoided because
+        # IV crush and widening spreads dominate after 15:00 ET.
+        now_et = market_clock.now_et()
+        time_minutes = now_et.hour * 60 + now_et.minute
+        first_hour_start = 9 * 60 + 30   # 9:30 ET
+        first_hour_end   = 10 * 60 + 30  # 10:30 ET
+        in_window = first_hour_start <= time_minutes <= first_hour_end
+        if not in_window:
+            failed.append(
+                f"reversal_time_window: reversals only 09:30-10:30 ET "
+                f"(now {now_et.strftime('%H:%M')} ET)"
+            )
+            return
+
+        # Guard: regime check — disable in mean-reversion / choppy regime (ADX < 20).
+        # In a choppy market, intraday "reversals" whipsaw repeatedly with no follow-through.
+        from strategy.regime_classifier import regime_classifier
+        from core.models import Regime
+        current_regime = regime_classifier.current_regime
+        if current_regime == Regime.MEAN_REVERSION:
+            failed.append(
+                "reversal_regime: MEAN_REVERSION regime (ADX<20) disables reversal entries "
+                "(high false-positive rate in choppy markets)"
+            )
+            return
+
+        # Guard: max 1 concurrent reversal trade.
+        max_reversal = options_policy.reversal_max_concurrent if options_policy else 1
+        open_reversal_count = sum(
+            1 for pos in open_positions
+            if pos.get("fingerprint", {}).get("is_reversal_trade")
+            or pos.get("is_reversal_trade")
+        )
+        if open_reversal_count >= max_reversal:
+            failed.append(
+                f"reversal_max_concurrent: {open_reversal_count} reversal(s) already open "
+                f"(max={max_reversal})"
+            )
+            return
+
+        strength = signal.fingerprint.get("reversal_strength", 0.0) if signal.fingerprint else 0.0
+        passed.append(f"reversal_ok (strength={strength:.2f})")
 
     def _check_pdt(
         self, signal: Signal, risk_state: RiskState,

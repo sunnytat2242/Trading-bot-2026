@@ -38,6 +38,8 @@ from strategy.options_policy import (
 from strategy.portfolio_constructor import portfolio_constructor
 from strategy.regime_classifier import regime_classifier
 from strategy.signal_gate import signal_gate
+from engines.options.direction import DirectionEngine
+from engines.options.models import MarketBias
 
 _scan_cycle_lock = asyncio.Lock()
 _READINESS_MAX_BAR_AGE_DAYS = 10
@@ -582,6 +584,8 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
         "ai_evaluated": 0,
         "ai_timeouts": 0,
         "scan_duration_ms": 0,
+        "reversal_mode_active": False,
+        "reversal_trades_executed": 0,
     }
 
     if not await deps.ensure_db_ready("scan cycle"):
@@ -708,6 +712,32 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
     except Exception as e:
         logger.warning(f"Regime classification failed: {e}")
 
+    # Assess market direction for reversal mode.
+    # DirectionEngine fetches live SPY/QQQ bars + snapshots from the broker and
+    # scores structural-vs-tape confluence.  If a counter-trend setup is detected
+    # (e.g. bearish structure + oversold RSI + big intraday bounce), it returns
+    # is_reversal=True and bias=BULLISH (or BEARISH for a fade), which downstream
+    # uses to override the per-ticker Minervini option_type and apply tighter sizing.
+    _direction_decision = None
+    if settings.trade_mode == "options" and settings.reversal.enabled:
+        try:
+            from data.execution import execution_broker as _exec_broker
+            _direction_decision = await DirectionEngine(_exec_broker).assess()
+            if _direction_decision.is_reversal:
+                ri = _direction_decision.reversal_info
+                scan_summary["reversal_mode_active"] = True
+                logger.info(
+                    f"REVERSAL MODE active: type={ri.reversal_type} "
+                    f"strength={ri.strength:.2f} signals={ri.signals}"
+                )
+            else:
+                logger.debug(
+                    f"Direction: bias={_direction_decision.bias.value} "
+                    f"conflict={_direction_decision.intraday_conflict}"
+                )
+        except Exception as _dir_err:
+            logger.warning(f"Direction assessment failed (reversal mode skipped): {_dir_err}")
+
     logger.info(f"Step 2: Price scan for {len(scanner_tickers)} tickers...")
 
     db_instruments = await db.fetch(
@@ -796,9 +826,21 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
         s2_pass, s2_fails = check_stage2(bar_list)
         s4_pass, s4_fails = check_stage4(bar_list)
 
-        if not s2_pass and not s4_pass:
-            logger.info(f"  {ticker}: Minervini fail — S2: {s2_fails[:2]}, S4: {s4_fails[:2]}")
-            continue
+        if settings.trade_mode == "options":
+            # Options mode: require at least one Minervini stage to fire for a clear
+            # directional thesis. When neither passes, the trend is ambiguous — skip.
+            # (Previously fell through to an MA20 fallback which produced wrong direction
+            # in correcting markets, e.g. QQQ/NVDA PUTs during a broad-market rally.)
+            if not s2_pass and not s4_pass:
+                logger.info(
+                    f"  {ticker}: Minervini ambiguous — neither S2 nor S4 met "
+                    f"(S2: {s2_fails[:2]}, S4: {s4_fails[:2]}) — skipping"
+                )
+                continue
+        else:
+            if not s2_pass and not s4_pass:
+                logger.info(f"  {ticker}: Minervini fail — S2: {s2_fails[:2]}, S4: {s4_fails[:2]}")
+                continue
 
         try:
             features = compute_technical_features(bar_list)
@@ -811,9 +853,30 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
         thesis_direction = Direction.LONG if s2_pass else Direction.SHORT
         if settings.trade_mode == "options":
             direction = Direction.LONG
+            # Reversal mode: override Minervini direction with market-level counter-trend
+            # signal when DirectionEngine detected a high-confidence bounce or fade.
+            if (
+                _direction_decision is not None
+                and _direction_decision.is_reversal
+            ):
+                option_type = (
+                    OptionType.CALL
+                    if _direction_decision.bias == MarketBias.BULLISH
+                    else OptionType.PUT
+                )
+                _is_reversal_trade = True
+            elif s2_pass:
+                # Direction is derived purely from Minervini: S2 → CALL, S4 → PUT.
+                # Both-fail tickers are already skipped above so we always have at least one.
+                option_type = OptionType.CALL
+                _is_reversal_trade = False
+            else:
+                option_type = OptionType.PUT
+                _is_reversal_trade = False
         else:
             direction = thesis_direction
-        option_type = OptionType.CALL if s2_pass else OptionType.PUT
+            option_type = OptionType.CALL if s2_pass else OptionType.PUT
+            _is_reversal_trade = False
 
         qualified.append({
             "snap": snap,
@@ -830,6 +893,7 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
             "snapshot_volume": int(snap.get("volume", 0) or 0),
             "snapshot_price": float(snap.get("last", 0.0) or 0.0),
             "avg_dollar_volume_20": avg_dollar_volume_20,
+            "is_reversal_trade": _is_reversal_trade,
         })
 
     logger.info(
@@ -838,13 +902,14 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
         f"{int(scan_summary['warming_count'])} warming, "
         f"{int(scan_summary['unavailable_count'])} unavailable"
     )
-    logger.info(f"Step 2: {len(qualified)} pass Minervini template")
+    logger.info(f"Step 2: {len(qualified)} candidates have a clear Minervini directional thesis")
     scan_summary["minervini_passed"] = len(qualified)
 
     if not qualified:
-        logger.info("No Minervini-qualified candidates — skipping cycle")
-        await finalize_cycle("No candidates passed the Minervini template.")
-        await send_scan_summary("No candidates passed the Minervini template.")
+        no_cand_msg = "No candidates had a clear Minervini directional thesis (S2 or S4)."
+        logger.info(no_cand_msg)
+        await finalize_cycle(no_cand_msg)
+        await send_scan_summary(no_cand_msg)
         return
 
     logger.info("Step 3: Building signals for all Minervini-qualified candidates...")
@@ -885,6 +950,17 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                 "snapshot_volume": candidate.get("snapshot_volume", 0),
                 "snapshot_price": candidate.get("snapshot_price", 0.0),
                 "avg_dollar_volume_20": candidate.get("avg_dollar_volume_20", 0.0),
+                "is_reversal_trade": candidate.get("is_reversal_trade", False),
+                "reversal_strength": (
+                    _direction_decision.reversal_info.strength
+                    if _direction_decision and _direction_decision.is_reversal
+                    else 0.0
+                ),
+                "reversal_type": (
+                    _direction_decision.reversal_info.reversal_type
+                    if _direction_decision and _direction_decision.is_reversal
+                    else ""
+                ),
             },
             signal_time=datetime.now(ET),
         )
@@ -1354,6 +1430,12 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                     continue
 
                 regime_mult = regime_classifier.get_position_size_multiplier()
+                # Use a reduced multiplier for reversal/counter-trend trades.
+                _sig_is_reversal = bool(sig.fingerprint and sig.fingerprint.get("is_reversal_trade"))
+                if _sig_is_reversal and active_options_policy is not None:
+                    _mode_mult = active_options_policy.reversal_position_size_multiplier
+                else:
+                    _mode_mult = _resolve_active_options_position_size_multiplier(options_policy)
                 size_result = calculate_position_size(
                     account_value=account_value,
                     entry_price=option_quote.ask,
@@ -1363,9 +1445,7 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                     max_risk_pct=active_options_policy.max_risk_per_trade_pct,
                     streak_multiplier=risk_state.size_multiplier_streak,
                     drawdown_multiplier=risk_state.size_multiplier_drawdown,
-                    mode_multiplier=_resolve_active_options_position_size_multiplier(
-                        options_policy,
-                    ),
+                    mode_multiplier=_mode_mult,
                     leg="entry_1",
                 )
 
@@ -1423,6 +1503,21 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                     f"  FILLED: {sig.ticker} x{order_result.contracts} @ ${order_result.fill_price:.2f} "
                     f"({order_result.action_taken}) — trade_id={order_result.trade_id}"
                 )
+                if _sig_is_reversal:
+                    scan_summary["reversal_trades_executed"] = (
+                        int(scan_summary["reversal_trades_executed"]) + 1
+                    )
+                if _sig_is_reversal and _direction_decision is not None:
+                    _ri = _direction_decision.reversal_info
+                    await telegram_alerter.send_message(
+                        f"[REVERSAL] {sig.ticker} "
+                        f"{sig.option_type.value if sig.option_type else ''} "
+                        f"x{order_result.contracts} @ ${order_result.fill_price:.2f}\n"
+                        f"Type: {_ri.reversal_type} | Strength: {_ri.strength:.0%}\n"
+                        f"Signals: {', '.join(_ri.signals)}\n"
+                        f"TP: +20% | SL: -12% | Size: 40% normal",
+                        "reversal_fill",
+                    )
                 if order_result.trade_id is None:
                     logger.warning(
                         f"  DB record failed for {sig.ticker} — skipping pyramid/stop registration"

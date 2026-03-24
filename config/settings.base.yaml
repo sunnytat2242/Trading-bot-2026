@@ -44,7 +44,7 @@ telegram:
 # ---- Risk Parameters ----
 risk:
   max_risk_per_trade_pct: 0.10
-  daily_loss_cap_pct: 0.015
+  daily_loss_cap_pct: 0.05
   daily_protect_trigger_usd: 500
   max_open_positions: 5
   max_per_sector: 2
@@ -234,6 +234,23 @@ scheduler:
   pre_market_client_id: 2
   news_scan_top_n: 20
   gap_threshold_pct: 2.0
+
+# ---- Reversal / Counter-Trend Mode ----
+# Fires when DirectionEngine detects structural-vs-tape conflict with enough
+# confluence (RSI extreme + intraday magnitude + QQQ confirmation).
+# Disabled in stable options mode (see options_policy.py).
+reversal:
+  enabled: true
+  min_strength: 0.40
+  rsi_oversold_threshold: 30.0
+  rsi_overbought_threshold: 70.0
+  min_intraday_move_pct: 0.015
+  position_size_multiplier: 0.40
+  min_dte: 5
+  max_dte: 14
+  take_profit_pct: 0.20
+  stop_loss_pct: 0.12
+  max_concurrent: 1
 
 # ---- Data ----
 data:

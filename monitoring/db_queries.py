@@ -167,7 +167,8 @@ class MonitoringQueries:
                 SELECT t.trade_id, i.ticker, t.option_type, t.direction,
                        t.strike, t.expiry, t.entry_price, t.exit_price,
                        t.contracts, t.actual_pnl, t.status,
-                       t.entry_time, t.exit_time, t.regime, t.ml_confidence
+                       t.entry_time, t.exit_time, t.regime, t.ml_confidence,
+                       t.is_reversal_trade
                 FROM trades t
                 JOIN instruments i ON t.instrument_id = i.instrument_id
                 WHERE t.entry_time >= CURRENT_DATE
@@ -190,6 +191,7 @@ class MonitoringQueries:
                     "exit_time": t["exit_time"],
                     "regime": t["regime"],
                     "ml_confidence": t["ml_confidence"],
+                    "is_reversal_trade": bool(t["is_reversal_trade"]),
                 }
                 for t in trades
             ]
@@ -197,14 +199,88 @@ class MonitoringQueries:
             logger.error(f"get_todays_trades failed: {e}")
             return []
 
+    async def get_reversal_performance(self, days: int = 30) -> dict[str, Any]:
+        """Compare reversal vs normal trade performance over the last N days.
+
+        Uses the is_reversal_trade column set at entry time.
+        Returns win rate, avg P&L, and total P&L split by trade type.
+        """
+        try:
+            rows = await db.fetch("""
+                SELECT
+                    is_reversal_trade,
+                    COUNT(*)                                                      AS trades,
+                    COUNT(*) FILTER (WHERE actual_pnl > 0)                        AS winners,
+                    ROUND(AVG(actual_pnl)::numeric, 2)                            AS avg_pnl,
+                    ROUND(SUM(actual_pnl)::numeric, 2)                            AS total_pnl,
+                    ROUND(AVG(CASE WHEN exit_price > 0 AND entry_price > 0
+                                   THEN (exit_price / entry_price) - 1.0
+                                   END)::numeric, 4)                              AS avg_return_pct
+                FROM trades
+                WHERE status = 'closed'
+                  AND entry_time >= CURRENT_DATE - ($1 || ' days')::interval
+                GROUP BY is_reversal_trade
+                ORDER BY is_reversal_trade
+            """, days)
+            result: dict[str, Any] = {"days": days, "normal": {}, "reversal": {}}
+            for row in rows:
+                key = "reversal" if row["is_reversal_trade"] else "normal"
+                trades = int(row["trades"] or 0)
+                winners = int(row["winners"] or 0)
+                result[key] = {
+                    "trades": trades,
+                    "winners": winners,
+                    "win_rate": round(winners / trades, 3) if trades else 0.0,
+                    "avg_pnl": float(row["avg_pnl"] or 0),
+                    "total_pnl": float(row["total_pnl"] or 0),
+                    "avg_return_pct": float(row["avg_return_pct"] or 0),
+                }
+            return result
+        except Exception as e:
+            logger.error(f"get_reversal_performance failed: {e}")
+            return {"error": str(e)}
+
     async def get_open_positions(self) -> list[dict[str, Any]]:
         """Fetch currently open trades with unrealized P&L."""
         try:
-            resolved_view = await load_resolved_live_positions_view("run_paper")
+            resolved_view = await self.get_open_positions_view()
             return resolved_view["positions"]
         except Exception as e:
             logger.error(f"get_open_positions failed: {e}")
             return []
+
+    async def get_open_positions_view(
+        self,
+        service_name: str = "run_paper",
+    ) -> dict[str, Any]:
+        """Fetch the resolved live-positions view used by monitoring/reporting."""
+        try:
+            return await load_resolved_live_positions_view(service_name)
+        except Exception as e:
+            logger.error(f"get_open_positions_view failed: {e}")
+            return {
+                "available": False,
+                "fresh": False,
+                "reason": "query_error",
+                "error": str(e),
+                "captured_at": None,
+                "positions": [],
+            }
+
+    async def get_open_position_count(
+        self,
+        service_name: str = "run_paper",
+    ) -> int:
+        """Count actual live positions while excluding DB-only drift when broker truth is fresh."""
+        resolved_view = await self.get_open_positions_view(service_name)
+        positions = list(resolved_view.get("positions", []))
+        if not resolved_view.get("available"):
+            return len(positions)
+        return sum(
+            1
+            for position in positions
+            if position.get("source") == "broker_position_snapshots"
+        )
 
     # ── System health ─────────────────────────────────────────────
 

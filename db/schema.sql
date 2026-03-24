@@ -204,7 +204,7 @@ CREATE TABLE IF NOT EXISTS trades (
     actual_pnl      NUMERIC(10,2),
     slippage_entry  NUMERIC(10,4),
     slippage_exit   NUMERIC(10,4),
-    stop_type_hit   VARCHAR(20),
+    stop_type_hit   TEXT,
     status          VARCHAR(20) NOT NULL DEFAULT 'open',
     -- Context at time of trade
     regime          VARCHAR(20),
@@ -217,6 +217,7 @@ CREATE TABLE IF NOT EXISTS trades (
     iv_rank_at_entry NUMERIC(5,2),
     signal_source   VARCHAR(20),
     blocked_reason  VARCHAR(100),
+    is_reversal_trade BOOLEAN DEFAULT FALSE,
     created_at      TIMESTAMPTZ DEFAULT NOW()
 );
 CREATE INDEX IF NOT EXISTS idx_trades_status ON trades(status);
@@ -379,20 +380,24 @@ CREATE INDEX IF NOT EXISTS idx_scan_cycles_service_started
 -- ------------------------------------------------------------
 
 CREATE TABLE IF NOT EXISTS daily_state (
-    state_date      DATE PRIMARY KEY,
-    realized_pnl    NUMERIC(10,2) DEFAULT 0,
-    unrealized_pnl  NUMERIC(10,2) DEFAULT 0,
-    kill_switch_pnl NUMERIC(10,2) DEFAULT 0,
-    day_trade_count INTEGER DEFAULT 0,
-    streak_count    INTEGER DEFAULT 0,
-    protect_mode    BOOLEAN DEFAULT FALSE,
-    swing_only_mode BOOLEAN DEFAULT FALSE,
-    regime          VARCHAR(20),
-    account_peak    NUMERIC(12,2),
-    account_value   NUMERIC(12,2),
-    drawdown_pct    NUMERIC(5,2) DEFAULT 0,
-    updated_at      TIMESTAMPTZ DEFAULT NOW()
+    state_date           DATE PRIMARY KEY,
+    realized_pnl         NUMERIC(10,2) DEFAULT 0,
+    unrealized_pnl       NUMERIC(10,2) DEFAULT 0,
+    kill_switch_pnl      NUMERIC(10,2) DEFAULT 0,
+    kill_switch_triggered BOOLEAN DEFAULT FALSE,
+    day_trade_count      INTEGER DEFAULT 0,
+    streak_count         INTEGER DEFAULT 0,
+    protect_mode         BOOLEAN DEFAULT FALSE,
+    swing_only_mode      BOOLEAN DEFAULT FALSE,
+    regime               VARCHAR(20),
+    account_peak         NUMERIC(12,2),
+    account_value        NUMERIC(12,2),
+    drawdown_pct         NUMERIC(5,2) DEFAULT 0,
+    updated_at           TIMESTAMPTZ DEFAULT NOW()
 );
+
+-- Add kill_switch_triggered column to existing deployments (idempotent)
+ALTER TABLE daily_state ADD COLUMN IF NOT EXISTS kill_switch_triggered BOOLEAN DEFAULT FALSE;
 
 CREATE TABLE IF NOT EXISTS pdt_trades (
     pdt_id          SERIAL PRIMARY KEY,

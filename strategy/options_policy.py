@@ -62,6 +62,14 @@ class OptionsModePolicy:
     # DTE-tiered premium decay stops
     decay_stop_short_dte_pct: float   # DTE <= 14
     decay_stop_mid_dte_pct: float     # DTE 15-30
+    # ---- Reversal / counter-trend trade parameters ----
+    # When DirectionDecision.is_reversal is True, these override the normal
+    # sizing, DTE window, and exit thresholds for that trade.
+    reversal_enabled: bool = True
+    reversal_position_size_multiplier: float = 0.40
+    reversal_min_dte: int = 5
+    reversal_max_dte: int = 14
+    reversal_max_concurrent: int = 1
 
 
 def resolve_options_policy(
@@ -167,6 +175,8 @@ def resolve_options_policy(
             time_stop_min_gain_pct=0.10,
             decay_stop_short_dte_pct=0.25,
             decay_stop_mid_dte_pct=0.40,
+            # Reversal trades disabled in stable mode — too risky for conservative sizing.
+            reversal_enabled=False,
         )
 
     raise ValueError(f"Unknown options mode: {resolved_mode}")
