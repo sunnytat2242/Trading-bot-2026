@@ -165,6 +165,8 @@ class StopManager:
 
     def _check_atr_stop(self, stop: ActiveStop, current_underlying: float) -> bool:
         """Check if ATR stop on underlying has been breached."""
+        if stop.atr_value <= 0 or stop.entry_underlying <= 0:
+            return False
         if stop.direction == Direction.LONG:
             return current_underlying <= stop.atr_stop_price
         else:
@@ -174,8 +176,12 @@ class StopManager:
         """Check if premium has decayed beyond threshold."""
         if stop.entry_premium <= 0:
             return False
-        decay_pct = 1.0 - (current_premium / stop.entry_premium)
-        return decay_pct >= stop.decay_threshold
+        if stop.direction == Direction.LONG:
+            decay_pct = 1.0 - (current_premium / stop.entry_premium)
+            return decay_pct >= stop.decay_threshold
+
+        adverse_move_pct = (current_premium / stop.entry_premium) - 1.0
+        return adverse_move_pct >= stop.decay_threshold
 
     def update_trailing(self, trade_id: int, current_underlying: float) -> None:
         """
@@ -186,6 +192,8 @@ class StopManager:
         """
         stop = self._stops.get(trade_id)
         if stop is None:
+            return
+        if stop.atr_value <= 0 or stop.entry_underlying <= 0:
             return
 
         if stop.direction == Direction.LONG:

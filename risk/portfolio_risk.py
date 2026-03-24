@@ -20,8 +20,24 @@ from typing import Optional
 import numpy as np
 
 from config.settings import settings
+from strategy.options_policy import is_aggressive_paper_options_mode, resolve_options_policy
 
 logger = logging.getLogger(__name__)
+
+
+def resolve_active_portfolio_limits() -> tuple[int, int, float]:
+    """Return the portfolio caps for the active trade mode."""
+    max_open = settings.risk.max_open_positions
+    max_sector = settings.risk.max_per_sector
+    beta_cap = settings.risk.portfolio_beta_cap
+
+    if settings.trade_mode == "options":
+        policy = resolve_options_policy(settings_obj=settings)
+        max_open = policy.max_open_positions
+        max_sector = policy.max_per_sector
+        beta_cap = policy.portfolio_beta_cap
+
+    return max_open, max_sector, beta_cap
 
 
 @dataclass
@@ -107,8 +123,15 @@ class PortfolioRisk:
         return sum(1 for p in self.open_positions if p.gics_sector == sector)
 
     def get_portfolio_beta(self) -> float:
-        """Sum of absolute betas across all open positions."""
-        return sum(abs(p.beta) * p.contracts for p in self.open_positions)
+        """
+        Sum of absolute underlying betas across open names.
+
+        For options, raw contract count is a poor proxy for directional beta
+        because premium, delta, and strike all matter. Using one beta weight
+        per underlying keeps the portfolio-level signal bounded and avoids
+        exaggerated blocking from multi-contract paper positions.
+        """
+        return sum(abs(p.beta) for p in self.open_positions)
 
     def get_max_correlation(
         self, new_returns: list[float], span: int = None
@@ -175,8 +198,20 @@ class PortfolioRisk:
                 portfolio_beta=self.get_portfolio_beta(),
             )
 
+        # Aggressive paper options intentionally keeps the gate broad.
+        # We still let later allocation / premium checks shape the book,
+        # but we do not want beta/correlation/sector to suppress fresh ideas
+        # before they can even reach selection.
+        if is_aggressive_paper_options_mode(settings_obj=settings):
+            return PortfolioCheckResult(
+                allowed=True,
+                reason="ok_aggressive_paper_options",
+                sector_count=self.get_sector_count(gics_sector),
+                portfolio_beta=self.get_portfolio_beta(),
+            )
+
         # 1. Max open positions
-        max_pos = settings.risk.max_open_positions
+        max_pos, max_sector, beta_cap = resolve_active_portfolio_limits()
         if len(self.open_positions) >= max_pos:
             return PortfolioCheckResult(
                 allowed=False,
@@ -187,7 +222,6 @@ class PortfolioRisk:
 
         # 2. Sector limit
         sector_count = self.get_sector_count(gics_sector)
-        max_sector = settings.risk.max_per_sector
         if sector_count >= max_sector:
             return PortfolioCheckResult(
                 allowed=False,
@@ -215,12 +249,12 @@ class PortfolioRisk:
 
         # 4. Portfolio beta cap
         current_beta = self.get_portfolio_beta()
-        if current_beta + abs(beta) > settings.risk.portfolio_beta_cap:
+        if current_beta + abs(beta) > beta_cap:
             return PortfolioCheckResult(
                 allowed=False,
                 reason=(
                     f"portfolio beta {current_beta:.2f} + {abs(beta):.2f} "
-                    f"would exceed cap {settings.risk.portfolio_beta_cap}"
+                    f"would exceed cap {beta_cap}"
                 ),
                 sector_count=sector_count,
                 max_correlation=max_corr,

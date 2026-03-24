@@ -1,0 +1,46 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from .models import ExitDecision, MonitoredPosition
+
+
+@dataclass(frozen=True)
+class ExitRules:
+    take_profit_pct: float = 0.35
+    stop_loss_pct: float = 0.25
+    min_dte_exit: int = 3
+    max_spread_pct: float = 0.18
+    # Tighter exits for reversal/counter-trend trades.
+    # Reversals have lower conviction and must be cut quickly.
+    reversal_take_profit_pct: float = 0.20
+    reversal_stop_loss_pct: float = 0.12
+    reversal_min_dte_exit: int = 2
+
+
+class ExitStrategy:
+    def __init__(self, rules: ExitRules | None = None) -> None:
+        self._rules = rules or ExitRules()
+
+    def decide(self, position: MonitoredPosition) -> ExitDecision:
+        if position.trend_reversal:
+            return ExitDecision(action="exit", reason="trend_reversal", confidence=0.97)
+
+        if position.is_reversal_trade:
+            tp = self._rules.reversal_take_profit_pct
+            sl = self._rules.reversal_stop_loss_pct
+            min_dte = self._rules.reversal_min_dte_exit
+        else:
+            tp = self._rules.take_profit_pct
+            sl = self._rules.stop_loss_pct
+            min_dte = self._rules.min_dte_exit
+
+        if position.unrealized_pnl_pct >= tp:
+            return ExitDecision(action="exit", reason="take_profit", confidence=0.95)
+        if position.unrealized_pnl_pct <= -sl:
+            return ExitDecision(action="exit", reason="stop_loss", confidence=0.95)
+        if position.dte <= min_dte:
+            return ExitDecision(action="exit", reason="low_dte", confidence=0.90)
+        if position.spread_pct >= self._rules.max_spread_pct:
+            return ExitDecision(action="review", reason="spread_widening", confidence=0.75)
+        return ExitDecision(action="hold", reason="within_exit_bounds", confidence=0.80)

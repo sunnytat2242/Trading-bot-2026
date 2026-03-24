@@ -481,8 +481,9 @@ class TestKillSwitch:
 
         with patch("risk.kill_switch.event_bus", bus), \
              patch("risk.kill_switch.settings") as mock_settings, \
-             patch("data.brokers.active_broker", mock_broker):
+             patch("data.execution.execution_broker", mock_broker):
             mock_settings.risk.daily_loss_cap_pct = 0.015
+            mock_settings.is_paper = False  # disable paper-mode override so kill switch fires
             await ks._check_and_fire()
 
         assert ks.triggered is True
@@ -704,6 +705,7 @@ class TestFullDaySimulation:
                 """
                 INSERT INTO bars (instrument_id, timeframe, bar_time, open, high, low, close, volume, vwap)
                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+                ON CONFLICT DO NOTHING
                 """,
                 bar.instrument_id, bar.timeframe.value, bar.bar_time,
                 bar.open, bar.high, bar.low, bar.close, bar.volume, bar.vwap,

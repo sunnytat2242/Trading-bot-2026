@@ -51,10 +51,12 @@ class FinnhubClient:
 
         session = await self._get_session()
         self._last_call_time = time.time()
+        logger.info(f"Finnhub request start: {endpoint} symbol={params.get('symbol', '')}")
 
         try:
             async with session.get(url, params=params) as resp:
                 if resp.status == 200:
+                    logger.info(f"Finnhub request ok: {endpoint} symbol={params.get('symbol', '')}")
                     return await resp.json()
                 elif resp.status == 429:
                     logger.warning("Finnhub rate limit hit — backing off 60s")

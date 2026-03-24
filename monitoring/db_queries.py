@@ -15,7 +15,14 @@ import logging
 from datetime import datetime, timedelta
 from typing import Any, Optional
 
+import asyncpg
+
 from db.connection import db
+from execution.position_truth import (
+    load_latest_broker_positions_view,
+    load_resolved_live_positions_view,
+    summarize_latest_broker_positions,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -79,6 +86,7 @@ class MonitoringQueries:
             state = await db.fetchrow(
                 "SELECT * FROM daily_state WHERE state_date = CURRENT_DATE"
             )
+            broker_summary = await summarize_latest_broker_positions("run_paper")
 
             # Today's trades
             trade_count = await db.fetchval(
@@ -95,12 +103,26 @@ class MonitoringQueries:
                 )
                 ORDER BY log_time
             """)
+            service_risk_events = await db.fetch("""
+                SELECT event_type, message FROM service_events
+                WHERE created_at >= CURRENT_DATE
+                AND event_type IN (
+                    'KILL_SWITCH_TRIGGERED', 'PDT_LIMIT_REACHED',
+                    'PROTECT_MODE_ENTERED', 'DRAWDOWN_ALERT', 'CONNECTION_LOST'
+                )
+                ORDER BY created_at
+            """)
 
             # Error count from system_log
             error_count = await db.fetchval("""
                 SELECT count(*) FROM system_log
                 WHERE log_time >= CURRENT_DATE AND level = 'ERROR'
             """) or 0
+            service_error_count = await db.fetchval("""
+                SELECT count(*) FROM service_events
+                WHERE created_at >= CURRENT_DATE AND severity = 'ERROR'
+            """) or 0
+            latest_cycle = await self.get_latest_scan_cycle()
 
             return {
                 "bars_today": bars_today,
@@ -110,15 +132,27 @@ class MonitoringQueries:
                 "tickers_today": tickers_today,
                 "trade_count": trade_count,
                 "realized_pnl": state["realized_pnl"] if state else 0,
-                "unrealized_pnl": state["unrealized_pnl"] if state else 0,
+                "unrealized_pnl": (
+                    broker_summary["unrealized_pnl"]
+                    if broker_summary["available"]
+                    else (state["unrealized_pnl"] if state else 0)
+                ),
+                "unrealized_pnl_source": (
+                    "broker_position_snapshots"
+                    if broker_summary["available"]
+                    else "daily_state"
+                ),
+                "broker_truth_status": broker_summary["reason"] or "fresh",
+                "broker_position_count": broker_summary["position_count"],
                 "kill_switch_pnl": state["kill_switch_pnl"] if state else 0,
                 "protect_mode": state["protect_mode"] if state else False,
                 "swing_only": state["swing_only_mode"] if state else False,
                 "risk_events": [
                     {"type": r["event_type"], "msg": r["message"]}
-                    for r in risk_events
+                    for r in [*risk_events, *service_risk_events]
                 ],
-                "error_count": error_count,
+                "error_count": error_count + service_error_count,
+                "latest_cycle": dict(latest_cycle) if latest_cycle else None,
             }
         except Exception as e:
             logger.error(f"get_daily_summary failed: {e}")
@@ -133,7 +167,8 @@ class MonitoringQueries:
                 SELECT t.trade_id, i.ticker, t.option_type, t.direction,
                        t.strike, t.expiry, t.entry_price, t.exit_price,
                        t.contracts, t.actual_pnl, t.status,
-                       t.entry_time, t.exit_time, t.regime, t.ml_confidence
+                       t.entry_time, t.exit_time, t.regime, t.ml_confidence,
+                       t.is_reversal_trade
                 FROM trades t
                 JOIN instruments i ON t.instrument_id = i.instrument_id
                 WHERE t.entry_time >= CURRENT_DATE
@@ -156,6 +191,7 @@ class MonitoringQueries:
                     "exit_time": t["exit_time"],
                     "regime": t["regime"],
                     "ml_confidence": t["ml_confidence"],
+                    "is_reversal_trade": bool(t["is_reversal_trade"]),
                 }
                 for t in trades
             ]
@@ -163,35 +199,88 @@ class MonitoringQueries:
             logger.error(f"get_todays_trades failed: {e}")
             return []
 
+    async def get_reversal_performance(self, days: int = 30) -> dict[str, Any]:
+        """Compare reversal vs normal trade performance over the last N days.
+
+        Uses the is_reversal_trade column set at entry time.
+        Returns win rate, avg P&L, and total P&L split by trade type.
+        """
+        try:
+            rows = await db.fetch("""
+                SELECT
+                    is_reversal_trade,
+                    COUNT(*)                                                      AS trades,
+                    COUNT(*) FILTER (WHERE actual_pnl > 0)                        AS winners,
+                    ROUND(AVG(actual_pnl)::numeric, 2)                            AS avg_pnl,
+                    ROUND(SUM(actual_pnl)::numeric, 2)                            AS total_pnl,
+                    ROUND(AVG(CASE WHEN exit_price > 0 AND entry_price > 0
+                                   THEN (exit_price / entry_price) - 1.0
+                                   END)::numeric, 4)                              AS avg_return_pct
+                FROM trades
+                WHERE status = 'closed'
+                  AND entry_time >= CURRENT_DATE - ($1 || ' days')::interval
+                GROUP BY is_reversal_trade
+                ORDER BY is_reversal_trade
+            """, days)
+            result: dict[str, Any] = {"days": days, "normal": {}, "reversal": {}}
+            for row in rows:
+                key = "reversal" if row["is_reversal_trade"] else "normal"
+                trades = int(row["trades"] or 0)
+                winners = int(row["winners"] or 0)
+                result[key] = {
+                    "trades": trades,
+                    "winners": winners,
+                    "win_rate": round(winners / trades, 3) if trades else 0.0,
+                    "avg_pnl": float(row["avg_pnl"] or 0),
+                    "total_pnl": float(row["total_pnl"] or 0),
+                    "avg_return_pct": float(row["avg_return_pct"] or 0),
+                }
+            return result
+        except Exception as e:
+            logger.error(f"get_reversal_performance failed: {e}")
+            return {"error": str(e)}
+
     async def get_open_positions(self) -> list[dict[str, Any]]:
         """Fetch currently open trades with unrealized P&L."""
         try:
-            positions = await db.fetch("""
-                SELECT t.trade_id, i.ticker, t.option_type, t.direction,
-                       t.strike, t.expiry, t.entry_price, t.contracts,
-                       t.status, t.entry_time
-                FROM trades t
-                JOIN instruments i ON t.instrument_id = i.instrument_id
-                WHERE t.status = 'open'
-                ORDER BY t.entry_time DESC
-            """)
-            return [
-                {
-                    "trade_id": p["trade_id"],
-                    "ticker": p["ticker"],
-                    "option_type": p["option_type"] or "",
-                    "direction": p["direction"],
-                    "strike": p["strike"] or 0,
-                    "expiry": str(p["expiry"] or ""),
-                    "entry_price": p["entry_price"],
-                    "contracts": p["contracts"],
-                    "entry_time": p["entry_time"],
-                }
-                for p in positions
-            ]
+            resolved_view = await self.get_open_positions_view()
+            return resolved_view["positions"]
         except Exception as e:
             logger.error(f"get_open_positions failed: {e}")
             return []
+
+    async def get_open_positions_view(
+        self,
+        service_name: str = "run_paper",
+    ) -> dict[str, Any]:
+        """Fetch the resolved live-positions view used by monitoring/reporting."""
+        try:
+            return await load_resolved_live_positions_view(service_name)
+        except Exception as e:
+            logger.error(f"get_open_positions_view failed: {e}")
+            return {
+                "available": False,
+                "fresh": False,
+                "reason": "query_error",
+                "error": str(e),
+                "captured_at": None,
+                "positions": [],
+            }
+
+    async def get_open_position_count(
+        self,
+        service_name: str = "run_paper",
+    ) -> int:
+        """Count actual live positions while excluding DB-only drift when broker truth is fresh."""
+        resolved_view = await self.get_open_positions_view(service_name)
+        positions = list(resolved_view.get("positions", []))
+        if not resolved_view.get("available"):
+            return len(positions)
+        return sum(
+            1
+            for position in positions
+            if position.get("source") == "broker_position_snapshots"
+        )
 
     # ── System health ─────────────────────────────────────────────
 
@@ -204,16 +293,91 @@ class MonitoringQueries:
                 WHERE log_time >= now() - interval '1 hour'
                 AND level IN ('ERROR', 'CRITICAL')
             """) or 0
+            service_errors = await db.fetchval("""
+                SELECT count(*) FROM service_events
+                WHERE created_at >= now() - interval '1 hour'
+                AND severity IN ('ERROR', 'CRITICAL')
+            """) or 0
+            latest_status = await db.fetchrow("""
+                SELECT status, pid, heartbeat_at, details
+                FROM service_heartbeats
+                WHERE service_name = 'run_paper'
+                ORDER BY heartbeat_at DESC
+                LIMIT 1
+            """)
+            try:
+                latest_reconciliation = await db.fetchrow("""
+                    SELECT *
+                    FROM position_reconciliations
+                    WHERE service_name = 'run_paper'
+                    ORDER BY started_at DESC
+                    LIMIT 1
+                """)
+            except Exception:
+                latest_reconciliation = None
 
             return {
                 "db_ok": db_ok,
                 "pool_size": db.pool_size,
                 "pool_free": db.pool_free,
-                "recent_errors_1h": recent_errors,
+                "recent_errors_1h": recent_errors + service_errors,
+                "service_status": latest_status["status"] if latest_status else "unknown",
+                "service_pid": latest_status["pid"] if latest_status else None,
+                "heartbeat_at": latest_status["heartbeat_at"] if latest_status else None,
+                "heartbeat_details": latest_status["details"] if latest_status else {},
+                "latest_reconciliation": dict(latest_reconciliation) if latest_reconciliation else None,
             }
         except Exception as e:
             logger.error(f"get_system_health failed: {e}")
             return {"db_ok": False, "error": str(e)}
+
+    async def get_latest_service_heartbeat(
+        self,
+        service_name: str = "run_paper",
+    ) -> Optional[asyncpg.Record]:
+        try:
+            return await db.fetchrow("""
+                SELECT service_name, pid, status, heartbeat_at, details
+                FROM service_heartbeats
+                WHERE service_name = $1
+                ORDER BY heartbeat_at DESC
+                LIMIT 1
+            """, service_name)
+        except Exception as e:
+            logger.error(f"get_latest_service_heartbeat failed: {e}")
+            return None
+
+    async def get_latest_scan_cycle(
+        self,
+        service_name: str = "run_paper",
+    ) -> Optional[asyncpg.Record]:
+        try:
+            return await db.fetchrow("""
+                SELECT *
+                FROM scan_cycles
+                WHERE service_name = $1
+                ORDER BY started_at DESC
+                LIMIT 1
+            """, service_name)
+        except Exception as e:
+            logger.error(f"get_latest_scan_cycle failed: {e}")
+            return None
+
+    async def get_latest_reconciliation(
+        self,
+        service_name: str = "run_paper",
+    ) -> Optional[asyncpg.Record]:
+        try:
+            return await db.fetchrow("""
+                SELECT *
+                FROM position_reconciliations
+                WHERE service_name = $1
+                ORDER BY started_at DESC
+                LIMIT 1
+            """, service_name)
+        except Exception as e:
+            logger.error(f"get_latest_reconciliation failed: {e}")
+            return None
 
     # ── Weekly stats ──────────────────────────────────────────────
 

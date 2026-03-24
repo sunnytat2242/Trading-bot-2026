@@ -11,8 +11,9 @@ Capability map:
                       other scan_types raise BrokerCapabilityError
 
 P&L is derived:
-  daily_realized_pnl  ← sum(realizedPL) from /v2/account/activities today
+  daily_total_pnl      ← latest profit_loss from /v2/account/portfolio/history
   daily_unrealized_pnl ← sum(unrealized_pl) from /v2/positions
+  daily_realized_pnl   ← daily_total_pnl - daily_unrealized_pnl
 
 Usage:
     from data.brokers import active_broker
@@ -21,8 +22,8 @@ Usage:
 
 from __future__ import annotations
 
-import asyncio
 import logging
+import re
 from datetime import date, datetime, timezone, timedelta
 from typing import Optional
 
@@ -34,6 +35,39 @@ from data.brokers.base import (
 )
 
 logger = logging.getLogger(__name__)
+
+_OCC_OPTION_SYMBOL_RE = re.compile(r"^(?P<underlying>[A-Z]+)(?P<expiry>\d{6})(?P<right>[CP])(?P<strike>\d{8})$")
+
+
+def _parse_occ_option_symbol(contract_id: str) -> Optional[OptionContract]:
+    """
+    Parse OCC option symbols like AAPL240119C00150000 into OptionContract.
+
+    Alpaca's option snapshot endpoint returns the contract metadata in the
+    contract symbol key rather than a nested "details" object, so we decode it
+    here instead of dropping valid snapshots.
+    """
+    match = _OCC_OPTION_SYMBOL_RE.match(contract_id)
+    if not match:
+        return None
+
+    expiry = match.group("expiry")
+    try:
+        exp_date = date(
+            2000 + int(expiry[:2]),
+            int(expiry[2:4]),
+            int(expiry[4:6]),
+        )
+    except ValueError:
+        return None
+
+    return OptionContract(
+        underlying=match.group("underlying"),
+        contract_id=contract_id,
+        expiry=exp_date,
+        strike=int(match.group("strike")) / 1000.0,
+        right=match.group("right"),
+    )
 
 
 class AlpacaBroker(BrokerBase):
@@ -85,7 +119,8 @@ class AlpacaBroker(BrokerBase):
 
     async def get_orders(self, status: str = "open") -> list[BrokerOrder]:
         """GET /v2/orders?status={status} → list[BrokerOrder]."""
-        resp = await self._alpaca._client.get(
+        client = await self._alpaca.api_client()
+        resp = await client.get(
             "/orders", params={"status": status, "limit": 500}
         )
         resp.raise_for_status()
@@ -97,7 +132,8 @@ class AlpacaBroker(BrokerBase):
 
     async def cancel_all_orders(self) -> int:
         """DELETE /v2/orders → count cancelled."""
-        resp = await self._alpaca._client.delete("/orders")
+        client = await self._alpaca.api_client()
+        resp = await client.delete("/orders")
         if resp.status_code in (200, 204, 207):
             cancelled = resp.json() if resp.status_code == 207 else []
             count = len(cancelled) if isinstance(cancelled, list) else 0
@@ -139,7 +175,8 @@ class AlpacaBroker(BrokerBase):
             params["after"] = since.strftime("%Y-%m-%dT%H:%M:%SZ")
 
         try:
-            resp = await self._alpaca._client.get("/account/activities", params=params)
+            client = await self._alpaca.api_client()
+            resp = await client.get("/account/activities", params=params)
             resp.raise_for_status()
             executions = []
             for item in resp.json():
@@ -189,7 +226,8 @@ class AlpacaBroker(BrokerBase):
             "adjustment": "all",
         }
         try:
-            resp = await self._alpaca._data_client.get(
+            data_client = await self._alpaca.data_client()
+            resp = await data_client.get(
                 f"/v2/stocks/{symbol}/bars", params=params
             )
             resp.raise_for_status()
@@ -220,7 +258,8 @@ class AlpacaBroker(BrokerBase):
         GET /v2/stocks/quotes/latest?symbols=... → dict[symbol, BrokerQuote].
         """
         try:
-            resp = await self._alpaca._data_client.get(
+            data_client = await self._alpaca.data_client()
+            resp = await data_client.get(
                 "/v2/stocks/quotes/latest",
                 params={"symbols": ",".join(symbols), "feed": "iex"},
             )
@@ -254,7 +293,8 @@ class AlpacaBroker(BrokerBase):
         GET /v2/stocks/{symbol}/trades → list[BrokerTradeTick].
         """
         try:
-            resp = await self._alpaca._data_client.get(
+            data_client = await self._alpaca.data_client()
+            resp = await data_client.get(
                 f"/v2/stocks/{symbol}/trades",
                 params={"limit": limit, "feed": "iex"},
             )
@@ -377,7 +417,8 @@ class AlpacaBroker(BrokerBase):
     ) -> list[ScannerResult]:
         """GET /v1beta1/screener/stocks/most-actives → by volume."""
         try:
-            resp = await self._alpaca._data_client.get(
+            data_client = await self._alpaca.data_client()
+            resp = await data_client.get(
                 "/v1beta1/screener/stocks/most-actives",
                 params={"by": "volume", "top": top},
             )
@@ -423,7 +464,8 @@ class AlpacaBroker(BrokerBase):
             params["strike_price_lte"] = str(strike_range[1])
 
         try:
-            resp = await self._alpaca._client.get("/options/contracts", params=params)
+            client = await self._alpaca.api_client()
+            resp = await client.get("/options/contracts", params=params)
             resp.raise_for_status()
             contracts = []
             for c in resp.json().get("option_contracts", []):
@@ -452,39 +494,48 @@ class AlpacaBroker(BrokerBase):
         GET /v1beta1/options/snapshots/{symbol} → list[OptionSnapshot].   [beta]
         """
         try:
-            resp = await self._alpaca._data_client.get(
-                f"/v1beta1/options/snapshots/{symbol}",
-                params={"feed": "indicative", "limit": 1000},
-            )
-            resp.raise_for_status()
+            data_client = await self._alpaca.data_client()
             snapshots = []
-            for contract_sym, snap in resp.json().get("snapshots", {}).items():
-                greeks = snap.get("greeks", {})
-                details = snap.get("details", {})
-                try:
-                    exp_date = date.fromisoformat(details.get("expiration_date", ""))
-                except Exception:
-                    continue
-                opt_contract = OptionContract(
-                    underlying=symbol,
-                    contract_id=contract_sym,
-                    expiry=exp_date,
-                    strike=float(details.get("strike_price", 0)),
-                    right="C" if details.get("type", "").lower() == "call" else "P",
+            page_token: Optional[str] = None
+
+            while True:
+                params = {"feed": "indicative", "limit": 1000}
+                if page_token:
+                    params["page_token"] = page_token
+
+                resp = await data_client.get(
+                    f"/v1beta1/options/snapshots/{symbol}",
+                    params=params,
                 )
-                latest_quote = snap.get("latestQuote", {})
-                snapshots.append(OptionSnapshot(
-                    contract=opt_contract,
-                    bid=float(latest_quote.get("bp")) if latest_quote.get("bp") else None,
-                    ask=float(latest_quote.get("ap")) if latest_quote.get("ap") else None,
-                    volume=int(snap.get("dailyBar", {}).get("v", 0)),
-                    open_interest=int(details.get("open_interest", 0)),
-                    iv=float(greeks.get("implied_volatility")) if greeks.get("implied_volatility") else None,
-                    delta=float(greeks.get("delta")) if greeks.get("delta") else None,
-                    gamma=float(greeks.get("gamma")) if greeks.get("gamma") else None,
-                    theta=float(greeks.get("theta")) if greeks.get("theta") else None,
-                    vega=float(greeks.get("vega")) if greeks.get("vega") else None,
-                ))
+                resp.raise_for_status()
+                body = resp.json()
+
+                for contract_sym, snap in body.get("snapshots", {}).items():
+                    opt_contract = _parse_occ_option_symbol(contract_sym)
+                    if not opt_contract:
+                        continue
+
+                    latest_quote = snap.get("latestQuote", {})
+                    latest_trade = snap.get("latestTrade", {})
+                    greeks = snap.get("greeks", {})
+                    snapshots.append(OptionSnapshot(
+                        contract=opt_contract,
+                        last=float(latest_trade.get("p")) if latest_trade.get("p") else None,
+                        bid=float(latest_quote.get("bp")) if latest_quote.get("bp") else None,
+                        ask=float(latest_quote.get("ap")) if latest_quote.get("ap") else None,
+                        volume=int(snap.get("dailyBar", {}).get("v", 0)),
+                        open_interest=None,
+                        iv=float(snap.get("impliedVolatility")) if snap.get("impliedVolatility") else None,
+                        delta=float(greeks.get("delta")) if greeks.get("delta") else None,
+                        gamma=float(greeks.get("gamma")) if greeks.get("gamma") else None,
+                        theta=float(greeks.get("theta")) if greeks.get("theta") else None,
+                        vega=float(greeks.get("vega")) if greeks.get("vega") else None,
+                    ))
+
+                page_token = body.get("next_page_token")
+                if not page_token:
+                    break
+
             return snapshots
         except Exception as e:
             logger.error(f"get_option_chain Alpaca error for {symbol}: {e}")
@@ -523,7 +574,8 @@ class AlpacaBroker(BrokerBase):
             payload["limit_price"] = str(round(limit_price, 2))
 
         try:
-            resp = await self._alpaca._client.post("/orders", json=payload)
+            client = await self._alpaca.api_client()
+            resp = await client.post("/orders", json=payload)
             resp.raise_for_status()
             raw = resp.json()
             order = _order_from_alpaca(raw)
@@ -538,29 +590,33 @@ class AlpacaBroker(BrokerBase):
     async def get_pnl(self) -> PnLResult:
         """
         Derived P&L:
-          daily_realized   ← sum(profit_loss) from /v2/account/activities today
+          daily_total      ← latest profit_loss from /v2/account/portfolio/history
           daily_unrealized ← sum(unrealized_pl) from /v2/positions
+
+        Alpaca does not expose a documented "PNL" account activity type, so we
+        derive realized P&L from the total day P&L minus current unrealized P&L.
         """
         now = datetime.now(timezone.utc)
-        today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        daily_total = 0.0
 
-        # Realized: scan today's P&L activities
-        daily_realized = 0.0
+        # Total day P&L: use the latest portfolio history sample.
         try:
-            resp = await self._alpaca._client.get(
-                "/account/activities",
+            client = await self._alpaca.api_client()
+            resp = await client.get(
+                "/account/portfolio/history",
                 params={
-                    "activity_type": "PNL",
-                    "after": today_start.strftime("%Y-%m-%dT%H:%M:%SZ"),
-                    "page_size": 500,
+                    "period": "1D",
+                    "timeframe": "5Min",
+                    "extended_hours": "true",
                 },
             )
             if resp.status_code == 200:
-                for item in resp.json():
-                    pl = item.get("net_amount") or item.get("profit_loss") or 0
-                    daily_realized += float(pl)
+                payload = resp.json()
+                profit_loss = payload.get("profit_loss") or []
+                if profit_loss:
+                    daily_total = float(profit_loss[-1] or 0.0)
         except Exception as e:
-            logger.warning(f"get_pnl: activity fetch failed ({e}), realized=0")
+            logger.warning(f"get_pnl: portfolio history fetch failed ({e}), total=0")
 
         # Unrealized: sum from open positions
         daily_unrealized = 0.0
@@ -570,6 +626,8 @@ class AlpacaBroker(BrokerBase):
                 daily_unrealized += float(p.get("unrealized_pl", 0) or 0)
         except Exception as e:
             logger.warning(f"get_pnl: positions fetch failed ({e}), unrealized=0")
+
+        daily_realized = daily_total - daily_unrealized
 
         return PnLResult(
             daily_realized_pnl=daily_realized,

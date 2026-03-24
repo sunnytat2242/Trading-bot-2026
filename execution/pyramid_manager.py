@@ -306,11 +306,6 @@ class PyramidManager:
         """Number of trades with active pyramid tracking."""
         return len(self._active)
 
-    @property
-    def active_trade_ids(self) -> list[int]:
-        """List of trade IDs with active pyramid tracking."""
-        return list(self._active.keys())
-
 
 # ---- Singleton ----
 pyramid_manager = PyramidManager()

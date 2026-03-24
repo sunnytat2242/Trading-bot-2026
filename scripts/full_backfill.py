@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import sys
 from datetime import datetime, timedelta, timezone, date
 from pathlib import Path
@@ -40,6 +41,7 @@ SEED_INSTRUMENTS = [
     ("MSFT", "Microsoft Corp.", "Information Technology", "Systems Software"),
     ("AMZN", "Amazon.com Inc.", "Consumer Discretionary", "Internet & Direct Marketing"),
     ("NVDA", "NVIDIA Corp.", "Information Technology", "Semiconductors"),
+    ("GOOG", "Alphabet Inc. Class C", "Communication Services", "Interactive Media"),
     ("GOOGL", "Alphabet Inc. Class A", "Communication Services", "Interactive Media"),
     ("META", "Meta Platforms Inc.", "Communication Services", "Interactive Media"),
     ("TSLA", "Tesla Inc.", "Consumer Discretionary", "Automobile Manufacturers"),
@@ -57,10 +59,14 @@ SEED_INSTRUMENTS = [
     ("CRM", "Salesforce Inc.", "Information Technology", "Application Software"),
     ("ADBE", "Adobe Inc.", "Information Technology", "Application Software"),
     ("PYPL", "PayPal Holdings", "Financials", "Transaction Processing"),
-    ("SQ", "Block Inc.", "Financials", "Transaction Processing"),
+    ("XYZ", "Block Inc.", "Financials", "Transaction Processing"),
     ("SHOP", "Shopify Inc.", "Information Technology", "Application Software"),
     ("UBER", "Uber Technologies", "Industrials", "Ground Transportation"),
     ("COIN", "Coinbase Global", "Financials", "Financial Exchanges"),
+    ("MSTR", "Strategy Inc.", "Information Technology", "Application Software"),
+    ("ORCL", "Oracle Corp.", "Information Technology", "Application Software"),
+    ("PLTR", "Palantir Technologies Inc.", "Information Technology", "Application Software"),
+    ("ASML", "ASML Holding N.V.", "Information Technology", "Semiconductor Equipment"),
     ("XOM", "Exxon Mobil Corp.", "Energy", "Integrated Oil & Gas"),
     ("CVX", "Chevron Corp.", "Energy", "Integrated Oil & Gas"),
     ("LLY", "Eli Lilly and Co.", "Health Care", "Pharmaceuticals"),
@@ -89,6 +95,13 @@ SEED_INSTRUMENTS = [
 ]
 
 
+async def _missing_seed_tickers() -> set[str]:
+    seeded = {ticker for ticker, *_ in SEED_INSTRUMENTS}
+    rows = await db.fetch("SELECT ticker FROM instruments WHERE ticker = ANY($1::text[])", list(seeded))
+    present = {row["ticker"] for row in rows}
+    return seeded - present
+
+
 async def seed_instruments():
     """Ensure all 49 instruments are in the database."""
     await db.executemany(
@@ -99,8 +112,11 @@ async def seed_instruments():
         """,
         [(t, n, s, i) for t, n, s, i in SEED_INSTRUMENTS],
     )
+    missing_after_seed = await _missing_seed_tickers()
+    if missing_after_seed:
+        raise RuntimeError(f"Seed verification failed; still missing: {sorted(missing_after_seed)}")
     count = await db.fetchval("SELECT COUNT(*) FROM instruments")
-    logger.info(f"Instruments seeded: {count} total")
+    logger.info(f"Instruments seeded/verified: {count} total")
     return count
 
 
@@ -150,15 +166,22 @@ async def backfill_daily_bars():
             bars = []
             for idx, row_data in df.iterrows():
                 try:
+                    open_price = float(row_data["Open"])
+                    high_price = float(row_data["High"])
+                    low_price = float(row_data["Low"])
+                    close_price = float(row_data["Close"])
+                    volume = float(row_data["Volume"])
+                    if not all(math.isfinite(v) for v in (open_price, high_price, low_price, close_price, volume)):
+                        continue
                     bars.append((
                         instrument_id,
                         Timeframe.D1.value,
                         idx.to_pydatetime().replace(tzinfo=timezone.utc),
-                        float(row_data["Open"]),
-                        float(row_data["High"]),
-                        float(row_data["Low"]),
-                        float(row_data["Close"]),
-                        int(row_data["Volume"]),
+                        open_price,
+                        high_price,
+                        low_price,
+                        close_price,
+                        int(volume),
                         "yfinance",
                         1.0,  # adj_factor
                     ))

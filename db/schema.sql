@@ -55,6 +55,9 @@ CREATE TABLE IF NOT EXISTS bars (
     PRIMARY KEY (bar_id, bar_time)
 ) PARTITION BY RANGE (bar_time);
 
+CREATE UNIQUE INDEX IF NOT EXISTS uq_bars_instrument_timeframe_bar_time
+    ON bars(instrument_id, timeframe, bar_time);
+
 CREATE INDEX IF NOT EXISTS idx_bars_lookup
     ON bars(instrument_id, timeframe, bar_time DESC);
 
@@ -201,7 +204,7 @@ CREATE TABLE IF NOT EXISTS trades (
     actual_pnl      NUMERIC(10,2),
     slippage_entry  NUMERIC(10,4),
     slippage_exit   NUMERIC(10,4),
-    stop_type_hit   VARCHAR(20),
+    stop_type_hit   TEXT,
     status          VARCHAR(20) NOT NULL DEFAULT 'open',
     -- Context at time of trade
     regime          VARCHAR(20),
@@ -214,6 +217,7 @@ CREATE TABLE IF NOT EXISTS trades (
     iv_rank_at_entry NUMERIC(5,2),
     signal_source   VARCHAR(20),
     blocked_reason  VARCHAR(100),
+    is_reversal_trade BOOLEAN DEFAULT FALSE,
     created_at      TIMESTAMPTZ DEFAULT NOW()
 );
 CREATE INDEX IF NOT EXISTS idx_trades_status ON trades(status);
@@ -235,25 +239,165 @@ CREATE TABLE IF NOT EXISTS trade_legs (
 CREATE INDEX IF NOT EXISTS idx_trade_legs_trade ON trade_legs(trade_id);
 CREATE INDEX IF NOT EXISTS idx_trade_legs_perm ON trade_legs(perm_id);
 
+CREATE TABLE IF NOT EXISTS order_attempts (
+    attempt_id       BIGSERIAL PRIMARY KEY,
+    trade_id         INTEGER REFERENCES trades(trade_id),
+    ticker           TEXT NOT NULL,
+    broker_order_id  TEXT,
+    action           TEXT NOT NULL,
+    asset_class      TEXT NOT NULL,
+    status           TEXT NOT NULL,
+    requested_qty    INTEGER NOT NULL DEFAULT 0,
+    filled_qty       INTEGER NOT NULL DEFAULT 0,
+    limit_price      NUMERIC(12,4),
+    fill_price       NUMERIC(12,4),
+    reason           TEXT,
+    payload          JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at       TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_order_attempts_trade ON order_attempts(trade_id);
+CREATE INDEX IF NOT EXISTS idx_order_attempts_ticker_created
+    ON order_attempts(ticker, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS service_heartbeats (
+    heartbeat_id BIGSERIAL PRIMARY KEY,
+    service_name TEXT NOT NULL,
+    pid INTEGER,
+    status TEXT NOT NULL,
+    heartbeat_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    details JSONB NOT NULL DEFAULT '{}'::jsonb
+);
+
+CREATE INDEX IF NOT EXISTS idx_service_heartbeats_service_time
+    ON service_heartbeats(service_name, heartbeat_at DESC);
+
+CREATE TABLE IF NOT EXISTS service_events (
+    event_id BIGSERIAL PRIMARY KEY,
+    service_name TEXT NOT NULL,
+    severity TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    message TEXT NOT NULL,
+    payload JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_service_events_service_time
+    ON service_events(service_name, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_service_events_type_time
+    ON service_events(event_type, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS position_reconciliations (
+    reconciliation_id BIGSERIAL PRIMARY KEY,
+    service_name TEXT NOT NULL,
+    mode TEXT NOT NULL DEFAULT 'startup',
+    started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    finished_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    broker_position_count INTEGER NOT NULL DEFAULT 0,
+    db_open_trade_count INTEGER NOT NULL DEFAULT 0,
+    matched_count INTEGER NOT NULL DEFAULT 0,
+    broker_only_count INTEGER NOT NULL DEFAULT 0,
+    db_only_count INTEGER NOT NULL DEFAULT 0,
+    qty_mismatch_count INTEGER NOT NULL DEFAULT 0,
+    unsupported_count INTEGER NOT NULL DEFAULT 0,
+    repair_actions_count INTEGER NOT NULL DEFAULT 0,
+    metadata JSONB NOT NULL DEFAULT '{}'::jsonb
+);
+
+CREATE INDEX IF NOT EXISTS idx_position_reconciliations_service_time
+    ON position_reconciliations(service_name, started_at DESC);
+
+CREATE TABLE IF NOT EXISTS position_reconciliation_items (
+    item_id BIGSERIAL PRIMARY KEY,
+    reconciliation_id BIGINT NOT NULL REFERENCES position_reconciliations(reconciliation_id) ON DELETE CASCADE,
+    issue_type TEXT NOT NULL,
+    action TEXT NOT NULL,
+    asset_class TEXT NOT NULL,
+    ticker TEXT NOT NULL,
+    broker_symbol TEXT,
+    broker_qty INTEGER,
+    db_trade_id INTEGER,
+    db_qty INTEGER,
+    details JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_position_reconciliation_items_reconciliation
+    ON position_reconciliation_items(reconciliation_id, created_at);
+
+CREATE TABLE IF NOT EXISTS broker_position_snapshots (
+    snapshot_id BIGSERIAL PRIMARY KEY,
+    captured_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    service_name TEXT NOT NULL,
+    mode TEXT NOT NULL DEFAULT 'runtime',
+    broker TEXT,
+    account_id TEXT,
+    symbol TEXT NOT NULL,
+    asset_class TEXT NOT NULL,
+    underlying TEXT NOT NULL,
+    option_type TEXT,
+    expiry DATE,
+    strike NUMERIC(12,4),
+    qty INTEGER NOT NULL,
+    avg_entry_price NUMERIC(12,4) NOT NULL DEFAULT 0,
+    market_value NUMERIC(14,4) NOT NULL DEFAULT 0,
+    unrealized_pl NUMERIC(14,4) NOT NULL DEFAULT 0,
+    unrealized_plpc NUMERIC(10,6) NOT NULL DEFAULT 0,
+    raw_payload JSONB NOT NULL DEFAULT '{}'::jsonb
+);
+
+CREATE INDEX IF NOT EXISTS idx_broker_position_snapshots_service_time
+    ON broker_position_snapshots(service_name, captured_at DESC);
+CREATE INDEX IF NOT EXISTS idx_broker_position_snapshots_symbol_time
+    ON broker_position_snapshots(symbol, captured_at DESC);
+
+CREATE TABLE IF NOT EXISTS scan_cycles (
+    cycle_id BIGSERIAL PRIMARY KEY,
+    service_name TEXT NOT NULL,
+    started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    finished_at TIMESTAMPTZ,
+    market_state TEXT NOT NULL,
+    broker_profile TEXT NOT NULL,
+    trade_mode TEXT NOT NULL,
+    scanner_count INTEGER NOT NULL DEFAULT 0,
+    priced_count INTEGER NOT NULL DEFAULT 0,
+    minervini_pass_count INTEGER NOT NULL DEFAULT 0,
+    gate_pass_count INTEGER NOT NULL DEFAULT 0,
+    ai_evaluated_count INTEGER NOT NULL DEFAULT 0,
+    ai_approved_count INTEGER NOT NULL DEFAULT 0,
+    macro_pass_count INTEGER NOT NULL DEFAULT 0,
+    trades_allocated_count INTEGER NOT NULL DEFAULT 0,
+    trades_executed_count INTEGER NOT NULL DEFAULT 0,
+    skipped_reason TEXT,
+    metadata JSONB NOT NULL DEFAULT '{}'::jsonb
+);
+
+CREATE INDEX IF NOT EXISTS idx_scan_cycles_service_started
+    ON scan_cycles(service_name, started_at DESC);
+
 -- ------------------------------------------------------------
 -- 6. RISK STATE — persisted for crash recovery
 -- ------------------------------------------------------------
 
 CREATE TABLE IF NOT EXISTS daily_state (
-    state_date      DATE PRIMARY KEY,
-    realized_pnl    NUMERIC(10,2) DEFAULT 0,
-    unrealized_pnl  NUMERIC(10,2) DEFAULT 0,
-    kill_switch_pnl NUMERIC(10,2) DEFAULT 0,
-    day_trade_count INTEGER DEFAULT 0,
-    streak_count    INTEGER DEFAULT 0,
-    protect_mode    BOOLEAN DEFAULT FALSE,
-    swing_only_mode BOOLEAN DEFAULT FALSE,
-    regime          VARCHAR(20),
-    account_peak    NUMERIC(12,2),
-    account_value   NUMERIC(12,2),
-    drawdown_pct    NUMERIC(5,2) DEFAULT 0,
-    updated_at      TIMESTAMPTZ DEFAULT NOW()
+    state_date           DATE PRIMARY KEY,
+    realized_pnl         NUMERIC(10,2) DEFAULT 0,
+    unrealized_pnl       NUMERIC(10,2) DEFAULT 0,
+    kill_switch_pnl      NUMERIC(10,2) DEFAULT 0,
+    kill_switch_triggered BOOLEAN DEFAULT FALSE,
+    day_trade_count      INTEGER DEFAULT 0,
+    streak_count         INTEGER DEFAULT 0,
+    protect_mode         BOOLEAN DEFAULT FALSE,
+    swing_only_mode      BOOLEAN DEFAULT FALSE,
+    regime               VARCHAR(20),
+    account_peak         NUMERIC(12,2),
+    account_value        NUMERIC(12,2),
+    drawdown_pct         NUMERIC(5,2) DEFAULT 0,
+    updated_at           TIMESTAMPTZ DEFAULT NOW()
 );
+
+-- Add kill_switch_triggered column to existing deployments (idempotent)
+ALTER TABLE daily_state ADD COLUMN IF NOT EXISTS kill_switch_triggered BOOLEAN DEFAULT FALSE;
 
 CREATE TABLE IF NOT EXISTS pdt_trades (
     pdt_id          SERIAL PRIMARY KEY,

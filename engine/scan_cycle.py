@@ -1,0 +1,1564 @@
+from __future__ import annotations
+
+import asyncio
+import math
+import re
+import time
+from collections import Counter
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from typing import Awaitable, Callable
+
+from config.settings import settings
+from core.clock import market_clock
+from core.events import event_bus, EventType
+from core.models import Bar, Direction, OptionQuote, OptionType, Regime, Signal, Timeframe
+from data.execution import execution_broker
+from data.historical import backfill
+from data.market import market_data_provider
+from db.connection import db
+from execution.models import ExecutionIntent
+from execution.service import execution_service
+from execution.pyramid_manager import pyramid_manager
+from execution.reconciliation import broker_identity
+from execution.stop_manager import stop_manager
+from features.technical import compute_technical_features
+from monitoring.service_health import monitoring_state
+from monitoring.telegram_alerts import telegram_alerter
+from risk.portfolio_risk import OpenPosition, portfolio_risk
+from risk.position_sizer import calculate_position_size, max_premium_check
+from strategy.ai_verdict import AIVerdictResult, ai_verdict, is_ai_trade_approved
+from strategy.macro_filter import macro_filter
+from strategy.minervini_filter import check_stage2, check_stage4
+from strategy.options_policy import (
+    OptionsModePolicy,
+    is_aggressive_paper_options_mode,
+    resolve_options_policy,
+)
+from strategy.portfolio_constructor import portfolio_constructor
+from strategy.regime_classifier import regime_classifier
+from strategy.signal_gate import signal_gate
+from engines.options.direction import DirectionEngine
+from engines.options.models import MarketBias
+
+_scan_cycle_lock = asyncio.Lock()
+_READINESS_MAX_BAR_AGE_DAYS = 10
+_LIVE_SCAN_WARMUP_BUDGET_SEC = 20
+_LIVE_SCAN_WARMUP_CONCURRENCY = 4
+_LIVE_SCAN_ELIGIBLE_TICKER_RE = re.compile(r"^[A-Z]{1,5}(?:\.[A-Z])?$")
+
+
+@dataclass
+class ScanCycleDependencies:
+    ensure_db_ready: Callable[[str], Awaitable[bool]]
+    enrich_candidate: Callable[[str, float], Awaitable[dict]]
+    build_risk_state: Callable[[], Awaitable]
+    fetch_live_option_quote: Callable[[Signal, float], Awaitable]
+    logger: object
+    et: object
+    allow_execution: bool = True
+
+
+def _resolve_active_options_policy() -> OptionsModePolicy | None:
+    if settings.trade_mode != "options":
+        return None
+    return resolve_options_policy(settings_obj=settings)
+
+
+def _resolve_active_ai_conviction_threshold(
+    options_policy: OptionsModePolicy | None = None,
+) -> int:
+    if settings.trade_mode != "options":
+        return settings.ai_verdict.min_conviction
+    return (options_policy or _resolve_active_options_policy()).min_ai_conviction
+
+
+def _resolve_active_options_position_size_multiplier(
+    options_policy: OptionsModePolicy | None = None,
+) -> float:
+    if settings.trade_mode != "options":
+        return 1.0
+    return (options_policy or _resolve_active_options_policy()).position_size_multiplier
+
+
+def _use_mechanical_paper_aggressive_approval(
+    options_policy: OptionsModePolicy | None = None,
+) -> bool:
+    if not is_aggressive_paper_options_mode(settings_obj=settings):
+        return False
+    policy = options_policy or _resolve_active_options_policy()
+    return policy is not None and policy.mode_name == "aggressive"
+
+
+def _average_dollar_volume_lookback(
+    bars: list[Bar],
+    *,
+    lookback: int = 20,
+) -> float:
+    if not bars:
+        return 0.0
+    recent = bars[-lookback:]
+    if not recent:
+        return 0.0
+    total = sum(float(bar.close) * float(bar.volume) for bar in recent)
+    return total / len(recent)
+
+
+def _passes_mechanical_underlying_quality(
+    signal: Signal,
+    bars: list[Bar],
+    *,
+    snapshot_price: float,
+    options_policy: OptionsModePolicy,
+) -> tuple[bool, str, float]:
+    ticker = signal.ticker.upper()
+    avg_dollar_volume_20 = _average_dollar_volume_lookback(bars, lookback=20)
+
+    if not _is_live_scan_warmup_eligible_ticker(ticker):
+        return False, "non-standard ticker", avg_dollar_volume_20
+    if snapshot_price < options_policy.min_underlying_price:
+        return (
+            False,
+            f"price ${snapshot_price:.2f} below ${options_policy.min_underlying_price:.2f}",
+            avg_dollar_volume_20,
+        )
+    if avg_dollar_volume_20 < options_policy.min_underlying_adv20:
+        return (
+            False,
+            (
+                f"ADV20 ${avg_dollar_volume_20/1_000_000:.1f}M below "
+                f"${options_policy.min_underlying_adv20/1_000_000:.0f}M"
+            ),
+            avg_dollar_volume_20,
+        )
+    return True, "ok", avg_dollar_volume_20
+
+
+def _build_mechanical_approval_verdict(
+    signal: Signal,
+    option_quote: OptionQuote,
+    *,
+    avg_dollar_volume_20: float,
+) -> AIVerdictResult:
+    def _safe_int(value: object) -> int:
+        try:
+            return int(value or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    def _safe_float(value: object) -> float:
+        try:
+            return float(value or 0.0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    volume = _safe_int(getattr(option_quote, "volume", 0))
+    open_interest = _safe_int(getattr(option_quote, "open_interest", 0))
+    spread_pct = _safe_float(getattr(option_quote, "spread_pct", 0.0))
+    dte = _safe_int(getattr(option_quote, "dte", 0))
+
+    conviction = 65
+    conviction += min(10, max(0, len(signal.confirming_indicators) - 1) * 5)
+    if signal.fingerprint.get("snapshot_volume", 0) >= 2_000_000:
+        conviction += 5
+    if volume > 0:
+        conviction += 5
+    if open_interest >= 500:
+        conviction += 5
+    conviction = max(55, min(90, conviction))
+
+    key_risk = "theta_decay"
+    if spread_pct > 0.08:
+        key_risk = "spread_widening"
+    elif dte <= 7:
+        key_risk = "short_dte_decay"
+
+    reasoning = (
+        "Approved mechanically after the full gate and a live option-chain preflight. "
+        f"Underlying liquidity is strong (~${avg_dollar_volume_20/1_000_000:.0f}M ADV20) "
+        "and the selected contract has a tradable live quote."
+    )
+
+    return AIVerdictResult(
+        conviction=conviction,
+        recommendation="buy",
+        reasoning=reasoning,
+        key_risk=key_risk,
+    )
+
+
+def _extract_confirming_indicators(
+    features: dict,
+    *,
+    option_type: OptionType,
+    trade_mode: str | None = None,
+) -> list[str]:
+    active_trade_mode = trade_mode or settings.trade_mode
+    if active_trade_mode != "options":
+        return [
+            key
+            for key, value in features.items()
+            if key in ("rsi_14", "macd_histogram", "adx_14", "volume_surge") and value is not None
+        ]
+
+    confirming: list[str] = []
+    rsi = features.get("rsi_14")
+    macd_histogram = features.get("macd_histogram")
+    adx = features.get("adx_14")
+    volume_surge = features.get("volume_surge")
+
+    if option_type == OptionType.CALL:
+        if isinstance(rsi, (int, float)) and rsi >= 50:
+            confirming.append("rsi_bullish")
+        if isinstance(macd_histogram, (int, float)) and macd_histogram > 0:
+            confirming.append("macd_bullish")
+    else:
+        if isinstance(rsi, (int, float)) and rsi <= 50:
+            confirming.append("rsi_bearish")
+        if isinstance(macd_histogram, (int, float)) and macd_histogram < 0:
+            confirming.append("macd_bearish")
+
+    if isinstance(adx, (int, float)) and adx >= 20:
+        confirming.append("adx_trending")
+    if volume_surge:
+        confirming.append("volume_surge")
+
+    return confirming
+
+
+async def _load_local_daily_bars(instrument_id: int, ticker: str | None = None) -> list[dict]:
+    """Load daily bars for a symbol.
+
+    Tries Alpaca live adjusted bars first (no local data needed, works for any
+    symbol immediately). Falls back to the local DB `bars` table if Alpaca
+    is unavailable or returns insufficient data.
+    """
+    if ticker:
+        try:
+            from datetime import timedelta, timezone
+            from data.execution import execution_broker
+            end = datetime.now(timezone.utc)
+            start = end - timedelta(days=380)  # 380 calendar days ≈ 265 trading days
+            broker_bars = await execution_broker.get_bars(
+                ticker, "1Day", start, end, limit=280
+            )
+            if len(broker_bars) >= 30:
+                return [
+                    {
+                        "instrument_id": instrument_id,
+                        "bar_time": b.timestamp,
+                        "open": b.open,
+                        "high": b.high,
+                        "low": b.low,
+                        "close": b.close,
+                        "volume": b.volume,
+                    }
+                    for b in reversed(broker_bars)  # most recent first to match DB order
+                ]
+        except Exception as exc:
+            logger.debug("Alpaca bars fetch failed for %s, falling back to DB: %s", ticker, exc)
+
+    return await db.fetch(
+        "SELECT * FROM bars WHERE instrument_id = $1 AND timeframe = '1d' "
+        "ORDER BY bar_time DESC LIMIT 260",
+        instrument_id,
+    )
+
+
+async def _load_local_daily_bar_coverage(instrument_id: int):
+    return await db.fetchrow(
+        "SELECT COUNT(*) AS cnt, MAX(bar_time) AS last_bar "
+        "FROM bars WHERE instrument_id = $1 AND timeframe = '1d'",
+        instrument_id,
+    )
+
+
+def _build_instrument_map(rows: list[dict]) -> dict[str, dict]:
+    return {
+        r["ticker"]: {
+            "instrument_id": r["instrument_id"],
+            "ticker": r["ticker"],
+            "gics_sector": r["gics_sector"] or "",
+            "beta_to_spy": float(r["beta_to_spy"] or 1.0),
+        }
+        for r in rows
+    }
+
+
+async def _ensure_instrument_row(ticker: str) -> tuple[int | None, bool]:
+    existing_id = await db.fetchval(
+        "SELECT instrument_id FROM instruments WHERE ticker = $1",
+        ticker,
+    )
+    if existing_id is not None:
+        return int(existing_id), False
+
+    try:
+        created_id = await db.fetchval(
+            "INSERT INTO instruments (ticker, name, gics_sector, gics_industry, in_watchlist) "
+            "VALUES ($1, $1, 'Unknown', 'Unknown', false) "
+            "ON CONFLICT (ticker) DO UPDATE SET name = EXCLUDED.name "
+            "RETURNING instrument_id",
+            ticker,
+        )
+        return (int(created_id), True) if created_id is not None else (None, False)
+    except Exception:
+        row = await db.fetchrow(
+            "SELECT instrument_id FROM instruments WHERE ticker = $1",
+            ticker,
+        )
+        if row and row.get("instrument_id") is not None:
+            return int(row["instrument_id"]), False
+        return None, False
+
+
+def _is_live_scan_warmup_eligible_ticker(ticker: str) -> bool:
+    if not _LIVE_SCAN_ELIGIBLE_TICKER_RE.fullmatch(ticker):
+        return False
+    if len(ticker) == 5 and ticker.endswith("W"):
+        return False
+    return True
+
+
+def _needs_same_cycle_warmup(
+    coverage_row,
+    *,
+    now_utc: datetime,
+) -> bool:
+    count = int(coverage_row["cnt"] or 0) if coverage_row else 0
+    last_bar = coverage_row["last_bar"] if coverage_row else None
+    if count < settings.data.feature_warmup_bars:
+        return True
+    if last_bar is None:
+        return True
+    return last_bar < now_utc - timedelta(days=_READINESS_MAX_BAR_AGE_DAYS)
+
+
+async def _prepare_priced_tickers_for_scan(
+    tickers: list[str],
+    instrument_map: dict[str, dict],
+    *,
+    now_utc: datetime,
+    logger,
+) -> tuple[dict[str, dict], dict[str, int]]:
+    prep_stats = {
+        "instrument_created": 0,
+        "backfill_requested": 0,
+        "backfilled_tickers": 0,
+        "backfilled_bars": 0,
+        "backfill_errors": 0,
+        "backfill_deferred": 0,
+    }
+    if not tickers:
+        return instrument_map, prep_stats
+
+    deadline = time.monotonic() + _LIVE_SCAN_WARMUP_BUDGET_SEC
+    backfill_targets: list[str] = []
+    for ticker in tickers:
+        inst_row = instrument_map.get(ticker)
+        inst_id = int(inst_row["instrument_id"]) if inst_row is not None else None
+        if inst_id is None:
+            if not _is_live_scan_warmup_eligible_ticker(ticker):
+                continue
+            inst_id, created = await _ensure_instrument_row(ticker)
+            if created:
+                prep_stats["instrument_created"] += 1
+        if inst_id is None:
+            continue
+        coverage_row = await _load_local_daily_bar_coverage(inst_id)
+        if _needs_same_cycle_warmup(coverage_row, now_utc=now_utc):
+            backfill_targets.append(ticker)
+
+    if backfill_targets:
+        prep_stats["backfill_requested"] = len(backfill_targets)
+        logger.info(
+            "Same-cycle scan prep: enrolling/warming %s priced tickers",
+            len(backfill_targets),
+        )
+        batch_size = max(1, settings.scheduler.scan_prep_backfill_batch_size)
+        for start in range(0, len(backfill_targets), batch_size):
+            remaining_budget = deadline - time.monotonic()
+            if remaining_budget <= 0:
+                prep_stats["backfill_deferred"] = len(backfill_targets) - start
+                logger.info(
+                    "Same-cycle scan prep hit %ss budget; deferring %s tickers",
+                    _LIVE_SCAN_WARMUP_BUDGET_SEC,
+                    prep_stats["backfill_deferred"],
+                )
+                break
+            batch = backfill_targets[start:start + batch_size]
+            try:
+                batch_stats = await asyncio.wait_for(
+                    backfill.backfill_daily(
+                        batch,
+                        concurrency=min(_LIVE_SCAN_WARMUP_CONCURRENCY, len(batch)),
+                    ),
+                    timeout=remaining_budget,
+                )
+            except asyncio.TimeoutError:
+                prep_stats["backfill_deferred"] = len(backfill_targets) - start
+                logger.warning(
+                    "Same-cycle scan prep timed out after %.1fs; deferring %s tickers",
+                    max(0.0, remaining_budget),
+                    prep_stats["backfill_deferred"],
+                )
+                break
+            except Exception as e:
+                prep_stats["backfill_errors"] += len(batch)
+                logger.warning(
+                    "Same-cycle scan prep batch failed for %s tickers: %s",
+                    len(batch),
+                    e,
+                )
+                continue
+            prep_stats["backfilled_tickers"] += int(batch_stats.get("tickers", 0) or 0)
+            prep_stats["backfilled_bars"] += int(batch_stats.get("bars", 0) or 0)
+            prep_stats["backfill_errors"] += int(batch_stats.get("errors", 0) or 0)
+
+    refreshed_rows = await db.fetch(
+        "SELECT instrument_id, ticker, gics_sector, beta_to_spy FROM instruments"
+    )
+    return _build_instrument_map(refreshed_rows), prep_stats
+
+
+def _classify_local_readiness(
+    bars: list[dict],
+    *,
+    now_utc: datetime,
+) -> tuple[str, str]:
+    if len(bars) < settings.data.feature_warmup_bars:
+        return "warming", f"only_{len(bars)}_bars"
+
+    latest_bar_time = bars[0].get("bar_time")
+    if latest_bar_time is None:
+        return "unavailable", "missing_latest_bar_time"
+    if latest_bar_time < now_utc - timedelta(days=_READINESS_MAX_BAR_AGE_DAYS):
+        return "warming", "stale_daily_bars"
+
+    invalid_bar = next(
+        (
+            b for b in bars
+            if any(
+                not math.isfinite(float(b[field]))
+                for field in ("open", "high", "low", "close")
+            )
+        ),
+        None,
+    )
+    if invalid_bar is not None:
+        return "unavailable", "invalid_daily_bars"
+
+    return "ready", ""
+
+
+def _build_live_portfolio_state(
+    live_broker_positions: list,
+    instrument_map: dict[str, dict],
+) -> tuple[set[str], list[dict], list[OpenPosition], dict[str, int], float]:
+    """Normalize live broker positions into underlying-level portfolio state."""
+    holdings: dict[str, dict[str, float | str | int]] = {}
+
+    for position in live_broker_positions:
+        identity = broker_identity(position)
+        ticker = identity.ticker if identity is not None else position.symbol
+        instrument = instrument_map.get(ticker, {})
+        contracts = 1
+        try:
+            contracts = max(1, abs(int(getattr(position, "qty", 1) or 1)))
+        except (TypeError, ValueError):
+            contracts = 1
+        holding = holdings.setdefault(
+            ticker,
+            {
+                "ticker": ticker,
+                "sector": instrument.get("gics_sector") or "Unknown",
+                "beta": float(instrument.get("beta_to_spy", 1.0) or 1.0),
+                "contracts": 0,
+            },
+        )
+        holding["contracts"] = int(holding.get("contracts", 0) or 0) + contracts
+
+    sector_counts = Counter(str(item["sector"]) for item in holdings.values())
+    open_positions = [
+        {"ticker": str(item["ticker"]), "sector": str(item["sector"])}
+        for item in holdings.values()
+    ]
+    portfolio_positions = [
+        OpenPosition(
+            ticker=str(item["ticker"]),
+            gics_sector=str(item["sector"]),
+            beta=float(item["beta"]),
+            contracts=int(item.get("contracts", 1) or 1),
+        )
+        for item in holdings.values()
+    ]
+    # For options, raw contract count is not a stable portfolio-beta proxy.
+    # Count one beta contribution per underlying exposure so the live risk
+    # snapshot stays interpretable and does not explode on multi-contract lots.
+    portfolio_beta = sum(
+        abs(float(item["beta"]))
+        for item in holdings.values()
+    )
+    return set(holdings.keys()), open_positions, portfolio_positions, dict(sector_counts), portfolio_beta
+
+
+def _estimate_live_option_premium(position: object) -> float:
+    asset_class = str(getattr(position, "asset_class", "") or "").lower()
+    if asset_class not in {"option", "us_option"}:
+        return 0.0
+
+    try:
+        market_value = abs(float(getattr(position, "market_value", 0.0) or 0.0))
+    except (TypeError, ValueError):
+        market_value = 0.0
+    if market_value > 0:
+        return market_value
+
+    try:
+        qty = abs(int(getattr(position, "qty", 0) or 0))
+    except (TypeError, ValueError):
+        qty = 0
+    try:
+        avg_entry_price = float(getattr(position, "avg_entry_price", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        avg_entry_price = 0.0
+    if qty > 0 and avg_entry_price > 0:
+        return qty * avg_entry_price * 100.0
+    return 0.0
+
+
+async def run_full_scan_cycle(deps: ScanCycleDependencies) -> None:
+    try:
+        await asyncio.wait_for(_scan_cycle_lock.acquire(), timeout=0.001)
+    except TimeoutError:
+        deps.logger.warning("Scan cycle already running — skipping overlapping invocation")
+        return
+
+    try:
+        await _run_full_scan_cycle_impl(deps)
+    finally:
+        _scan_cycle_lock.release()
+
+
+async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
+    """
+    Full 10-step automated trading pipeline.
+
+    This module owns scan-cycle orchestration only. Lower-level helpers remain
+    injected so Phase 2 can stay behavior-preserving.
+    """
+    logger = deps.logger
+    ET = deps.et
+    cycle_started_at = time.perf_counter()
+
+    scan_summary: dict[str, object] = {
+        "scanner_count": 0,
+        "merged_count": 0,
+        "source_bucket_counts": {},
+        "db_backed_count": 0,
+        "priced_count": 0,
+        "ready_count": 0,
+        "warming_count": 0,
+        "unavailable_count": 0,
+        "inline_instrument_created": 0,
+        "inline_backfill_requested": 0,
+        "inline_backfilled_tickers": 0,
+        "inline_backfilled_bars": 0,
+        "inline_backfill_errors": 0,
+        "inline_backfill_deferred": 0,
+        "minervini_passed": 0,
+        "approval_mode": "ai",
+        "ai_queue_count": 0,
+        "ai_queue_cap": settings.ai_verdict.max_calls_per_cycle,
+        "ai_deferred_count": 0,
+        "top_candidates_count": 0,
+        "enriched_count": 0,
+        "signals_built_count": 0,
+        "gate_passed": [],
+        "gate_blocked": [],
+        "ai_approved": [],
+        "ai_rejected": [],
+        "macro_blocked": [],
+        "trades_allocated": 0,
+        "trades_executed": 0,
+        "ai_evaluated": 0,
+        "ai_timeouts": 0,
+        "scan_duration_ms": 0,
+        "reversal_mode_active": False,
+        "reversal_trades_executed": 0,
+    }
+
+    if not await deps.ensure_db_ready("scan cycle"):
+        return
+
+    cycle_id = await monitoring_state.start_scan_cycle(
+        market_state=(
+            "market_open" if market_clock.is_market_open()
+            else "pre_market" if market_clock.is_pre_market()
+            else "market_closed"
+        ),
+        broker_profile=f"{settings.mode}:{settings.broker}",
+        trade_mode=settings.trade_mode,
+        metadata={
+            "paper_test_ignore_fomc": settings.paper_test_ignore_fomc,
+            "paper_test_ignore_kill_switch": settings.paper_test_ignore_kill_switch,
+            "paper_test_ignore_close_window": settings.paper_test_ignore_close_window,
+        },
+    )
+
+    async def finalize_cycle(skipped_reason: str | None = None) -> None:
+        scan_summary["scan_duration_ms"] = int((time.perf_counter() - cycle_started_at) * 1000)
+        await monitoring_state.finish_scan_cycle(
+            cycle_id,
+            scan_summary,
+            skipped_reason=skipped_reason,
+            trades_executed_count=int(scan_summary["trades_executed"]),
+        )
+
+    async def send_scan_summary(skipped_reason: str | None = None) -> None:
+        await telegram_alerter.send_scan_summary(
+            scanner_count=int(scan_summary["scanner_count"]),
+            merged_count=int(scan_summary["merged_count"]),
+            source_bucket_counts=scan_summary["source_bucket_counts"],
+            db_backed_count=int(scan_summary["db_backed_count"]),
+            priced_count=int(scan_summary["priced_count"]),
+            ready_count=int(scan_summary["ready_count"]),
+            warming_count=int(scan_summary["warming_count"]),
+            unavailable_count=int(scan_summary["unavailable_count"]),
+            minervini_passed=int(scan_summary["minervini_passed"]),
+            approval_mode=str(scan_summary.get("approval_mode", "ai")),
+            ai_queue_count=int(scan_summary["ai_queue_count"]),
+            ai_queue_cap=int(scan_summary["ai_queue_cap"]),
+            ai_deferred_count=int(scan_summary["ai_deferred_count"]),
+            top_candidates_count=int(scan_summary["top_candidates_count"]),
+            enriched_count=int(scan_summary["enriched_count"]),
+            signals_built_count=int(scan_summary["signals_built_count"]),
+            gate_passed=scan_summary["gate_passed"],
+            gate_blocked=scan_summary["gate_blocked"],
+            ai_approved=scan_summary["ai_approved"],
+            ai_rejected=scan_summary["ai_rejected"],
+            macro_blocked=scan_summary["macro_blocked"],
+            trades_allocated=int(scan_summary["trades_allocated"]),
+            ai_evaluated=int(scan_summary["ai_evaluated"]),
+            ai_timeouts=int(scan_summary["ai_timeouts"]),
+            scan_duration_ms=int(scan_summary["scan_duration_ms"]),
+            skipped_reason=skipped_reason,
+        )
+
+    logger.info("Step 1: Running IBKR scanner discovery...")
+    try:
+        scanner_details = await market_data_provider.stage0_scanner_discovery_details()
+        scanner_tickers = list(scanner_details.get("tickers", []))
+        scan_summary["source_bucket_counts"] = dict(scanner_details.get("source_bucket_counts", {}))
+        logger.info(f"Scanner found {len(scanner_tickers)} candidates")
+        scan_summary["scanner_count"] = len(scanner_tickers)
+    except Exception as e:
+        logger.warning(f"Scanner failed: {e}")
+        scanner_tickers = []
+        scan_summary["source_bucket_counts"] = {}
+
+    db_rows = await db.fetch("SELECT ticker FROM instruments WHERE in_watchlist = true")
+    db_tickers = [r["ticker"] for r in db_rows]
+    source_bucket_counts = dict(scan_summary["source_bucket_counts"])
+    source_bucket_counts["db_watchlist"] = len(db_tickers)
+    scan_summary["source_bucket_counts"] = source_bucket_counts
+    merged = list(dict.fromkeys(db_tickers + scanner_tickers))
+    logger.info(
+        f"Merged candidates: {len(db_tickers)} DB watchlist + "
+        f"{len(scanner_tickers)} scanner = {len(merged)} unique"
+    )
+    scanner_tickers = merged
+    scan_summary["merged_count"] = len(merged)
+
+    if not scanner_tickers:
+        logger.info("No candidates at all — skipping cycle")
+        await finalize_cycle("No candidates were available for this cycle.")
+        await send_scan_summary("No candidates were available for this cycle.")
+        return
+
+    try:
+        spy_row = await db.fetchrow("SELECT instrument_id FROM instruments WHERE ticker = 'SPY'")
+        if spy_row:
+            spy_bars_raw = await db.fetch(
+                "SELECT * FROM bars WHERE instrument_id = $1 AND timeframe = '1d' "
+                "ORDER BY bar_time DESC LIMIT 260",
+                spy_row["instrument_id"],
+            )
+            if len(spy_bars_raw) >= 60:
+                spy_bar_list = [
+                    Bar(
+                        instrument_id=b["instrument_id"], ticker="SPY",
+                        timeframe=Timeframe.D1, bar_time=b["bar_time"],
+                        open=float(b["open"]), high=float(b["high"]),
+                        low=float(b["low"]), close=float(b["close"]),
+                        volume=int(b["volume"]),
+                    )
+                    for b in reversed(spy_bars_raw)
+                ]
+                spy_feat = compute_technical_features(spy_bar_list)
+                current_vix = (
+                    regime_classifier.get_latest_vix(20.0)
+                    if settings.trade_mode == "options"
+                    else 20.0
+                )
+                await regime_classifier.classify(
+                    adx=spy_feat.get("adx_14", 25.0),
+                    hurst=spy_feat.get("hurst_exp", 0.5),
+                    vix=current_vix,
+                )
+                logger.info(f"Regime classified: {regime_classifier.current_regime.value}")
+            else:
+                logger.warning("Regime: insufficient SPY bars — stays UNKNOWN")
+    except Exception as e:
+        logger.warning(f"Regime classification failed: {e}")
+
+    # Assess market direction for reversal mode.
+    # DirectionEngine fetches live SPY/QQQ bars + snapshots from the broker and
+    # scores structural-vs-tape confluence.  If a counter-trend setup is detected
+    # (e.g. bearish structure + oversold RSI + big intraday bounce), it returns
+    # is_reversal=True and bias=BULLISH (or BEARISH for a fade), which downstream
+    # uses to override the per-ticker Minervini option_type and apply tighter sizing.
+    _direction_decision = None
+    if settings.trade_mode == "options" and settings.reversal.enabled:
+        try:
+            from data.execution import execution_broker as _exec_broker
+            _direction_decision = await DirectionEngine(_exec_broker).assess()
+            if _direction_decision.is_reversal:
+                ri = _direction_decision.reversal_info
+                scan_summary["reversal_mode_active"] = True
+                logger.info(
+                    f"REVERSAL MODE active: type={ri.reversal_type} "
+                    f"strength={ri.strength:.2f} signals={ri.signals}"
+                )
+            else:
+                logger.debug(
+                    f"Direction: bias={_direction_decision.bias.value} "
+                    f"conflict={_direction_decision.intraday_conflict}"
+                )
+        except Exception as _dir_err:
+            logger.warning(f"Direction assessment failed (reversal mode skipped): {_dir_err}")
+
+    logger.info(f"Step 2: Price scan for {len(scanner_tickers)} tickers...")
+
+    db_instruments = await db.fetch(
+        "SELECT instrument_id, ticker, gics_sector, beta_to_spy FROM instruments"
+    )
+    instrument_map = _build_instrument_map(db_instruments)
+    scan_summary["db_backed_count"] = sum(1 for t in scanner_tickers if t in instrument_map)
+    logger.info(
+        f"Known-instrument candidates before readiness filter: {int(scan_summary['db_backed_count'])}"
+    )
+
+    snapshots = await market_data_provider.stage1_snapshot_scan(scanner_tickers)
+    snap_prices = {s["ticker"]: s for s in snapshots if s.get("last") and s["last"] > 0}
+    logger.info(f"Snapshots with valid price: {len(snap_prices)}")
+    scan_summary["priced_count"] = len(snap_prices)
+
+    qualified = []
+    now_utc = datetime.now(timezone.utc)
+    instrument_map, prep_stats = await _prepare_priced_tickers_for_scan(
+        list(snap_prices.keys()),
+        instrument_map,
+        now_utc=now_utc,
+        logger=logger,
+    )
+    scan_summary["inline_instrument_created"] = prep_stats["instrument_created"]
+    scan_summary["inline_backfill_requested"] = prep_stats["backfill_requested"]
+    scan_summary["inline_backfilled_tickers"] = prep_stats["backfilled_tickers"]
+    scan_summary["inline_backfilled_bars"] = prep_stats["backfilled_bars"]
+    scan_summary["inline_backfill_errors"] = prep_stats["backfill_errors"]
+    scan_summary["inline_backfill_deferred"] = prep_stats["backfill_deferred"]
+    if prep_stats["instrument_created"] or prep_stats["backfill_requested"]:
+        logger.info(
+            "Same-cycle scan prep complete: created=%s, requested=%s, backfilled=%s, deferred=%s, errors=%s",
+            prep_stats["instrument_created"],
+            prep_stats["backfill_requested"],
+            prep_stats["backfilled_tickers"],
+            prep_stats["backfill_deferred"],
+            prep_stats["backfill_errors"],
+        )
+
+    for ticker, snap in snap_prices.items():
+        price = snap.get("last", 0.0)
+        if not price or price <= 0:
+            continue
+
+        inst_row = instrument_map.get(ticker)
+        if not inst_row:
+            scan_summary["warming_count"] = int(scan_summary["warming_count"]) + 1
+            logger.info(f"  {ticker}: warming — instrument missing")
+            continue
+
+        inst_id = inst_row["instrument_id"]
+        try:
+            bars = await _load_local_daily_bars(inst_id, ticker=ticker)
+        except Exception as e:
+            scan_summary["unavailable_count"] = int(scan_summary["unavailable_count"]) + 1
+            logger.warning(f"  {ticker}: unavailable — daily bar load failed: {e}")
+            continue
+
+        readiness_state, readiness_reason = _classify_local_readiness(
+            bars,
+            now_utc=now_utc,
+        )
+        if readiness_state == "warming":
+            scan_summary["warming_count"] = int(scan_summary["warming_count"]) + 1
+            logger.info(f"  {ticker}: warming — {readiness_reason}")
+            continue
+        if readiness_state == "unavailable":
+            scan_summary["unavailable_count"] = int(scan_summary["unavailable_count"]) + 1
+            logger.warning(f"  {ticker}: unavailable — {readiness_reason}")
+            continue
+
+        scan_summary["ready_count"] = int(scan_summary["ready_count"]) + 1
+
+        bar_list = [
+            Bar(
+                instrument_id=b["instrument_id"], ticker=ticker,
+                timeframe=Timeframe.D1, bar_time=b["bar_time"],
+                open=float(b["open"]), high=float(b["high"]),
+                low=float(b["low"]), close=float(b["close"]),
+                volume=int(b["volume"]),
+            )
+            for b in reversed(bars)
+        ]
+
+        s2_pass, s2_fails = check_stage2(bar_list)
+        s4_pass, s4_fails = check_stage4(bar_list)
+
+        if settings.trade_mode == "options":
+            # Options mode: require at least one Minervini stage to fire for a clear
+            # directional thesis. When neither passes, the trend is ambiguous — skip.
+            # (Previously fell through to an MA20 fallback which produced wrong direction
+            # in correcting markets, e.g. QQQ/NVDA PUTs during a broad-market rally.)
+            if not s2_pass and not s4_pass:
+                logger.info(
+                    f"  {ticker}: Minervini ambiguous — neither S2 nor S4 met "
+                    f"(S2: {s2_fails[:2]}, S4: {s4_fails[:2]}) — skipping"
+                )
+                continue
+        else:
+            if not s2_pass and not s4_pass:
+                logger.info(f"  {ticker}: Minervini fail — S2: {s2_fails[:2]}, S4: {s4_fails[:2]}")
+                continue
+
+        try:
+            features = compute_technical_features(bar_list)
+        except Exception as e:
+            logger.warning(f"Feature computation failed for {ticker}: {e}")
+            features = {}
+
+        avg_dollar_volume_20 = _average_dollar_volume_lookback(bar_list, lookback=20)
+
+        thesis_direction = Direction.LONG if s2_pass else Direction.SHORT
+        if settings.trade_mode == "options":
+            direction = Direction.LONG
+            # Reversal mode: override Minervini direction with market-level counter-trend
+            # signal when DirectionEngine detected a high-confidence bounce or fade.
+            if (
+                _direction_decision is not None
+                and _direction_decision.is_reversal
+            ):
+                option_type = (
+                    OptionType.CALL
+                    if _direction_decision.bias == MarketBias.BULLISH
+                    else OptionType.PUT
+                )
+                _is_reversal_trade = True
+            elif s2_pass:
+                # Direction is derived purely from Minervini: S2 → CALL, S4 → PUT.
+                # Both-fail tickers are already skipped above so we always have at least one.
+                option_type = OptionType.CALL
+                _is_reversal_trade = False
+            else:
+                option_type = OptionType.PUT
+                _is_reversal_trade = False
+        else:
+            direction = thesis_direction
+            option_type = OptionType.CALL if s2_pass else OptionType.PUT
+            _is_reversal_trade = False
+
+        qualified.append({
+            "snap": snap,
+            "bars": bar_list,
+            "features": features,
+            "direction": direction,
+            "thesis_direction": thesis_direction,
+            "option_type": option_type,
+            "stage2": s2_pass,
+            "stage4": s4_pass,
+            "instrument_id": inst_id,
+            "gics_sector": inst_row["gics_sector"] or "",
+            "beta_to_spy": float(inst_row["beta_to_spy"] or 1.0),
+            "snapshot_volume": int(snap.get("volume", 0) or 0),
+            "snapshot_price": float(snap.get("last", 0.0) or 0.0),
+            "avg_dollar_volume_20": avg_dollar_volume_20,
+            "is_reversal_trade": _is_reversal_trade,
+        })
+
+    logger.info(
+        "Step 2 readiness: "
+        f"{int(scan_summary['ready_count'])} ready, "
+        f"{int(scan_summary['warming_count'])} warming, "
+        f"{int(scan_summary['unavailable_count'])} unavailable"
+    )
+    logger.info(f"Step 2: {len(qualified)} candidates have a clear Minervini directional thesis")
+    scan_summary["minervini_passed"] = len(qualified)
+
+    if not qualified:
+        no_cand_msg = "No candidates had a clear Minervini directional thesis (S2 or S4)."
+        logger.info(no_cand_msg)
+        await finalize_cycle(no_cand_msg)
+        await send_scan_summary(no_cand_msg)
+        return
+
+    logger.info("Step 3: Building signals for all Minervini-qualified candidates...")
+    risk_state = await deps.build_risk_state()
+    current_regime = regime_classifier.current_regime or Regime.UNKNOWN
+    options_policy = _resolve_active_options_policy()
+
+    signals_with_data = []
+    for candidate in qualified:
+        ticker = candidate["snap"]["ticker"]
+        price = candidate["snap"].get("last", 0.0)
+        features = candidate["features"]
+
+        sig = Signal(
+            instrument_id=candidate.get("instrument_id", 0),
+            ticker=ticker,
+            direction=candidate["direction"],
+            thesis_direction=candidate["thesis_direction"],
+            option_type=candidate["option_type"],
+            strike=round(price),
+            expiry=None,
+            dte=21,
+            ml_confidence=0.65,
+            confirming_indicators=_extract_confirming_indicators(
+                features,
+                option_type=candidate["option_type"],
+            ),
+            expected_return=features.get("atr_14", 0.0) * 2 if features.get("atr_14") else None,
+            risk_score=0.5,
+            execution_cost=0.02,
+            alpha_score=0.0,
+            regime=current_regime,
+            fingerprint={
+                "stage2": candidate["stage2"],
+                "stage4": candidate["stage4"],
+                "gics_sector": candidate.get("gics_sector", ""),
+                "beta": candidate.get("beta_to_spy", 1.0),
+                "snapshot_volume": candidate.get("snapshot_volume", 0),
+                "snapshot_price": candidate.get("snapshot_price", 0.0),
+                "avg_dollar_volume_20": candidate.get("avg_dollar_volume_20", 0.0),
+                "is_reversal_trade": candidate.get("is_reversal_trade", False),
+                "reversal_strength": (
+                    _direction_decision.reversal_info.strength
+                    if _direction_decision and _direction_decision.is_reversal
+                    else 0.0
+                ),
+                "reversal_type": (
+                    _direction_decision.reversal_info.reversal_type
+                    if _direction_decision and _direction_decision.is_reversal
+                    else ""
+                ),
+            },
+            signal_time=datetime.now(ET),
+        )
+        signals_with_data.append((sig, candidate["bars"], features))
+
+    logger.info(f"Step 3: {len(signals_with_data)} signals built")
+    scan_summary["signals_built_count"] = len(signals_with_data)
+
+    logger.info("Step 4: Running signal gate on all built signals...")
+    live_broker_positions = await execution_broker.get_positions()
+    (
+        held_tickers,
+        open_positions,
+        normalized_portfolio_positions,
+        sector_counts,
+        portfolio_beta,
+    ) = _build_live_portfolio_state(live_broker_positions, instrument_map)
+    current_live_option_premium = sum(
+        _estimate_live_option_premium(position)
+        for position in live_broker_positions
+    )
+    portfolio_constructor.update_held_tickers(held_tickers)
+    portfolio_risk.update_positions(normalized_portfolio_positions)
+    risk_state.open_positions = len(held_tickers)
+    risk_state.sector_exposure = sector_counts
+    risk_state.portfolio_beta = portfolio_beta
+    logger.info(
+        "Live portfolio state: %s broker positions -> %s underlying exposures",
+        len(live_broker_positions),
+        len(held_tickers),
+    )
+
+    gate_passed = []
+    for sig, bars, features in signals_with_data:
+        result = await signal_gate.evaluate(
+            sig,
+            bars,
+            risk_state,
+            open_positions,
+            options_policy=options_policy,
+        )
+        if result.passed:
+            logger.info(f"  PASS: {sig.ticker} — {result.checks_passed}")
+            gate_passed.append((sig, bars, features, result))
+            gate_passed_items = scan_summary["gate_passed"]
+            assert isinstance(gate_passed_items, list)
+            rr_check = next(
+                (check for check in result.checks_passed if check.startswith("rr_ratio")),
+                "",
+            )
+            setup_label = "Stage 2" if sig.fingerprint.get("stage2") else "Stage 4"
+            gate_passed_items.append({
+                "ticker": sig.ticker,
+                "direction": sig.resolved_thesis_direction.name,
+                "setup": setup_label,
+                "rr_ratio": rr_check.replace("rr_ratio ", "", 1) if rr_check else "",
+            })
+        else:
+            logger.info(f"  BLOCK: {sig.ticker} — {result.checks_failed}")
+            gate_blocked_items = scan_summary["gate_blocked"]
+            assert isinstance(gate_blocked_items, list)
+            gate_blocked_items.append({
+                "ticker": sig.ticker,
+                "reason": ", ".join(result.checks_failed[:2]),
+            })
+
+    logger.info(f"Step 4: {len(gate_passed)} signals pass gate")
+
+    if not gate_passed:
+        logger.info("No signals passed gate — skipping cycle")
+        await finalize_cycle("No signals passed the mechanical gate.")
+        await send_scan_summary("No signals passed the mechanical gate.")
+        return
+
+    min_ai_conviction = _resolve_active_ai_conviction_threshold(options_policy)
+    ai_approved: list[tuple[Signal, AIVerdictResult, dict, OptionQuote | None]] = []
+    ranked_for_selection = sorted(
+        gate_passed,
+        key=lambda item: item[0].fingerprint.get("snapshot_volume", 0),
+        reverse=True,
+    )
+    scan_summary["top_candidates_count"] = len(ranked_for_selection)
+
+    if _use_mechanical_paper_aggressive_approval(options_policy):
+        scan_summary["approval_mode"] = "mechanical_options"
+        scan_summary["ai_queue_count"] = len(ranked_for_selection)
+        scan_summary["ai_queue_cap"] = len(ranked_for_selection)
+        scan_summary["ai_deferred_count"] = 0
+        logger.info(
+            "Step 5: Paper aggressive options mode — mechanically approving %s gated candidates "
+            "with live option preflight (AI advisory disabled)...",
+            len(ranked_for_selection),
+        )
+
+        ai_rejected_items = scan_summary["ai_rejected"]
+        ai_approved_items = scan_summary["ai_approved"]
+        assert isinstance(ai_rejected_items, list)
+        assert isinstance(ai_approved_items, list)
+
+        for sig, bars, _features, _gate_result in ranked_for_selection:
+            snapshot_price = float(sig.fingerprint.get("snapshot_price", 0.0) or 0.0)
+            scan_summary["ai_evaluated"] = int(scan_summary["ai_evaluated"]) + 1
+
+            passes_quality, quality_reason, avg_dollar_volume_20 = (
+                _passes_mechanical_underlying_quality(
+                    sig,
+                    bars,
+                    snapshot_price=snapshot_price,
+                    options_policy=options_policy,
+                )
+            )
+            if not passes_quality:
+                logger.info("  MECH REJECT: %s — %s", sig.ticker, quality_reason)
+                ai_rejected_items.append({
+                    "ticker": sig.ticker,
+                    "direction": sig.resolved_thesis_direction.name,
+                    "conviction": 0,
+                    "recommendation": "avoid",
+                    "reason": quality_reason,
+                    "key_risk": "underlying_quality",
+                })
+                continue
+
+            if deps.allow_execution:
+                option_quote = await deps.fetch_live_option_quote(sig, snapshot_price)
+                if not option_quote:
+                    logger.info(
+                        "  MECH REJECT: %s — no tradable live option contract/quote",
+                        sig.ticker,
+                    )
+                    ai_rejected_items.append({
+                        "ticker": sig.ticker,
+                        "direction": sig.resolved_thesis_direction.name,
+                        "conviction": 0,
+                        "recommendation": "avoid",
+                        "reason": "no tradable live option contract/quote",
+                        "key_risk": "contract_unavailable",
+                    })
+                    continue
+            else:
+                option_quote = None
+
+            verdict = _build_mechanical_approval_verdict(
+                sig,
+                option_quote,
+                avg_dollar_volume_20=avg_dollar_volume_20,
+            )
+            try:
+                preflight_spread_pct = float(getattr(option_quote, "spread_pct", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                preflight_spread_pct = 0.0
+            try:
+                preflight_open_interest = int(getattr(option_quote, "open_interest", 0) or 0)
+            except (TypeError, ValueError):
+                preflight_open_interest = 0
+            try:
+                preflight_volume = int(getattr(option_quote, "volume", 0) or 0)
+            except (TypeError, ValueError):
+                preflight_volume = 0
+
+            sig.execution_cost = max(sig.execution_cost, preflight_spread_pct)
+            sig.fingerprint["preflight_spread_pct"] = preflight_spread_pct
+            sig.fingerprint["preflight_open_interest"] = preflight_open_interest
+            sig.fingerprint["preflight_volume"] = preflight_volume
+            sig.ml_confidence = verdict.conviction / 100.0
+            enrichment = {
+                "price": snapshot_price,
+                "approval_mode": "mechanical_options",
+            }
+            ai_approved.append((sig, verdict, enrichment, option_quote))
+            ai_approved_items.append({
+                "ticker": sig.ticker,
+                "direction": sig.resolved_thesis_direction.name,
+                "conviction": verdict.conviction,
+                "recommendation": "mechanical_buy",
+                "key_risk": verdict.key_risk,
+            })
+            logger.info(
+                "  MECH APPROVE: %s — conviction %s, spread %.1f%%, oi=%s, vol=%s",
+                sig.ticker,
+                verdict.conviction,
+                (option_quote.spread_pct * 100.0) if option_quote is not None else 0.0,
+                option_quote.open_interest if option_quote is not None else 0,
+                option_quote.volume if option_quote is not None else 0,
+            )
+    else:
+        scan_summary["approval_mode"] = "ai"
+        logger.info("Step 5: Ranking gated signals for AI queue...")
+        ai_queue = ranked_for_selection
+        ai_deferred = []
+        scan_summary["ai_queue_count"] = len(ai_queue)
+        scan_summary["ai_queue_cap"] = len(ai_queue)
+        scan_summary["ai_deferred_count"] = len(ai_deferred)
+        logger.info(
+            "Step 5: Enriching %s/%s gated candidates for AI%s...",
+            len(ai_queue),
+            len(ranked_for_selection),
+            (
+                f" ({len(ai_deferred)} deferred by AI cycle budget)"
+                if ai_deferred else ""
+            ),
+        )
+
+        ai_semaphore = asyncio.Semaphore(max(1, settings.ai_verdict.max_parallel_calls))
+
+        async def _evaluate_ai_candidate(sig, bars, features, gate_result):
+            async with ai_semaphore:
+                enrichment = await deps.enrich_candidate(sig.ticker, bars[-1].close if bars else 0.0)
+                if isinstance(enrichment, Exception):
+                    return ("enrichment_error", sig, enrichment)
+                verdict = await ai_verdict.evaluate(
+                    ticker=sig.ticker,
+                    price=enrichment.get("price", 0.0),
+                    technicals=features,
+                    fundamentals=enrichment.get("analyst_consensus", {}),
+                    news_headlines=enrichment.get("news_headlines", []),
+                    sentiment_score=enrichment.get("sentiment_score", 0.0),
+                    analyst_consensus=enrichment.get("analyst_consensus", {}),
+                    earnings_calendar=enrichment.get("earnings_calendar", []),
+                    regime=current_regime.name if current_regime else "UNKNOWN",
+                    signal_gate_checks=gate_result.checks_passed,
+                    trade_context={
+                        "trade_mode": settings.trade_mode,
+                        "options_mode": options_policy.mode_name if options_policy is not None else None,
+                        "thesis_direction": sig.resolved_thesis_direction.value,
+                        "position_side": sig.direction.value,
+                        "option_type": sig.option_type.value if sig.option_type is not None else "",
+                        "setup": "stage2" if sig.fingerprint.get("stage2") else "stage4",
+                        "rationale": (
+                            "bullish long premium call swing"
+                            if sig.option_type == OptionType.CALL
+                            else "bearish long premium put swing"
+                        ) if settings.trade_mode == "options" else "stock directional trade",
+                    },
+                )
+                return ("ok", sig, verdict, enrichment)
+
+        ai_results = await asyncio.gather(
+            *(_evaluate_ai_candidate(sig, bars, features, gate_result) for sig, bars, features, gate_result in ai_queue),
+            return_exceptions=True,
+        )
+
+        for result in ai_results:
+            if isinstance(result, Exception):
+                logger.error(f"AI verdict task failed: {result}", exc_info=True)
+                ai_rejected_items = scan_summary["ai_rejected"]
+                assert isinstance(ai_rejected_items, list)
+                ai_rejected_items.append({
+                    "ticker": "unknown",
+                    "reason": f"AI task error: {str(result)[:60]}",
+                })
+                continue
+
+            status = result[0]
+            if status == "enrichment_error":
+                _, sig, enrichment_error = result
+                logger.warning(f"Enrichment exception for {sig.ticker}: {enrichment_error}")
+                ai_rejected_items = scan_summary["ai_rejected"]
+                assert isinstance(ai_rejected_items, list)
+                ai_rejected_items.append({
+                    "ticker": sig.ticker,
+                    "reason": f"Enrichment error: {str(enrichment_error)[:60]}",
+                })
+                continue
+
+            _, sig, verdict, enrichment = result
+            scan_summary["enriched_count"] = int(scan_summary["enriched_count"]) + 1
+            scan_summary["ai_evaluated"] = int(scan_summary["ai_evaluated"]) + 1
+
+            if is_ai_trade_approved(verdict, min_ai_conviction):
+                sig.ml_confidence = verdict.conviction / 100.0
+                logger.info(
+                    f"  AI APPROVE: {sig.ticker} — conviction {verdict.conviction}%, "
+                    f"rec={verdict.recommendation}, cost=${verdict.cost_usd:.4f}"
+                )
+                await event_bus.publish(EventType.AI_VERDICT_APPROVED, {
+                    "ticker": sig.ticker, "conviction": verdict.conviction,
+                    "recommendation": verdict.recommendation,
+                })
+                ai_approved.append((sig, verdict, enrichment, None))
+                ai_approved_items = scan_summary["ai_approved"]
+                assert isinstance(ai_approved_items, list)
+                ai_approved_items.append({
+                    "ticker": sig.ticker,
+                    "direction": sig.resolved_thesis_direction.name,
+                    "conviction": verdict.conviction,
+                    "recommendation": verdict.recommendation,
+                    "key_risk": verdict.key_risk,
+                })
+            else:
+                logger.info(
+                    f"  AI REJECT: {sig.ticker} — conviction {verdict.conviction}% "
+                    f"(min={min_ai_conviction}%, rec={verdict.recommendation}), reason: {verdict.reasoning[:100]}"
+                )
+                await event_bus.publish(EventType.AI_VERDICT_REJECTED, {
+                    "ticker": sig.ticker, "conviction": verdict.conviction,
+                    "reason": verdict.reasoning,
+                })
+                ai_rejected_items = scan_summary["ai_rejected"]
+                assert isinstance(ai_rejected_items, list)
+                rejection_reason = (verdict.reasoning or "AI rejected")[:80]
+                if verdict.key_risk == "ai_timeout":
+                    scan_summary["ai_timeouts"] = int(scan_summary["ai_timeouts"]) + 1
+                    rejection_reason = f"timeout -> reject (threshold {min_ai_conviction}%)"
+                elif verdict.conviction >= min_ai_conviction and not is_ai_trade_approved(verdict, min_ai_conviction):
+                    rejection_reason = (
+                        f"recommendation '{verdict.recommendation}' is not an approval label"
+                    )
+                elif verdict.conviction >= 0:
+                    rejection_reason = (
+                        f"{verdict.conviction}% conviction < "
+                        f"{min_ai_conviction}% threshold"
+                    )
+                ai_rejected_items.append({
+                    "ticker": sig.ticker,
+                    "direction": sig.resolved_thesis_direction.name,
+                    "conviction": verdict.conviction,
+                    "recommendation": verdict.recommendation,
+                    "reason": rejection_reason,
+                    "key_risk": verdict.key_risk,
+                })
+
+    approval_label = (
+        "mechanically approved"
+        if scan_summary.get("approval_mode") == "mechanical_options"
+        else "AI-approved"
+    )
+    logger.info("Step 5: %s signals %s", len(ai_approved), approval_label)
+
+    if not ai_approved:
+        approval_skip_reason = (
+            "Mechanical preflight did not approve any gated signals."
+            if scan_summary.get("approval_mode") == "mechanical_options"
+            else "AI did not approve any gated signals."
+        )
+        logger.info(approval_skip_reason)
+        await finalize_cycle(approval_skip_reason)
+        await send_scan_summary(approval_skip_reason)
+        return
+
+    logger.info("Step 8: Running macro filter...")
+    _sig_features = {sig.ticker: feat for sig, _, feat in signals_with_data}
+    _features_lookup = _sig_features
+    macro_passed = []
+    for sig, verdict, enrichment, option_quote in ai_approved:
+        vix = _sig_features.get(sig.ticker, {}).get("vix", 20.0)
+        macro_result = await macro_filter.check(current_regime, vix, sig.ticker)
+        if macro_result.allowed:
+            logger.info(f"  MACRO OK: {sig.ticker} — size_mult={macro_result.size_multiplier}")
+            macro_passed.append((sig, verdict, enrichment, macro_result.size_multiplier, option_quote))
+        else:
+            logger.info(f"  MACRO BLOCK: {sig.ticker} — {macro_result.reason}")
+            macro_blocked_items = scan_summary["macro_blocked"]
+            assert isinstance(macro_blocked_items, list)
+            macro_blocked_items.append({
+                "ticker": sig.ticker,
+                "reason": macro_result.reason,
+            })
+
+    if not macro_passed:
+        macro_skip_reason = (
+            "Macro filter blocked all mechanically approved signals."
+            if scan_summary.get("approval_mode") == "mechanical_options"
+            else "Macro filter blocked all AI-approved signals."
+        )
+        logger.info("All signals blocked by macro filter — skipping cycle")
+        await finalize_cycle(macro_skip_reason)
+        await send_scan_summary(macro_skip_reason)
+        return
+
+    logger.info("Step 9: Portfolio construction...")
+    account_value = (await execution_broker.get_account()).equity
+    approved_for_constructor = [(sig, verdict) for sig, verdict, _, _, _ in macro_passed]
+    active_options_policy = options_policy or _resolve_active_options_policy()
+    allocations = await portfolio_constructor.construct(
+        approved_for_constructor,
+        risk_state,
+        account_value,
+        max_risk_pct=(
+            active_options_policy.max_risk_per_trade_pct
+            if settings.trade_mode == "options"
+            else None
+        ),
+    )
+
+    logger.info(f"Step 9: {len(allocations)} trades allocated")
+    scan_summary["trades_allocated"] = len(allocations)
+
+    if not deps.allow_execution:
+        logger.info("Step 10: Off-hours test mode — execution disabled")
+        await finalize_cycle("Execution disabled in off-hours test mode.")
+        await send_scan_summary("Execution disabled in off-hours test mode.")
+        logger.info("=== Scan cycle complete ===")
+        return
+
+    logger.info("Step 10: Executing trades...")
+    enrichment_lookup = {sig.ticker: enrichment for sig, _, enrichment, _, _ in macro_passed}
+    preflight_option_quote_lookup = {
+        sig.ticker: option_quote
+        for sig, _, _, _, option_quote in macro_passed
+        if option_quote is not None
+    }
+    cycle_option_premium_reserved = 0.0
+
+    for alloc in allocations:
+        sig = alloc.signal
+        enrichment = enrichment_lookup.get(sig.ticker, {})
+        try:
+            current_price = (
+                enrichment.get("price", 0.0)
+                if enrichment
+                else 0.0
+            ) or float(sig.fingerprint.get("snapshot_price", 0.0) or 0.0)
+
+            if settings.trade_mode == "stocks" and current_price > 0:
+                risk_budget = alloc.allocated_risk_budget
+                stop_distance = current_price * 0.05
+                shares = max(1, int(risk_budget / stop_distance))
+                max_shares = int((account_value * 0.10) / current_price)
+                shares = min(shares, max_shares)
+
+                logger.info(
+                    f"  ORDER: {sig.ticker} {sig.direction.name} STOCK "
+                    f"x{shares}sh @ ~${current_price:.2f} — risk ${risk_budget:.0f} "
+                    f"AI={alloc.ai_conviction}%"
+                )
+
+                try:
+                    await telegram_alerter.send_message(
+                        f"TRADE: {sig.ticker} {sig.direction.name} STOCK\n"
+                        f"Shares: {shares} @ ~${current_price:.2f}\n"
+                        f"AI Conviction: {alloc.ai_conviction}%\n"
+                        f"Risk: ${risk_budget:.0f}\n"
+                        f"Reason: {alloc.reason}"
+                    )
+                except Exception:
+                    pass
+
+                await event_bus.publish(EventType.TRADE_EXECUTED, {
+                    "ticker": sig.ticker,
+                    "direction": sig.direction.name,
+                    "option_type": "stock",
+                    "contracts": shares,
+                    "total_risk": risk_budget,
+                    "ai_conviction": alloc.ai_conviction,
+                })
+
+                order_result = await execution_service.execute(
+                    ExecutionIntent(
+                        signal=sig,
+                        asset_class="stock",
+                        quantity=shares,
+                        current_price=current_price,
+                        risk_budget=risk_budget,
+                        ai_conviction=alloc.ai_conviction,
+                        allocation_reason=alloc.reason,
+                        leg="stock_entry",
+                    )
+                )
+
+            else:
+                option_quote = await deps.fetch_live_option_quote(sig, current_price)
+                if option_quote is None:
+                    option_quote = preflight_option_quote_lookup.get(sig.ticker)
+                if not option_quote:
+                    logger.warning(f"  SKIP {sig.ticker}: could not get live option quote")
+                    continue
+
+                regime_mult = regime_classifier.get_position_size_multiplier()
+                # Use a reduced multiplier for reversal/counter-trend trades.
+                _sig_is_reversal = bool(sig.fingerprint and sig.fingerprint.get("is_reversal_trade"))
+                if _sig_is_reversal and active_options_policy is not None:
+                    _mode_mult = active_options_policy.reversal_position_size_multiplier
+                else:
+                    _mode_mult = _resolve_active_options_position_size_multiplier(options_policy)
+                size_result = calculate_position_size(
+                    account_value=account_value,
+                    entry_price=option_quote.ask,
+                    stop_price=option_quote.ask * (1 - settings.options.premium_decay_stop_pct),
+                    spread_cost=option_quote.ask - option_quote.bid,
+                    regime_multiplier=regime_mult,
+                    max_risk_pct=active_options_policy.max_risk_per_trade_pct,
+                    streak_multiplier=risk_state.size_multiplier_streak,
+                    drawdown_multiplier=risk_state.size_multiplier_drawdown,
+                    mode_multiplier=_mode_mult,
+                    leg="entry_1",
+                )
+
+                if size_result.contracts <= 0:
+                    logger.info(f"  SKIP {sig.ticker}: position sizer returned 0 contracts")
+                    continue
+
+                premium_ok, premium_reason = max_premium_check(
+                    contracts=size_result.contracts,
+                    entry_price=option_quote.ask,
+                    account_value=account_value,
+                )
+                if not premium_ok:
+                    logger.info("  SKIP %s: %s", sig.ticker, premium_reason)
+                    continue
+                proposed_premium = size_result.contracts * option_quote.ask * 100.0
+                max_total_premium = account_value * settings.risk.max_premium_at_risk_pct
+                projected_total_premium = (
+                    current_live_option_premium
+                    + cycle_option_premium_reserved
+                    + proposed_premium
+                )
+                if projected_total_premium > max_total_premium:
+                    logger.info(
+                        "  SKIP %s: projected total premium $%.0f exceeds %.0f%% cap ($%.0f)",
+                        sig.ticker,
+                        projected_total_premium,
+                        settings.risk.max_premium_at_risk_pct * 100.0,
+                        max_total_premium,
+                    )
+                    continue
+
+                order_result = await execution_service.execute(
+                    ExecutionIntent(
+                        signal=sig,
+                        asset_class="option",
+                        quantity=size_result.contracts,
+                        current_price=current_price,
+                        option_quote=option_quote,
+                        risk_budget=size_result.risk_budget,
+                        ai_conviction=alloc.ai_conviction,
+                        allocation_reason=alloc.reason,
+                        leg="entry_1",
+                    )
+                )
+
+            if order_result.success:
+                scan_summary["trades_executed"] = int(scan_summary["trades_executed"]) + 1
+                if settings.trade_mode == "options":
+                    cycle_option_premium_reserved += max(
+                        0.0,
+                        float(order_result.contracts or 0) * float(order_result.fill_price or 0.0) * 100.0,
+                    )
+                logger.info(
+                    f"  FILLED: {sig.ticker} x{order_result.contracts} @ ${order_result.fill_price:.2f} "
+                    f"({order_result.action_taken}) — trade_id={order_result.trade_id}"
+                )
+                if _sig_is_reversal:
+                    scan_summary["reversal_trades_executed"] = (
+                        int(scan_summary["reversal_trades_executed"]) + 1
+                    )
+                if _sig_is_reversal and _direction_decision is not None:
+                    _ri = _direction_decision.reversal_info
+                    await telegram_alerter.send_message(
+                        f"[REVERSAL] {sig.ticker} "
+                        f"{sig.option_type.value if sig.option_type else ''} "
+                        f"x{order_result.contracts} @ ${order_result.fill_price:.2f}\n"
+                        f"Type: {_ri.reversal_type} | Strength: {_ri.strength:.0%}\n"
+                        f"Signals: {', '.join(_ri.signals)}\n"
+                        f"TP: +20% | SL: -12% | Size: 40% normal",
+                        "reversal_fill",
+                    )
+                if order_result.trade_id is None:
+                    logger.warning(
+                        f"  DB record failed for {sig.ticker} — skipping pyramid/stop registration"
+                    )
+                else:
+                    try:
+                        feat = _features_lookup.get(sig.ticker, {})
+                        atr = feat.get("atr_14") or (current_price * 0.02)
+                        stop_manager.register_stop(
+                            trade_id=order_result.trade_id,
+                            direction=sig.resolved_thesis_direction,
+                            entry_underlying=current_price,
+                            atr=atr,
+                            entry_premium=order_result.fill_price,
+                        )
+                        logger.info(
+                            f"  Stop registered: {sig.ticker} ATR={atr:.2f} "
+                            f"stop={stop_manager.get_stop(order_result.trade_id).atr_stop_price:.2f}"
+                        )
+                    except Exception as stop_err:
+                        logger.warning(f"Stop registration failed for {sig.ticker}: {stop_err}")
+
+                    try:
+                        pyramid_manager.start_pyramid(
+                            trade_id=order_result.trade_id,
+                            ticker=sig.ticker,
+                            direction=sig.resolved_thesis_direction.name,
+                            entry_price=current_price,
+                            total_contracts=order_result.contracts,
+                        )
+                    except Exception as pyr_err:
+                        logger.warning(f"Pyramid init failed for {sig.ticker}: {pyr_err}")
+            else:
+                logger.info(
+                    f"  NO FILL: {sig.ticker} — {order_result.action_taken}: {order_result.reason}"
+                )
+
+        except Exception as e:
+            logger.error(f"Execution failed for {sig.ticker}: {e}", exc_info=True)
+
+    await finalize_cycle(None if allocations else "No trades were allocated for execution.")
+    await send_scan_summary(None if allocations else "No trades were allocated for execution.")
+
+    logger.info("=== Scan cycle complete ===")

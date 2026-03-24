@@ -29,10 +29,39 @@ from core.models import Bar, OptionQuote, Timeframe, MarketDataStage
 from data.brokers import BrokerCapabilityError, active_broker
 from data.ibkr_connector import ibkr
 from db.connection import db
+from strategy.options_policy import resolve_options_policy
 
 logger = logging.getLogger(__name__)
 
 _IBKR_ANALYSIS_CONNECT_COOLDOWN_SEC = 300
+
+
+def _resolve_active_option_scan_profile() -> dict[str, float | int]:
+    if settings.trade_mode == "options":
+        policy = resolve_options_policy(settings_obj=settings)
+        return {
+            "min_dte": policy.min_dte,
+            "max_dte": policy.max_dte,
+            "preferred_dte_min": policy.preferred_dte_min,
+            "preferred_dte_max": policy.preferred_dte_max,
+            "delta_min": policy.delta_min,
+            "delta_max": policy.delta_max,
+            "max_spread_pct": policy.max_spread_pct,
+            "max_spread_abs_floor": policy.max_spread_abs_floor,
+            "max_spread_abs_mid_multiplier": policy.max_spread_abs_mid_multiplier,
+        }
+
+    return {
+        "min_dte": settings.options.min_dte,
+        "max_dte": settings.options.preferred_dte_max,
+        "preferred_dte_min": settings.options.preferred_dte_min,
+        "preferred_dte_max": settings.options.preferred_dte_max,
+        "delta_min": settings.options.delta_min,
+        "delta_max": settings.options.delta_max,
+        "max_spread_pct": settings.options.max_spread_pct,
+        "max_spread_abs_floor": settings.options.max_spread_abs,
+        "max_spread_abs_mid_multiplier": 0.0,
+    }
 
 
 class MarketDataPipeline:
@@ -80,6 +109,11 @@ class MarketDataPipeline:
         """
         if not self._is_alpaca_execution_broker():
             return None
+
+        # For Alpaca-managed workflows, keep analysis fully on Alpaca.
+        # Re-introducing IBKR here causes subscription noise and masks the
+        # actual broker-specific issues we want to validate.
+        return None
 
         now = datetime.now(timezone.utc)
         if (
@@ -130,6 +164,10 @@ class MarketDataPipeline:
     ]
 
     async def stage0_scanner_discovery(self) -> list[str]:
+        details = await self.stage0_scanner_discovery_details()
+        return details["tickers"]
+
+    async def stage0_scanner_discovery_details(self) -> dict[str, object]:
         """
         Use IBKR reqScannerSubscription() to discover candidates.
 
@@ -146,10 +184,12 @@ class MarketDataPipeline:
         watchlist instead.
         """
         all_tickers: set[str] = set()
+        source_bucket_counts: dict[str, int] = {}
         scanner_broker = await self._get_ibkr_analysis_broker() or active_broker
 
         for cfg in self._SCANNER_CONFIGS:
             scan_code = cfg["scanCode"]
+            source_key = scan_code.lower()
             try:
                 logger.info(
                     f"Stage 0: requesting scanner '{scan_code}' "
@@ -161,23 +201,28 @@ class MarketDataPipeline:
                     number_of_rows=cfg["numberOfRows"],
                 )
 
-                count = 0
+                source_tickers: set[str] = set()
                 for item in results:
                     if item.symbol:
                         all_tickers.add(item.symbol)
-                        count += 1
+                        source_tickers.add(item.symbol)
+
+                count = len(source_tickers)
+                source_bucket_counts[source_key] = count
 
                 logger.info(
                     f"Stage 0: scanner '{scan_code}' returned {count} tickers"
                 )
 
             except BrokerCapabilityError as e:
+                source_bucket_counts[source_key] = 0
                 logger.warning(
                     f"Stage 0: scanner '{scan_code}' not supported by "
                     f"{scanner_broker.__class__.__name__}: {e}"
                 )
                 continue
             except Exception as e:
+                source_bucket_counts[source_key] = 0
                 logger.error(
                     f"Stage 0: scanner '{scan_code}' failed via "
                     f"{scanner_broker.__class__.__name__}: {e}"
@@ -189,7 +234,10 @@ class MarketDataPipeline:
             f"Stage 0 complete: {len(ticker_list)} unique tickers "
             f"from {len(self._SCANNER_CONFIGS)} scanners"
         )
-        return ticker_list
+        return {
+            "tickers": ticker_list,
+            "source_bucket_counts": source_bucket_counts,
+        }
 
     # ================================================================
     # Stage 1 — Snapshot scan
@@ -214,45 +262,71 @@ class MarketDataPipeline:
     async def _stage1_ibkr_preferred(self, tickers: list[str], analysis_broker) -> list[dict]:
         """Prefer IBKR snapshots for analysis, then fill gaps from Alpaca."""
         scan_size = settings.ibkr.snapshot_scan_size
-        symbols = tickers[:scan_size]
+        merged: dict[str, dict] = {}
 
         logger.info(
-            f"Stage 1 (Hybrid): Prefer IBKR snapshots for {len(symbols)} tickers, "
-            "fallback to Alpaca for misses"
+            f"Stage 1 (Hybrid): Prefer IBKR snapshots for {len(tickers)} tickers, "
+            f"fallback to Alpaca for misses, in batches of {scan_size}"
         )
 
-        ibkr_rows: list[dict] = []
-        try:
-            ibkr_raw = await analysis_broker.get_snapshots(symbols)
-            ibkr_rows = self._build_snapshot_rows(ibkr_raw)
-        except Exception as e:
-            logger.warning(f"Stage 1 (Hybrid): IBKR snapshot fetch failed: {e}")
+        for start in range(0, len(tickers), scan_size):
+            symbols = tickers[start:start + scan_size]
+            ibkr_rows: list[dict] = []
+            try:
+                ibkr_raw = await analysis_broker.get_snapshots(symbols)
+                ibkr_rows = self._build_snapshot_rows(ibkr_raw)
+            except Exception as e:
+                logger.warning(f"Stage 1 (Hybrid): IBKR snapshot fetch failed: {e}")
 
-        merged = {row["ticker"]: row for row in ibkr_rows if row.get("last") and row["last"] > 0}
-        missing = [symbol for symbol in symbols if symbol not in merged]
+            batch_rows = {
+                row["ticker"]: row for row in ibkr_rows if row.get("last") and row["last"] > 0
+            }
+            missing = [symbol for symbol in symbols if symbol not in batch_rows]
 
-        if missing:
-            logger.info(f"Stage 1 (Hybrid): {len(missing)} tickers missing from IBKR, falling back to Alpaca")
-            alpaca_rows = await self._stage1_alpaca(missing)
-            for row in alpaca_rows:
-                if row.get("last") and row["last"] > 0:
-                    merged[row["ticker"]] = row
+            if missing:
+                logger.info(
+                    f"Stage 1 (Hybrid): {len(missing)} tickers missing from IBKR, "
+                    "falling back to Alpaca"
+                )
+                alpaca_rows = await self._stage1_alpaca(missing)
+                for row in alpaca_rows:
+                    if row.get("last") and row["last"] > 0:
+                        batch_rows[row["ticker"]] = row
 
-        results = [merged[symbol] for symbol in symbols if symbol in merged]
+            for symbol in symbols:
+                if symbol in batch_rows:
+                    merged[symbol] = batch_rows[symbol]
+
+        results = [merged[symbol] for symbol in tickers if symbol in merged]
         logger.info(
-            f"Stage 1 complete: {len(results)}/{len(symbols)} snapshots "
+            f"Stage 1 complete: {len(results)}/{len(tickers)} snapshots "
             "(IBKR preferred, Alpaca fallback)"
         )
         return results
 
     async def _stage1_alpaca(self, tickers: list[str]) -> list[dict]:
-        """Alpaca REST snapshot — single batch call, no streaming needed."""
+        """Alpaca REST snapshots in batches so all candidates get priced."""
         scan_size = settings.ibkr.snapshot_scan_size
-        symbols = tickers[:scan_size]
+        results: list[dict] = []
 
-        logger.info(f"Stage 1 (Alpaca): Scanning {len(symbols)} tickers via REST snapshots")
-        raw = await active_broker.get_snapshots(symbols)
-        results = self._build_snapshot_rows(raw)
+        logger.info(
+            f"Stage 1 (Alpaca): Scanning {len(tickers)} tickers via REST snapshots "
+            f"in batches of {scan_size}"
+        )
+        for start in range(0, len(tickers), scan_size):
+            symbols = tickers[start:start + scan_size]
+            try:
+                raw = await active_broker.get_snapshots(symbols)
+            except Exception as e:
+                logger.warning(
+                    "Stage 1 (Alpaca): snapshot batch failed for %s tickers starting at %s: %s",
+                    len(symbols),
+                    start,
+                    e,
+                )
+                continue
+            results.extend(self._build_snapshot_rows(raw))
+
         logger.info(f"Stage 1 complete: {len(results)}/{len(tickers)} snapshots (Alpaca)")
         return results
 
@@ -543,10 +617,11 @@ class MarketDataPipeline:
         direction = candidate.get("direction")
         right = "C" if str(direction) in ("Direction.LONG", "LONG") else "P"
 
-        min_dte = settings.options.min_dte        # 7
-        max_dte = settings.options.preferred_dte_max if hasattr(settings.options, "preferred_dte_max") else 45
-        preferred_min = 14
-        preferred_max = 30
+        profile = _resolve_active_option_scan_profile()
+        min_dte = int(profile["min_dte"])
+        max_dte = int(profile["max_dte"])
+        preferred_min = int(profile["preferred_dte_min"])
+        preferred_max = int(profile["preferred_dte_max"])
 
         today = date.today()
         results = []
@@ -621,13 +696,18 @@ class MarketDataPipeline:
 
     def _passes_qualification(self, quote: OptionQuote) -> bool:
         """Check if an option quote passes basic qualification filters."""
+        profile = _resolve_active_option_scan_profile()
+        effective_max_spread_abs = max(
+            float(profile["max_spread_abs_floor"]),
+            quote.mid * float(profile["max_spread_abs_mid_multiplier"]),
+        )
         return (
-            abs(quote.delta) >= settings.options.delta_min
-            and abs(quote.delta) <= settings.options.delta_max
-            and quote.dte >= settings.options.min_dte
-            and quote.dte <= settings.options.preferred_dte_max
-            and quote.spread_pct <= settings.options.max_spread_pct
-            and quote.spread <= settings.options.max_spread_abs
+            abs(quote.delta) >= float(profile["delta_min"])
+            and abs(quote.delta) <= float(profile["delta_max"])
+            and quote.dte >= int(profile["min_dte"])
+            and quote.dte <= int(profile["max_dte"])
+            and quote.spread_pct <= float(profile["max_spread_pct"])
+            and quote.spread <= effective_max_spread_abs
         )
 
     def _rank_candidates(self, snapshots: list[dict]) -> list[dict]:

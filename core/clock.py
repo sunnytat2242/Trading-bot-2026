@@ -24,19 +24,44 @@ from typing import Optional
 from zoneinfo import ZoneInfo
 
 import pandas as pd
+from config.settings import settings
 
 logger = logging.getLogger(__name__)
 
 # ---- Exchange calendar (primary source) ----
-try:
-    import exchange_calendars as xcals
-    _NYSE_CAL = xcals.get_calendar("XNYS")
-    _USE_XCALS = True
-    logger.info("exchange_calendars loaded — using NYSE calendar for holidays/early closes")
-except ImportError:
-    _NYSE_CAL = None
-    _USE_XCALS = False
-    logger.warning("exchange_calendars not installed — using hardcoded holiday sets (update annually!)")
+_NYSE_CAL = None
+_USE_XCALS: Optional[bool] = None
+
+
+def _get_nyse_calendar():
+    """
+    Lazily initialize exchange_calendars.
+
+    Import-time initialization can block startup, so only load the calendar
+    when a clock method actually needs it.
+    """
+    global _NYSE_CAL, _USE_XCALS
+
+    if _USE_XCALS is False:
+        return None
+    if _NYSE_CAL is not None:
+        return _NYSE_CAL
+
+    try:
+        import exchange_calendars as xcals
+
+        _NYSE_CAL = xcals.get_calendar("XNYS")
+        _USE_XCALS = True
+        logger.info("exchange_calendars loaded — using NYSE calendar for holidays/early closes")
+        return _NYSE_CAL
+    except ImportError:
+        _USE_XCALS = False
+        logger.warning("exchange_calendars not installed — using hardcoded holiday sets (update annually!)")
+        return None
+    except Exception as e:
+        _USE_XCALS = False
+        logger.warning(f"exchange_calendars unavailable at runtime ({e}) — using hardcoded holiday sets")
+        return None
 
 # ---- Fallback: hardcoded holidays (used when exchange_calendars unavailable) ----
 # US market holidays through 2027 (NYSE/NASDAQ)
@@ -110,12 +135,13 @@ class MarketClock:
 
     def is_holiday(self, d: Optional[date] = None) -> bool:
         d = d or self.today_et()
-        if _USE_XCALS:
+        nyse_cal = _get_nyse_calendar()
+        if nyse_cal is not None:
             ts = pd.Timestamp(d)
             # is_session returns False for weekends too, so check weekday first
             if d.weekday() >= 5:
                 return False  # weekends aren't "holidays"
-            return not _NYSE_CAL.is_session(ts)
+            return not nyse_cal.is_session(ts)
         return d in _HOLIDAYS
 
     def is_weekend(self, d: Optional[date] = None) -> bool:
@@ -124,21 +150,23 @@ class MarketClock:
 
     def is_trading_day(self, d: Optional[date] = None) -> bool:
         d = d or self.today_et()
-        if _USE_XCALS:
+        nyse_cal = _get_nyse_calendar()
+        if nyse_cal is not None:
             try:
-                return _NYSE_CAL.is_session(pd.Timestamp(d))
+                return nyse_cal.is_session(pd.Timestamp(d))
             except Exception:
                 pass  # fall through to manual check
         return not self.is_weekend(d) and not self.is_holiday(d)
 
     def is_early_close(self, d: Optional[date] = None) -> bool:
         d = d or self.today_et()
-        if _USE_XCALS:
+        nyse_cal = _get_nyse_calendar()
+        if nyse_cal is not None:
             try:
                 ts = pd.Timestamp(d)
-                if not _NYSE_CAL.is_session(ts):
+                if not nyse_cal.is_session(ts):
                     return False
-                close_time = _NYSE_CAL.session_close(ts)
+                close_time = nyse_cal.session_close(ts)
                 # Normal close is 16:00 ET (21:00 UTC in winter, 20:00 UTC in summer)
                 # Early close is 13:00 ET — check if close hour in ET is before 16
                 close_et = close_time.tz_convert(ET)
@@ -149,11 +177,12 @@ class MarketClock:
 
     def market_close_time(self, d: Optional[date] = None) -> time:
         d = d or self.today_et()
-        if _USE_XCALS:
+        nyse_cal = _get_nyse_calendar()
+        if nyse_cal is not None:
             try:
                 ts = pd.Timestamp(d)
-                if _NYSE_CAL.is_session(ts):
-                    close_time = _NYSE_CAL.session_close(ts)
+                if nyse_cal.is_session(ts):
+                    close_time = nyse_cal.session_close(ts)
                     close_et = close_time.tz_convert(ET)
                     return time(close_et.hour, close_et.minute)
             except Exception:
@@ -208,6 +237,8 @@ class MarketClock:
         close = self.market_close_time(now_et.date())
         cutoff_min = (close.hour * 60 + close.minute) - self.no_trade_close_min
         cutoff = time(cutoff_min // 60, cutoff_min % 60)
+        if settings.is_paper and getattr(settings, "paper_test_ignore_close_window", False):
+            return False
         return t >= cutoff
 
     def is_no_trade_zone(self, now: Optional[datetime] = None) -> bool:

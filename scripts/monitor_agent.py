@@ -139,7 +139,6 @@ class MonitorAgent:
         self.queries = MonitoringQueries()
         self.log_tails = [
             LogTail(LOG_DIR / "run_paper.log"),
-            LogTail(PROJECT_ROOT / "trading_bot.log"),
             LogTail(LOG_DIR / "scheduler.log"),
         ]
         self.traded = Counter()
@@ -178,6 +177,7 @@ class MonitorAgent:
         daily = await self.queries.get_daily_summary()
         open_positions = await self.queries.get_open_positions()
         health = await self.queries.get_system_health()
+        latest_cycle = await self.queries.get_latest_scan_cycle()
 
         skipped_top = ", ".join(
             f"{gate}={count}" for gate, count in self.skipped.most_common(3)
@@ -189,14 +189,25 @@ class MonitorAgent:
             f"{reason}={count}" for reason, count in self.exited.most_common(3)
         ) or "none"
 
+        latest_cycle_summary = "none"
+        if latest_cycle:
+            latest_cycle_summary = (
+                f"scanner={latest_cycle['scanner_count']}, "
+                f"gate={latest_cycle['gate_pass_count']}, "
+                f"ai={latest_cycle['ai_approved_count']}, "
+                f"executed={latest_cycle['trades_executed_count']}"
+            )
+
         return (
             "Monitor Summary\n"
+            f"Service: {health.get('service_status', 'unknown')}\n"
             f"Trades today: {daily.get('trade_count', 0)}\n"
             f"Open positions: {len(open_positions)}\n"
             f"Realized PnL: {daily.get('realized_pnl', 0)}\n"
             f"Top traded: {traded_top}\n"
             f"Top skipped: {skipped_top}\n"
             f"Top exits: {exited_top}\n"
+            f"Latest cycle: {latest_cycle_summary}\n"
             f"Recent warnings/errors: {health.get('recent_errors_1h', 0)} db, {self.warnings} log"
         )
 

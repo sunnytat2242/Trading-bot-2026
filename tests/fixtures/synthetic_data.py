@@ -31,9 +31,16 @@ def generate_bars(
     rng = random.Random(seed)
     bars = []
     price = base_price
-    start_time = datetime(2026, 1, 2, 14, 30, tzinfo=timezone.utc)  # 9:30 AM ET
+    # Start on a known trading day (Friday Jan 2, 2026 — 9:30 AM ET)
+    bar_time = datetime(2026, 1, 2, 14, 30, tzinfo=timezone.utc)
 
     for i in range(n):
+        # Advance one trading day for each bar after the first
+        if i > 0:
+            bar_time += timedelta(days=1)
+            while bar_time.weekday() >= 5:
+                bar_time += timedelta(days=1)
+
         # Random walk with slight upward drift + mean reversion
         drift = 0.0002  # slight bullish bias
         mean_rev = (base_price - price) / base_price * 0.01
@@ -56,11 +63,6 @@ def generate_bars(
 
         # Approximate VWAP
         vwap = (high + low + close_price) / 3
-
-        bar_time = start_time + timedelta(days=i)
-        # Skip weekends
-        while bar_time.weekday() >= 5:
-            bar_time += timedelta(days=1)
 
         bars.append(Bar(
             instrument_id=instrument_id,

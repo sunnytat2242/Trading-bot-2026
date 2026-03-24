@@ -17,6 +17,7 @@ from typing import Any, Optional
 
 from config.settings import settings
 from core.models import Signal, RiskState, Direction
+from strategy.options_policy import is_aggressive_paper_options_mode, resolve_options_policy
 
 logger = logging.getLogger(__name__)
 
@@ -74,6 +75,7 @@ class PortfolioConstructor:
         approved_signals: list[tuple],  # list of (Signal, AIVerdictResult) tuples
         risk_state: RiskState,
         account_value: float,
+        max_risk_pct: Optional[float] = None,
     ) -> list[AllocationResult]:
         """
         Rank and allocate capital to AI-approved signals.
@@ -114,10 +116,12 @@ class PortfolioConstructor:
             )
             return []
 
-        max_open = settings.risk.max_open_positions
-        max_sector = settings.risk.max_per_sector
-        beta_cap = settings.risk.portfolio_beta_cap
-        max_risk_pct = settings.risk.max_risk_per_trade_pct
+        max_open, max_sector, beta_cap = resolve_active_portfolio_limits()
+        resolved_max_risk_pct = (
+            settings.risk.max_risk_per_trade_pct
+            if max_risk_pct is None
+            else max_risk_pct
+        )
 
         # Track constraints as we allocate
         current_open = risk_state.open_positions
@@ -138,6 +142,9 @@ class PortfolioConstructor:
                 continue
 
         scored.sort(key=lambda x: x[0], reverse=True)
+        relaxed_aggressive_paper = is_aggressive_paper_options_mode(settings_obj=settings)
+        if relaxed_aggressive_paper:
+            scored = _interleave_by_thesis_direction(scored)
         logger.info(
             f"Portfolio constructor: {len(scored)} candidates scored, "
             f"{current_open}/{max_open} positions open"
@@ -165,7 +172,7 @@ class PortfolioConstructor:
             # Use the regime fingerprint sector if available, else "Unknown"
             sector = signal.fingerprint.get("gics_sector", "Unknown")
             sector_count = sector_counts.get(sector, 0)
-            if sector_count >= max_sector:
+            if not relaxed_aggressive_paper and sector_count >= max_sector:
                 logger.debug(
                     f"Skip {ticker}: sector '{sector}' at limit "
                     f"({sector_count}/{max_sector})"
@@ -174,7 +181,7 @@ class PortfolioConstructor:
 
             # Constraint 3: portfolio beta cap
             candidate_beta = signal.fingerprint.get("beta", 1.0)
-            if current_beta + abs(candidate_beta) > beta_cap:
+            if not relaxed_aggressive_paper and current_beta + abs(candidate_beta) > beta_cap:
                 logger.debug(
                     f"Skip {ticker}: portfolio beta {current_beta:.2f} + "
                     f"{abs(candidate_beta):.2f} would exceed cap {beta_cap}"
@@ -182,7 +189,7 @@ class PortfolioConstructor:
                 continue
 
             # Constraint 4: available capital
-            risk_budget = account_value * max_risk_pct * size_mult
+            risk_budget = account_value * resolved_max_risk_pct * size_mult
             if total_allocated + risk_budget > account_value:
                 logger.debug(
                     f"Skip {ticker}: insufficient capital "
@@ -225,3 +232,36 @@ class PortfolioConstructor:
 
 # ---- Singleton ----
 portfolio_constructor = PortfolioConstructor()
+
+
+def resolve_active_portfolio_limits() -> tuple[int, int, float]:
+    """Return the portfolio caps for the active trade mode."""
+    max_open = settings.risk.max_open_positions
+    max_sector = settings.risk.max_per_sector
+    beta_cap = settings.risk.portfolio_beta_cap
+
+    if settings.trade_mode == "options":
+        policy = resolve_options_policy(settings_obj=settings)
+        max_open = policy.max_open_positions
+        max_sector = policy.max_per_sector
+        beta_cap = policy.portfolio_beta_cap
+
+    return max_open, max_sector, beta_cap
+
+
+def _interleave_by_thesis_direction(
+    scored: list[tuple[float, Signal, int]],
+) -> list[tuple[float, Signal, int]]:
+    """Alternate bullish and bearish candidates to avoid one-sided clustering."""
+    bullish = [item for item in scored if item[1].resolved_thesis_direction == Direction.LONG]
+    bearish = [item for item in scored if item[1].resolved_thesis_direction == Direction.SHORT]
+    if not bullish or not bearish:
+        return scored
+
+    interleaved: list[tuple[float, Signal, int]] = []
+    while bullish or bearish:
+        if bullish:
+            interleaved.append(bullish.pop(0))
+        if bearish:
+            interleaved.append(bearish.pop(0))
+    return interleaved

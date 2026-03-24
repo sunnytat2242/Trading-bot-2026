@@ -10,11 +10,13 @@ PROJECT_DIR="$(cd "$(dirname "$0")" && pwd)"
 VENV="$PROJECT_DIR/.venv/bin/python3"
 BOT_SCRIPT="$PROJECT_DIR/scripts/telegram_bot.py"
 LOG_DIR="$PROJECT_DIR/logs"
+ARCHIVE_DIR="$LOG_DIR/archive"
 LOG_FILE="$LOG_DIR/telegram_bot.log"
 PID_FILE="$LOG_DIR/telegram_bot.pid"
 
 # Ensure logs directory exists
 mkdir -p "$LOG_DIR"
+mkdir -p "$ARCHIVE_DIR"
 
 # ---- Colors ----
 RED='\033[0;31m'
@@ -69,6 +71,26 @@ get_pid() {
     pgrep -f "telegram_bot.py" 2>/dev/null | head -1 || true
 }
 
+rotate_log() {
+    local log_path="$1"
+    local base_name
+    local timestamp
+    local archive_path
+
+    if [[ ! -f "$log_path" || ! -s "$log_path" ]]; then
+        : > "$log_path"
+        return 0
+    fi
+
+    base_name=$(basename "$log_path" .log)
+    timestamp=$(date +"%Y%m%d_%H%M%S")
+    archive_path="$ARCHIVE_DIR/${base_name}_${timestamp}.log"
+
+    mv "$log_path" "$archive_path"
+    : > "$log_path"
+    echo -e "${CYAN}Archived log:${NC} $archive_path"
+}
+
 cmd_start() {
     local pid
     pid=$(get_pid)
@@ -78,7 +100,8 @@ cmd_start() {
     fi
 
     echo -e "${CYAN}Starting Telegram bot...${NC}"
-    nohup "$VENV" "$BOT_SCRIPT" >> "$LOG_FILE" 2>&1 &
+    rotate_log "$LOG_FILE"
+    nohup "$VENV" "$BOT_SCRIPT" > "$LOG_FILE" 2>&1 &
     local new_pid=$!
     echo "$new_pid" > "$PID_FILE"
     sleep 2
@@ -290,34 +313,120 @@ asyncio.run(check())
 # ---- Trading bot commands ----
 
 PAPER_LOG="$LOG_DIR/run_paper.log"
+PAPER_ERR_LOG="$LOG_DIR/run_paper.err.log"
 PAPER_PID="$LOG_DIR/run_paper.pid"
+PAPER_LOCK="$LOG_DIR/run_paper.lock"
+PAPER_STATE="$LOG_DIR/run_paper.state"
+PAPER_LAUNCHER="$PROJECT_DIR/scripts/launch_run_paper_detached.py"
 
-cmd_trade_start() {
-    # Check if already running
+is_live_trade_pid() {
+    local pid="${1:-}"
+    [[ -n "$pid" ]] || return 1
+    kill -0 "$pid" 2>/dev/null || return 1
+    ps -p "$pid" -o command= 2>/dev/null | grep -q "scripts/run_paper.py"
+}
+
+get_trade_pid() {
+    local pid=""
+
     if [[ -f "$PAPER_PID" ]]; then
-        local pid
-        pid=$(cat "$PAPER_PID")
-        if kill -0 "$pid" 2>/dev/null; then
-            echo -e "${YELLOW}Trading bot already running (PID: $pid)${NC}"
+        pid=$(tr -d '[:space:]' < "$PAPER_PID")
+        if is_live_trade_pid "$pid"; then
+            echo "$pid"
             return 0
         fi
         rm -f "$PAPER_PID"
     fi
 
-    # Check IBKR TWS
-    if ! nc -z 127.0.0.1 7497 2>/dev/null; then
-        echo -e "${RED}IBKR TWS not reachable on port 7497. Start TWS first.${NC}"
-        return 1
+    if [[ -f "$PAPER_LOCK" ]]; then
+        pid=$(tr -d '[:space:]' < "$PAPER_LOCK")
+        if is_live_trade_pid "$pid"; then
+            echo "$pid" > "$PAPER_PID"
+            echo "$pid"
+            return 0
+        fi
     fi
 
-    echo -e "${CYAN}Starting trading bot (paper mode)...${NC}"
-    nohup "$VENV" "$PROJECT_DIR/scripts/run_paper.py" >> "$PAPER_LOG" 2>&1 &
-    local new_pid=$!
-    echo "$new_pid" > "$PAPER_PID"
-    sleep 3
+    pid=$(pgrep -f "/scripts/run_paper.py" 2>/dev/null | head -1 || true)
+    if is_live_trade_pid "$pid"; then
+        echo "$pid" > "$PAPER_PID"
+        echo "$pid"
+        return 0
+    fi
 
-    if kill -0 "$new_pid" 2>/dev/null; then
-        echo -e "${GREEN}Trading bot started (PID: $new_pid)${NC}"
+    return 1
+}
+
+get_trade_state_status() {
+    if [[ ! -f "$PAPER_STATE" ]]; then
+        return 1
+    fi
+    "$VENV" - <<PY 2>/dev/null
+import json
+from pathlib import Path
+path = Path("$PAPER_STATE")
+try:
+    data = json.loads(path.read_text())
+    print(data.get("status", "unknown"))
+except Exception:
+    pass
+PY
+}
+
+cmd_trade_start() {
+    local pid=""
+
+    # Check if already running
+    if pid=$(get_trade_pid); then
+        echo -e "${YELLOW}Trading bot already running (PID: $pid)${NC}"
+        return 0
+    fi
+
+
+    echo -e "${CYAN}Starting trading bot (paper mode)...${NC}"
+    rotate_log "$PAPER_LOG"
+    : > "$PAPER_ERR_LOG"
+    rm -f "$PAPER_STATE"
+    if [[ ! -f "$PAPER_LAUNCHER" ]]; then
+        echo -e "${RED}Detached launcher not found: $PAPER_LAUNCHER${NC}"
+        return 1
+    fi
+    local launcher_pid
+    launcher_pid=$("$VENV" "$PAPER_LAUNCHER" "$VENV" "$PROJECT_DIR/scripts/run_paper.py" "$PAPER_LOG" "$PAPER_ERR_LOG")
+    if [[ -n "$launcher_pid" ]]; then
+        echo "$launcher_pid" > "$PAPER_PID"
+    fi
+
+    local started_pid=""
+    local state_status=""
+    for _ in {1..60}; do
+        sleep 1
+        if started_pid=$(get_trade_pid); then
+            state_status=$(get_trade_state_status || true)
+            if [[ "$state_status" == "ready" ]]; then
+                break
+            fi
+        fi
+    done
+
+    if [[ -z "$started_pid" ]]; then
+        started_pid=$(get_trade_pid || true)
+    fi
+    if [[ -z "$state_status" ]]; then
+        state_status=$(get_trade_state_status || true)
+    fi
+
+    if [[ -n "$started_pid" && "$state_status" == "ready" ]]; then
+        echo -e "${GREEN}Trading bot started (PID: $started_pid)${NC}"
+        echo -e "Logs: $PAPER_LOG"
+        echo ""
+        echo -e "${CYAN}Monitor with:${NC}"
+        echo "  ./manage.sh trade-logs    # live log tail"
+        echo "  ./manage.sh trade-status  # process status"
+        echo "  ./manage.sh trade-stop    # stop trading"
+    elif [[ -n "$started_pid" ]]; then
+        echo "$started_pid" > "$PAPER_PID"
+        echo -e "${YELLOW}Trading bot is running (PID: $started_pid), but readiness is still '${state_status:-unknown}'.${NC}"
         echo -e "Logs: $PAPER_LOG"
         echo ""
         echo -e "${CYAN}Monitor with:${NC}"
@@ -325,29 +434,25 @@ cmd_trade_start() {
         echo "  ./manage.sh trade-status  # process status"
         echo "  ./manage.sh trade-stop    # stop trading"
     else
+        rm -f "$PAPER_PID"
         echo -e "${RED}Trading bot failed to start. Check logs:${NC}"
+        if [[ -f "$PAPER_STATE" ]]; then
+            echo -e "${CYAN}Runtime state:${NC}"
+            cat "$PAPER_STATE"
+        fi
+        if [[ -s "$PAPER_ERR_LOG" ]]; then
+            echo -e "${CYAN}stderr:${NC}"
+            tail -20 "$PAPER_ERR_LOG"
+        fi
         tail -20 "$PAPER_LOG"
         return 1
     fi
 }
 
 cmd_trade_stop() {
-    if [[ ! -f "$PAPER_PID" ]]; then
-        # Try to find by process name
-        local pid
-        pid=$(pgrep -f "run_paper.py" 2>/dev/null | head -1 || true)
-        if [[ -z "$pid" ]]; then
-            echo -e "${YELLOW}Trading bot is not running${NC}"
-            return 0
-        fi
-    else
-        local pid
-        pid=$(cat "$PAPER_PID")
-    fi
-
-    if ! kill -0 "$pid" 2>/dev/null; then
-        echo -e "${YELLOW}Trading bot is not running (stale PID)${NC}"
-        rm -f "$PAPER_PID"
+    local pid=""
+    if ! pid=$(get_trade_pid); then
+        echo -e "${YELLOW}Trading bot is not running${NC}"
         return 0
     fi
 
@@ -367,6 +472,7 @@ cmd_trade_stop() {
     fi
 
     rm -f "$PAPER_PID"
+    rm -f "$PAPER_STATE"
     echo -e "${GREEN}Trading bot stopped${NC}"
 }
 
@@ -378,16 +484,7 @@ cmd_trade_restart() {
 
 cmd_trade_status() {
     local pid=""
-    if [[ -f "$PAPER_PID" ]]; then
-        pid=$(cat "$PAPER_PID")
-        if ! kill -0 "$pid" 2>/dev/null; then
-            pid=""
-            rm -f "$PAPER_PID"
-        fi
-    fi
-    if [[ -z "$pid" ]]; then
-        pid=$(pgrep -f "run_paper.py" 2>/dev/null | head -1 || true)
-    fi
+    pid=$(get_trade_pid || true)
 
     echo -e "${CYAN}=== Trading Bot Status ===${NC}"
     echo ""
@@ -413,6 +510,12 @@ from core.clock import market_clock
 print(f'  Market:    {\"OPEN\" if market_clock.is_market_open() else \"CLOSED\"} (next: {market_clock.next_market_open().strftime(\"%H:%M ET\")})')
 print(f'  Tradeable: {\"YES\" if market_clock.is_tradeable() else \"NO\"}')
 " 2>/dev/null || true
+
+    local state_status=""
+    state_status=$(get_trade_state_status || true)
+    if [[ -n "$state_status" ]]; then
+        echo -e "  State:     ${state_status}"
+    fi
 
     # Last log lines
     if [[ -f "$PAPER_LOG" ]]; then

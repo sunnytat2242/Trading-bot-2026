@@ -8,6 +8,8 @@
 
 Command-line entry points for database initialization, historical data backfill, the main paper trading loop, daily scheduling/automation, pre-market intelligence, and interactive Telegram bot. Each script adds the project root to `sys.path` and runs the appropriate async workflow.
 
+Non-trivial agent changes to these operational scripts should follow [docs/agent_workflow_standard.md](/Users/sirichaparala/Desktop/Trading-bot-2026/docs/agent_workflow_standard.md), especially for scheduler, startup/shutdown, monitoring, and execution-path changes.
+
 ## Files
 
 ### `run_paper.py` — Main Paper Trading Entry Point

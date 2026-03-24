@@ -24,6 +24,8 @@ Usage:
 from __future__ import annotations
 
 import asyncio
+from collections import deque
+import html
 import logging
 from datetime import datetime, time, timedelta
 from typing import Any, Optional
@@ -35,6 +37,16 @@ from config.settings import settings
 from core.events import event_bus, EventType
 from core.clock import market_clock
 from monitoring.db_queries import monitoring_queries
+from monitoring.reporting import (
+    ScanSummaryView,
+    format_operator_snapshot,
+    render_position_heartbeat,
+    render_open_positions_block,
+    render_scan_summary,
+    render_shutdown_message,
+    render_startup_message,
+)
+from monitoring.service_health import OperatorSnapshot, monitoring_state
 
 logger = logging.getLogger(__name__)
 
@@ -45,6 +57,9 @@ RATE_LIMIT_SECONDS = 60
 
 # Health check interval during market hours (seconds)
 HEALTH_CHECK_INTERVAL = 300  # 5 minutes
+
+# Position heartbeat interval during market hours (seconds)
+POSITION_HEARTBEAT_INTERVAL = 900  # 15 minutes
 
 # Data gap threshold: alert if no bars collected for this many minutes
 DATA_GAP_THRESHOLD_MIN = 15
@@ -64,9 +79,12 @@ class TelegramAlerter:
         self._chat_id: str = ""
         self._enabled: bool = False
         self._health_task: Optional[asyncio.Task] = None
+        self._position_task: Optional[asyncio.Task] = None
         self._eod_task: Optional[asyncio.Task] = None
         self._last_alert_times: dict[str, datetime] = {}
         self._running: bool = False
+        self._ai_cycle_history: deque[dict[str, int]] = deque(maxlen=20)
+        self._last_ai_approval_at: Optional[datetime] = None
 
     # ── Lifecycle ─────────────────────────────────────────────────
 
@@ -108,6 +126,7 @@ class TelegramAlerter:
 
             # Start background loops
             self._health_task = asyncio.create_task(self._health_check_loop())
+            self._position_task = asyncio.create_task(self._position_heartbeat_loop())
             self._eod_task = asyncio.create_task(self._eod_summary_loop())
 
             logger.info("Telegram alerter started")
@@ -126,6 +145,13 @@ class TelegramAlerter:
             self._health_task.cancel()
             try:
                 await self._health_task
+            except asyncio.CancelledError:
+                pass
+
+        if self._position_task and not self._position_task.done():
+            self._position_task.cancel()
+            try:
+                await self._position_task
             except asyncio.CancelledError:
                 pass
 
@@ -170,7 +196,7 @@ class TelegramAlerter:
         try:
             await self._bot.send_message(
                 chat_id=self._chat_id,
-                text=text,
+                text=self._sanitize_html(text),
                 parse_mode="HTML",
             )
             self._last_alert_times[alert_type] = now
@@ -180,44 +206,176 @@ class TelegramAlerter:
             logger.error(f"Failed to send Telegram message: {e}")
             return False
 
+    def _sanitize_html(self, text: str) -> str:
+        """Escape dynamic HTML while preserving the small set of tags we use."""
+        placeholders = {
+            "<b>": "__TG_B_OPEN__",
+            "</b>": "__TG_B_CLOSE__",
+            "<i>": "__TG_I_OPEN__",
+            "</i>": "__TG_I_CLOSE__",
+            "<code>": "__TG_CODE_OPEN__",
+            "</code>": "__TG_CODE_CLOSE__",
+            "&amp;": "__TG_AMP__",
+        }
+
+        sanitized = text
+        for original, placeholder in placeholders.items():
+            sanitized = sanitized.replace(original, placeholder)
+
+        sanitized = html.escape(sanitized, quote=False)
+
+        for original, placeholder in placeholders.items():
+            sanitized = sanitized.replace(placeholder, original)
+
+        return sanitized
+
     async def send_startup_message(self):
         """Send bot startup notification."""
         now_et = datetime.now(ET)
-        market_status = (
-            "Market OPEN" if market_clock.is_market_open()
-            else "Pre-market" if market_clock.is_pre_market()
-            else "Market CLOSED"
-        )
-        next_open = market_clock.next_market_open()
-
-        msg = (
-            f"<b>Trading Bot Started</b>\n"
-            f"\n"
-            f"Mode: {settings.mode}\n"
-            f"Time: {now_et.strftime('%Y-%m-%d %H:%M ET')}\n"
-            f"Market: {market_status}\n"
-        )
-        if not market_clock.is_market_open():
-            msg += f"Next open: {next_open.strftime('%A %H:%M ET')}\n"
-
-        msg += f"\nAll systems initialized."
+        snapshot = await monitoring_state.build_operator_snapshot(include_positions=False)
+        msg = render_startup_message(snapshot, now_et)
         await self.send_message(msg, "startup")
 
     async def send_shutdown_message(self):
         """Send bot shutdown notification."""
         now_et = datetime.now(ET)
-        msg = (
-            f"<b>Trading Bot Shutting Down</b>\n"
-            f"\n"
-            f"Time: {now_et.strftime('%Y-%m-%d %H:%M ET')}\n"
-            f"\n"
-            f"<b>Action needed:</b> Restart the bot before next market open."
-        )
+        snapshot = await monitoring_state.build_operator_snapshot(include_positions=False)
+        msg = render_shutdown_message(snapshot, now_et)
         await self.send_message(msg, "shutdown")
+
+    async def send_scan_summary(
+        self,
+        *,
+        scanner_count: int,
+        merged_count: int,
+        minervini_passed: int,
+        approval_mode: str = "ai",
+        gate_passed: list[dict[str, Any]],
+        gate_blocked: list[dict[str, Any]],
+        ai_approved: list[dict[str, Any]],
+        ai_rejected: list[dict[str, Any]],
+        macro_blocked: list[dict[str, Any]],
+        trades_allocated: int,
+        source_bucket_counts: dict[str, int] | None = None,
+        db_backed_count: int = 0,
+        priced_count: int = 0,
+        ready_count: int = 0,
+        warming_count: int = 0,
+        unavailable_count: int = 0,
+        ai_queue_count: int = 0,
+        ai_queue_cap: int = 0,
+        ai_deferred_count: int = 0,
+        top_candidates_count: int = 0,
+        enriched_count: int = 0,
+        signals_built_count: int = 0,
+        ai_evaluated: int = 0,
+        ai_timeouts: int = 0,
+        scan_duration_ms: int = 0,
+        skipped_reason: str | None = None,
+    ) -> bool:
+        """Send a concise post-scan status update to Telegram."""
+        now_et = datetime.now(ET)
+        if approval_mode == "ai" and ai_approved:
+            self._last_ai_approval_at = now_et
+        if approval_mode == "ai" and ai_evaluated > 0:
+            self._ai_cycle_history.append({
+                "evaluated": ai_evaluated,
+                "timeouts": ai_timeouts,
+                "approved": len(ai_approved),
+            })
+
+        positions_summary = await self._build_positions_summary()
+        msg = render_scan_summary(
+            ScanSummaryView(
+                scanner_count=scanner_count,
+                merged_count=merged_count,
+                minervini_passed=minervini_passed,
+                approval_mode=approval_mode,
+                gate_passed=gate_passed,
+                gate_blocked=gate_blocked,
+                ai_approved=ai_approved,
+                ai_rejected=ai_rejected,
+                macro_blocked=macro_blocked,
+                trades_allocated=trades_allocated,
+                source_bucket_counts=source_bucket_counts,
+                db_backed_count=db_backed_count,
+                priced_count=priced_count,
+                ready_count=ready_count,
+                warming_count=warming_count,
+                unavailable_count=unavailable_count,
+                ai_queue_count=ai_queue_count,
+                ai_queue_cap=ai_queue_cap,
+                ai_deferred_count=ai_deferred_count,
+                top_candidates_count=top_candidates_count,
+                enriched_count=enriched_count,
+                signals_built_count=signals_built_count,
+                ai_evaluated=ai_evaluated,
+                ai_timeouts=ai_timeouts,
+                scan_duration_ms=scan_duration_ms,
+                skipped_reason=skipped_reason,
+                last_ai_approval_at=self._last_ai_approval_at,
+                ai_cycle_history=tuple(self._ai_cycle_history),
+                positions_summary=positions_summary,
+            ),
+            now_et,
+        )
+
+        return await self.send_message(msg[:4000], "scan_summary")
+
+    async def send_trade_error_alert(
+        self,
+        *,
+        trade_id: int,
+        contracts: int,
+        reason: str,
+        error: str,
+    ) -> bool:
+        """Send a focused alert when a trade execution fails."""
+        msg = (
+            f"<b>Trade Execution Error</b>\n"
+            f"\n"
+            f"Time: {datetime.now(ET).strftime('%H:%M:%S ET')}\n"
+            f"Trade ID: {trade_id}\n"
+            f"Contracts: {contracts}\n"
+            f"Reason: {reason}\n"
+            f"Error: {error}"
+        )
+        return await self.send_message(msg, f"trade_error_{trade_id}")
+
+    async def send_scan_error_alert(self, *, error: str) -> bool:
+        """Send a focused alert when a scan cycle fails hard."""
+        msg = (
+            f"<b>Scan Cycle Error</b>\n"
+            f"\n"
+            f"Time: {datetime.now(ET).strftime('%H:%M:%S ET')}\n"
+            f"Error: {error}"
+        )
+        return await self.send_message(msg, "scan_cycle_error")
+
+    def _get_field(self, obj: Any, key: str, default: Any = None) -> Any:
+        """Support dict-like and attribute-style broker payloads."""
+        if isinstance(obj, dict):
+            return obj.get(key, default)
+        return getattr(obj, key, default)
+
+    async def _build_positions_summary(self) -> str:
+        """Build a concise open-positions + P&L block from live broker state."""
+        try:
+            snapshot = await monitoring_state.build_operator_snapshot(include_positions=True)
+        except Exception as e:
+            logger.warning("Telegram position summary fetch failed: %s", e)
+            return ""
+        return format_operator_snapshot(snapshot)
 
     # ── Event handlers ────────────────────────────────────────────
 
     async def _on_connection_lost(self, data: Any):
+        await monitoring_state.record_event(
+            "ERROR",
+            "CONNECTION_LOST",
+            "Broker connection lost",
+            payload={"data": data if isinstance(data, dict) else str(data or "")},
+        )
         msg = (
             f"<b>IBKR Connection Lost</b>\n"
             f"\n"
@@ -231,6 +389,12 @@ class TelegramAlerter:
         await self.send_message(msg, "connection_lost")
 
     async def _on_connection_restored(self, data: Any):
+        await monitoring_state.record_event(
+            "INFO",
+            "CONNECTION_RESTORED",
+            "Broker connection restored",
+            payload={"data": data if isinstance(data, dict) else str(data or "")},
+        )
         msg = (
             f"<b>IBKR Connection Restored</b>\n"
             f"\n"
@@ -241,6 +405,12 @@ class TelegramAlerter:
 
     async def _on_kill_switch(self, data: Any):
         reason = data.get("reason", "unknown") if isinstance(data, dict) else str(data or "unknown")
+        await monitoring_state.record_event(
+            "CRITICAL",
+            "KILL_SWITCH_TRIGGERED",
+            f"Kill switch triggered: {reason}",
+            payload={"reason": reason},
+        )
         msg = (
             f"<b>KILL SWITCH TRIGGERED</b>\n"
             f"\n"
@@ -257,6 +427,12 @@ class TelegramAlerter:
         await self.send_message(msg, "kill_switch")
 
     async def _on_pdt_limit(self, data: Any):
+        await monitoring_state.record_event(
+            "WARNING",
+            "PDT_LIMIT_REACHED",
+            "PDT limit reached",
+            payload={"limit": settings.risk.pdt_limit},
+        )
         msg = (
             f"<b>PDT Limit Reached</b>\n"
             f"\n"
@@ -286,6 +462,12 @@ class TelegramAlerter:
         await self.send_message(msg, "regime_changed")
 
     async def _on_protect_mode(self, data: Any):
+        await monitoring_state.record_event(
+            "WARNING",
+            "PROTECT_MODE_ENTERED",
+            "Protect mode activated",
+            payload={"trigger": settings.risk.daily_protect_trigger_usd},
+        )
         msg = (
             f"<b>Protect Mode Activated</b>\n"
             f"\n"
@@ -298,6 +480,12 @@ class TelegramAlerter:
 
     async def _on_drawdown(self, data: Any):
         level = data.get("level", "?") if isinstance(data, dict) else str(data or "?")
+        await monitoring_state.record_event(
+            "WARNING",
+            "DRAWDOWN_ALERT",
+            f"Drawdown alert level {level}",
+            payload={"level": level},
+        )
         msg = (
             f"<b>Drawdown Alert</b>\n"
             f"\n"
@@ -440,7 +628,43 @@ class TelegramAlerter:
                 if not market_clock.is_market_open():
                     continue
 
-                # Check for data gaps
+                # DB health is always relevant.
+                health = await monitoring_queries.get_system_health()
+                await monitoring_state.write_heartbeat(
+                    "running" if health.get("db_ok", False) else "degraded",
+                    details={
+                        "market_open": market_clock.is_market_open(),
+                        "tradeable": market_clock.is_tradeable(),
+                        "recent_errors_1h": health.get("recent_errors_1h", 0),
+                    },
+                )
+                if not health.get("db_ok", False):
+                    await monitoring_state.record_event(
+                        "ERROR",
+                        "DB_UNREACHABLE",
+                        "Database health check failed",
+                        payload={"health": health},
+                    )
+                    msg = (
+                        f"<b>Database Unreachable</b>\n"
+                        f"\n"
+                        f"Time: {datetime.now(ET).strftime('%H:%M:%S ET')}\n"
+                        f"\n"
+                        f"<b>Action needed:</b>\n"
+                        f"1. Check Docker: <code>docker-compose ps</code>\n"
+                        f"2. Restart if needed: <code>docker-compose restart db</code>"
+                    )
+                    await self.send_message(msg, "db_down")
+                    continue
+
+                # Alpaca-managed workflows rely on live snapshots and
+                # account/position polling, not continuous bar persistence.
+                # A bars-table gap is therefore expected and should not alert.
+                if settings.broker == "alpaca":
+                    logger.debug("Skipping bar-gap alert for Alpaca workflow")
+                    continue
+
+                # Check for data gaps only in workflows that should be writing bars.
                 bars_recent = await monitoring_queries.get_bars_count_since(
                     DATA_GAP_THRESHOLD_MIN
                 )
@@ -461,21 +685,6 @@ class TelegramAlerter:
                     )
                     await self.send_message(msg, "data_gap")
 
-                elif bars_recent == -1:
-                    # Query itself failed — DB might be down
-                    health = await monitoring_queries.get_system_health()
-                    if not health.get("db_ok", False):
-                        msg = (
-                            f"<b>Database Unreachable</b>\n"
-                            f"\n"
-                            f"Time: {datetime.now(ET).strftime('%H:%M:%S ET')}\n"
-                            f"\n"
-                            f"<b>Action needed:</b>\n"
-                            f"1. Check Docker: <code>docker-compose ps</code>\n"
-                            f"2. Restart if needed: <code>docker-compose restart db</code>"
-                        )
-                        await self.send_message(msg, "db_down")
-
             except asyncio.CancelledError:
                 break
             except Exception as e:
@@ -483,6 +692,37 @@ class TelegramAlerter:
                 await asyncio.sleep(60)  # Back off on error
 
         logger.info("Health check loop stopped")
+
+    async def _position_heartbeat_loop(self):
+        """Send a periodic in-session status heartbeat with positions and P&L."""
+        logger.info("Position heartbeat loop started")
+
+        while self._running:
+            try:
+                await asyncio.sleep(POSITION_HEARTBEAT_INTERVAL)
+
+                if not self._running:
+                    break
+
+                if not market_clock.is_market_open():
+                    continue
+
+                snapshot = await monitoring_state.build_operator_snapshot(include_positions=True)
+                summary = format_operator_snapshot(snapshot)
+                if not summary:
+                    continue
+
+                now_et = datetime.now(ET)
+                msg = render_position_heartbeat(snapshot, now_et)
+                await self.send_message(msg[:4000], "position_heartbeat")
+
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                logger.error(f"Position heartbeat error: {e}", exc_info=True)
+                await asyncio.sleep(60)
+
+        logger.info("Position heartbeat loop stopped")
 
     # ── EOD summary loop ──────────────────────────────────────────
 
@@ -533,6 +773,7 @@ class TelegramAlerter:
     async def _send_eod_summary(self):
         """Build and send the end-of-day P&L sheet + summary."""
         summary = await monitoring_queries.get_daily_summary()
+        latest_cycle = summary.get("latest_cycle")
 
         if "error" in summary:
             msg = (
@@ -567,6 +808,11 @@ class TelegramAlerter:
             f"  Unrealized: {unrealized_icon}${unrealized:,.2f}\n"
             f"  <b>Total:     {pnl_icon}${total_pnl:,.2f}</b>\n"
         )
+        if summary.get("unrealized_pnl_source") == "broker_position_snapshots":
+            msg += "  Source: broker-truth (fresh)\n"
+        else:
+            status = summary.get("broker_truth_status", "unknown")
+            msg += f"  Source: daily_state fallback ({status})\n"
 
         # ── Part 2: Trade-by-Trade Breakdown ──
         trades = await monitoring_queries.get_todays_trades()
@@ -635,15 +881,7 @@ class TelegramAlerter:
         # ── Part 3: Open Positions ──
         open_positions = await monitoring_queries.get_open_positions()
         if open_positions:
-            msg += f"\n<b>Open Positions ({len(open_positions)}):</b>\n"
-            for p in open_positions:
-                opt = f" {p['option_type'].upper()[:1]}" if p["option_type"] else ""
-                strike = f"${p['strike']:.0f}" if p["strike"] else ""
-                msg += (
-                    f"  {p['ticker']}{opt} {strike} "
-                    f"{p['direction'].upper()[:1]} "
-                    f"{p['contracts']}x @ ${p['entry_price']:.2f}\n"
-                )
+            msg += "\n" + render_open_positions_block(open_positions) + "\n"
 
         # ── Part 4: Data Collection Stats ──
         msg += (
@@ -669,6 +907,44 @@ class TelegramAlerter:
             msg += f"\n<b>Flags:</b> {' | '.join(flags)}\n"
 
         msg += f"\n<b>Next trading day:</b> {tomorrow_str}"
+        if latest_cycle:
+            cycle_meta = latest_cycle.get("metadata") or {}
+            approval_mode = str(cycle_meta.get("approval_mode", "ai") or "ai")
+            approval_label = (
+                "Mechanical preflight"
+                if approval_mode == "mechanical_options"
+                else "AI"
+            )
+            source_counts = cycle_meta.get("source_bucket_counts") or {}
+            source_line = ""
+            if source_counts:
+                source_line = "  Sources " + " | ".join(
+                    f"{label} {count}" for label, count in source_counts.items()
+                ) + "\n"
+            ai_queue_line = (
+                f"{approval_label} queue {cycle_meta.get('ai_queue_count', 0)}/"
+                f"{cycle_meta.get('ai_queue_cap', 0)} | "
+            )
+            if cycle_meta.get("ai_deferred_count", 0):
+                ai_queue_line += f"Deferred {cycle_meta.get('ai_deferred_count', 0)} | "
+            msg += (
+                f"\n<b>Latest Cycle:</b>\n"
+                f"  Scanner {latest_cycle.get('scanner_count', 0)} | "
+                f"Merged {cycle_meta.get('merged_count', 0)} | "
+                f"Priced {latest_cycle.get('priced_count', 0)}\n"
+                f"{source_line}"
+                f"  Ready {cycle_meta.get('ready_count', 0)} | "
+                f"Warming {cycle_meta.get('warming_count', 0)} | "
+                f"Unavailable {cycle_meta.get('unavailable_count', 0)}\n"
+                f"  Minervini {latest_cycle.get('minervini_pass_count', 0)} | "
+                f"{ai_queue_line}"
+                f"Enriched {cycle_meta.get('enriched_count', 0)} | "
+                f"Built {cycle_meta.get('signals_built_count', 0)} | "
+                f"Gate {latest_cycle.get('gate_pass_count', 0)} | "
+                f"{approval_label} approved {latest_cycle.get('ai_approved_count', 0)} | "
+                f"Executed {latest_cycle.get('trades_executed_count', 0)}\n"
+                f"  Duration {cycle_meta.get('scan_duration_ms', 0)} ms\n"
+            )
 
         # ── Part 6: Action Items ──
         actions = []

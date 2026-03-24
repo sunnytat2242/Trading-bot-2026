@@ -30,6 +30,7 @@ SEED_INSTRUMENTS = [
     ("MSFT", "Microsoft Corp.", "Information Technology", "Systems Software"),
     ("AMZN", "Amazon.com Inc.", "Consumer Discretionary", "Internet & Direct Marketing"),
     ("NVDA", "NVIDIA Corp.", "Information Technology", "Semiconductors"),
+    ("GOOG", "Alphabet Inc. Class C", "Communication Services", "Interactive Media"),
     ("GOOGL", "Alphabet Inc. Class A", "Communication Services", "Interactive Media"),
     ("META", "Meta Platforms Inc.", "Communication Services", "Interactive Media"),
     ("TSLA", "Tesla Inc.", "Consumer Discretionary", "Automobile Manufacturers"),
@@ -47,10 +48,14 @@ SEED_INSTRUMENTS = [
     ("CRM", "Salesforce Inc.", "Information Technology", "Application Software"),
     ("ADBE", "Adobe Inc.", "Information Technology", "Application Software"),
     ("PYPL", "PayPal Holdings", "Financials", "Transaction Processing"),
-    ("SQ", "Block Inc.", "Financials", "Transaction Processing"),
+    ("XYZ", "Block Inc.", "Financials", "Transaction Processing"),
     ("SHOP", "Shopify Inc.", "Information Technology", "Application Software"),
     ("UBER", "Uber Technologies", "Industrials", "Ground Transportation"),
     ("COIN", "Coinbase Global", "Financials", "Financial Exchanges"),
+    ("MSTR", "Strategy Inc.", "Information Technology", "Application Software"),
+    ("ORCL", "Oracle Corp.", "Information Technology", "Application Software"),
+    ("PLTR", "Palantir Technologies Inc.", "Information Technology", "Application Software"),
+    ("ASML", "ASML Holding N.V.", "Information Technology", "Semiconductor Equipment"),
     ("XOM", "Exxon Mobil Corp.", "Energy", "Integrated Oil & Gas"),
     ("CVX", "Chevron Corp.", "Energy", "Integrated Oil & Gas"),
     ("LLY", "Eli Lilly and Co.", "Health Care", "Pharmaceuticals"),
@@ -79,6 +84,13 @@ SEED_INSTRUMENTS = [
 ]
 
 
+async def _missing_seed_tickers() -> set[str]:
+    seeded = {ticker for ticker, *_ in SEED_INSTRUMENTS}
+    rows = await db.fetch("SELECT ticker FROM instruments WHERE ticker = ANY($1::text[])", list(seeded))
+    present = {row["ticker"] for row in rows}
+    return seeded - present
+
+
 async def init_database():
     """Initialize database with schema and seed data."""
     await db.init()
@@ -92,8 +104,12 @@ async def init_database():
         count = await db.fetchval("SELECT COUNT(*) FROM instruments")
         logger.info(f"Database already initialized ({count} instruments)")
 
-        if count == 0:
-            logger.info("Instruments table empty — seeding...")
+        missing_tickers = await _missing_seed_tickers()
+        if missing_tickers:
+            logger.info(
+                "Instruments table missing %s seeded tickers — seeding missing instruments...",
+                len(missing_tickers),
+            )
             await _seed_instruments()
     else:
         logger.info("Running schema.sql...")
@@ -132,7 +148,10 @@ async def _seed_instruments():
             for ticker, name, sector, industry in SEED_INSTRUMENTS
         ],
     )
-    logger.info(f"Seeded {len(SEED_INSTRUMENTS)} instruments")
+    missing_after_seed = await _missing_seed_tickers()
+    if missing_after_seed:
+        raise RuntimeError(f"Seed verification failed; still missing: {sorted(missing_after_seed)}")
+    logger.info(f"Seeded/verified {len(SEED_INSTRUMENTS)} instruments")
 
 
 if __name__ == "__main__":

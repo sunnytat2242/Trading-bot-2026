@@ -23,8 +23,33 @@ from ib_insync import Contract, Option
 
 from config.settings import settings
 from core.models import OptionType, Direction
+from strategy.options_policy import resolve_options_policy
 
 logger = logging.getLogger(__name__)
+
+
+def _resolve_active_option_chain_profile() -> dict[str, float | int]:
+    if settings.trade_mode == "options":
+        policy = resolve_options_policy(settings_obj=settings)
+        return {
+            "min_dte": policy.min_dte,
+            "max_dte": policy.max_dte,
+            "preferred_dte_min": policy.preferred_dte_min,
+            "preferred_dte_max": policy.preferred_dte_max,
+            "delta_min": policy.delta_min,
+            "delta_max": policy.delta_max,
+            "target_delta": policy.target_delta,
+        }
+
+    return {
+        "min_dte": settings.options.min_dte,
+        "max_dte": settings.options.preferred_dte_max,
+        "preferred_dte_min": settings.options.preferred_dte_min,
+        "preferred_dte_max": settings.options.preferred_dte_max,
+        "delta_min": settings.options.delta_min,
+        "delta_max": settings.options.delta_max,
+        "target_delta": (settings.options.delta_min + settings.options.delta_max) / 2,
+    }
 
 
 # ---- Greeks computation via py_vollib (Black-Scholes-Merton) ----
@@ -184,7 +209,11 @@ async def get_chain(
     from data.ibkr_connector import ibkr
 
     if dte_range is None:
-        dte_range = (settings.options.preferred_dte_min, settings.options.preferred_dte_max)
+        profile = _resolve_active_option_chain_profile()
+        dte_range = (
+            int(profile["min_dte"]),
+            int(profile["max_dte"]),
+        )
 
     min_dte, max_dte = dte_range
     today = date.today()
@@ -339,10 +368,11 @@ async def select_strikes(
         with Greeks populated.
     """
     if target_delta is None:
-        target_delta = (settings.options.delta_min + settings.options.delta_max) / 2
+        target_delta = float(_resolve_active_option_chain_profile()["target_delta"])
 
-    delta_min = settings.options.delta_min
-    delta_max = settings.options.delta_max
+    profile = _resolve_active_option_chain_profile()
+    delta_min = float(profile["delta_min"])
+    delta_max = float(profile["delta_max"])
 
     # Filter to the right option type
     opt_type = OptionType.CALL if direction == Direction.LONG else OptionType.PUT

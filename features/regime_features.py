@@ -113,13 +113,49 @@ def _hurst_exponent(series: np.ndarray) -> float:
 
 
 def _adx(bars: list[Bar], period: int = 14) -> float:
-    """Average Directional Index — trend strength."""
+    """Average Directional Index — trend strength (0–100)."""
     if len(bars) < period + 1:
         return 0.0
 
-    # TODO: Full ADX implementation
-    # Placeholder returning simplified trend strength
-    closes = [b.close for b in bars]
-    returns = [abs(closes[i] - closes[i-1]) / closes[i-1]
-               for i in range(-period, 0)]
-    return float(np.mean(returns) * 1000)  # rough proxy
+    highs = np.array([b.high for b in bars])
+    lows = np.array([b.low for b in bars])
+    closes = np.array([b.close for b in bars])
+
+    # True Range
+    tr = np.maximum(
+        highs[1:] - lows[1:],
+        np.maximum(
+            np.abs(highs[1:] - closes[:-1]),
+            np.abs(lows[1:] - closes[:-1]),
+        ),
+    )
+
+    # Directional movement
+    up_move = highs[1:] - highs[:-1]
+    down_move = lows[:-1] - lows[1:]
+    plus_dm = np.where((up_move > down_move) & (up_move > 0), up_move, 0.0)
+    minus_dm = np.where((down_move > up_move) & (down_move > 0), down_move, 0.0)
+
+    # Wilder smoothing
+    def _wilder(arr: np.ndarray, p: int) -> np.ndarray:
+        smoothed = np.empty(len(arr))
+        smoothed[0] = arr[:p].sum()
+        for i in range(1, len(arr)):
+            smoothed[i] = smoothed[i - 1] - smoothed[i - 1] / p + arr[i]
+        return smoothed
+
+    atr_s = _wilder(tr, period)
+    plus_s = _wilder(plus_dm, period)
+    minus_s = _wilder(minus_dm, period)
+
+    with np.errstate(divide="ignore", invalid="ignore"):
+        plus_di = np.where(atr_s > 0, 100 * plus_s / atr_s, 0.0)
+        minus_di = np.where(atr_s > 0, 100 * minus_s / atr_s, 0.0)
+        di_sum = plus_di + minus_di
+        dx = np.where(di_sum > 0, 100 * np.abs(plus_di - minus_di) / di_sum, 0.0)
+
+    # ADX = Wilder-smoothed DX, using only the last `period` DX values
+    if len(dx) < period:
+        return 0.0
+    adx_val = dx[-period:].mean()
+    return float(np.clip(adx_val, 0.0, 100.0))

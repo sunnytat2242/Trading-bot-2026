@@ -24,6 +24,7 @@ import plotly.graph_objects as go
 import plotly.express as px
 from datetime import datetime, timedelta, date
 from zoneinfo import ZoneInfo
+from monitoring.dashboard_position_truth import load_dashboard_resolved_positions
 
 ET = ZoneInfo("US/Eastern")
 
@@ -127,6 +128,7 @@ st.sidebar.caption(f"Last updated: {now_et.strftime('%H:%M:%S ET')}")
 
 def page_system_status():
     st.title("🏠 System Status")
+    resolved_positions_view = load_dashboard_resolved_positions()
 
     # Top row: key metrics
     col1, col2, col3, col4 = st.columns(4)
@@ -155,12 +157,22 @@ def page_system_status():
     if state:
         c1, c2, c3, c4 = st.columns(4)
         realized = state.get("realized_pnl", 0) or 0
-        unrealized = state.get("unrealized_pnl", 0) or 0
+        if resolved_positions_view["available"]:
+            unrealized = sum(
+                float(position.get("unrealized_pl") or 0)
+                for position in resolved_positions_view["positions"]
+                if position.get("unrealized_pl") is not None
+            )
+            unrealized_source = "broker-truth"
+        else:
+            unrealized = state.get("unrealized_pnl", 0) or 0
+            unrealized_source = f"daily_state fallback ({resolved_positions_view['reason']})"
         total = realized + unrealized
         c1.metric("Realized P&L", f"${realized:,.2f}")
         c2.metric("Unrealized P&L", f"${unrealized:,.2f}")
         c3.metric("Total P&L", f"${total:,.2f}", delta=f"${total:,.2f}")
         c4.metric("Day Trades", state.get("day_trade_count", 0))
+        st.caption(f"Unrealized source: {unrealized_source}")
 
         flags = []
         if state.get("kill_switch_triggered"):
@@ -393,17 +405,32 @@ def page_trades_pnl():
 
     # Open positions
     st.subheader("Open Positions")
-    positions = query("""
-        SELECT i.ticker, t.direction, t.option_type, t.strike,
-               t.entry_price, t.contracts, t.entry_time, t.regime
-        FROM trades t
-        JOIN instruments i ON t.instrument_id = i.instrument_id
-        WHERE t.status = 'open'
-        ORDER BY t.entry_time DESC
-    """)
+    positions = resolved_positions_view["positions"]
     if positions:
         import pandas as pd
-        st.dataframe(pd.DataFrame(positions), use_container_width=True, hide_index=True)
+        df = pd.DataFrame(positions)
+        display_cols = [
+            "ticker",
+            "direction",
+            "option_type",
+            "strike",
+            "entry_price",
+            "contracts",
+            "resolution_status",
+            "broker_qty",
+            "db_qty",
+            "safe_for_automation",
+            "source",
+        ]
+        available = [c for c in display_cols if c in df.columns]
+        st.dataframe(df[available], use_container_width=True, hide_index=True)
+        if not resolved_positions_view["available"]:
+            st.warning(
+                f"Broker truth unavailable ({resolved_positions_view['reason']}); "
+                "rows are DB fallback only."
+            )
+        elif any(p.get("resolution_status") != "matched" for p in positions):
+            st.warning("Open-position drift detected. Review non-matched rows before trusting live inventory.")
     else:
         st.info("No open positions")
 

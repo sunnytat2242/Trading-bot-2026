@@ -1,7 +1,7 @@
 """
 Master scheduler — daily lifecycle orchestrator for the trading bot.
 
-Launched by macOS launchd at 7:45 AM local time on weekdays.
+Launched by macOS launchd before 6:30 AM local time on weekdays.
 Manages: pre-market prep → launch trading bot → monitor → shutdown.
 
 Usage (standalone):
@@ -19,6 +19,7 @@ import os
 import signal
 import subprocess
 import sys
+import time as time_module
 from datetime import datetime, time, timedelta
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -29,6 +30,9 @@ sys.path.insert(0, str(PROJECT_DIR))
 
 from config.settings import settings
 from core.clock import market_clock, ET
+from app.runtime_state import read_runtime_state
+from app.service_lock import INSTANCE_LOCK_PATH
+from monitoring.telegram_text import sanitize_telegram_text
 
 logger = logging.getLogger("scheduler")
 
@@ -36,6 +40,44 @@ logger = logging.getLogger("scheduler")
 _shutdown_requested = False
 _trading_proc: subprocess.Popen | None = None
 _monitor_proc: subprocess.Popen | None = None
+_zero_dte_proc: subprocess.Popen | None = None
+
+
+class _AdoptedProcessHandle:
+    """Minimal process-like wrapper for an already-running trading runtime."""
+
+    def __init__(self, pid: int):
+        self.pid = pid
+        self.returncode: int | None = None
+
+    def poll(self) -> int | None:
+        if _is_pid_running(self.pid):
+            return None
+        if self.returncode is None:
+            self.returncode = 0
+        return self.returncode
+
+    def terminate(self) -> None:
+        try:
+            os.kill(self.pid, signal.SIGTERM)
+        except OSError:
+            self.returncode = self.returncode or 0
+
+    def kill(self) -> None:
+        try:
+            os.kill(self.pid, signal.SIGKILL)
+        except OSError:
+            self.returncode = self.returncode or 0
+
+    def wait(self, timeout: float | None = None) -> int:
+        deadline = None if timeout is None else time_module.monotonic() + timeout
+        while True:
+            result = self.poll()
+            if result is not None:
+                return result
+            if deadline is not None and time_module.monotonic() >= deadline:
+                raise subprocess.TimeoutExpired(cmd=f"pid {self.pid}", timeout=timeout)
+            time_module.sleep(0.1)
 
 
 # ---------------------------------------------------------------------------
@@ -64,14 +106,15 @@ signal.signal(signal.SIGTERM, handle_sigterm)
 
 async def send_telegram(text: str) -> None:
     """Send a message to Telegram. Fire-and-forget, don't crash on failure."""
+    safe_text = sanitize_telegram_text(text)
     if not settings.telegram.enabled or not settings.telegram.bot_token:
-        logger.info(f"[telegram-skip] {text}")
+        logger.info(f"[telegram-skip] {safe_text}")
         return
     try:
         import telegram as tg
         bot = tg.Bot(token=settings.telegram.bot_token)
-        await bot.send_message(chat_id=settings.telegram.chat_id, text=text)
-        logger.debug(f"Telegram sent: {text[:80]}")
+        await bot.send_message(chat_id=settings.telegram.chat_id, text=safe_text)
+        logger.debug(f"Telegram sent: {safe_text[:80]}")
     except Exception as e:
         logger.warning(f"Telegram send failed: {e}")
 
@@ -114,6 +157,30 @@ async def wait_until(dt: datetime) -> None:
             return
 
 
+def _resolve_trading_launch_time(now: datetime | None = None) -> datetime:
+    """Resolve when the trading bot should launch for the current scheduler run.
+
+    If the scheduler starts or restarts during today's active trading window,
+    return `now` so the bot is relaunched immediately instead of waiting for
+    the next market open (which would be tomorrow).
+    """
+    now_et = market_clock.to_et(now or market_clock.now_et())
+    launch_buffer_min = settings.scheduler.trading_start_buffer_min
+    today_open = now_et.replace(hour=9, minute=30, second=0, microsecond=0)
+    today_launch = today_open - timedelta(minutes=launch_buffer_min)
+    today_close = get_close_time()
+    today_buffer_end = today_close + timedelta(minutes=settings.scheduler.post_close_buffer_min)
+
+    if market_clock.is_trading_day(now_et.date()):
+        if now_et < today_launch:
+            return today_launch
+        if now_et <= today_buffer_end:
+            return now_et
+
+    next_open = market_clock.next_market_open(now_et)
+    return next_open - timedelta(minutes=launch_buffer_min)
+
+
 async def check_ibkr_reachable() -> bool:
     """TCP socket test to IBKR TWS. Returns True if connectable."""
     host = settings.ibkr.host
@@ -130,9 +197,83 @@ async def check_ibkr_reachable() -> bool:
         return False
 
 
+def _is_pid_running(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def _looks_like_run_paper_process(pid: int) -> bool:
+    try:
+        command = subprocess.check_output(
+            ["ps", "-p", str(pid), "-o", "command="],
+            text=True,
+        ).strip()
+    except (subprocess.SubprocessError, OSError):
+        return False
+    return "scripts/run_paper.py" in command
+
+
+def _read_pid_from_lock_file() -> int | None:
+    try:
+        raw = INSTANCE_LOCK_PATH.read_text().strip()
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return None
+
+    if not raw.isdigit():
+        return None
+    pid = int(raw)
+    return pid if _is_pid_running(pid) else None
+
+
+def _find_active_trading_runtime_pid(*, exclude_pid: int | None = None) -> int | None:
+    state = read_runtime_state() or {}
+    state_pid = state.get("pid")
+    if (
+        isinstance(state_pid, int)
+        and state_pid != exclude_pid
+        and _is_pid_running(state_pid)
+        and _looks_like_run_paper_process(state_pid)
+    ):
+        return state_pid
+    if isinstance(state_pid, str) and state_pid.isdigit():
+        pid = int(state_pid)
+        if pid != exclude_pid and _is_pid_running(pid) and _looks_like_run_paper_process(pid):
+            return pid
+
+    lock_pid = _read_pid_from_lock_file()
+    if (
+        lock_pid is not None
+        and lock_pid != exclude_pid
+        and _looks_like_run_paper_process(lock_pid)
+    ):
+        return lock_pid
+    return None
+
+
+def _adopt_existing_runtime(*, exclude_pid: int | None = None) -> _AdoptedProcessHandle | None:
+    active_pid = _find_active_trading_runtime_pid(exclude_pid=exclude_pid)
+    if active_pid is None:
+        return None
+    logger.warning(
+        "Trading runtime already active (pid %s) — adopting existing instance",
+        active_pid,
+    )
+    return _AdoptedProcessHandle(active_pid)
+
+
 async def launch_trading_bot() -> subprocess.Popen:
     """Launch run_paper.py as a subprocess, logging stdout/stderr to file."""
     global _trading_proc
+
+    proc = _adopt_existing_runtime()
+    if proc is not None:
+        _trading_proc = proc  # type: ignore[assignment]
+        return proc  # type: ignore[return-value]
 
     python = PROJECT_DIR / ".venv" / "bin" / "python"
     script = PROJECT_DIR / "scripts" / "run_paper.py"
@@ -152,6 +293,43 @@ async def launch_trading_bot() -> subprocess.Popen:
     )
     _trading_proc = proc
     logger.info(f"Trading bot started — PID {proc.pid}")
+    return proc
+
+
+async def launch_zero_dte_session(*, dry_run: bool = True) -> subprocess.Popen:
+    """Launch run_zero_dte_session.py as a subprocess.
+
+    Runs with --dry-run by default: evaluates signals and persists candidates
+    but does not place real orders. The script self-terminates after 15:30 ET.
+    """
+    global _zero_dte_proc
+
+    python = PROJECT_DIR / ".venv" / "bin" / "python"
+    script = PROJECT_DIR / "scripts" / "run_zero_dte_session.py"
+    log_dir = PROJECT_DIR / "logs"
+    log_dir.mkdir(exist_ok=True)
+    log_file = log_dir / "zero_dte_session.log"
+
+    cmd = [
+        str(python), str(script),
+        "--symbols", "SPY,QQQ,IWM,TSLA,NVDA,AAPL,META,AMD,SOFI,SMCI,MU,COIN",
+        "--max-positions", "2",
+    ]
+    if dry_run:
+        cmd.append("--dry-run")
+
+    logger.info(f"Launching 0DTE session: {' '.join(cmd)}")
+    logger.info(f"0DTE log file: {log_file}")
+
+    fh = open(log_file, "a")
+    proc = subprocess.Popen(
+        cmd,
+        stdout=fh,
+        stderr=subprocess.STDOUT,
+        cwd=str(PROJECT_DIR),
+    )
+    _zero_dte_proc = proc
+    logger.info(f"0DTE session started — PID {proc.pid}")
     return proc
 
 
@@ -237,12 +415,19 @@ async def main() -> None:
         return
 
     # 5. Wait until trading_start_buffer_min before market open
-    open_time = market_clock.next_market_open()
-    launch_time = open_time - timedelta(minutes=settings.scheduler.trading_start_buffer_min)
-    logger.info(
-        f"Market opens at {open_time.strftime('%H:%M')} ET — "
-        f"launching bot at {launch_time.strftime('%H:%M')} ET"
-    )
+    now_et = market_clock.now_et()
+    launch_time = _resolve_trading_launch_time(now_et)
+    if launch_time <= now_et:
+        logger.info(
+            "Trading window already active at %s ET — launching bot immediately",
+            now_et.strftime("%H:%M"),
+        )
+    else:
+        open_time = market_clock.next_market_open(now_et)
+        logger.info(
+            f"Market opens at {open_time.strftime('%H:%M')} ET — "
+            f"launching bot at {launch_time.strftime('%H:%M')} ET"
+        )
     await wait_until(launch_time)
     if _shutdown_requested:
         return
@@ -282,10 +467,11 @@ async def main() -> None:
     if _shutdown_requested:
         return
 
-    # 7. Launch trading bot + read-only monitor agent
+    # 7. Launch trading bot + read-only monitor agent + 0DTE session (dry-run)
     await send_telegram("\ud83d\ude80 Launching trading bot...")
     proc = await launch_trading_bot()
     monitor_proc = await launch_monitor_agent()
+    zero_dte_proc = await launch_zero_dte_session(dry_run=False)
 
     # 8. Monitor subprocesses during market hours
     restart_count = 0
@@ -300,6 +486,16 @@ async def main() -> None:
         # Check subprocess health
         if proc.poll() is not None:
             exit_code = proc.returncode
+            adopted_proc = _adopt_existing_runtime(exclude_pid=proc.pid)
+            if adopted_proc is not None:
+                logger.warning(
+                    "Trading bot launcher exited with code %s — continuing with adopted "
+                    "runtime pid %s",
+                    exit_code,
+                    adopted_proc.pid,
+                )
+                proc = adopted_proc
+                continue
             logger.warning(f"Trading bot exited with code {exit_code}")
             if restart_count < settings.scheduler.max_restart_attempts:
                 restart_count += 1
@@ -326,6 +522,13 @@ async def main() -> None:
             )
             monitor_proc = subprocess.Popen(["/usr/bin/true"])
 
+        if zero_dte_proc.poll() is not None:
+            logger.info(
+                "0DTE session exited with code %s (self-terminates after 15:30 ET)",
+                zero_dte_proc.returncode,
+            )
+            zero_dte_proc = subprocess.Popen(["/usr/bin/true"])
+
         await asyncio.sleep(60)
 
     # 9. Graceful shutdown of trading bot + monitor agent
@@ -351,6 +554,17 @@ async def main() -> None:
             logger.warning("Monitor agent did not exit within 15s — killing")
             monitor_proc.kill()
             monitor_proc.wait()
+
+    if zero_dte_proc.poll() is None:
+        logger.info("Terminating 0DTE session subprocess")
+        zero_dte_proc.terminate()
+        try:
+            zero_dte_proc.wait(timeout=15)
+            logger.info(f"0DTE session exited cleanly (code {zero_dte_proc.returncode})")
+        except subprocess.TimeoutExpired:
+            logger.warning("0DTE session did not exit within 15s — killing")
+            zero_dte_proc.kill()
+            zero_dte_proc.wait()
 
     # 10. Day complete
     await send_telegram("\u2705 Day complete. Scheduler shutting down.")

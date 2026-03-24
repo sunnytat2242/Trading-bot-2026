@@ -31,13 +31,16 @@ _CONFIG_DIR = Path(__file__).parent
 _PROJECT_ROOT = _CONFIG_DIR.parent
 _SETTINGS_FILE = _CONFIG_DIR / "settings.yaml"
 _SECRETS_FILE = _CONFIG_DIR / "secrets.env"
+_PROFILE_PREFIX = "settings."
+_PROFILE_SUFFIX = ".yaml"
 
 
-def _load_secrets() -> dict[str, str]:
+def _load_secrets(secrets_file: Path | None = None) -> dict[str, str]:
     """Load key=value pairs from secrets.env (if it exists)."""
     secrets = {}
-    if _SECRETS_FILE.exists():
-        for line in _SECRETS_FILE.read_text().splitlines():
+    path = secrets_file or _SECRETS_FILE
+    if path.exists():
+        for line in path.read_text().splitlines():
             line = line.strip()
             if line and not line.startswith("#") and "=" in line:
                 key, _, value = line.partition("=")
@@ -61,12 +64,90 @@ def _resolve_env_vars(obj: Any, secrets: dict[str, str]) -> Any:
     return obj
 
 
-def _load_yaml() -> dict:
-    """Load and resolve settings.yaml."""
-    with open(_SETTINGS_FILE) as f:
-        raw = yaml.safe_load(f)
-    secrets = _load_secrets()
-    return _resolve_env_vars(raw, secrets)
+def _load_yaml_file(path: Path) -> dict[str, Any]:
+    """Load a single YAML file into a dict."""
+    with open(path) as f:
+        raw = yaml.safe_load(f) or {}
+    if not isinstance(raw, dict):
+        raise ValueError(f"Config file must contain a YAML mapping: {path}")
+    return raw
+
+
+def _deep_merge(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str, Any]:
+    """Recursively merge overlay into base without mutating inputs."""
+    merged = dict(base)
+    for key, value in overlay.items():
+        if (
+            key in merged
+            and isinstance(merged[key], dict)
+            and isinstance(value, dict)
+        ):
+            merged[key] = _deep_merge(merged[key], value)
+        else:
+            merged[key] = value
+    return merged
+
+
+def _parse_profile_list(value: str | None) -> list[str]:
+    if not value:
+        return []
+    return [item.strip() for item in value.split(",") if item.strip()]
+
+
+def _profile_path(config_dir: Path, profile_name: str) -> Path:
+    return config_dir / f"{_PROFILE_PREFIX}{profile_name}{_PROFILE_SUFFIX}"
+
+
+def _load_yaml(config_path: Path | None = None) -> tuple[dict[str, Any], list[str], str]:
+    """
+    Load configuration with compatibility for both:
+    - legacy flat settings.yaml
+    - profile manifest settings.yaml + layered profile files
+    """
+    path = config_path or _SETTINGS_FILE
+    raw = _load_yaml_file(path)
+    local_secrets = path.parent / "secrets.env"
+    secrets = _load_secrets(local_secrets if local_secrets.exists() else _SECRETS_FILE)
+
+    if "profiles" not in raw:
+        return _resolve_env_vars(raw, secrets), [], str(path)
+
+    config_dir = path.parent
+    base_path = config_dir / "settings.base.yaml"
+    active_profiles = list(raw.get("profiles", []))
+
+    env_profiles = _parse_profile_list(os.environ.get("TRADING_BOT_PROFILE"))
+    if env_profiles:
+        active_profiles = env_profiles
+
+    extra_profiles = _parse_profile_list(os.environ.get("TRADING_BOT_EXTRA_PROFILES"))
+    for profile in extra_profiles:
+        if profile not in active_profiles:
+            active_profiles.append(profile)
+
+    merged: dict[str, Any] = {}
+    if base_path.exists():
+        merged = _load_yaml_file(base_path)
+
+    for profile_name in active_profiles:
+        profile_path = _profile_path(config_dir, profile_name)
+        if not profile_path.exists():
+            raise FileNotFoundError(
+                f"Config profile '{profile_name}' not found at {profile_path}"
+            )
+        merged = _deep_merge(merged, _load_yaml_file(profile_path))
+
+    manifest_overrides = {
+        key: value
+        for key, value in raw.items()
+        if key not in {"profiles", "overrides"}
+    }
+    if manifest_overrides:
+        merged = _deep_merge(merged, manifest_overrides)
+    if isinstance(raw.get("overrides"), dict):
+        merged = _deep_merge(merged, raw["overrides"])
+
+    return _resolve_env_vars(merged, secrets), active_profiles, str(path)
 
 
 # ---- Config models (Pydantic v2) ----
@@ -129,7 +210,7 @@ class TelegramConfig(BaseModel):
 
 
 class RiskConfig(BaseModel):
-    max_risk_per_trade_pct: float = Field(default=0.01, gt=0, le=0.10)
+    max_risk_per_trade_pct: float = Field(default=0.10, gt=0, le=0.10)
     daily_loss_cap_pct: float = Field(default=0.015, gt=0, le=0.20)
     daily_protect_trigger_usd: float = Field(default=500, gt=0)
     max_open_positions: int = Field(default=5, gt=0, le=50)
@@ -171,6 +252,7 @@ class SizingConfig(BaseModel):
 
 
 class OptionsConfig(BaseModel):
+    options_mode: Literal["aggressive", "stable"] = "aggressive"
     min_dte: int = Field(default=7, ge=0)
     preferred_dte_min: int = Field(default=14, ge=0)
     preferred_dte_max: int = Field(default=30, gt=0)
@@ -273,6 +355,7 @@ class DataConfig(BaseModel):
     historical_daily_years: int = Field(default=2, gt=0)
     historical_1h_months: int = Field(default=6, gt=0)
     historical_5m_days: int = Field(default=30, gt=0)
+    daily_backfill_timeout_sec: int = Field(default=15, gt=0)
     iv_surface_tickers: int = Field(default=20, gt=0)
     iv_surface_history_weeks: int = Field(default=52, gt=0)
     bar_partition_months: int = Field(default=12, gt=0)
@@ -312,6 +395,7 @@ class EarningsConfig(BaseModel):
 class AIVerdictConfig(BaseModel):
     min_conviction: int = Field(default=70, ge=0, le=100)
     max_calls_per_cycle: int = Field(default=5, gt=0)
+    max_parallel_calls: int = Field(default=3, gt=0)
     max_latency_ms: int = Field(default=3000, gt=0)
     ai_unavailable_policy: str = Field(default="reject")  # "reject" | "skip"
 
@@ -323,6 +407,7 @@ class AlpacaConfig(BaseModel):
     api_secret: str = ""
     base_url: str = "https://paper-api.alpaca.markets/v2"
     data_url: str = "https://data.alpaca.markets"
+    stock_feed: Literal["iex", "sip"] = "iex"
     enabled: bool = False
 
     model_config = {"frozen": False}
@@ -347,10 +432,35 @@ class ProfitTakingConfig(BaseModel):
     model_config = {"frozen": False}
 
 
+class ReversalConfig(BaseModel):
+    """Parameters governing the counter-trend reversal trading mode.
+
+    When DirectionEngine.assess() detects a structural-vs-tape conflict with
+    sufficient confluence (RSI extreme + intraday magnitude + QQQ confirmation),
+    it fires reversal_info on the DirectionDecision.  These settings control
+    what happens next: sizing, DTE window, max concurrent, and thresholds.
+    """
+    enabled: bool = True
+    min_strength: float = Field(default=0.40, ge=0.0, le=1.0)
+    rsi_oversold_threshold: float = Field(default=30.0, ge=5.0, le=50.0)
+    rsi_overbought_threshold: float = Field(default=70.0, ge=50.0, le=95.0)
+    min_intraday_move_pct: float = Field(default=0.015, ge=0.0)
+    position_size_multiplier: float = Field(default=0.40, ge=0.0, le=1.0)
+    min_dte: int = Field(default=5, ge=0)
+    max_dte: int = Field(default=14, ge=0)
+    take_profit_pct: float = Field(default=0.20, ge=0.0, le=1.0)
+    stop_loss_pct: float = Field(default=0.12, ge=0.0, le=1.0)
+    max_concurrent: int = Field(default=1, ge=1)
+
+    model_config = {"frozen": False}
+
+
 class SchedulerConfig(BaseModel):
-    pre_market_start: str = "07:50"
+    pre_market_start: str = "07:30"
     trading_start_buffer_min: int = Field(default=5, ge=1)
     post_close_buffer_min: int = Field(default=20, ge=5)
+    scan_prep_budget_min: int = Field(default=20, ge=1)
+    scan_prep_backfill_batch_size: int = Field(default=10, ge=1)
     max_restart_attempts: int = Field(default=3, ge=1)
     pre_market_client_id: int = Field(default=2, ge=0)
     news_scan_top_n: int = Field(default=20, ge=5)
@@ -376,8 +486,10 @@ class Settings:
         settings.options.min_dte
     """
 
-    def __init__(self):
-        raw = _load_yaml()
+    def __init__(self, config_path: Path | None = None):
+        raw, active_profiles, source_path = _load_yaml(config_path)
+        self.config_path = Path(source_path)
+        self.active_profiles: list[str] = active_profiles
         self.mode: str = raw.get("mode", "paper")
         # "ibkr" | "alpaca" — single source of truth for broker selection.
         # Falls back to "alpaca" if alpaca.enabled=true (legacy compat),
@@ -386,6 +498,11 @@ class Settings:
         # "stocks" → trade shares via active_broker.place_order()
         # "options" → trade option contracts via active_broker.place_option_order()
         self.trade_mode: str = raw.get("trade_mode", "stocks")
+        # Temporary paper-testing escape hatch for strategy validation days.
+        # Kept top-level so it is easy to toggle without touching live settings.
+        self.paper_test_ignore_fomc: bool = bool(raw.get("paper_test_ignore_fomc", False))
+        self.paper_test_ignore_kill_switch: bool = bool(raw.get("paper_test_ignore_kill_switch", False))
+        self.paper_test_ignore_close_window: bool = bool(raw.get("paper_test_ignore_close_window", False))
         self.ibkr = IBKRConfig(**raw.get("ibkr", {}))
         self.database = DatabaseConfig(**raw.get("database", {}))
         self.polygon = PolygonConfig(**raw.get("polygon", {}))
@@ -405,6 +522,7 @@ class Settings:
         self.scheduler = SchedulerConfig(**raw.get("scheduler", {}))
         self.stops = StopsConfig(**raw.get("stops", {}))
         self.profit_taking = ProfitTakingConfig(**raw.get("profit_taking", {}))
+        self.reversal = ReversalConfig(**raw.get("reversal", {}))
 
     @property
     def is_live(self) -> bool:
@@ -416,7 +534,10 @@ class Settings:
 
     def log_config_summary(self) -> None:
         """Log all active settings at startup. Redacts sensitive fields."""
-        logger.info(f"=== Configuration Summary (mode={self.mode}, broker={self.broker or 'auto'}) ===")
+        logger.info(
+            f"=== Configuration Summary (mode={self.mode}, broker={self.broker or 'auto'}, "
+            f"profiles={self.active_profiles or ['legacy-flat']}) ==="
+        )
         sections = [
             ("ibkr", self.ibkr),
             ("database", self.database),
@@ -451,7 +572,10 @@ class Settings:
         logger.info("=== End Configuration ===")
 
     def __repr__(self):
-        return f"Settings(mode={self.mode}, ibkr_port={self.ibkr.port})"
+        return (
+            f"Settings(mode={self.mode}, trade_mode={self.trade_mode}, "
+            f"profiles={self.active_profiles or ['legacy-flat']}, ibkr_port={self.ibkr.port})"
+        )
 
 
 # ---- Singleton ----

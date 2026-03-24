@@ -22,9 +22,11 @@ Usage:
 
 from __future__ import annotations
 
+import csv
 import logging
 from collections import deque
 from datetime import datetime
+from pathlib import Path
 from typing import Optional
 
 import numpy as np
@@ -34,6 +36,8 @@ from core.events import event_bus, EventType
 from core.models import Regime
 
 logger = logging.getLogger(__name__)
+
+_DEFAULT_VIX_FALLBACK = 20.0
 
 
 # ---- Regime → model activation matrix ----
@@ -74,6 +78,7 @@ class RegimeClassifier:
 
         # Rolling VIX history for percentile computation (252 trading days = 1 year)
         self._vix_history: deque[float] = deque(maxlen=252)
+        self._latest_vix: Optional[float] = None
 
         # Last classification timestamp
         self._last_classified: Optional[datetime] = None
@@ -128,6 +133,7 @@ class RegimeClassifier:
         # Update VIX history
         if vix > 0:
             self._vix_history.append(vix)
+            self._latest_vix = vix
 
         # Need at least 20 days of VIX data for meaningful percentiles
         if len(self._vix_history) < 20:
@@ -226,7 +232,12 @@ class RegimeClassifier:
         for v in vix_values:
             if v > 0:
                 self._vix_history.append(v)
+                self._latest_vix = v
         logger.info(f"Seeded VIX history with {len(self._vix_history)} values")
+
+    def get_latest_vix(self, default: float = _DEFAULT_VIX_FALLBACK) -> float:
+        """Return the latest known VIX close."""
+        return self._latest_vix if self._latest_vix is not None else default
 
     def get_status(self) -> dict:
         """Return current regime status for dashboard/monitoring."""
@@ -239,6 +250,38 @@ class RegimeClassifier:
             "size_multiplier": self.get_position_size_multiplier(),
             "trading_allowed": self.is_trading_allowed(),
         }
+
+
+def load_cached_vix_history(csv_path: Path | None = None) -> list[float]:
+    """Load cached VIX closes from CSV."""
+    path = csv_path or Path(__file__).parent.parent / "data" / "vix_history.csv"
+    if not path.exists():
+        return []
+
+    with path.open() as handle:
+        values: list[float] = []
+        for row in csv.DictReader(handle):
+            close = row.get("close")
+            if not close:
+                continue
+            try:
+                values.append(float(close))
+            except (TypeError, ValueError):
+                continue
+        return values
+
+
+def seed_classifier_from_cached_vix(
+    classifier: RegimeClassifier,
+    csv_path: Path | None = None,
+) -> float:
+    """Seed a classifier from cached VIX history and return the latest VIX close."""
+    vix_values = load_cached_vix_history(csv_path)
+    if not vix_values:
+        return _DEFAULT_VIX_FALLBACK
+
+    classifier.seed_vix_history(vix_values[-252:])
+    return vix_values[-1]
 
 
 # ---- Singleton ----

@@ -1,0 +1,392 @@
+from __future__ import annotations
+
+import json
+from datetime import datetime, timezone
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+
+from db.connection import db
+from engines.zero_dte.models import ExpectedMove, MarketContext, RiskDecision, StrategyCandidate
+
+
+class ZeroDTEPersistence:
+    """Additive persistence layer for zero-DTE candidates and risk artifacts."""
+
+    def __init__(self) -> None:
+        self._schema_ready = False
+
+    def _schema_path(self) -> Path:
+        return Path(__file__).resolve().parents[2] / "db" / "zero_dte_schema.sql"
+
+    def _load_schema_sql(self) -> str:
+        return self._schema_path().read_text()
+
+    async def ensure_schema(self) -> None:
+        if self._schema_ready:
+            return
+
+        schema_sql = self._load_schema_sql()
+        async with db.acquire() as conn:
+            await conn.execute(schema_sql)
+        self._schema_ready = True
+
+    async def save_candidate(
+        self,
+        *,
+        candidate: StrategyCandidate,
+        market_context: MarketContext | None = None,
+        expected_move: ExpectedMove | None = None,
+        premium_context: dict[str, Any] | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> str:
+        await self.ensure_schema()
+
+        premium_context = premium_context or {}
+        metadata = metadata or {}
+        now = datetime.now(timezone.utc)
+
+        async with db.acquire() as conn:
+            async with conn.transaction():
+                await conn.execute(
+                    """
+                    INSERT INTO zero_dte_candidates (
+                        candidate_id,
+                        trade_id,
+                        symbol,
+                        strategy_type,
+                        candidate_status,
+                        snapshot_time,
+                        session_phase,
+                        entry_net_credit,
+                        width_points,
+                        max_loss,
+                        score,
+                        day_type,
+                        context_confidence,
+                        risk_mode,
+                        expected_move_points,
+                        upper_expected_move,
+                        lower_expected_move,
+                        move_consumed_pct,
+                        premium_state,
+                        context_reason_codes,
+                        reason_codes,
+                        premium_context,
+                        metadata,
+                        updated_at
+                    ) VALUES (
+                        $1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
+                        $11, $12, $13, $14, $15, $16, $17, $18, $19,
+                        $20::jsonb, $21::jsonb, $22::jsonb, $23::jsonb, $24
+                    )
+                    ON CONFLICT (candidate_id) DO UPDATE SET
+                        trade_id = EXCLUDED.trade_id,
+                        symbol = EXCLUDED.symbol,
+                        strategy_type = EXCLUDED.strategy_type,
+                        candidate_status = EXCLUDED.candidate_status,
+                        snapshot_time = EXCLUDED.snapshot_time,
+                        session_phase = EXCLUDED.session_phase,
+                        entry_net_credit = EXCLUDED.entry_net_credit,
+                        width_points = EXCLUDED.width_points,
+                        max_loss = EXCLUDED.max_loss,
+                        score = EXCLUDED.score,
+                        day_type = EXCLUDED.day_type,
+                        context_confidence = EXCLUDED.context_confidence,
+                        risk_mode = EXCLUDED.risk_mode,
+                        expected_move_points = EXCLUDED.expected_move_points,
+                        upper_expected_move = EXCLUDED.upper_expected_move,
+                        lower_expected_move = EXCLUDED.lower_expected_move,
+                        move_consumed_pct = EXCLUDED.move_consumed_pct,
+                        premium_state = EXCLUDED.premium_state,
+                        context_reason_codes = EXCLUDED.context_reason_codes,
+                        reason_codes = EXCLUDED.reason_codes,
+                        premium_context = EXCLUDED.premium_context,
+                        metadata = EXCLUDED.metadata,
+                        updated_at = EXCLUDED.updated_at
+                    """,
+                    candidate.candidate_id,
+                    candidate.trade_id,
+                    candidate.symbol,
+                    candidate.strategy.value,
+                    "built",
+                    candidate.snapshot_time,
+                    candidate.session_phase.value,
+                    candidate.entry_net_credit,
+                    candidate.width_points,
+                    candidate.max_loss,
+                    candidate.score,
+                    market_context.day_type.value if market_context else None,
+                    market_context.confidence if market_context else None,
+                    market_context.risk_mode if market_context else None,
+                    expected_move.expected_move_points if expected_move else None,
+                    expected_move.upper_expected_move if expected_move else None,
+                    expected_move.lower_expected_move if expected_move else None,
+                    expected_move.move_consumed_pct if expected_move else None,
+                    premium_context.get("premium_state"),
+                    json.dumps(
+                        list(market_context.reason_codes) if market_context else [],
+                        default=_json_default,
+                    ),
+                    json.dumps(list(candidate.reason_codes), default=_json_default),
+                    json.dumps(premium_context, default=_json_default),
+                    json.dumps(metadata, default=_json_default),
+                    now,
+                )
+
+                await conn.execute(
+                    "DELETE FROM zero_dte_candidate_legs WHERE candidate_id = $1",
+                    candidate.candidate_id,
+                )
+                await conn.executemany(
+                    """
+                    INSERT INTO zero_dte_candidate_legs (
+                        candidate_id,
+                        leg_id,
+                        action,
+                        right_type,
+                        strike,
+                        expiry,
+                        quantity,
+                        option_symbol,
+                        broker_contract_id,
+                        bid,
+                        ask,
+                        mid,
+                        delta,
+                        updated_at
+                    ) VALUES (
+                        $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14
+                    )
+                    """,
+                    [
+                        (
+                            candidate.candidate_id,
+                            leg.leg_id,
+                            leg.action,
+                            leg.right,
+                            leg.strike,
+                            leg.expiry,
+                            leg.quantity,
+                            leg.option_symbol,
+                            leg.broker_contract_id,
+                            leg.bid,
+                            leg.ask,
+                            leg.mid,
+                            leg.delta,
+                            now,
+                        )
+                        for leg in candidate.legs
+                    ],
+                )
+
+        return candidate.candidate_id
+
+    async def save_risk_decision(
+        self,
+        *,
+        candidate_id: str,
+        decision: RiskDecision,
+        scope: str = "candidate",
+        trade_id: str | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> None:
+        await self.ensure_schema()
+
+        metadata = metadata or {}
+        now = datetime.now(timezone.utc)
+        status = "risk_approved" if decision.approved else "risk_rejected"
+
+        async with db.acquire() as conn:
+            async with conn.transaction():
+                await conn.execute(
+                    """
+                    UPDATE zero_dte_candidates
+                    SET risk_approved = $2,
+                        risk_position_size = $3,
+                        risk_budget_used_pct = $4,
+                        risk_reason_codes = $5::jsonb,
+                        candidate_status = $6,
+                        updated_at = $7
+                    WHERE candidate_id = $1
+                    """,
+                    candidate_id,
+                    decision.approved,
+                    decision.position_size,
+                    decision.risk_budget_used_pct,
+                    json.dumps(list(decision.risk_reason_codes), default=_json_default),
+                    status,
+                    now,
+                )
+
+                if decision.risk_reason_codes:
+                    await conn.executemany(
+                        """
+                        INSERT INTO zero_dte_risk_events (
+                            event_time,
+                            severity,
+                            scope,
+                            candidate_id,
+                            trade_id,
+                            target_id,
+                            reason_code,
+                            metadata
+                        ) VALUES (
+                            $1, $2, $3, $4, $5, $6, $7, $8::jsonb
+                        )
+                        """,
+                        [
+                            (
+                                now,
+                                "warning" if decision.approved else "hard_stop",
+                                scope,
+                                candidate_id,
+                                trade_id,
+                                candidate_id,
+                                reason_code,
+                                json.dumps(metadata, default=_json_default),
+                            )
+                            for reason_code in decision.risk_reason_codes
+                        ],
+                    )
+
+    async def get_candidate_row(self, candidate_id: str):
+        await self.ensure_schema()
+        return await db.fetchrow(
+            "SELECT * FROM zero_dte_candidates WHERE candidate_id = $1",
+            candidate_id,
+        )
+
+    async def get_candidate_for_trade(self, trade_id: str) -> dict | None:
+        await self.ensure_schema()
+        row = await db.fetchrow(
+            "SELECT * FROM zero_dte_candidates WHERE trade_id = $1",
+            trade_id,
+        )
+        if row is None:
+            return None
+        legs = await db.fetch(
+            "SELECT * FROM zero_dte_candidate_legs WHERE candidate_id = $1 ORDER BY candidate_leg_id",
+            row["candidate_id"],
+        )
+        return {"candidate": dict(row), "legs": [dict(leg) for leg in legs]}
+
+    async def save_position_open(
+        self,
+        *,
+        candidate,
+        filled_credit: float,
+        opened_at: datetime,
+    ) -> None:
+        await self.ensure_schema()
+        now = datetime.now(timezone.utc)
+        async with db.acquire() as conn:
+            await conn.execute(
+                """
+                INSERT INTO zero_dte_positions (
+                    trade_id, candidate_id, symbol, strategy_type,
+                    status, opened_at, entry_credit,
+                    metadata, created_at, updated_at
+                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10)
+                ON CONFLICT (trade_id) DO NOTHING
+                """,
+                candidate.trade_id,
+                candidate.candidate_id,
+                candidate.symbol,
+                candidate.strategy.value,
+                "open",
+                opened_at,
+                filled_credit,
+                "{}",
+                now,
+                now,
+            )
+
+    async def save_position_mark(
+        self,
+        *,
+        trade_id: str,
+        debit_to_close: float,
+        pnl: float,
+        phase: str,
+    ) -> None:
+        await self.ensure_schema()
+        now = datetime.now(timezone.utc)
+        async with db.acquire() as conn:
+            await conn.execute(
+                """
+                INSERT INTO zero_dte_marks (
+                    trade_id, mark_time, debit_to_close, pnl, session_phase, metadata
+                ) VALUES ($1, $2, $3, $4, $5, $6::jsonb)
+                """,
+                trade_id,
+                now,
+                debit_to_close,
+                pnl,
+                phase,
+                "{}",
+            )
+            await conn.execute(
+                """
+                UPDATE zero_dte_positions
+                SET current_debit_to_close = $2, current_pnl = $3, updated_at = $4
+                WHERE trade_id = $1
+                """,
+                trade_id,
+                debit_to_close,
+                pnl,
+                now,
+            )
+
+    async def save_position_close(
+        self,
+        *,
+        trade_id: str,
+        exit_debit: float,
+        realized_pnl: float,
+        exit_reason: str,
+        closed_at: datetime,
+    ) -> None:
+        await self.ensure_schema()
+        now = datetime.now(timezone.utc)
+        async with db.acquire() as conn:
+            await conn.execute(
+                """
+                UPDATE zero_dte_positions
+                SET status = 'closed',
+                    closed_at = $2,
+                    exit_debit = $3,
+                    realized_pnl = $4,
+                    metadata = jsonb_set(
+                        COALESCE(metadata, '{}'::jsonb),
+                        '{exit_reason}',
+                        to_jsonb($5::text)
+                    ),
+                    updated_at = $6
+                WHERE trade_id = $1
+                """,
+                trade_id,
+                closed_at,
+                exit_debit,
+                realized_pnl,
+                exit_reason,
+                now,
+            )
+
+    async def get_open_positions(self) -> list[dict]:
+        await self.ensure_schema()
+        rows = await db.fetch(
+            "SELECT * FROM zero_dte_positions WHERE status = 'open' ORDER BY opened_at DESC"
+        )
+        return [dict(row) for row in rows]
+
+
+zero_dte_persistence = ZeroDTEPersistence()
+
+
+def _json_default(value: Any) -> Any:
+    if isinstance(value, Decimal):
+        return float(value)
+    if isinstance(value, datetime):
+        return value.isoformat()
+    return value

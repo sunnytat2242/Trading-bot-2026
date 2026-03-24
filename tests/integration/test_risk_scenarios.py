@@ -156,8 +156,10 @@ class TestKillSwitchReset:
 
         with patch("risk.kill_switch.event_bus", bus), \
              patch("risk.kill_switch.settings") as mock_settings, \
-             patch("data.brokers.active_broker", mock_broker):
+             patch("data.execution.execution_broker", mock_broker):
             mock_settings.risk.daily_loss_cap_pct = 0.015
+            mock_settings.is_paper = False
+            mock_settings.paper_test_ignore_kill_switch = False
             await ks._check_and_fire()
 
         assert ks.triggered is True
@@ -173,8 +175,10 @@ class TestKillSwitchReset:
 
         with patch("risk.kill_switch.event_bus", bus), \
              patch("risk.kill_switch.settings") as mock_settings, \
-             patch("data.brokers.active_broker", mock_broker):
+             patch("data.execution.execution_broker", mock_broker):
             mock_settings.risk.daily_loss_cap_pct = 0.015
+            mock_settings.is_paper = False
+            mock_settings.paper_test_ignore_kill_switch = False
             await ks._check_and_fire()
 
         assert ks.triggered is True
@@ -200,8 +204,10 @@ class TestKillSwitchReset:
 
         with patch("risk.kill_switch.event_bus", bus), \
              patch("risk.kill_switch.settings") as mock_settings, \
-             patch("data.brokers.active_broker", mock_broker):
+             patch("data.execution.execution_broker", mock_broker):
             mock_settings.risk.daily_loss_cap_pct = 0.015
+            mock_settings.is_paper = False
+            mock_settings.paper_test_ignore_kill_switch = False
             await ks.update_pnl(realized=-400.0, unrealized=-300.0)
 
         assert ks.daily_realized_pnl == -400.0

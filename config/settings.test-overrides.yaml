@@ -1,0 +1,3 @@
+paper_test_ignore_fomc: true
+paper_test_ignore_kill_switch: true
+paper_test_ignore_close_window: true

@@ -221,9 +221,11 @@ class PDTCounter:
                 self.swing_only_mode = False
                 logger.info("PDT: Swing-only mode deactivated — day trades rolled out")
                 import asyncio
-                asyncio.ensure_future(
-                    event_bus.publish(EventType.PDT_LIMIT_CLEARED)
-                )
+                try:
+                    loop = asyncio.get_running_loop()
+                    loop.create_task(event_bus.publish(EventType.PDT_LIMIT_CLEARED))
+                except RuntimeError:
+                    pass  # No running event loop (sync context) — event skipped
 
     async def daily_reset(self) -> None:
         """Called at midnight ET — roll the window forward."""

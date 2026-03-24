@@ -204,6 +204,7 @@ class Signal:
     regime: Regime
     fingerprint: dict               # Rule 2 setup fingerprint
     signal_time: datetime
+    thesis_direction: Optional[Direction] = None
 
     @property
     def passes_edge_threshold(self) -> bool:
@@ -211,6 +212,11 @@ class Signal:
         if self.expected_return is None:
             return True  # skip check in Phase 2 when not available
         return self.expected_return >= 2.0 * self.execution_cost
+
+    @property
+    def resolved_thesis_direction(self) -> Direction:
+        """Underlying thesis direction; falls back to position side for legacy callers."""
+        return self.thesis_direction or self.direction
 
 
 @dataclass

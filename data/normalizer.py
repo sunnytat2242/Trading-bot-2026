@@ -153,19 +153,6 @@ class DataNormalizer:
 
         return stored
 
-    async def check_data_quality(self, ticker: str, timeframe: Timeframe) -> dict:
-        """
-        Run quality checks on stored bars.
-
-        Returns dict with gap count, suspicious values, coverage info.
-        """
-        # TODO: Implement
-        # - No gaps > 1 bar on trading days
-        # - No negative prices
-        # - No zero volumes on trading days
-        # - Adjustment factors consistent
-        return {"status": "not_implemented"}
-
 
 # ---- Singleton ----
 normalizer = DataNormalizer()

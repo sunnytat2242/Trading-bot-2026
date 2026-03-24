@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 from datetime import datetime, timedelta, timezone
 
 from config.settings import settings
@@ -30,25 +31,46 @@ logger = logging.getLogger(__name__)
 class HistoricalBackfill:
     """Backfill historical OHLCV and IV surface data."""
 
-    async def backfill_daily(self, tickers: list[str]) -> dict:
+    async def backfill_daily(self, tickers: list[str], concurrency: int = 4) -> dict:
         """
         Backfill 2 years of daily OHLCV bars for all tickers.
 
         Primary source: yfinance (adjusted close available).
         """
         stats = {"tickers": 0, "bars": 0, "errors": 0}
+        semaphore = asyncio.Semaphore(max(1, concurrency))
 
-        for ticker in tickers:
-            try:
-                bars = await self._fetch_yfinance_daily(ticker)
-                if bars:
+        async def _backfill_one(ticker: str) -> tuple[int, int, int]:
+            async with semaphore:
+                try:
+                    bars = await asyncio.wait_for(
+                        self._fetch_yfinance_daily(ticker),
+                        timeout=settings.data.daily_backfill_timeout_sec,
+                    )
+                    if not bars:
+                        return 0, 0, 0
                     stored = await normalizer.store_bars(bars)
-                    stats["tickers"] += 1
-                    stats["bars"] += stored
                     logger.info(f"Backfilled {stored} daily bars for {ticker}")
-            except Exception as e:
-                stats["errors"] += 1
-                logger.error(f"Failed to backfill {ticker}: {e}")
+                    return 1, stored, 0
+                except asyncio.TimeoutError:
+                    logger.error(
+                        "Failed to backfill %s: timed out after %ss",
+                        ticker,
+                        settings.data.daily_backfill_timeout_sec,
+                    )
+                    return 0, 0, 1
+                except Exception as e:
+                    logger.error(f"Failed to backfill {ticker}: {e}")
+                    return 0, 0, 1
+
+        batch_size = max(1, concurrency)
+        for start in range(0, len(tickers), batch_size):
+            batch = tickers[start:start + batch_size]
+            results = await asyncio.gather(*(_backfill_one(ticker) for ticker in batch))
+            for tickers_done, bars_done, errors_done in results:
+                stats["tickers"] += tickers_done
+                stats["bars"] += bars_done
+                stats["errors"] += errors_done
 
         return stats
 
@@ -103,16 +125,23 @@ class HistoricalBackfill:
 
         bars = []
         for idx, row_data in df.iterrows():
+            open_price = float(row_data["Open"])
+            high_price = float(row_data["High"])
+            low_price = float(row_data["Low"])
+            close_price = float(row_data["Close"])
+            volume = float(row_data["Volume"])
+            if not all(math.isfinite(v) for v in (open_price, high_price, low_price, close_price, volume)):
+                continue
             bars.append(Bar(
                 instrument_id=instrument_id,
                 ticker=ticker,
                 timeframe=Timeframe.D1,
                 bar_time=idx.to_pydatetime().replace(tzinfo=timezone.utc),
-                open=float(row_data["Open"]),
-                high=float(row_data["High"]),
-                low=float(row_data["Low"]),
-                close=float(row_data["Close"]),
-                volume=int(row_data["Volume"]),
+                open=open_price,
+                high=high_price,
+                low=low_price,
+                close=close_price,
+                volume=int(volume),
                 source="yfinance",
             ))
         return bars

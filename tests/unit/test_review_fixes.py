@@ -42,46 +42,15 @@ class TestGetMonitorInterval:
         trades = [{"dte": None, "option_type": None}] * 3
         assert _get_monitor_interval(trades) == 60
 
-    def test_options_dte_25_returns_30(self):
+    def test_options_always_return_60(self):
+        # _get_monitor_interval was simplified to a fixed 60s cadence
         from scripts.run_paper import _get_monitor_interval
-        trades = [{"dte": 25, "option_type": "call"}]
-        assert _get_monitor_interval(trades) == 30
-
-    def test_options_dte_21_boundary_returns_30(self):
-        from scripts.run_paper import _get_monitor_interval
-        trades = [{"dte": 21, "option_type": "call"}]
-        assert _get_monitor_interval(trades) == 30
-
-    def test_options_dte_15_returns_15(self):
-        from scripts.run_paper import _get_monitor_interval
-        trades = [{"dte": 15, "option_type": "put"}]
-        assert _get_monitor_interval(trades) == 15
-
-    def test_options_dte_8_boundary_returns_15(self):
-        from scripts.run_paper import _get_monitor_interval
-        trades = [{"dte": 8, "option_type": "call"}]
-        assert _get_monitor_interval(trades) == 15
-
-    def test_options_dte_5_returns_10(self):
-        from scripts.run_paper import _get_monitor_interval
-        trades = [{"dte": 5, "option_type": "call"}]
-        assert _get_monitor_interval(trades) == 10
-
-    def test_mixed_stock_and_option_uses_min_option_dte(self):
-        from scripts.run_paper import _get_monitor_interval
-        trades = [
-            {"dte": None, "option_type": None},   # stock
-            {"dte": 25, "option_type": "call"},    # option DTE 25 → 30s
-        ]
-        assert _get_monitor_interval(trades) == 30
-
-    def test_multiple_options_uses_minimum_dte(self):
-        from scripts.run_paper import _get_monitor_interval
-        trades = [
-            {"dte": 25, "option_type": "call"},   # would give 30
-            {"dte": 6, "option_type": "put"},     # would give 10 — wins
-        ]
-        assert _get_monitor_interval(trades) == 10
+        for trades in [
+            [{"dte": 25, "option_type": "call"}],
+            [{"dte": 5, "option_type": "put"}],
+            [{"dte": None, "option_type": None}, {"dte": 25, "option_type": "call"}],
+        ]:
+            assert _get_monitor_interval(trades) == 60
 
 
 # ---------------------------------------------------------------------------
@@ -300,10 +269,9 @@ class TestAIVerdictTimeout:
 
         verdict = AIVerdict()
 
-        async def _slow_thread(*args, **kwargs):
-            raise asyncio.TimeoutError()
-
-        with patch("asyncio.wait_for", side_effect=asyncio.TimeoutError()):
+        # Patch to_thread with side_effect so it raises before creating a coroutine,
+        # avoiding any orphaned coroutine warnings.
+        with patch("asyncio.to_thread", side_effect=asyncio.TimeoutError()):
             result = await verdict.evaluate(
                 ticker="AAPL", price=150.0,
                 technicals={}, fundamentals={},
@@ -322,7 +290,7 @@ class TestAIVerdictTimeout:
 
         verdict = AIVerdict()
 
-        with patch("asyncio.wait_for", side_effect=RuntimeError("connection refused")):
+        with patch("asyncio.to_thread", side_effect=RuntimeError("connection refused")):
             result = await verdict.evaluate(
                 ticker="AAPL", price=150.0,
                 technicals={}, fundamentals={},
@@ -342,7 +310,7 @@ class TestAIVerdictTimeout:
 class TestEarningsCache:
     @pytest.mark.asyncio
     async def test_cache_hit_avoids_second_finnhub_call(self):
-        """If the cache is fresh, finnhub.get_earnings_calendar is not called again."""
+        """If the cache is fresh, research_service.get_earnings_calendar is not called again."""
         import scripts.run_paper as rp
 
         ticker = "AAPL"
@@ -353,25 +321,25 @@ class TestEarningsCache:
         rp._earnings_cache[ticker] = (future_date, now)
 
         call_count = 0
-        original_fn = rp.finnhub.get_earnings_calendar
+        original_fn = rp.research_service.get_earnings_calendar
 
         async def mock_calendar(t):
             nonlocal call_count
             call_count += 1
             return []
 
-        rp.finnhub.get_earnings_calendar = mock_calendar
+        rp.research_service.get_earnings_calendar = mock_calendar
         try:
             result = await rp._get_nearest_earnings_date(ticker)
             assert result == future_date
             assert call_count == 0  # cache hit — no API call
         finally:
-            rp.finnhub.get_earnings_calendar = original_fn
+            rp.research_service.get_earnings_calendar = original_fn
             rp._earnings_cache.pop(ticker, None)
 
     @pytest.mark.asyncio
     async def test_stale_cache_triggers_refresh(self):
-        """A cache entry older than 4 hours causes a new Finnhub call."""
+        """A cache entry older than 4 hours causes a new research_service call."""
         import scripts.run_paper as rp
 
         ticker = "MSFT"
@@ -379,20 +347,20 @@ class TestEarningsCache:
         rp._earnings_cache[ticker] = (None, stale_time)
 
         call_count = 0
-        original_fn = rp.finnhub.get_earnings_calendar
+        original_fn = rp.research_service.get_earnings_calendar
 
         async def mock_calendar(t):
             nonlocal call_count
             call_count += 1
             return [{"date": "2099-01-01"}]
 
-        rp.finnhub.get_earnings_calendar = mock_calendar
+        rp.research_service.get_earnings_calendar = mock_calendar
         try:
             result = await rp._get_nearest_earnings_date(ticker)
             assert call_count == 1  # stale — refresh triggered
             assert result == date(2099, 1, 1)
         finally:
-            rp.finnhub.get_earnings_calendar = original_fn
+            rp.research_service.get_earnings_calendar = original_fn
             rp._earnings_cache.pop(ticker, None)
 
     @pytest.mark.asyncio
@@ -407,7 +375,7 @@ class TestEarningsCache:
         near = today + timedelta(days=2)
         far = today + timedelta(days=30)
 
-        original_fn = rp.finnhub.get_earnings_calendar
+        original_fn = rp.research_service.get_earnings_calendar
 
         async def mock_calendar(t):
             return [
@@ -415,12 +383,12 @@ class TestEarningsCache:
                 {"date": near.isoformat()},
             ]
 
-        rp.finnhub.get_earnings_calendar = mock_calendar
+        rp.research_service.get_earnings_calendar = mock_calendar
         try:
             result = await rp._get_nearest_earnings_date(ticker)
             assert result == near
         finally:
-            rp.finnhub.get_earnings_calendar = original_fn
+            rp.research_service.get_earnings_calendar = original_fn
             rp._earnings_cache.pop(ticker, None)
 
     @pytest.mark.asyncio
@@ -434,17 +402,17 @@ class TestEarningsCache:
         today = date.today()
         past = today - timedelta(days=1)
 
-        original_fn = rp.finnhub.get_earnings_calendar
+        original_fn = rp.research_service.get_earnings_calendar
 
         async def mock_calendar(t):
             return [{"date": past.isoformat()}]
 
-        rp.finnhub.get_earnings_calendar = mock_calendar
+        rp.research_service.get_earnings_calendar = mock_calendar
         try:
             result = await rp._get_nearest_earnings_date(ticker)
             assert result is None
         finally:
-            rp.finnhub.get_earnings_calendar = original_fn
+            rp.research_service.get_earnings_calendar = original_fn
             rp._earnings_cache.pop(ticker, None)
 
 
