@@ -59,7 +59,7 @@ SEED_INSTRUMENTS = [
     ("CRM", "Salesforce Inc.", "Information Technology", "Application Software"),
     ("ADBE", "Adobe Inc.", "Information Technology", "Application Software"),
     ("PYPL", "PayPal Holdings", "Financials", "Transaction Processing"),
-    ("XYZ", "Block Inc.", "Financials", "Transaction Processing"),
+    ("SQ", "Block Inc.", "Financials", "Transaction Processing"),
     ("SHOP", "Shopify Inc.", "Information Technology", "Application Software"),
     ("UBER", "Uber Technologies", "Industrials", "Ground Transportation"),
     ("COIN", "Coinbase Global", "Financials", "Financial Exchanges"),
@@ -92,6 +92,8 @@ SEED_INSTRUMENTS = [
     ("AVGO", "Broadcom Inc.", "Information Technology", "Semiconductors"),
     ("QCOM", "QUALCOMM Inc.", "Information Technology", "Semiconductors"),
     ("ARM", "Arm Holdings", "Information Technology", "Semiconductors"),
+    ("AGQ", "ProShares Ultra Silver", "ETF", "Leveraged ETF"),
+    ("UGL", "ProShares Ultra Gold", "ETF", "Leveraged ETF"),
 ]
 
 

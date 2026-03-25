@@ -1125,9 +1125,11 @@ async def _phase_top10_trending(
     scored.sort(key=lambda x: x["score"], reverse=True)
     top10 = scored[:10]
 
-    # Always refresh prices from Polygon for all top 10 items.
+    # Always refresh prices AND S/R levels from Polygon for all top 10 items.
     # DB bar closes can be days old; Polygon's /prev endpoint returns the most
     # recent completed trading day, which is much fresher than stale DB data.
+    # We recompute floor-pivot S/R (R1/S1) from the fresh prev-day OHLC so the
+    # briefing never shows support/resistance levels that lag the live price.
     for item in top10:
         try:
             await asyncio.sleep(12)  # Polygon rate limit
@@ -1135,9 +1137,25 @@ async def _phase_top10_trending(
             if prev and isinstance(prev, dict) and prev.get("close"):
                 fresh_price = round(float(prev["close"]), 2)
                 item["price"] = fresh_price
-                # Also refresh the levels price so support/resistance labels are consistent
-                if item.get("levels"):
-                    item["levels"]["price"] = fresh_price
+                # Recompute pivot S/R from fresh prev-day OHLC (classic floor pivot).
+                # This replaces stale DB-bar levels with levels anchored to recent prices.
+                h = float(prev.get("high") or fresh_price)
+                l = float(prev.get("low") or fresh_price)
+                c = fresh_price
+                if h > 0 and l > 0 and h >= l:
+                    pivot = (h + l + c) / 3
+                    fresh_r1 = round(2 * pivot - l, 2)
+                    fresh_s1 = round(2 * pivot - h, 2)
+                    if item.get("levels"):
+                        item["levels"]["price"] = fresh_price
+                        item["levels"]["support"] = fresh_s1
+                        item["levels"]["resistance"] = fresh_r1
+                    else:
+                        item["levels"] = {
+                            "price": fresh_price,
+                            "support": fresh_s1,
+                            "resistance": fresh_r1,
+                        }
         except Exception as e:
             logger.warning(f"Phase 8 — Polygon price refresh failed for {item['ticker']}: {e}")
 
