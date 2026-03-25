@@ -101,6 +101,19 @@ Account < $25,000 is PDT-restricted. Gate bypassed if balance ≥ $25,000.
 `ai_unavailable_policy: reject` — if Claude API is down/over budget, trade is blocked.
 Override via `protect_mode.override_ml_threshold: 0.75`.
 
+### Index ETF higher conviction requirement (SPY/QQQ/IWM/DIA/VTI/VOO)
+A directional bet on SPY/QQQ is a macro call, not a stock pick — needs more evidence.
+`_INDEX_ETF_SETUP_SCORE_MULTIPLIER = 1.20` in `engines/options/scanning.py`.
+Effective min_setup_score = 0.55 × 1.20 = **0.66** for index ETFs.
+Tape confirmation threshold also tighter: **0.3%** (vs 0.5% for stocks).
+Lesson from 2026-03-25 SPY PUT: index passed 0.55 threshold with marginal signals.
+
+### OI bypass when broker returns no OI data
+If Alpaca chain returns `open_interest=None` for all contracts, the `min_open_interest=500`
+filter is bypassed entirely. Fix: require `min_volume * 5` (500) instead of `min_volume`
+(100) when OI data is unavailable from the feed.
+Lesson from 2026-03-25 SPY PUT: OI=0 contract passed because `has_open_interest_data=False`.
+
 ---
 
 ## Known Gotchas (things that WILL cause bugs if forgotten)

@@ -691,6 +691,7 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                 "ORDER BY bar_time DESC LIMIT 260",
                 spy_row["instrument_id"],
             )
+            spy_bar_list: list[Bar] = []
             if len(spy_bars_raw) >= 60:
                 spy_bar_list = [
                     Bar(
@@ -706,6 +707,46 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                     )
                     for b in reversed(spy_bars_raw)
                 ]
+            else:
+                # DB has insufficient SPY bars (e.g. after a DB wipe) — fall back to Alpaca API.
+                logger.warning(
+                    "Regime: only %d SPY bars in DB (need 60) — fetching from Alpaca API",
+                    len(spy_bars_raw),
+                )
+                try:
+                    _end = datetime.now(UTC)
+                    _start = _end - timedelta(days=400)
+                    _inst_id = int(spy_row["instrument_id"])
+                    broker_bars = await execution_broker.get_bars(
+                        "SPY", "1Day", _start, _end, limit=300
+                    )
+                    if len(broker_bars) >= 60:
+                        spy_bar_list = [
+                            Bar(
+                                instrument_id=_inst_id,
+                                ticker="SPY",
+                                timeframe=Timeframe.D1,
+                                bar_time=b.timestamp,
+                                open=b.open,
+                                high=b.high,
+                                low=b.low,
+                                close=b.close,
+                                volume=int(b.volume),
+                            )
+                            for b in broker_bars
+                        ]
+                        logger.info("Regime: loaded %d SPY bars from Alpaca API", len(spy_bar_list))
+                    else:
+                        logger.warning(
+                            "Regime: Alpaca returned only %d SPY bars — stays UNKNOWN",
+                            len(broker_bars),
+                        )
+                except Exception as _api_err:
+                    logger.warning(
+                        "Regime: Alpaca SPY bar fetch failed: %s — stays UNKNOWN", _api_err
+                    )
+
+            if spy_bar_list:
                 spy_feat = compute_technical_features(spy_bar_list)
                 current_vix = (
                     regime_classifier.get_latest_vix(20.0)
@@ -718,8 +759,6 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                     vix=current_vix,
                 )
                 logger.info(f"Regime classified: {regime_classifier.current_regime.value}")
-            else:
-                logger.warning("Regime: insufficient SPY bars — stays UNKNOWN")
     except Exception as e:
         logger.warning(f"Regime classification failed: {e}")
 

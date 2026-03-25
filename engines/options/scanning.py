@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
-from data.brokers.base import BrokerBar, BrokerBase, OptionSnapshot
+from data.brokers.base import BrokerBase, OptionSnapshot
 
 from .models import DirectionDecision, FilterThresholds, OptionCandidate, OptionType, ScanResult
 
@@ -35,7 +35,7 @@ class ScanFilterEngine:
         snapshots = await self._broker.get_snapshots(tickers)
         accepted: list[OptionCandidate] = []
         rejected: dict[str, list[str]] = defaultdict(list)
-        end = datetime.now(timezone.utc)
+        end = datetime.now(UTC)
         start = end - timedelta(days=90)
 
         for ticker in tickers:
@@ -59,8 +59,18 @@ class ScanFilterEngine:
                 end=end,
                 is_reversal=direction.is_reversal,
             )
-            if setup_score < self._thresholds.min_setup_score:
-                rejected[ticker].extend(setup_reasons or ["underlying setup is weak"])
+            effective_min_score = self._thresholds.min_setup_score
+            if ticker in self._INDEX_ETF_TICKERS:
+                effective_min_score = round(
+                    self._thresholds.min_setup_score * self._INDEX_ETF_SETUP_SCORE_MULTIPLIER, 4
+                )
+            if setup_score < effective_min_score:
+                label = (
+                    "index ETF setup is weak"
+                    if ticker in self._INDEX_ETF_TICKERS
+                    else "underlying setup is weak"
+                )
+                rejected[ticker].extend(setup_reasons or [label])
                 continue
 
             chain = await self._broker.get_option_chain(ticker)
@@ -95,9 +105,7 @@ class ScanFilterEngine:
     def _format_contract_rejection_summary(self, rejection_counts: Counter[str]) -> str:
         if not rejection_counts:
             return "no contracts passed options filters"
-        top = ", ".join(
-            f"{reason}={count}" for reason, count in rejection_counts.most_common(3)
-        )
+        top = ", ".join(f"{reason}={count}" for reason, count in rejection_counts.most_common(3))
         return f"no contracts passed options filters ({top})"
 
     def _filter_chain(
@@ -117,7 +125,9 @@ class ScanFilterEngine:
             for snapshot in chain
             if snapshot.contract.right == ("C" if option_type == OptionType.CALL else "P")
         ]
-        has_open_interest_data = any(snapshot.open_interest is not None for snapshot in matching_snapshots)
+        has_open_interest_data = any(
+            snapshot.open_interest is not None for snapshot in matching_snapshots
+        )
 
         for snapshot in matching_snapshots:
             contract = snapshot.contract
@@ -144,10 +154,21 @@ class ScanFilterEngine:
                 rejection_counts["spread"] += 1
                 continue
 
-            if has_open_interest_data and int(snapshot.open_interest or 0) < self._thresholds.min_open_interest:
+            if (
+                has_open_interest_data
+                and int(snapshot.open_interest or 0) < self._thresholds.min_open_interest
+            ):
                 rejection_counts["open_interest"] += 1
                 continue
-            if int(snapshot.volume or 0) < self._thresholds.min_volume:
+            # When the broker doesn't return OI data at all, require 5× the normal volume
+            # minimum as a liquidity proxy — a contract nobody trades is just as illiquid
+            # as one with zero open interest.
+            effective_min_volume = (
+                self._thresholds.min_volume
+                if has_open_interest_data
+                else self._thresholds.min_volume * 5
+            )
+            if int(snapshot.volume or 0) < effective_min_volume:
                 rejection_counts["option_volume"] += 1
                 continue
             if ask > self._thresholds.max_ask_price:
@@ -203,6 +224,11 @@ class ScanFilterEngine:
     # Below this threshold the stock is too flat to gate on.
     _INTRADAY_CONFIRM_THRESHOLD = 0.005  # 0.5%
 
+    # Index ETFs need stronger setup conviction — a directional bet on SPY/QQQ/IWM
+    # is a macro call, not a stock pick.  Require 20% higher setup score than single stocks.
+    _INDEX_ETF_TICKERS = frozenset({"SPY", "QQQ", "IWM", "DIA", "VTI", "VOO"})
+    _INDEX_ETF_SETUP_SCORE_MULTIPLIER = 1.20
+
     async def _score_underlying_setup(
         self,
         *,
@@ -231,7 +257,12 @@ class ScanFilterEngine:
         prev_close = float(getattr(snapshot, "prev_close", 0.0) or 0.0)
         if prev_close > 0:
             intraday_chg = (last / prev_close) - 1.0
-            if option_type == OptionType.PUT and intraday_chg > self._INTRADAY_CONFIRM_THRESHOLD:
+            # Index ETFs use a tighter tape threshold (0.3%) because a 0.5% move in SPY/QQQ
+            # is a significant macro signal, not noise.  Single stocks need 0.5% to confirm.
+            tape_threshold = (
+                0.003 if ticker in self._INDEX_ETF_TICKERS else self._INTRADAY_CONFIRM_THRESHOLD
+            )
+            if option_type == OptionType.PUT and intraday_chg > tape_threshold:
                 if not is_reversal:
                     return 0.0, [
                         f"PUT rejected: {ticker} is up {intraday_chg:.1%} today — tape does not confirm bearish entry"
@@ -239,7 +270,7 @@ class ScanFilterEngine:
                 tape_notes.append(
                     f"reversal PUT: {ticker} up {intraday_chg:.1%} intraday — tape conflict intentional"
                 )
-            elif option_type == OptionType.CALL and intraday_chg < -self._INTRADAY_CONFIRM_THRESHOLD:
+            elif option_type == OptionType.CALL and intraday_chg < -tape_threshold:
                 if not is_reversal:
                     return 0.0, [
                         f"CALL rejected: {ticker} is down {abs(intraday_chg):.1%} today — tape does not confirm bullish entry"
@@ -302,7 +333,9 @@ class ScanFilterEngine:
             else:
                 reasons.append("price is not near a recent breakdown zone")
 
-        intraday_score, intraday_reasons = self._score_intraday_setup(snapshot=snapshot, option_type=option_type)
+        intraday_score, intraday_reasons = self._score_intraday_setup(
+            snapshot=snapshot, option_type=option_type
+        )
         score += intraday_score
         reasons.extend(intraday_reasons)
 
