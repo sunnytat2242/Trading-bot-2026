@@ -27,6 +27,7 @@ import re
 from datetime import date, datetime, timezone, timedelta
 from typing import Optional
 
+from config.settings import settings
 from data.brokers.base import (
     BrokerBase, BrokerCapabilityError,
     BrokerOrder, BrokerPosition, BrokerAccount, BrokerExecution,
@@ -217,12 +218,13 @@ class AlpacaBroker(BrokerBase):
 
         timeframe: "1Day" | "1Hour" | "5Min" | "1Min" (Alpaca format)
         """
+        feed = settings.alpaca.stock_feed
         params = {
             "timeframe": timeframe,
             "start": start.strftime("%Y-%m-%dT%H:%M:%SZ"),
             "end": end.strftime("%Y-%m-%dT%H:%M:%SZ"),
             "limit": limit,
-            "feed": "iex",
+            "feed": feed,
             "adjustment": "all",
         }
         try:
@@ -232,7 +234,7 @@ class AlpacaBroker(BrokerBase):
             )
             resp.raise_for_status()
             bars = []
-            for b in resp.json().get("bars", []):
+            for b in (resp.json().get("bars") or []):
                 ts_str = b.get("t", "")
                 try:
                     ts = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
@@ -258,10 +260,11 @@ class AlpacaBroker(BrokerBase):
         GET /v2/stocks/quotes/latest?symbols=... → dict[symbol, BrokerQuote].
         """
         try:
+            feed = settings.alpaca.stock_feed
             data_client = await self._alpaca.data_client()
             resp = await data_client.get(
                 "/v2/stocks/quotes/latest",
-                params={"symbols": ",".join(symbols), "feed": "iex"},
+                params={"symbols": ",".join(symbols), "feed": feed},
             )
             resp.raise_for_status()
             quotes = {}
@@ -293,10 +296,11 @@ class AlpacaBroker(BrokerBase):
         GET /v2/stocks/{symbol}/trades → list[BrokerTradeTick].
         """
         try:
+            feed = settings.alpaca.stock_feed
             data_client = await self._alpaca.data_client()
             resp = await data_client.get(
                 f"/v2/stocks/{symbol}/trades",
-                params={"limit": limit, "feed": "iex"},
+                params={"limit": limit, "feed": feed},
             )
             resp.raise_for_status()
             ticks = []
@@ -332,7 +336,11 @@ class AlpacaBroker(BrokerBase):
                 ask=snap.get("ask"),
                 volume=int(snap.get("volume", 0)),
                 spread=snap.get("spread"),
-                source="alpaca",
+                day_open=snap.get("day_open"),
+                day_high=snap.get("day_high"),
+                day_low=snap.get("day_low"),
+                prev_close=snap.get("prev_close"),
+                source=str(snap.get("source") or f"alpaca:{settings.alpaca.stock_feed}"),
             )
             for sym, snap in raw.items()
         }
@@ -524,7 +532,13 @@ class AlpacaBroker(BrokerBase):
                         bid=float(latest_quote.get("bp")) if latest_quote.get("bp") else None,
                         ask=float(latest_quote.get("ap")) if latest_quote.get("ap") else None,
                         volume=int(snap.get("dailyBar", {}).get("v", 0)),
-                        open_interest=None,
+                        open_interest=(
+                            int(snap.get("openInterest"))
+                            if snap.get("openInterest") is not None
+                            else int(snap.get("open_interest"))
+                            if snap.get("open_interest") is not None
+                            else None
+                        ),
                         iv=float(snap.get("impliedVolatility")) if snap.get("impliedVolatility") else None,
                         delta=float(greeks.get("delta")) if greeks.get("delta") else None,
                         gamma=float(greeks.get("gamma")) if greeks.get("gamma") else None,

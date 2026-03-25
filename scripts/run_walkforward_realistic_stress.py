@@ -348,7 +348,7 @@ def _replay_day(
         return {"status": "skipped", "reason": size.reason or "position size rejected"}
     exit_price = float(day_bars[-1].close) * (1.0 - exit_slippage_pct)
     exit_reason = "session_close"
-    stop_loss_pct = 0.15
+    stop_loss_pct = 0.25
     take_profit_pct = 0.25
     for idx in range(entry_idx + 1, len(day_bars)):
         bar = day_bars[idx]

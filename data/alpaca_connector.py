@@ -144,12 +144,13 @@ class AlpacaConnector:
         """
         Batch stock snapshots via Alpaca data API.
 
-        GET /v2/stocks/snapshots?symbols=AAPL,MSFT,...&feed=iex
+        GET /v2/stocks/snapshots?symbols=AAPL,MSFT,...&feed={settings.alpaca.stock_feed}
         Returns {symbol: {last, bid, ask, volume, ...}}
         Batches into chunks of 100 (Alpaca limit).
         """
         all_results = {}
         chunk_size = 100
+        feed = settings.alpaca.stock_feed
 
         for i in range(0, len(symbols), chunk_size):
             chunk = symbols[i : i + chunk_size]
@@ -159,7 +160,7 @@ class AlpacaConnector:
                 data_client = await self.data_client()
                 resp = await data_client.get(
                     "/v2/stocks/snapshots",
-                    params={"symbols": symbols_str, "feed": "iex"},
+                    params={"symbols": symbols_str, "feed": feed},
                 )
                 if resp.status_code != 200:
                     logger.warning(f"Alpaca snapshots error: {resp.status_code} {resp.text[:200]}")
@@ -187,7 +188,11 @@ class AlpacaConnector:
                             "ask": float(ask) if ask else None,
                             "volume": int(vol) if vol else 0,
                             "spread": spread,
-                            "source": "alpaca",
+                            "day_open": float(daily.get("o")) if daily.get("o") else None,
+                            "day_high": float(daily.get("h")) if daily.get("h") else None,
+                            "day_low": float(daily.get("l")) if daily.get("l") else None,
+                            "prev_close": float(prev.get("c")) if prev.get("c") else None,
+                            "source": f"alpaca:{feed}",
                         }
 
             except Exception as e:

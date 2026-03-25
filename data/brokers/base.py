@@ -152,6 +152,10 @@ class BrokerSnapshot:
     ask: Optional[float]
     volume: int
     spread: Optional[float] = None
+    day_open: Optional[float] = None
+    day_high: Optional[float] = None
+    day_low: Optional[float] = None
+    prev_close: Optional[float] = None
     source: str = ""            # "alpaca" | "ibkr"
 
 

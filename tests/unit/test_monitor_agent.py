@@ -1,4 +1,6 @@
-from scripts.monitor_agent import parse_log_event
+import pytest
+
+from scripts.monitor_agent import MonitorAgent, parse_log_event
 
 
 def test_parse_trade_rejected_json():
@@ -38,3 +40,31 @@ def test_parse_earnings_exit():
 
 def test_parse_unrelated_line_returns_none():
     assert parse_log_event("just a harmless line") is None
+
+
+@pytest.mark.asyncio
+async def test_build_summary_uses_authoritative_open_position_count():
+    class StubQueries:
+        async def get_daily_summary(self):
+            return {"trade_count": 1, "realized_pnl": 25.0}
+
+        async def get_open_position_count(self):
+            return 1
+
+        async def get_system_health(self):
+            return {"service_status": "ready", "recent_errors_1h": 0}
+
+        async def get_latest_scan_cycle(self):
+            return {
+                "scanner_count": 10,
+                "gate_pass_count": 3,
+                "ai_approved_count": 1,
+                "trades_executed_count": 1,
+            }
+
+    agent = MonitorAgent()
+    agent.queries = StubQueries()
+
+    summary = await agent.build_summary()
+
+    assert "Open positions: 1" in summary

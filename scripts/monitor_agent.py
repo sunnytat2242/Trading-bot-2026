@@ -175,7 +175,7 @@ class MonitorAgent:
 
     async def build_summary(self) -> str:
         daily = await self.queries.get_daily_summary()
-        open_positions = await self.queries.get_open_positions()
+        open_position_count = await self.queries.get_open_position_count()
         health = await self.queries.get_system_health()
         latest_cycle = await self.queries.get_latest_scan_cycle()
 
@@ -202,7 +202,7 @@ class MonitorAgent:
             "Monitor Summary\n"
             f"Service: {health.get('service_status', 'unknown')}\n"
             f"Trades today: {daily.get('trade_count', 0)}\n"
-            f"Open positions: {len(open_positions)}\n"
+            f"Open positions: {open_position_count}\n"
             f"Realized PnL: {daily.get('realized_pnl', 0)}\n"
             f"Top traded: {traded_top}\n"
             f"Top skipped: {skipped_top}\n"

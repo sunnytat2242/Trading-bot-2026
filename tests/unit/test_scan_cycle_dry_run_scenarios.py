@@ -57,7 +57,7 @@ SCENARIOS = [
         "trade_mode": "stocks",
         "options_mode": "aggressive",
         "stage": "no_qualified",
-        "expected_reason": "No candidates passed the Minervini template.",
+        "expected_reason": "No candidates had a clear Minervini directional thesis (S2 or S4).",
         "expected_trades_allocated": 0,
     },
     {

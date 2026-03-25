@@ -148,12 +148,52 @@ class KillSwitch:
                 f"breached cap=-${cap:.2f}"
             )
 
+            # Persist so restarts within the same trading day don't bypass the cap.
+            await self._persist_triggered()
+
             await event_bus.publish(EventType.KILL_SWITCH_TRIGGERED, {
                 "pnl": self.kill_switch_pnl,
                 "cap": -cap,
                 "account_value": account_value,
                 "reason": f"daily loss cap (${cap:.0f})",
             })
+
+    # ================================================================
+    # Persistence — survive restarts within the same trading day
+    # ================================================================
+
+    async def load_state(self) -> None:
+        """Restore triggered state from today's daily_state row on startup."""
+        try:
+            today = market_clock.today_et()
+            row = await db.fetchrow(
+                "SELECT kill_switch_triggered FROM daily_state WHERE state_date = $1",
+                today,
+            )
+            if row and row["kill_switch_triggered"]:
+                self.triggered = True
+                logger.warning(
+                    "Kill switch restored as TRIGGERED from daily_state "
+                    "(was active before restart)"
+                )
+        except Exception as e:
+            logger.warning("Could not load kill switch state from DB: %s", e)
+
+    async def _persist_triggered(self) -> None:
+        """Write triggered=True to daily_state for crash/restart recovery."""
+        try:
+            today = market_clock.today_et()
+            await db.execute(
+                """
+                INSERT INTO daily_state (state_date, kill_switch_triggered)
+                VALUES ($1, TRUE)
+                ON CONFLICT (state_date) DO UPDATE
+                SET kill_switch_triggered = TRUE, updated_at = NOW()
+                """,
+                today,
+            )
+        except Exception as e:
+            logger.error("Failed to persist kill switch triggered state: %s", e)
 
     # ================================================================
     # Fallback polling (30-second heartbeat)
@@ -199,6 +239,16 @@ class KillSwitch:
         self.daily_unrealized_pnl = 0.0
         self.triggered = False
         logger.info("Kill switch reset for new trading day")
+        # Clear the DB flag so a same-day restart check sees the new day
+        try:
+            from core.clock import market_clock
+            today = market_clock.today_et()
+            await db.execute(
+                "UPDATE daily_state SET kill_switch_triggered = FALSE WHERE state_date = $1",
+                today,
+            )
+        except Exception as e:
+            logger.warning("Could not clear kill switch triggered flag in DB: %s", e)
 
     async def update_pnl(self, realized: float, unrealized: float) -> None:
         """Update P&L values — called by position tracker."""

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, Mock, PropertyMock, patch
 
 import pytest
 
@@ -138,3 +138,132 @@ def test_bootstrap_options_regime_cache_skips_non_options_mode():
 
     assert current_vix is None
     mock_seed.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_run_options_scan_cycle_resizes_contracts_to_premium_cap_before_execution():
+    from datetime import date
+    from types import SimpleNamespace
+
+    import scripts.run_paper as rp
+
+    original_trade_mode = rp.settings.trade_mode
+    rp.settings.trade_mode = "options"
+    try:
+        scan = SimpleNamespace(
+            decision=SimpleNamespace(
+                bias=SimpleNamespace(value="bearish"),
+                confidence=0.7142857142857143,
+                intraday_conflict=False,
+                structural_bias=SimpleNamespace(value="bearish"),
+            ),
+            candidates=[object()],
+            rejected={},
+        )
+
+        def build_entry_plan(_scan, *, contracts=1):
+            return SimpleNamespace(
+                signal=SimpleNamespace(
+                    ticker="NVDA",
+                    option_type=SimpleNamespace(value="put"),
+                    strike=172.5,
+                    expiry=date.today(),
+                ),
+                option_quote=SimpleNamespace(
+                    bid=3.36,
+                    ask=3.38,
+                    mid=3.37,
+                ),
+                quantity=contracts,
+            )
+
+        execute_entry = AsyncMock(
+            return_value=SimpleNamespace(
+                success=True,
+                contracts=22,
+                fill_price=3.38,
+                trade_id=123,
+            )
+        )
+
+        with patch.object(rp, "_ensure_db_ready", AsyncMock(return_value=True)), \
+            patch.object(rp.db, "fetch", AsyncMock(return_value=[{"ticker": "NVDA"}])), \
+            patch.object(rp.db, "fetchrow", AsyncMock(return_value={"cnt": 0})), \
+            patch.object(rp, "_check_entry_momentum", AsyncMock(return_value=(True, "momentum ok"))), \
+            patch.object(rp.options_orchestrator, "build_scan", AsyncMock(return_value=scan)), \
+            patch.object(rp.options_orchestrator, "build_entry_plan", side_effect=build_entry_plan) as mock_build_plan, \
+            patch.object(
+                rp,
+                "_build_risk_state",
+                AsyncMock(
+                    return_value=SimpleNamespace(
+                        account_value=95_446.15,
+                        size_multiplier_streak=1.0,
+                        size_multiplier_drawdown=1.0,
+                    )
+                ),
+            ), \
+            patch.object(rp.options_orchestrator.trading, "execute_entry", execute_entry), \
+            patch.object(rp.monitoring_state, "record_event", AsyncMock()), \
+            patch.object(type(rp.fill_tracker), "size_multiplier", new_callable=PropertyMock, return_value=1.0):
+            await rp._run_options_scan_cycle()
+    finally:
+        rp.settings.trade_mode = original_trade_mode
+
+    assert mock_build_plan.call_args_list[0].kwargs["contracts"] == 1
+    assert mock_build_plan.call_args_list[1].kwargs["contracts"] == 22
+    executed_plan = execute_entry.await_args.args[0]
+    assert executed_plan.quantity == 22
+
+
+@pytest.mark.asyncio
+async def test_options_scan_blocked_when_kill_switch_triggered():
+    """Kill switch blocks new entries — scan cycle must return before calling build_scan."""
+    import scripts.run_paper as rp
+
+    original_triggered = rp.kill_switch.triggered
+    original_trade_mode = rp.settings.trade_mode
+    rp.settings.trade_mode = "options"
+    rp.kill_switch.triggered = True
+    try:
+        mock_build_scan = AsyncMock()
+        with patch.object(rp, "_ensure_db_ready", AsyncMock(return_value=True)), \
+            patch.object(rp.options_orchestrator, "build_scan", mock_build_scan):
+            await rp._run_options_scan_cycle()
+    finally:
+        rp.kill_switch.triggered = original_triggered
+        rp.settings.trade_mode = original_trade_mode
+
+    mock_build_scan.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_options_scan_blocked_when_direction_confidence_too_low():
+    """Direction confidence below threshold → skip entry (MSFT 2026-03-23: confidence=0.43)."""
+    from types import SimpleNamespace
+
+    import scripts.run_paper as rp
+
+    original_trade_mode = rp.settings.trade_mode
+    rp.settings.trade_mode = "options"
+    try:
+        low_confidence_scan = SimpleNamespace(
+            decision=SimpleNamespace(
+                bias=SimpleNamespace(value="bearish"),
+                confidence=0.43,  # below _MIN_DIRECTION_CONFIDENCE=0.55
+                intraday_conflict=False,
+                structural_bias=SimpleNamespace(value="bearish"),
+            ),
+            candidates=[object()],  # has candidates but should not enter
+            rejected={},
+        )
+        mock_build_plan = Mock()
+        with patch.object(rp, "_ensure_db_ready", AsyncMock(return_value=True)), \
+            patch.object(rp.db, "fetch", AsyncMock(return_value=[{"ticker": "MSFT"}])), \
+            patch.object(rp.options_orchestrator, "build_scan", AsyncMock(return_value=low_confidence_scan)), \
+            patch.object(rp.options_orchestrator, "build_entry_plan", mock_build_plan):
+            await rp._run_options_scan_cycle()
+    finally:
+        rp.settings.trade_mode = original_trade_mode
+
+    mock_build_plan.assert_not_called()

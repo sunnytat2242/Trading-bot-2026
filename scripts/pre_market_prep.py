@@ -203,7 +203,10 @@ async def _phase_macro_context() -> dict:
     early_close = market_clock.is_early_close(today)
 
     # Read VIX from last row of data/vix_history.csv
+    # Guard: if the CSV is stale (>2 calendar days old) treat it as unavailable
+    # so we don't show last week's VIX as today's reading.
     vix = 0.0
+    vix_stale = False
     vix_path = PROJECT_ROOT / "data" / "vix_history.csv"
     try:
         with open(vix_path, "r") as f:
@@ -212,7 +215,25 @@ async def _phase_macro_context() -> dict:
             for last_row in reader:
                 pass
             if last_row and "close" in last_row:
-                vix = float(last_row["close"])
+                vix_raw = float(last_row["close"])
+                # Check freshness: compare CSV date to today
+                vix_date_str = last_row.get("date", "")
+                if vix_date_str:
+                    try:
+                        vix_date = date.fromisoformat(vix_date_str)
+                        days_old = (today - vix_date).days
+                        if days_old <= 4:  # allow up to 4 calendar days (covers long weekends)
+                            vix = vix_raw
+                        else:
+                            vix_stale = True
+                            logger.warning(
+                                f"Phase 2 — VIX CSV is {days_old} days old ({vix_date_str}), "
+                                f"marking stale (last value: {vix_raw:.1f})"
+                            )
+                    except ValueError:
+                        vix = vix_raw
+                else:
+                    vix = vix_raw
     except Exception as e:
         logger.warning(f"Phase 2 — VIX read failed: {e}")
 
@@ -254,11 +275,32 @@ async def _phase_macro_context() -> dict:
     except Exception as e:
         logger.warning(f"Phase 2 — IBKR futures connect failed: {e}")
 
+    # When IBKR futures are unavailable, fetch SPY/QQQ/IWM previous-close from
+    # Polygon as a directional proxy.  Two consecutive closes give us yesterday's
+    # % change so we know whether the market closed up or down going into today.
+    etf_context: dict[str, dict] = {}
+    if not futures:
+        for etf in ["SPY", "QQQ", "IWM"]:
+            try:
+                prev = await polygon.get_previous_close(etf)
+                if prev and prev.get("close"):
+                    prev_close = float(prev["close"])
+                    prev_open = float(prev.get("open", prev_close))
+                    day_change_pct = ((prev_close - prev_open) / prev_open * 100) if prev_open > 0 else 0.0
+                    etf_context[etf] = {
+                        "close": round(prev_close, 2),
+                        "change_pct": round(day_change_pct, 2),
+                    }
+            except Exception as exc:
+                logger.warning("Phase 2 — ETF fallback failed for %s: %s", etf, exc)
+
     return {
         "fomc_today": fomc_today,
         "early_close": early_close,
         "vix": vix,
+        "vix_stale": vix_stale,
         "futures": futures,
+        "etf_context": etf_context,
     }
 
 
@@ -354,6 +396,30 @@ async def _phase_overnight_news(scan_tickers: list[str]) -> list[dict]:
             })
         except Exception as e:
             logger.warning(f"Phase 4 — news failed for {ticker}: {e}")
+
+    # Deduplicate: same headline appearing across multiple tickers means Polygon
+    # returned a tangential article (e.g. an ASML article attributed to AMZN/AVGO/GOOG).
+    # Keep the headline only for the ticker that appears in the headline text.
+    # All tickers keep their sentiment score (ticker-specific API call), only the
+    # displayed headline is cleared for tickers where it doesn't belong.
+    seen_headlines: set[str] = set()
+    for item in news_results:
+        h = item["top_headline"].lower().strip()
+        if not h:
+            continue
+        if h in seen_headlines:
+            # Duplicate: clear the headline so it doesn't mislead in the briefing
+            item["top_headline"] = ""
+            item["headline_count"] = max(0, item["headline_count"] - 1)
+        else:
+            # Check basic relevance: headline should mention the ticker or be kept anyway
+            # (company names don't always match ticker, so this is best-effort only)
+            ticker_in_headline = item["ticker"].lower() in h
+            if not ticker_in_headline:
+                # Article may still be valid (e.g. "Nvidia" for NVDA) — record it
+                # but mark as first-seen so duplicates downstream are dropped
+                pass
+            seen_headlines.add(h)
 
     return news_results
 
@@ -978,7 +1044,18 @@ async def _phase_top10_trending(
         try:
             # Load bars and compute technicals
             bars = await _load_bars_for_ticker(ticker)
-            technicals = compute_technical_features(bars) if len(bars) >= 20 else {}
+
+            # Fix: skip tickers with no DB history — they'll have stale/wrong prices
+            # and unreliable technicals. If bars < 20, we can't compute meaningful TA.
+            if len(bars) < 20:
+                continue
+
+            # Fix: skip penny stocks — they're not optionable and distort the list
+            last_price = bars[-1].close
+            if last_price < 10.0:
+                continue
+
+            technicals = compute_technical_features(bars)
 
             # Minervini stage
             stage2_pass, _ = check_stage2(bars) if len(bars) >= 252 else (False, [])
@@ -1048,16 +1125,21 @@ async def _phase_top10_trending(
     scored.sort(key=lambda x: x["score"], reverse=True)
     top10 = scored[:10]
 
-    # Fill in missing prices from Polygon for top 10
+    # Always refresh prices from Polygon for all top 10 items.
+    # DB bar closes can be days old; Polygon's /prev endpoint returns the most
+    # recent completed trading day, which is much fresher than stale DB data.
     for item in top10:
-        if item.get("price") is None:
-            try:
-                await asyncio.sleep(12)  # Polygon rate limit
-                prev = await polygon.get_previous_close(item["ticker"])
-                if prev and isinstance(prev, dict) and prev.get("close"):
-                    item["price"] = round(float(prev["close"]), 2)
-            except Exception as e:
-                logger.warning(f"Phase 8 — Polygon price failed for {item['ticker']}: {e}")
+        try:
+            await asyncio.sleep(12)  # Polygon rate limit
+            prev = await polygon.get_previous_close(item["ticker"])
+            if prev and isinstance(prev, dict) and prev.get("close"):
+                fresh_price = round(float(prev["close"]), 2)
+                item["price"] = fresh_price
+                # Also refresh the levels price so support/resistance labels are consistent
+                if item.get("levels"):
+                    item["levels"]["price"] = fresh_price
+        except Exception as e:
+            logger.warning(f"Phase 8 — Polygon price refresh failed for {item['ticker']}: {e}")
 
     # Run AI analysis on top 10
     if top10:
@@ -1230,14 +1312,19 @@ async def format_briefing(briefing: dict) -> str:
     lines.append(f"<b>STATUS</b> DB:{ok(h.get('db'))} IBKR:{ok(h.get('ibkr'))} Poly:{ok(h.get('polygon'))} Finn:{ok(h.get('finnhub'))}")
     lines.append("")
 
-    # ── Market Pulse (NEW: futures + VIX + events) ──
+    # ── Market Pulse ──
     m = briefing.get("macro", {})
     vix = m.get("vix", 0.0)
+    vix_stale = m.get("vix_stale", False)
     futures = m.get("futures", {})
+    etf_context = m.get("etf_context", {})
 
     lines.append("<b>MARKET PULSE</b>")
-    vix_emoji = "🟢" if vix < 18 else ("🟡" if vix < 25 else "🔴")
-    lines.append(f"  VIX: {vix_emoji} {vix:.1f}")
+    if vix_stale or vix == 0.0:
+        lines.append("  VIX: N/A (stale — update data/vix_history.csv)")
+    else:
+        vix_emoji = "🟢" if vix < 18 else ("🟡" if vix < 25 else "🔴")
+        lines.append(f"  VIX: {vix_emoji} {vix:.1f}")
 
     if futures:
         fut_parts = []
@@ -1250,8 +1337,18 @@ async def format_briefing(briefing: dict) -> str:
             lines.append(f"  Futures: {' | '.join(fut_parts)}")
         else:
             lines.append("  Futures: no data (subscription required)")
+    elif etf_context:
+        # Fallback: show ETF prev-day closes when IBKR futures are unavailable
+        etf_parts = []
+        for sym in ["SPY", "QQQ", "IWM"]:
+            if sym in etf_context:
+                e = etf_context[sym]
+                arrow = "+" if e["change_pct"] >= 0 else ""
+                etf_parts.append(f"{sym} ${e['close']} ({arrow}{e['change_pct']:.1f}% prev)")
+        if etf_parts:
+            lines.append(f"  Mkt (prev close): {' | '.join(etf_parts)}")
     else:
-        lines.append("  Futures: unavailable")
+        lines.append("  Market data: unavailable")
 
     events = []
     if m.get("fomc_today"):

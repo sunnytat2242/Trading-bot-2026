@@ -2,6 +2,7 @@
 
 import pytest
 from risk.position_sizer import (
+    cap_contracts_to_premium,
     calculate_position_size,
     max_premium_check,
     OPTIONS_MULTIPLIER,
@@ -172,3 +173,29 @@ class TestMaxPremiumCheck:
         # 50 * 20 * 100 = $100,000 > $8,000 limit
         assert not ok
         assert "exceeds" in reason
+
+
+class TestPremiumCapContractResize:
+    def test_keeps_contracts_when_within_premium_cap(self):
+        contracts, reason = cap_contracts_to_premium(
+            contracts=10, entry_price=5.00, account_value=100_000,
+        )
+
+        assert contracts == 10
+        assert reason == "ok"
+
+    def test_reduces_contracts_to_fit_premium_cap(self):
+        contracts, reason = cap_contracts_to_premium(
+            contracts=39, entry_price=3.38, account_value=95_446.15,
+        )
+
+        assert contracts == 22
+        assert "capped from 39 to 22" in reason
+
+    def test_returns_zero_when_one_contract_exceeds_premium_cap(self):
+        contracts, reason = cap_contracts_to_premium(
+            contracts=3, entry_price=100.00, account_value=10_000,
+        )
+
+        assert contracts == 0
+        assert "too small for 1 contract" in reason

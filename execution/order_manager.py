@@ -305,6 +305,7 @@ class OrderManager:
                     f"Signal.expiry is None for {signal.ticker} — "
                     f"expiry must be set before recording an option trade entry"
                 )
+            instrument_id = await self._resolve_trade_instrument_id(signal)
             option_contract = (
                 f"{signal.ticker} "
                 f"{signal.expiry.strftime('%Y%m%d')} "
@@ -324,7 +325,7 @@ class OrderManager:
                 )
                 RETURNING trade_id
                 """,
-                signal.instrument_id,
+                instrument_id,
                 option_contract,
                 signal.direction.value,
                 signal.option_type.value,
@@ -353,6 +354,34 @@ class OrderManager:
                 f"broker position exists but is untracked. Manual check required. Error: {e}"
             )
             raise
+
+    async def _resolve_trade_instrument_id(self, signal: Signal) -> int:
+        """Return a valid instrument_id, creating a placeholder instruments row if needed."""
+        instrument_id = int(signal.instrument_id or 0)
+        if instrument_id > 0:
+            return instrument_id
+        if not signal.ticker:
+            raise ValueError("Signal.ticker is required to resolve instrument_id")
+
+        instrument_id = await db.fetchval(
+            """
+            INSERT INTO instruments (ticker, name, in_watchlist)
+            VALUES ($1, $1, false)
+            ON CONFLICT (ticker) DO UPDATE SET updated_at = NOW()
+            RETURNING instrument_id
+            """,
+            signal.ticker,
+        )
+        if not instrument_id:
+            raise RuntimeError(
+                f"Failed to resolve instrument_id for ticker {signal.ticker}"
+            )
+        logger.info(
+            "Resolved instrument_id=%s for %s before recording trade",
+            instrument_id,
+            signal.ticker,
+        )
+        return int(instrument_id)
 
     async def _record_trade_exit(
         self,
@@ -959,9 +988,9 @@ class OrderManager:
             if filled:
                 slippage = round(fill_price - current_mid, 4)
                 if is_partial:
-                    await self._record_partial_exit(trade_id, fill_price, contracts, reason)
+                    recorded = await self._record_partial_exit(trade_id, fill_price, contracts, reason)
                 else:
-                    await self._record_trade_exit(trade_id, fill_price, contracts, reason)
+                    recorded = await self._record_trade_exit(trade_id, fill_price, contracts, reason)
 
                 # Track execution quality on exits too
                 await fill_tracker.record_fill(
@@ -969,6 +998,20 @@ class OrderManager:
                     expected_fill=current_mid,
                     actual_fill=fill_price,
                 )
+
+                if not recorded:
+                    logger.error(
+                        "Option exit filled but trade persistence failed: trade_id=%s order_id=%s reason=%s",
+                        trade_id,
+                        order_id,
+                        reason,
+                    )
+                    return OrderResult(
+                        success=False, trade_id=trade_id, fill_price=fill_price,
+                        contracts=contracts, slippage=slippage,
+                        action_taken="market", reason=f"exit filled but DB sync failed ({reason})",
+                        broker_order_id=order_id, requested_qty=contracts, filled_qty=contracts,
+                    )
 
                 logger.info(
                     f"Option exit filled: {ticker} {contracts}x @ ${fill_price:.2f} "
@@ -1211,7 +1254,20 @@ class OrderManager:
 
             if filled:
                 slippage = round(fill_price - float(row["entry_price"]), 4)
-                await self._record_trade_exit(trade_id, fill_price, shares, "stock_exit")
+                recorded = await self._record_trade_exit(trade_id, fill_price, shares, "stock_exit")
+
+                if not recorded:
+                    logger.error(
+                        "Stock exit filled but trade persistence failed: trade_id=%s order_id=%s",
+                        trade_id,
+                        order_id,
+                    )
+                    return OrderResult(
+                        success=False, trade_id=trade_id, fill_price=fill_price,
+                        contracts=shares, slippage=slippage,
+                        action_taken="market", reason="exit filled but DB sync failed (stock_exit)",
+                        broker_order_id=order_id, requested_qty=shares, filled_qty=shares,
+                    )
 
                 logger.info(f"Stock exit filled: {ticker} {shares}sh @ ${fill_price:.2f}")
                 return OrderResult(
@@ -1248,6 +1304,7 @@ class OrderManager:
     ) -> Optional[int]:
         """Record a stock trade in the trades table."""
         try:
+            instrument_id = await self._resolve_trade_instrument_id(signal)
             trade_id = await db.fetchval(
                 """
                 INSERT INTO trades (
@@ -1261,7 +1318,7 @@ class OrderManager:
                 )
                 RETURNING trade_id
                 """,
-                signal.instrument_id,
+                instrument_id,
                 f"STOCK:{signal.ticker}:{alpaca_order_id[:8]}",
                 signal.direction.value,
                 "stk",  # Not an option — VARCHAR(4) limit

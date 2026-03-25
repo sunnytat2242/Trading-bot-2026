@@ -521,6 +521,73 @@ class TestOptionsEntryExecution:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# Trade entry DB recording
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestTradeEntryRecording:
+
+    @pytest.mark.asyncio
+    async def test_option_entry_resolves_placeholder_instrument_id(self):
+        from execution.order_manager import OrderManager
+
+        om = OrderManager()
+        signal = _make_signal()
+        signal.instrument_id = 0
+
+        with patch("execution.order_manager.db") as mock_db:
+            mock_db.fetchval = AsyncMock(side_effect=[17, TRADE_ID])
+
+            trade_id = await om._record_trade_entry(
+                signal,
+                fill_price=OPTION_PREMIUM,
+                contracts=2,
+                slippage=0.05,
+                leg="entry_1",
+            )
+
+        assert trade_id == TRADE_ID
+        assert mock_db.fetchval.await_count == 2
+
+        ensure_call = mock_db.fetchval.await_args_list[0]
+        trade_call = mock_db.fetchval.await_args_list[1]
+
+        assert "INSERT INTO instruments" in ensure_call.args[0]
+        assert ensure_call.args[1] == TICKER
+        assert "INSERT INTO trades" in trade_call.args[0]
+        assert trade_call.args[1] == 17
+
+    @pytest.mark.asyncio
+    async def test_stock_entry_resolves_placeholder_instrument_id(self):
+        from execution.order_manager import OrderManager
+
+        om = OrderManager()
+        signal = _make_signal()
+        signal.instrument_id = 0
+
+        with patch("execution.order_manager.db") as mock_db:
+            mock_db.fetchval = AsyncMock(side_effect=[23, TRADE_ID])
+
+            trade_id = await om._record_stock_trade(
+                signal,
+                fill_price=UNDERLYING_PRICE,
+                shares=10,
+                slippage=0.01,
+                alpaca_order_id="abc12345",
+            )
+
+        assert trade_id == TRADE_ID
+        assert mock_db.fetchval.await_count == 2
+
+        ensure_call = mock_db.fetchval.await_args_list[0]
+        trade_call = mock_db.fetchval.await_args_list[1]
+
+        assert "INSERT INTO instruments" in ensure_call.args[0]
+        assert ensure_call.args[1] == TICKER
+        assert "INSERT INTO trades" in trade_call.args[0]
+        assert trade_call.args[1] == 23
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # Options flow — execute_option_exit (full + partial)
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -560,6 +627,30 @@ class TestOptionsExitExecution:
 
         assert result.success is True
         mock_record.assert_called_once_with(TRADE_ID, 6.50, 10, "atr")
+
+    @pytest.mark.asyncio
+    async def test_full_exit_surfaces_persistence_failure(self):
+        from execution.order_manager import OrderManager
+        from data.brokers.alpaca import AlpacaBroker
+
+        om = OrderManager()
+        mock_broker = AsyncMock(spec=AlpacaBroker)
+        mock_broker.get_option_chain = AsyncMock(return_value=[])
+        mock_broker.place_option_order = AsyncMock(return_value=_make_broker_order())
+
+        with patch("execution.order_manager.execution_broker", mock_broker), \
+             patch("execution.order_manager.db") as mock_db, \
+             patch("execution.order_manager.alpaca_conn") as mock_alpaca, \
+             patch.object(om, "_record_trade_exit", new_callable=AsyncMock, return_value=False):
+
+            mock_db.fetchrow = AsyncMock(return_value=self._trade_row())
+            mock_alpaca.wait_for_fill = AsyncMock(return_value=(True, 6.50))
+
+            result = await om.execute_option_exit(TRADE_ID, contracts=10, reason="premium_profit_full_exit", is_partial=False)
+
+        assert result.success is False
+        assert "DB sync failed" in result.reason
+        assert result.filled_qty == 10
 
     @pytest.mark.asyncio
     async def test_partial_exit_calls_record_partial_exit(self):
@@ -690,6 +781,35 @@ class TestStocksExecution:
         call_kwargs = mock_broker.place_order.call_args.kwargs
         assert call_kwargs["symbol"] == TICKER
         assert call_kwargs["order_type"] == "market"
+
+    @pytest.mark.asyncio
+    async def test_stock_exit_surfaces_persistence_failure(self):
+        from execution.order_manager import OrderManager
+        from data.brokers.alpaca import AlpacaBroker
+
+        om = OrderManager()
+        mock_broker = AsyncMock(spec=AlpacaBroker)
+        mock_broker.place_order = AsyncMock(return_value=_make_broker_order())
+
+        with patch("execution.order_manager.execution_broker", mock_broker), \
+             patch("execution.order_manager.db") as mock_db, \
+             patch("execution.order_manager.alpaca_conn") as mock_alpaca, \
+             patch.object(om, "_record_trade_exit", new_callable=AsyncMock, return_value=False):
+
+            mock_db.fetchrow = AsyncMock(return_value={
+                "instrument_id": 1,
+                "ticker": TICKER,
+                "direction": "long",
+                "entry_price": UNDERLYING_PRICE,
+                "shares": 100,
+            })
+            mock_alpaca.wait_for_fill = AsyncMock(return_value=(True, 211.25))
+
+            result = await om.execute_stock_exit(TRADE_ID)
+
+        assert result.success is False
+        assert "DB sync failed" in result.reason
+        assert result.filled_qty == 100
 
     @pytest.mark.asyncio
     async def test_stock_exit_routes_through_active_broker(self):

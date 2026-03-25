@@ -212,6 +212,70 @@ async def test_get_open_positions_falls_back_to_db_open_trades(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_get_open_position_count_excludes_db_only_rows_when_broker_truth_available(monkeypatch):
+    queries = MonitoringQueries()
+
+    async def fake_resolved_view(service_name: str = "run_paper"):
+        assert service_name == "run_paper"
+        return {
+            "available": True,
+            "fresh": True,
+            "reason": None,
+            "error": None,
+            "captured_at": datetime(2026, 3, 19, 15, 50),
+            "positions": [
+                {
+                    "trade_id": 6,
+                    "ticker": "MSFT",
+                    "source": "broker_position_snapshots",
+                    "resolution_status": "matched",
+                },
+                {
+                    "trade_id": 9,
+                    "ticker": "AMZN",
+                    "source": "db_open_trades",
+                    "resolution_status": "db_only",
+                },
+            ],
+        }
+
+    monkeypatch.setattr("monitoring.db_queries.load_resolved_live_positions_view", fake_resolved_view)
+
+    count = await queries.get_open_position_count()
+
+    assert count == 1
+
+
+@pytest.mark.asyncio
+async def test_get_open_position_count_uses_db_fallback_when_broker_truth_unavailable(monkeypatch):
+    queries = MonitoringQueries()
+
+    async def fake_resolved_view(service_name: str = "run_paper"):
+        assert service_name == "run_paper"
+        return {
+            "available": False,
+            "fresh": False,
+            "reason": "missing",
+            "error": None,
+            "captured_at": None,
+            "positions": [
+                {
+                    "trade_id": 9,
+                    "ticker": "AMZN",
+                    "source": "db_open_trades",
+                    "resolution_status": "broker_truth_unavailable",
+                }
+            ],
+        }
+
+    monkeypatch.setattr("monitoring.db_queries.load_resolved_live_positions_view", fake_resolved_view)
+
+    count = await queries.get_open_position_count()
+
+    assert count == 1
+
+
+@pytest.mark.asyncio
 async def test_daily_summary_falls_back_to_daily_state_when_broker_truth_unavailable(monkeypatch):
     queries = MonitoringQueries()
 

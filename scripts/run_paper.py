@@ -58,7 +58,7 @@ from strategy.options_policy import resolve_options_policy
 from risk.pdt_counter import pdt_counter
 from risk.kill_switch import kill_switch
 from risk.drawdown_tracker import drawdown_tracker
-from risk.position_sizer import calculate_position_size, max_premium_check
+from risk.position_sizer import calculate_position_size, cap_contracts_to_premium, max_premium_check
 from execution.service import execution_service
 from execution.reconciliation import (
     broker_identity,
@@ -200,6 +200,81 @@ def _detect_underlying_trend_reversal(*, option_type: OptionType, bars: list) ->
     return all(close > e20 and e8 > e20 for close, e8, e20 in last_two)
 
 
+async def _close_all_open_positions(reason: str) -> None:
+    """
+    Exit every open option position immediately.
+
+    Called when the kill switch fires so that the loss cap actually bounds
+    total exposure — not just new entries.  Uses the same _exit_trade path
+    as the normal monitor so all DB bookkeeping and Telegram alerts fire.
+
+    Contract count is resolved against live broker positions (same as the monitor)
+    so that partial fills or broker-DB mismatches don't result in over/under-close.
+    """
+    try:
+        if not await _ensure_db_ready("kill switch position close"):
+            return
+        open_trades = await db.fetch(
+            """
+            SELECT t.trade_id, i.ticker, t.contracts
+            FROM trades t
+            JOIN instruments i ON t.instrument_id = i.instrument_id
+            WHERE t.status = 'open'
+            ORDER BY t.entry_time
+            """,
+        )
+        if not open_trades:
+            logger.info("[kill_switch] No open positions to close")
+            return
+
+        # Resolve live contract counts from broker (same logic as monitor loop)
+        try:
+            broker_positions = await execution_broker.get_positions()
+            broker_position_map = _build_broker_position_map(broker_positions)
+        except Exception as exc:
+            logger.warning("[kill_switch] Could not fetch live positions — using DB contract counts: %s", exc)
+            broker_position_map = {}
+
+        logger.warning(
+            "[kill_switch] Closing %d open position(s) after kill switch triggered",
+            len(open_trades),
+        )
+        for row in open_trades:
+            trade_id = row["trade_id"]
+            ticker = row["ticker"]
+            contracts = _resolve_live_contracts(row, broker_position_map)
+            try:
+                success = await _exit_trade(trade_id, contracts, reason)
+                if success:
+                    logger.info(
+                        "[kill_switch] Closed trade_id=%s %s (%d contracts)",
+                        trade_id, ticker, contracts,
+                    )
+                else:
+                    logger.error(
+                        "[kill_switch] Failed to close trade_id=%s %s — manual exit required",
+                        trade_id, ticker,
+                    )
+            except Exception as exc:
+                logger.error(
+                    "[kill_switch] Error closing trade_id=%s %s: %s",
+                    trade_id, ticker, exc, exc_info=True,
+                )
+    except Exception as exc:
+        logger.error("[kill_switch] _close_all_open_positions error: %s", exc, exc_info=True)
+
+
+async def _on_kill_switch_triggered(event_data: dict) -> None:
+    """Event handler — runs when kill switch fires. Closes all open positions."""
+    pnl = event_data.get("pnl", 0.0)
+    cap = event_data.get("cap", 0.0)
+    logger.warning(
+        "[kill_switch] Event received — closing all open positions (pnl=%.2f cap=%.2f)",
+        pnl, cap,
+    )
+    await _close_all_open_positions(reason="kill_switch")
+
+
 async def _exit_trade(trade_id: int, contracts: int, reason: str, is_partial: bool = False) -> bool:
     """Exit an open option trade via the broker execution layer."""
     try:
@@ -328,6 +403,89 @@ def _should_force_stale_option_quote_exit(*, trade_row, miss_count: int, remaini
     if trade_row["direction"] == "short":
         threshold = max(threshold, 7)
     return int(remaining_dte) <= threshold
+
+
+async def _evaluate_inherited_positions() -> None:
+    """
+    Re-evaluate positions inherited from a prior session against today's intraday tape.
+
+    A position that was valid when entered two days ago may be on the wrong side of
+    today's market.  Rather than waiting for the normal monitor cycle (up to 60s) or
+    stop-loss (which already locks in a large loss), we check each inherited position's
+    underlying direction vs. intraday tape immediately at startup and exit those that
+    are fighting today's move.
+
+    Rule:
+      - Open PUT + underlying up >0.5% today  → exit (tape against thesis)
+      - Open CALL + underlying down >0.5% today → exit (tape against thesis)
+    """
+    _INHERIT_TAPE_THRESHOLD = 0.005  # 0.5%
+
+    try:
+        if not await _ensure_db_ready("inherited position evaluation"):
+            return
+
+        # Only evaluate positions entered in a PRIOR session (not today).
+        # A same-day restart must not exit positions opened earlier this morning
+        # just because intraday has moved 0.5% since entry.
+        open_trades = await db.fetch(
+            """
+            SELECT t.trade_id, i.ticker, t.option_type, t.contracts
+            FROM trades t
+            JOIN instruments i ON t.instrument_id = i.instrument_id
+            WHERE t.status = 'open'
+              AND DATE(t.entry_time AT TIME ZONE 'America/New_York')
+                  < (CURRENT_TIMESTAMP AT TIME ZONE 'America/New_York')::date
+            ORDER BY t.entry_time
+            """,
+        )
+        if not open_trades:
+            return
+
+        tickers = list({row["ticker"] for row in open_trades})
+        try:
+            snapshots = await execution_broker.get_snapshots(tickers)
+        except Exception as exc:
+            logger.warning("[startup] Could not fetch snapshots for inherited position check: %s", exc)
+            return
+
+        for row in open_trades:
+            trade_id = row["trade_id"]
+            ticker = row["ticker"]
+            option_type_str = str(row["option_type"] or "").lower()
+            contracts = row["contracts"]
+
+            snap = snapshots.get(ticker)
+            if snap is None:
+                continue
+
+            last = float(getattr(snap, "last", 0.0) or 0.0)
+            prev_close = float(getattr(snap, "prev_close", 0.0) or 0.0)
+            if prev_close <= 0:
+                continue
+
+            intraday_chg = (last / prev_close) - 1.0
+
+            exit_reason = None
+            if option_type_str == "put" and intraday_chg > _INHERIT_TAPE_THRESHOLD:
+                exit_reason = (
+                    f"inherited_position_tape_conflict: {ticker} is up {intraday_chg:.1%} today "
+                    "— PUT position is fighting today's tape"
+                )
+            elif option_type_str == "call" and intraday_chg < -_INHERIT_TAPE_THRESHOLD:
+                exit_reason = (
+                    f"inherited_position_tape_conflict: {ticker} is down {abs(intraday_chg):.1%} today "
+                    "— CALL position is fighting today's tape"
+                )
+
+            if exit_reason:
+                logger.warning(
+                    "[startup] Exiting inherited position trade_id=%s %s (%s): %s",
+                    trade_id, ticker, option_type_str, exit_reason,
+                )
+                await _exit_trade(trade_id, contracts, "inherited_tape_conflict")
+    except Exception as exc:
+        logger.error("[startup] _evaluate_inherited_positions error: %s", exc, exc_info=True)
 
 
 async def _run_startup_reconciliation() -> dict:
@@ -742,6 +900,9 @@ async def startup() -> bool:
             f"PDT state: {pdt_counter.day_trade_count} day trades, "
             f"swing_only={pdt_counter.swing_only_mode}"
         )
+        await kill_switch.load_state()
+        if kill_switch.triggered:
+            logger.warning("Kill switch already triggered today — no new entries will be placed")
 
         # 3. Connect to broker
         broker_name = _BROKER_NAME
@@ -761,6 +922,11 @@ async def startup() -> bool:
 
         reconciliation_summary = await _run_startup_reconciliation()
 
+        # Evaluate inherited positions from prior sessions against today's tape.
+        # Must run after reconciliation so adopted positions are in the DB.
+        if market_clock.is_market_open():
+            await _evaluate_inherited_positions()
+
         # IBKR-specific: verify we are on a paper account
         if broker_name == "ibkr":
             acct_ids = ibkr.ib.managedAccounts()
@@ -774,6 +940,7 @@ async def startup() -> bool:
         event_bus.subscribe(EventType.FILL_RECEIVED, pdt_counter.on_fill)
         event_bus.subscribe(EventType.FILL_RECEIVED, kill_switch.on_fill)
         event_bus.subscribe(EventType.POSITION_UPDATED, kill_switch.on_position_update)
+        event_bus.subscribe(EventType.KILL_SWITCH_TRIGGERED, _on_kill_switch_triggered)
         logger.info("Event bus wired")
 
         # 5. Start corporate action pipeline
@@ -869,8 +1036,71 @@ async def _run_full_scan_cycle(*, allow_execution: bool = True):
     await _run_options_scan_cycle(allow_execution=allow_execution)
 
 
+_MIN_DIRECTION_CONFIDENCE = 0.55  # below this = market too ambiguous for new entries
+_MOMENTUM_FLAT_THRESHOLD = 0.002  # 0.2% — within this band the 15-min move is "flat"
+
+
+async def _check_entry_momentum(ticker: str, option_type: OptionType) -> tuple[bool, str]:
+    """
+    Confirm the underlying is moving in the thesis direction over the last closed
+    15-minute bar before allowing entry.
+
+    Rule:
+      PUT  — last closed 15-min bar must be flat or down (move <= +0.2%)
+      CALL — last closed 15-min bar must be flat or up   (move >= -0.2%)
+
+    Returns (allowed, reason_string).
+    Skips the check (returns True) when fewer than 2 closed bars are available.
+    """
+    try:
+        now = datetime.now(timezone.utc)
+        bars = await execution_broker.get_bars(
+            ticker,
+            "15Min",
+            now - timedelta(hours=2),
+            now,
+            limit=10,
+        )
+        current_bucket_minute = (now.minute // 15) * 15
+        bucket_start = now.replace(minute=current_bucket_minute, second=0, microsecond=0)
+        closed = [
+            b for b in bars
+            if getattr(b, "timestamp", None) is not None and b.timestamp < bucket_start
+        ]
+        if len(closed) < 2:
+            return True, "insufficient 15-min history — momentum check skipped"
+
+        last_close = float(closed[-1].close)
+        prev_close = float(closed[-2].close)
+        move = (last_close / prev_close - 1.0) if prev_close > 0 else 0.0
+
+        if option_type == OptionType.PUT and move > _MOMENTUM_FLAT_THRESHOLD:
+            return False, (
+                f"PUT momentum rejected: {ticker} +{move:.1%} last 15-min bar — "
+                "tape moving up, not confirming bearish entry"
+            )
+        if option_type == OptionType.CALL and move < -_MOMENTUM_FLAT_THRESHOLD:
+            return False, (
+                f"CALL momentum rejected: {ticker} {move:.1%} last 15-min bar — "
+                "tape moving down, not confirming bullish entry"
+            )
+        return True, f"momentum ok: {ticker} {move:+.1%} last 15-min bar"
+    except Exception as exc:
+        logger.warning(
+            "[options] Momentum check FAILED for %s: %s — fail-open, entry allowed but unconfirmed",
+            ticker, exc,
+        )
+        return True, "momentum check error — fail-open"
+
+
 async def _run_options_scan_cycle(*, allow_execution: bool = True) -> None:
     if not await _ensure_db_ready("options scan cycle"):
+        return
+
+    # Hard gate 1: kill switch blocks new entries for the rest of the trading day.
+    # In-memory state is set when cap is hit; also reloaded from DB on restart.
+    if kill_switch.triggered:
+        logger.info("[options] Kill switch active — skipping scan cycle, no new entries today")
         return
 
     rows = await db.fetch(
@@ -882,13 +1112,36 @@ async def _run_options_scan_cycle(*, allow_execution: bool = True) -> None:
         return
 
     scan = await options_orchestrator.build_scan(tickers)
+    conflict_flag = " [INTRADAY CONFLICT]" if scan.decision.intraday_conflict else ""
     logger.info(
-        "[options] Direction=%s confidence=%.2f candidates=%s rejected=%s",
+        "[options] Direction=%s structural=%s confidence=%.2f candidates=%s rejected=%s%s",
         scan.decision.bias.value,
+        scan.decision.structural_bias.value,
         scan.decision.confidence,
         len(scan.candidates),
         len(scan.rejected),
+        conflict_flag,
     )
+
+    # Hard gate 2a: intraday conflict — structural bias opposes today's tape.
+    # Block entry when the direction engine flags a conflict regardless of confidence.
+    if scan.decision.intraday_conflict:
+        logger.info(
+            "[options] Intraday conflict: structural=%s but tape opposes it — skipping cycle",
+            scan.decision.structural_bias.value,
+        )
+        return
+
+    # Hard gate 2b: require the direction engine to be confident before entering.
+    # A low confidence reading means SPY/QQQ signals are mixed — not a good time to
+    # place a directional options trade. (MSFT loss 2026-03-23: confidence was 0.43.)
+    if scan.decision.confidence < _MIN_DIRECTION_CONFIDENCE:
+        logger.info(
+            "[options] Direction confidence %.2f below minimum %.2f — skipping cycle",
+            scan.decision.confidence,
+            _MIN_DIRECTION_CONFIDENCE,
+        )
+        return
 
     if not scan.candidates:
         await monitoring_state.record_event(
@@ -904,6 +1157,29 @@ async def _run_options_scan_cycle(*, allow_execution: bool = True) -> None:
 
     plan = options_orchestrator.build_entry_plan(scan, contracts=1)
     if plan is None:
+        return
+
+    # Hard gate 3: one entry per ticker per trading day.
+    # If the thesis was already wrong once today (stop-out or trend-reversal exit),
+    # re-entering the same ticker compounds a bad thesis.  Different strikes/expiries
+    # are still the same directional bet on the same underlying.
+    today_ticker_count = await db.fetchrow(
+        """
+        SELECT COUNT(*) AS cnt
+        FROM trades t
+        JOIN instruments i ON t.instrument_id = i.instrument_id
+        WHERE i.ticker = $1
+          AND DATE(t.entry_time AT TIME ZONE 'America/New_York')
+              = (CURRENT_TIMESTAMP AT TIME ZONE 'America/New_York')::date
+        """,
+        plan.signal.ticker,
+    )
+    if today_ticker_count and today_ticker_count["cnt"] > 0:
+        logger.info(
+            "[options] Max entries per ticker: %s already has %d trade(s) today — skipping",
+            plan.signal.ticker,
+            today_ticker_count["cnt"],
+        )
         return
 
     risk_state = await _build_risk_state()
@@ -929,8 +1205,24 @@ async def _run_options_scan_cycle(*, allow_execution: bool = True) -> None:
         )
         return
 
-    premium_ok, premium_reason = max_premium_check(
+    capped_contracts, cap_reason = cap_contracts_to_premium(
         size_result.contracts,
+        plan.option_quote.ask,
+        risk_state.account_value,
+    )
+    if capped_contracts <= 0:
+        logger.info("[options] Skipping %s: %s", plan.signal.ticker, cap_reason)
+        return
+    if capped_contracts < size_result.contracts:
+        logger.info(
+            "[options] Resized %s from %s to %s contracts to satisfy premium cap",
+            plan.signal.ticker,
+            size_result.contracts,
+            capped_contracts,
+        )
+
+    premium_ok, premium_reason = max_premium_check(
+        capped_contracts,
         plan.option_quote.ask,
         risk_state.account_value,
     )
@@ -938,7 +1230,7 @@ async def _run_options_scan_cycle(*, allow_execution: bool = True) -> None:
         logger.info("[options] Skipping %s: %s", plan.signal.ticker, premium_reason)
         return
 
-    plan = options_orchestrator.build_entry_plan(scan, contracts=size_result.contracts)
+    plan = options_orchestrator.build_entry_plan(scan, contracts=capped_contracts)
     if plan is None:
         return
 
@@ -969,6 +1261,23 @@ async def _run_options_scan_cycle(*, allow_execution: bool = True) -> None:
 
     if not allow_execution:
         logger.info("[options] Execution disabled in off-hours test mode")
+        return
+
+    # Hard gate 3: 15-minute momentum confirmation.
+    # The underlying must be moving in the thesis direction (or flat) on the last
+    # closed 15-min bar.  Entering a PUT on a stock that just printed a strong up-bar
+    # — or a CALL on a stock printing a down-bar — is fighting the immediate tape.
+    momentum_ok, momentum_reason = await _check_entry_momentum(
+        plan.signal.ticker, plan.signal.option_type
+    )
+    logger.info("[options] Momentum check: %s", momentum_reason)
+    if not momentum_ok:
+        await monitoring_state.record_event(
+            "INFO",
+            "OPTIONS_ENTRY_BLOCKED_MOMENTUM",
+            momentum_reason,
+            payload={"ticker": plan.signal.ticker, "option_type": plan.signal.option_type.value},
+        )
         return
 
     result = await options_orchestrator.trading.execute_entry(plan)
