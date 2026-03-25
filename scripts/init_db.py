@@ -81,6 +81,8 @@ SEED_INSTRUMENTS = [
     ("AVGO", "Broadcom Inc.", "Information Technology", "Semiconductors"),
     ("QCOM", "QUALCOMM Inc.", "Information Technology", "Semiconductors"),
     ("ARM", "Arm Holdings", "Information Technology", "Semiconductors"),
+    ("AGQ", "ProShares Ultra Silver", "ETF", "Leveraged ETF"),
+    ("UGL", "ProShares Ultra Gold", "ETF", "Leveraged ETF"),
 ]
 
 
