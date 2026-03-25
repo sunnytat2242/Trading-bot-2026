@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 
 from data.brokers.base import BrokerBar, BrokerBase, OptionSnapshot
@@ -46,15 +46,18 @@ class ScanFilterEngine:
             if snapshot.last < self._thresholds.min_underlying_price:
                 rejected[ticker].append("underlying price too low")
                 continue
-            if snapshot.volume < self._thresholds.min_underlying_volume:
+            min_underlying_volume = self._effective_min_underlying_volume(snapshot)
+            if min_underlying_volume > 0 and snapshot.volume < min_underlying_volume:
                 rejected[ticker].append("underlying volume too low")
                 continue
 
             setup_score, setup_reasons = await self._score_underlying_setup(
                 ticker=ticker,
+                snapshot=snapshot,
                 option_type=direction.option_type,
                 start=start,
                 end=end,
+                is_reversal=direction.is_reversal,
             )
             if setup_score < self._thresholds.min_setup_score:
                 rejected[ticker].extend(setup_reasons or ["underlying setup is weak"])
@@ -69,10 +72,12 @@ class ScanFilterEngine:
                 setup_score=setup_score,
                 setup_reasons=setup_reasons,
             )
-            if not contract_candidates:
-                rejected[ticker].append("no contracts passed options filters")
+            if not contract_candidates[0]:
+                rejected[ticker].append(
+                    self._format_contract_rejection_summary(contract_candidates[1])
+                )
                 continue
-            accepted.extend(contract_candidates[:2])
+            accepted.extend(contract_candidates[0][:2])
 
         accepted.sort(key=lambda item: item.score, reverse=True)
         return ScanResult(
@@ -80,6 +85,20 @@ class ScanFilterEngine:
             candidates=accepted[:max_candidates],
             rejected=dict(rejected),
         )
+
+    def _effective_min_underlying_volume(self, snapshot) -> int:
+        source = str(getattr(snapshot, "source", "") or "").lower()
+        if source.endswith(":iex"):
+            return 0
+        return self._thresholds.min_underlying_volume
+
+    def _format_contract_rejection_summary(self, rejection_counts: Counter[str]) -> str:
+        if not rejection_counts:
+            return "no contracts passed options filters"
+        top = ", ".join(
+            f"{reason}={count}" for reason, count in rejection_counts.most_common(3)
+        )
+        return f"no contracts passed options filters ({top})"
 
     def _filter_chain(
         self,
@@ -90,46 +109,63 @@ class ScanFilterEngine:
         underlying_price: float,
         setup_score: float,
         setup_reasons: list[str],
-    ) -> list[OptionCandidate]:
+    ) -> tuple[list[OptionCandidate], Counter[str]]:
         accepted: list[OptionCandidate] = []
+        rejection_counts: Counter[str] = Counter()
+        matching_snapshots = [
+            snapshot
+            for snapshot in chain
+            if snapshot.contract.right == ("C" if option_type == OptionType.CALL else "P")
+        ]
+        has_open_interest_data = any(snapshot.open_interest is not None for snapshot in matching_snapshots)
 
-        for snapshot in chain:
+        for snapshot in matching_snapshots:
             contract = snapshot.contract
-            if contract.right != ("C" if option_type == OptionType.CALL else "P"):
-                continue
 
-            reasons: list[str] = []
             dte = (contract.expiry - contract.expiry.today()).days
             if dte < self._thresholds.min_dte or dte > self._thresholds.max_dte:
+                rejection_counts["dte"] += 1
                 continue
 
             delta = abs(float(snapshot.delta or 0.0))
             if delta < self._thresholds.min_abs_delta or delta > self._thresholds.max_abs_delta:
+                rejection_counts["delta"] += 1
                 continue
 
             bid = float(snapshot.bid or 0.0)
             ask = float(snapshot.ask or 0.0)
             if bid <= 0 or ask <= 0 or ask < bid:
+                rejection_counts["quote"] += 1
                 continue
 
             mid = (bid + ask) / 2
             spread_pct = (ask - bid) / mid if mid > 0 else float("inf")
             if spread_pct > self._thresholds.max_spread_pct:
+                rejection_counts["spread"] += 1
                 continue
 
-            if int(snapshot.open_interest or 0) < self._thresholds.min_open_interest:
+            if has_open_interest_data and int(snapshot.open_interest or 0) < self._thresholds.min_open_interest:
+                rejection_counts["open_interest"] += 1
                 continue
             if int(snapshot.volume or 0) < self._thresholds.min_volume:
+                rejection_counts["option_volume"] += 1
                 continue
             if ask > self._thresholds.max_ask_price:
+                rejection_counts["ask_price"] += 1
                 continue
 
+            reasons: list[str] = []
             delta_score = max(
                 0.0,
                 1.0 - abs(delta - self._thresholds.target_abs_delta) / 0.20,
             )
             spread_score = max(0.0, 1.0 - (spread_pct / self._thresholds.max_spread_pct))
-            oi_score = min(1.0, int(snapshot.open_interest or 0) / (self._thresholds.min_open_interest * 3))
+            oi_threshold = max(1, self._thresholds.min_open_interest * 3)
+            oi_score = (
+                min(1.0, int(snapshot.open_interest or 0) / oi_threshold)
+                if has_open_interest_data
+                else 0.5
+            )
             volume_score = min(1.0, int(snapshot.volume or 0) / (self._thresholds.min_volume * 3))
 
             score = round(
@@ -144,7 +180,10 @@ class ScanFilterEngine:
             reasons.extend(setup_reasons[:2])
             reasons.append(f"delta {delta:.2f} in target zone")
             reasons.append(f"spread {spread_pct:.1%} is tradable")
-            reasons.append("open interest and volume are healthy")
+            if has_open_interest_data:
+                reasons.append("open interest and volume are healthy")
+            else:
+                reasons.append("option volume is healthy; open interest unavailable from feed")
 
             accepted.append(
                 OptionCandidate(
@@ -158,19 +197,56 @@ class ScanFilterEngine:
             )
 
         accepted.sort(key=lambda item: item.score, reverse=True)
-        return accepted
+        return accepted, rejection_counts
+
+    # Minimum intraday move required before the tape is considered "confirmed".
+    # Below this threshold the stock is too flat to gate on.
+    _INTRADAY_CONFIRM_THRESHOLD = 0.005  # 0.5%
 
     async def _score_underlying_setup(
         self,
         *,
         ticker: str,
+        snapshot,
         option_type: OptionType,
         start: datetime,
         end: datetime,
+        is_reversal: bool = False,
     ) -> tuple[float, list[str]]:
         bars = await self._broker.get_bars(ticker, "1Day", start, end, limit=90)
         if len(bars) < self._thresholds.min_trend_bars:
             return 0.0, ["insufficient underlying trend history"]
+
+        # Tape confirmation gate.
+        # Normal trades: hard-block when ticker moves against the option direction.
+        # A PUT on a stock that is UP on the day is fighting the tape — the short-term
+        # move contradicts the thesis and eats premium while waiting for direction.
+        # This is what caused MSFT/QQQ/NVDA losses on 2026-03-23.
+        #
+        # Reversal trades: the tape IS intentionally opposite (that is the whole
+        # point — we are fading the move). Skip the hard-block and note the conflict
+        # instead so it is visible in logs and rejection summaries.
+        tape_notes: list[str] = []
+        last = float(getattr(snapshot, "last", 0.0) or 0.0)
+        prev_close = float(getattr(snapshot, "prev_close", 0.0) or 0.0)
+        if prev_close > 0:
+            intraday_chg = (last / prev_close) - 1.0
+            if option_type == OptionType.PUT and intraday_chg > self._INTRADAY_CONFIRM_THRESHOLD:
+                if not is_reversal:
+                    return 0.0, [
+                        f"PUT rejected: {ticker} is up {intraday_chg:.1%} today — tape does not confirm bearish entry"
+                    ]
+                tape_notes.append(
+                    f"reversal PUT: {ticker} up {intraday_chg:.1%} intraday — tape conflict intentional"
+                )
+            elif option_type == OptionType.CALL and intraday_chg < -self._INTRADAY_CONFIRM_THRESHOLD:
+                if not is_reversal:
+                    return 0.0, [
+                        f"CALL rejected: {ticker} is down {abs(intraday_chg):.1%} today — tape does not confirm bullish entry"
+                    ]
+                tape_notes.append(
+                    f"reversal CALL: {ticker} down {abs(intraday_chg):.1%} intraday — tape conflict intentional"
+                )
 
         closes = [float(bar.close) for bar in bars]
         last = closes[-1]
@@ -181,7 +257,7 @@ class ScanFilterEngine:
         twenty_day_low = min(closes[-20:])
 
         score = 0.0
-        reasons: list[str] = []
+        reasons: list[str] = tape_notes
 
         if option_type == OptionType.CALL:
             if last > sma_20:
@@ -226,4 +302,64 @@ class ScanFilterEngine:
             else:
                 reasons.append("price is not near a recent breakdown zone")
 
+        intraday_score, intraday_reasons = self._score_intraday_setup(snapshot=snapshot, option_type=option_type)
+        score += intraday_score
+        reasons.extend(intraday_reasons)
+
         return round(score, 4), reasons
+
+    def _score_intraday_setup(
+        self,
+        *,
+        snapshot,
+        option_type: OptionType,
+    ) -> tuple[float, list[str]]:
+        score = 0.0
+        reasons: list[str] = []
+
+        last = float(getattr(snapshot, "last", 0.0) or 0.0)
+        prev_close = float(getattr(snapshot, "prev_close", 0.0) or 0.0)
+        day_open = float(getattr(snapshot, "day_open", 0.0) or 0.0)
+        day_high = float(getattr(snapshot, "day_high", 0.0) or 0.0)
+        day_low = float(getattr(snapshot, "day_low", 0.0) or 0.0)
+
+        if prev_close > 0:
+            intraday_change = (last / prev_close) - 1.0
+            if option_type == OptionType.CALL:
+                if intraday_change >= 0.015:
+                    score += 0.25
+                    reasons.append("underlying is up strongly versus prior close")
+                elif intraday_change >= 0.005:
+                    score += 0.15
+                    reasons.append("underlying is up versus prior close")
+            else:
+                if intraday_change <= -0.015:
+                    score += 0.25
+                    reasons.append("underlying is down strongly versus prior close")
+                elif intraday_change <= -0.005:
+                    score += 0.15
+                    reasons.append("underlying is down versus prior close")
+
+        if day_open > 0:
+            open_change = (last / day_open) - 1.0
+            if option_type == OptionType.CALL:
+                if open_change >= 0.005:
+                    score += 0.10
+                    reasons.append("underlying is above today's open")
+            else:
+                if open_change <= -0.005:
+                    score += 0.10
+                    reasons.append("underlying is below today's open")
+
+        if day_high > day_low:
+            range_location = (last - day_low) / (day_high - day_low)
+            if option_type == OptionType.CALL:
+                if range_location >= 0.75:
+                    score += 0.10
+                    reasons.append("price is pressing today's highs")
+            else:
+                if range_location <= 0.25:
+                    score += 0.10
+                    reasons.append("price is pressing today's lows")
+
+        return score, reasons

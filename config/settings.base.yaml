@@ -241,7 +241,7 @@ scheduler:
 # Disabled in stable options mode (see options_policy.py).
 reversal:
   enabled: true
-  min_strength: 0.40
+  min_strength: 0.55           # raised from 0.40 — requires ≥2 independent signals
   rsi_oversold_threshold: 30.0
   rsi_overbought_threshold: 70.0
   min_intraday_move_pct: 0.015
@@ -251,6 +251,8 @@ reversal:
   take_profit_pct: 0.20
   stop_loss_pct: 0.12
   max_concurrent: 1
+  gap_block_threshold: 0.010   # block reversal when overnight gap > 1% (continuation bias)
+  vix_confirm_drop_pct: 0.03   # VIX must move ≥3% to score the VIX confirmation signal
 
 # ---- Data ----
 data:

@@ -23,6 +23,7 @@ from datetime import datetime, timezone
 from typing import Optional, TYPE_CHECKING
 
 from config.settings import settings
+from core.clock import market_clock
 from core.events import event_bus, EventType
 from core.models import Bar, Direction, OptionType, Regime, RiskState, Signal
 

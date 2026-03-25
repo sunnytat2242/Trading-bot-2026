@@ -441,7 +441,10 @@ class ReversalConfig(BaseModel):
     what happens next: sizing, DTE window, max concurrent, and thresholds.
     """
     enabled: bool = True
-    min_strength: float = Field(default=0.40, ge=0.0, le=1.0)
+    # Raised from 0.40 → 0.55: requires ≥2 independent signals to pass.
+    # At 0.40, a single RSI extreme alone could reach threshold; 0.55 forces
+    # meaningful confluence (e.g. RSI + intraday move, or RSI + VIX confirmation).
+    min_strength: float = Field(default=0.55, ge=0.0, le=1.0)
     rsi_oversold_threshold: float = Field(default=30.0, ge=5.0, le=50.0)
     rsi_overbought_threshold: float = Field(default=70.0, ge=50.0, le=95.0)
     min_intraday_move_pct: float = Field(default=0.015, ge=0.0)
@@ -451,6 +454,15 @@ class ReversalConfig(BaseModel):
     take_profit_pct: float = Field(default=0.20, ge=0.0, le=1.0)
     stop_loss_pct: float = Field(default=0.12, ge=0.0, le=1.0)
     max_concurrent: int = Field(default=1, ge=1)
+    # Gap regime guard: block reversal when overnight gap exceeds this threshold.
+    # Research shows >1% gaps have only 28–33% fill rate (continuation dominates).
+    # Fading a large gap is counter-trend AND counter-momentum — double jeopardy.
+    gap_block_threshold: float = Field(default=0.010, ge=0.0, le=0.10)
+    # VIX confirmation: minimum VIX change (%) required to score the VIX signal.
+    # bounce (CALL): VIX must have dropped ≥ threshold → fear unwinding confirmed.
+    # fade  (PUT):   VIX must have risen  ≥ threshold → fear building confirmed.
+    # Non-confirmation doesn't block the trade; it just withholds the +0.20 score.
+    vix_confirm_drop_pct: float = Field(default=0.03, ge=0.0, le=0.20)
 
     model_config = {"frozen": False}
 

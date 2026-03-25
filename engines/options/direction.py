@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
+from config.settings import settings
 from data.brokers.base import BrokerBar, BrokerBase, BrokerSnapshot
 
 from .models import DirectionDecision, MarketBias, ReversalInfo
@@ -16,7 +17,7 @@ class DirectionEngine:
         end = datetime.now(timezone.utc)
         start = end - timedelta(days=45)
         spy_bars, qqq_bars = await self._load_market_bars(start=start, end=end)
-        snapshots = await self._load_market_snapshots(["SPY", "QQQ"])
+        snapshots = await self._load_market_snapshots(["SPY", "QQQ", "VIX"])
 
         bullish_score = 0
         bearish_score = 0
@@ -59,6 +60,7 @@ class DirectionEngine:
                     qqq_bars=qqq_bars,
                     spy_snapshot=snapshots.get("SPY"),
                     qqq_snapshot=snapshots.get("QQQ"),
+                    vix_snapshot=snapshots.get("VIX"),
                 )
                 if reversal is not None:
                     reasons.append(
@@ -102,6 +104,7 @@ class DirectionEngine:
                     qqq_bars=qqq_bars,
                     spy_snapshot=snapshots.get("SPY"),
                     qqq_snapshot=snapshots.get("QQQ"),
+                    vix_snapshot=snapshots.get("VIX"),
                 )
                 if reversal is not None:
                     reasons.append(
@@ -236,18 +239,20 @@ class DirectionEngine:
         qqq_bars: list[BrokerBar],
         spy_snapshot: BrokerSnapshot | None,
         qqq_snapshot: BrokerSnapshot | None,
+        vix_snapshot: BrokerSnapshot | None = None,
     ) -> Optional[ReversalInfo]:
         """Score counter-trend reversal confluence for SPY + QQQ.
 
-        Returns a ReversalInfo if confluence ≥ 0.40, otherwise None.
+        Returns a ReversalInfo if confluence ≥ min_strength, otherwise None.
 
-        Scoring (max 1.0):
+        Scoring (max 1.20, capped to 1.0):
           RSI-14 extreme (< 30 oversold / > 70 overbought)  → +0.35
           RSI-14 2-bar confirmation (both last 2 days at extreme) → +0.15
           Intraday magnitude ≥ ±1.5 % vs prior close        → +0.25
           QQQ confirming same direction ≥ ±1.0 %            → +0.25
+          VIX confirmation (fear unwinding / building)       → +0.20
         """
-        _MIN_STRENGTH = 0.40
+        _MIN_STRENGTH = settings.reversal.min_strength
 
         if structural == MarketBias.NEUTRAL:
             return None
@@ -255,13 +260,46 @@ class DirectionEngine:
             return None
 
         closes = [float(b.close) for b in spy_bars if b.close]
-        if len(closes) < 16:
+        if len(closes) < 29:  # Wilder's RSI requires ≥ 29 closes
             return None
 
-        # Determine which direction we're looking for
+        # Determine which direction we're looking for (needed for directional gap check below)
         bounce = structural == MarketBias.BEARISH  # bouncing UP against bearish structure
         score = 0.0
         signals: list[str] = []
+
+        # Shared snapshot values (computed once, reused by gap guard and signal 3)
+        prev_close = float(spy_snapshot.prev_close or 0.0)
+        last = float(spy_snapshot.last or 0.0)
+
+        # ---- Gap regime guard ----
+        # An overnight gap in the SAME direction as the reversal trade is a
+        # continuation signal — the market already moved that way overnight and
+        # fading it has only 28–33% fill probability.
+        # A gap in the OPPOSITE direction is actually a tailwind (mean-reversion
+        # back toward the reversal target), so it is allowed through.
+        #
+        # Unknown day_open (None / 0) = gap unknown = block the trade.
+        # Better to skip one valid setup than enter on unknown gap risk.
+        #
+        # Examples (gap_block_threshold = 1%):
+        #   bounce (CALL): gap_pct = +1.5% → block (chasing an up-gap with a call)
+        #   bounce (CALL): gap_pct = -1.5% → allow (buying after a down-gap bounce)
+        #   fade  (PUT):   gap_pct = -1.5% → block (chasing a down-gap with a put)
+        #   fade  (PUT):   gap_pct = +1.5% → allow (selling after an up-gap fade)
+        _gap_block = settings.reversal.gap_block_threshold
+        _day_open = float(spy_snapshot.day_open or 0.0)
+        if _day_open <= 0 or prev_close <= 0:
+            return None  # day_open unavailable — gap unknown, skip to be safe
+        _gap_pct = (_day_open - prev_close) / prev_close
+        if bounce and _gap_pct > _gap_block:
+            return None  # large up-gap on a bounce = chasing continuation
+        if not bounce and _gap_pct < -_gap_block:
+            return None  # large down-gap on a fade = chasing continuation
+
+        # Note gap regime in signals for observability
+        if abs(_gap_pct) <= 0.002:  # < 0.2% — highest-probability fade zone
+            signals.append(f"SPY small gap ({_gap_pct:+.1%}) → high fade probability")
 
         # ---- Signal 1: RSI-14 extreme ----
         rsi = self._rsi14(closes)
@@ -273,7 +311,8 @@ class DirectionEngine:
             signals.append(f"SPY RSI-14 overbought ({rsi:.1f})")
 
         # ---- Signal 2: RSI-14 2-bar confirmation ----
-        if len(closes) >= 17:
+        # Requires 30 closes so closes[:-1] still has 29 for Wilder's RSI.
+        if len(closes) >= 30:
             rsi_prev = self._rsi14(closes[:-1])
             if bounce and rsi_prev < 30 and rsi < 30:
                 score += 0.15
@@ -283,8 +322,6 @@ class DirectionEngine:
                 signals.append("SPY RSI-14 overbought 2 consecutive bars")
 
         # ---- Signal 3: Intraday magnitude ----
-        prev_close = float(spy_snapshot.prev_close or 0.0)
-        last = float(spy_snapshot.last or 0.0)
         if prev_close > 0 and last > 0:
             intraday_chg = (last / prev_close) - 1.0
             if bounce and intraday_chg >= 0.015:
@@ -307,6 +344,30 @@ class DirectionEngine:
                     score += 0.25
                     signals.append(f"QQQ confirming fade {qqq_chg:.1%}")
 
+        # ---- Signal 5: VIX direction confirmation ----
+        # On a genuine bounce, fear should be genuinely unwinding (VIX falling).
+        # On a genuine fade, fear should be building (VIX rising or flat).
+        # Non-confirmation (VIX moving the wrong way) doesn't block the trade but
+        # the missing +0.20 makes it harder to reach the higher min_strength threshold.
+        if vix_snapshot is not None:
+            vix_prev = float(vix_snapshot.prev_close or 0.0)
+            vix_last = float(vix_snapshot.last or 0.0)
+            _vix_threshold = settings.reversal.vix_confirm_drop_pct
+            if vix_prev > 0 and vix_last > 0:
+                vix_chg_pct = (vix_last - vix_prev) / vix_prev
+                if bounce and vix_chg_pct <= -_vix_threshold:
+                    # VIX dropping ≥ threshold: fear genuinely unwinding → CALL bounce confirmed
+                    score += 0.20
+                    signals.append(f"VIX confirming bounce (dropped {abs(vix_chg_pct):.1%})")
+                elif not bounce and vix_chg_pct >= _vix_threshold:
+                    # VIX rising ≥ threshold: fear building → PUT fade confirmed
+                    score += 0.20
+                    signals.append(f"VIX confirming fade (rose {vix_chg_pct:.1%})")
+                elif bounce and vix_chg_pct > 0:
+                    signals.append(f"VIX non-confirmation: rising {vix_chg_pct:.1%} during bounce")
+                elif not bounce and vix_chg_pct < 0:
+                    signals.append(f"VIX non-confirmation: falling {abs(vix_chg_pct):.1%} during fade")
+
         if score < _MIN_STRENGTH:
             return None
 
@@ -319,14 +380,25 @@ class DirectionEngine:
 
     @staticmethod
     def _rsi14(closes: list[float]) -> float:
-        """Simple 14-period RSI (non-smoothed initial calculation)."""
-        if len(closes) < 15:
+        """Wilder-smoothed 14-period RSI.
+
+        Uses the standard Wilder (1978) method: seed avg_gain/avg_loss with the
+        simple average of the first 14 deltas, then apply EMA smoothing
+        (multiplier = 1/14) over all remaining deltas.
+
+        Requires ≥ 29 closes so that closes[:-1] (used for 2-bar check) also
+        has enough data. Returns 50.0 (neutral) when data is insufficient.
+        """
+        if len(closes) < 29:
             return 50.0
-        deltas = [closes[i] - closes[i - 1] for i in range(len(closes) - 14, len(closes))]
-        gains = [d for d in deltas if d > 0]
-        losses = [-d for d in deltas if d < 0]
-        avg_gain = sum(gains) / 14 if gains else 0.0
-        avg_loss = sum(losses) / 14 if losses else 0.0
+        deltas = [closes[i] - closes[i - 1] for i in range(1, len(closes))]
+        # Seed: SMA of first 14 deltas
+        avg_gain = sum(max(0.0, d) for d in deltas[:14]) / 14
+        avg_loss = sum(max(0.0, -d) for d in deltas[:14]) / 14
+        # Wilder's smoothing over all remaining deltas
+        for d in deltas[14:]:
+            avg_gain = (avg_gain * 13 + max(0.0, d)) / 14
+            avg_loss = (avg_loss * 13 + max(0.0, -d)) / 14
         if avg_loss == 0:
             return 100.0
         rs = avg_gain / avg_loss
