@@ -18,88 +18,29 @@ import asyncio
 import logging
 import math
 import sys
-from datetime import datetime, timedelta, timezone, date
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-
-import numpy as np
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
+from config.instruments import SEED_INSTRUMENTS
 from config.settings import settings
-from core.models import Bar, Timeframe
+from core.models import Timeframe
 from db.connection import db
 
 logger = logging.getLogger(__name__)
 
 
 # ================================================================
-# Step 1: Seed instruments
+# Step 1: Seed instruments  (list lives in config/instruments.py)
 # ================================================================
-
-SEED_INSTRUMENTS = [
-    ("AAPL", "Apple Inc.", "Information Technology", "Technology Hardware"),
-    ("MSFT", "Microsoft Corp.", "Information Technology", "Systems Software"),
-    ("AMZN", "Amazon.com Inc.", "Consumer Discretionary", "Internet & Direct Marketing"),
-    ("NVDA", "NVIDIA Corp.", "Information Technology", "Semiconductors"),
-    ("GOOG", "Alphabet Inc. Class C", "Communication Services", "Interactive Media"),
-    ("GOOGL", "Alphabet Inc. Class A", "Communication Services", "Interactive Media"),
-    ("META", "Meta Platforms Inc.", "Communication Services", "Interactive Media"),
-    ("TSLA", "Tesla Inc.", "Consumer Discretionary", "Automobile Manufacturers"),
-    ("AMD", "Advanced Micro Devices", "Information Technology", "Semiconductors"),
-    ("NFLX", "Netflix Inc.", "Communication Services", "Movies & Entertainment"),
-    ("SPY", "SPDR S&P 500 ETF", "ETF", "ETF"),
-    ("QQQ", "Invesco QQQ Trust", "ETF", "ETF"),
-    ("IWM", "iShares Russell 2000 ETF", "ETF", "ETF"),
-    ("JPM", "JPMorgan Chase & Co.", "Financials", "Diversified Banks"),
-    ("BAC", "Bank of America Corp.", "Financials", "Diversified Banks"),
-    ("GS", "Goldman Sachs Group", "Financials", "Investment Banking"),
-    ("V", "Visa Inc.", "Financials", "Transaction Processing"),
-    ("MA", "Mastercard Inc.", "Financials", "Transaction Processing"),
-    ("DIS", "Walt Disney Co.", "Communication Services", "Movies & Entertainment"),
-    ("CRM", "Salesforce Inc.", "Information Technology", "Application Software"),
-    ("ADBE", "Adobe Inc.", "Information Technology", "Application Software"),
-    ("PYPL", "PayPal Holdings", "Financials", "Transaction Processing"),
-    ("SQ", "Block Inc.", "Financials", "Transaction Processing"),
-    ("SHOP", "Shopify Inc.", "Information Technology", "Application Software"),
-    ("UBER", "Uber Technologies", "Industrials", "Ground Transportation"),
-    ("COIN", "Coinbase Global", "Financials", "Financial Exchanges"),
-    ("MSTR", "Strategy Inc.", "Information Technology", "Application Software"),
-    ("ORCL", "Oracle Corp.", "Information Technology", "Application Software"),
-    ("PLTR", "Palantir Technologies Inc.", "Information Technology", "Application Software"),
-    ("ASML", "ASML Holding N.V.", "Information Technology", "Semiconductor Equipment"),
-    ("XOM", "Exxon Mobil Corp.", "Energy", "Integrated Oil & Gas"),
-    ("CVX", "Chevron Corp.", "Energy", "Integrated Oil & Gas"),
-    ("LLY", "Eli Lilly and Co.", "Health Care", "Pharmaceuticals"),
-    ("UNH", "UnitedHealth Group", "Health Care", "Managed Health Care"),
-    ("JNJ", "Johnson & Johnson", "Health Care", "Pharmaceuticals"),
-    ("PFE", "Pfizer Inc.", "Health Care", "Pharmaceuticals"),
-    ("MRNA", "Moderna Inc.", "Health Care", "Biotechnology"),
-    ("HD", "Home Depot Inc.", "Consumer Discretionary", "Home Improvement Retail"),
-    ("LOW", "Lowe's Cos.", "Consumer Discretionary", "Home Improvement Retail"),
-    ("COST", "Costco Wholesale", "Consumer Staples", "Hypermarkets"),
-    ("WMT", "Walmart Inc.", "Consumer Staples", "Hypermarkets"),
-    ("KO", "Coca-Cola Co.", "Consumer Staples", "Soft Drinks"),
-    ("PEP", "PepsiCo Inc.", "Consumer Staples", "Soft Drinks"),
-    ("MCD", "McDonald's Corp.", "Consumer Discretionary", "Restaurants"),
-    ("SBUX", "Starbucks Corp.", "Consumer Discretionary", "Restaurants"),
-    ("BA", "Boeing Co.", "Industrials", "Aerospace & Defense"),
-    ("CAT", "Caterpillar Inc.", "Industrials", "Construction Machinery"),
-    ("DE", "Deere & Co.", "Industrials", "Agricultural Machinery"),
-    ("GE", "GE Aerospace", "Industrials", "Aerospace & Defense"),
-    ("RTX", "RTX Corp.", "Industrials", "Aerospace & Defense"),
-    ("INTC", "Intel Corp.", "Information Technology", "Semiconductors"),
-    ("MU", "Micron Technology", "Information Technology", "Semiconductors"),
-    ("AVGO", "Broadcom Inc.", "Information Technology", "Semiconductors"),
-    ("QCOM", "QUALCOMM Inc.", "Information Technology", "Semiconductors"),
-    ("ARM", "Arm Holdings", "Information Technology", "Semiconductors"),
-    ("AGQ", "ProShares Ultra Silver", "ETF", "Leveraged ETF"),
-    ("UGL", "ProShares Ultra Gold", "ETF", "Leveraged ETF"),
-]
 
 
 async def _missing_seed_tickers() -> set[str]:
     seeded = {ticker for ticker, *_ in SEED_INSTRUMENTS}
-    rows = await db.fetch("SELECT ticker FROM instruments WHERE ticker = ANY($1::text[])", list(seeded))
+    rows = await db.fetch(
+        "SELECT ticker FROM instruments WHERE ticker = ANY($1::text[])", list(seeded)
+    )
     present = {row["ticker"] for row in rows}
     return seeded - present
 
@@ -126,6 +67,7 @@ async def seed_instruments():
 # Step 2: Backfill daily bars via yfinance
 # ================================================================
 
+
 async def backfill_daily_bars():
     """Fetch 2 years of daily OHLCV for all instruments + VIX."""
     import yfinance as yf
@@ -133,7 +75,7 @@ async def backfill_daily_bars():
     rows = await db.fetch("SELECT instrument_id, ticker FROM instruments ORDER BY ticker")
     tickers = {r["ticker"]: r["instrument_id"] for r in rows}
 
-    end = datetime.now(timezone.utc)
+    end = datetime.now(UTC)
     start = end - timedelta(days=settings.data.historical_daily_years * 365)
 
     total_bars = 0
@@ -162,7 +104,7 @@ async def backfill_daily_bars():
                 continue
 
             # yfinance v1.2+ uses MultiIndex columns — flatten them
-            if hasattr(df.columns, 'levels') and len(df.columns.levels) > 1:
+            if hasattr(df.columns, "levels") and len(df.columns.levels) > 1:
                 df.columns = df.columns.get_level_values(0)
 
             bars = []
@@ -173,20 +115,25 @@ async def backfill_daily_bars():
                     low_price = float(row_data["Low"])
                     close_price = float(row_data["Close"])
                     volume = float(row_data["Volume"])
-                    if not all(math.isfinite(v) for v in (open_price, high_price, low_price, close_price, volume)):
+                    if not all(
+                        math.isfinite(v)
+                        for v in (open_price, high_price, low_price, close_price, volume)
+                    ):
                         continue
-                    bars.append((
-                        instrument_id,
-                        Timeframe.D1.value,
-                        idx.to_pydatetime().replace(tzinfo=timezone.utc),
-                        open_price,
-                        high_price,
-                        low_price,
-                        close_price,
-                        int(volume),
-                        "yfinance",
-                        1.0,  # adj_factor
-                    ))
+                    bars.append(
+                        (
+                            instrument_id,
+                            Timeframe.D1.value,
+                            idx.to_pydatetime().replace(tzinfo=UTC),
+                            open_price,
+                            high_price,
+                            low_price,
+                            close_price,
+                            int(volume),
+                            "yfinance",
+                            1.0,  # adj_factor
+                        )
+                    )
                 except (ValueError, TypeError):
                     continue
 
@@ -217,12 +164,12 @@ async def backfill_daily_bars():
         )
         if not vix_df.empty:
             # Flatten MultiIndex columns if present
-            if hasattr(vix_df.columns, 'levels') and len(vix_df.columns.levels) > 1:
+            if hasattr(vix_df.columns, "levels") and len(vix_df.columns.levels) > 1:
                 vix_df.columns = vix_df.columns.get_level_values(0)
 
             # Store VIX closes in a simple format for regime classifier
             vix_closes = []
-            for idx, row_data in vix_df.iterrows():
+            for _, row_data in vix_df.iterrows():
                 try:
                     vix_closes.append(float(row_data["Close"]))
                 except (ValueError, TypeError):
@@ -231,7 +178,7 @@ async def backfill_daily_bars():
 
             # Write to a local file for quick regime seeding
             vix_path = Path(__file__).parent.parent / "data" / "vix_history.csv"
-            with open(vix_path, "w") as f:
+            with open(vix_path, "w") as f:  # noqa: ASYNC101 — one-time backfill script
                 f.write("date,close\n")
                 for idx, row_data in vix_df.iterrows():
                     try:
@@ -250,6 +197,7 @@ async def backfill_daily_bars():
 # Step 3: Backfill intraday bars via Polygon
 # ================================================================
 
+
 async def backfill_intraday_polygon():
     """Fetch 1h bars (30 days) for top 10 tickers via Polygon."""
     from data.polygon_client import polygon
@@ -261,10 +209,12 @@ async def backfill_intraday_polygon():
     # Top 10 most liquid tickers
     top_tickers = ["SPY", "QQQ", "AAPL", "MSFT", "NVDA", "TSLA", "AMD", "META", "AMZN", "GOOGL"]
 
-    rows = await db.fetch("SELECT instrument_id, ticker FROM instruments WHERE ticker = ANY($1)", top_tickers)
+    rows = await db.fetch(
+        "SELECT instrument_id, ticker FROM instruments WHERE ticker = ANY($1)", top_tickers
+    )
     ticker_map = {r["ticker"]: r["instrument_id"] for r in rows}
 
-    end = datetime.now(timezone.utc)
+    end = datetime.now(UTC)
     start_1h = end - timedelta(days=30)  # 30 days of 1h bars (Polygon free tier limit)
 
     total_bars = 0
@@ -275,7 +225,8 @@ async def backfill_intraday_polygon():
 
         try:
             raw_bars = await polygon.get_historical_bars(
-                ticker, "1/hour",
+                ticker,
+                "1/hour",
                 start_1h.strftime("%Y-%m-%d"),
                 end.strftime("%Y-%m-%d"),
             )
@@ -286,18 +237,20 @@ async def backfill_intraday_polygon():
 
             bars = []
             for bar in raw_bars:
-                bars.append((
-                    instrument_id,
-                    Timeframe.H1.value,
-                    datetime.fromtimestamp(bar["t"] / 1000, tz=timezone.utc),
-                    float(bar["o"]),
-                    float(bar["h"]),
-                    float(bar["l"]),
-                    float(bar["c"]),
-                    int(bar.get("v", 0)),
-                    "polygon",
-                    1.0,
-                ))
+                bars.append(
+                    (
+                        instrument_id,
+                        Timeframe.H1.value,
+                        datetime.fromtimestamp(bar["t"] / 1000, tz=UTC),
+                        float(bar["o"]),
+                        float(bar["h"]),
+                        float(bar["l"]),
+                        float(bar["c"]),
+                        int(bar.get("v", 0)),
+                        "polygon",
+                        1.0,
+                    )
+                )
 
             if bars:
                 await db.executemany(
@@ -324,10 +277,11 @@ async def backfill_intraday_polygon():
 # Step 4: Compute + store technical features
 # ================================================================
 
+
 async def compute_and_store_features():
     """Compute technical features from daily bars and store in feature_vectors."""
-    from features.technical import compute_technical_features
     from core.models import Bar as BarModel
+    from features.technical import compute_technical_features
 
     rows = await db.fetch("SELECT instrument_id, ticker FROM instruments ORDER BY ticker")
     total_features = 0
@@ -347,7 +301,9 @@ async def compute_and_store_features():
         )
 
         if len(bar_rows) < 252:
-            logger.debug(f"  {ticker}: only {len(bar_rows)} daily bars (need 252), skipping features")
+            logger.debug(
+                f"  {ticker}: only {len(bar_rows)} daily bars (need 252), skipping features"
+            )
             continue
 
         # Convert to Bar objects
@@ -375,9 +331,11 @@ async def compute_and_store_features():
         # Store as feature_vector (JSONB) — filter out NaN/Inf values
         import json
         import math
+
         clean_features = {
-            k: round(v, 6) for k, v in features.items()
-            if isinstance(v, (int, float)) and not math.isnan(v) and not math.isinf(v)
+            k: round(v, 6)
+            for k, v in features.items()
+            if isinstance(v, int | float) and not math.isnan(v) and not math.isinf(v)
         }
         if not clean_features:
             logger.warning(f"  {ticker}: all features are NaN, skipping")
@@ -396,7 +354,9 @@ async def compute_and_store_features():
             json.dumps(clean_features),
         )
         total_features += 1
-        logger.info(f"  {ticker}: {len(features)} features computed (ADX={features.get('adx_14', 0):.1f}, Hurst={features.get('hurst', 0):.3f})")
+        logger.info(
+            f"  {ticker}: {len(features)} features computed (ADX={features.get('adx_14', 0):.1f}, Hurst={features.get('hurst', 0):.3f})"
+        )
 
     logger.info(f"Features computed for {total_features} tickers")
     return total_features
@@ -405,6 +365,7 @@ async def compute_and_store_features():
 # ================================================================
 # Step 5: Classify current market regime
 # ================================================================
+
 
 async def classify_regime():
     """Classify current market regime using real data."""
@@ -447,6 +408,7 @@ async def classify_regime():
         return None
 
     import json
+
     features = json.loads(spy_features_row["features"])
     adx = features.get("adx_14", 0)
     hurst = features.get("hurst", 0.5)
@@ -467,7 +429,9 @@ async def classify_regime():
 
     # Classify
     regime = await regime_classifier.classify(
-        adx=adx, hurst=hurst, vix=current_vix,
+        adx=adx,
+        hurst=hurst,
+        vix=current_vix,
         spy_daily_returns=spy_returns,
     )
 
@@ -487,6 +451,7 @@ async def classify_regime():
 # ================================================================
 # Main
 # ================================================================
+
 
 async def main():
     await db.init()

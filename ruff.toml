@@ -1,0 +1,28 @@
+# Ruff configuration for Trading-bot-2026
+# Docs: https://docs.astral.sh/ruff/
+
+line-length = 100
+target-version = "py311"
+
+[lint]
+select = [
+    "F",    # pyflakes: undefined names (F821), unused imports (F401), etc.
+    "E",    # pycodestyle errors
+    "W",    # pycodestyle warnings
+    "I",    # isort: import order
+    "UP",   # pyupgrade: modern Python syntax
+    "B",    # flake8-bugbear: common bug patterns
+    "ASYNC",# async-specific checks (missing await, etc.)
+]
+ignore = [
+    "E501",  # line too long — handled by formatter
+    "B008",  # do not perform function calls in default args (Pydantic Field)
+    "B904",  # raise ... from err — not always needed
+]
+
+# Don't flag missing imports in stub/Phase-2 files
+per-file-ignores = { "ml/*.py" = ["F401", "F811"] }
+
+[format]
+quote-style = "double"
+indent-style = "space"

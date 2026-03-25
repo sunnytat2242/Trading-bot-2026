@@ -1,0 +1,231 @@
+# CLAUDE.md — AI Session Context for Trading-bot-2026
+
+This file gives Claude Code the persistent context it needs to assist without
+re-discovering architecture each session. Keep it in sync when you change
+design decisions, add modules, or change thresholds.
+
+---
+
+## Project Overview
+
+AI-driven options trading bot targeting 0-DTE and weekly options on high-volume
+S&P 500 stocks + ETFs. Paper trading in Phase 1; live trading gated behind
+performance metrics (150 trades, 3 months, ≥50% win rate, ≥0.8 Sharpe).
+
+**Current phase**: Phase 1 — paper trading. ML (Phase 2) is stubbed.
+
+---
+
+## Architecture Layers (dependency order, no upward imports)
+
+```
+config/          → settings.py (Pydantic v2) + settings.base.yaml
+core/            → models.py, events.py, clock.py  (no internal deps)
+db/              → connection.py (asyncpg pool)
+data/            → connectors: alpaca.py, polygon_client.py, finnhub_client.py,
+                   historical.py (yfinance backfill), market.py, normalizer.py
+features/        → pipeline.py, technical.py, options_features.py (Phase 2 stub)
+ml/              → ALL STUBS — Phase 2 only
+engines/         → options/: direction.py, scanning.py, exits.py, models.py
+                   scan_cycle.py (main trading loop)
+execution/       → order_manager.py, fill_tracker.py
+risk/            → position_sizer.py, kill_switch.py
+strategy/        → signal_gate.py
+monitoring/      → db_queries.py, attribution.py (Phase 5 stub)
+scripts/         → leaf nodes; import everything above, never imported back
+```
+
+---
+
+## Single Source of Truth for Instruments
+
+**ALWAYS** use `config/instruments.py` for the watchlist.
+Do NOT maintain separate lists in `init_db.py`, `full_backfill.py`, or scripts.
+
+```python
+from config.instruments import SEED_INSTRUMENTS
+```
+
+If you need to add/remove tickers, edit **only** `config/instruments.py`.
+
+---
+
+## Key Design Decisions (Why, not just What)
+
+### RSI — Wilder's smoothing required
+Uses EMA (α = 1/14), NOT simple average of gains/losses.
+Requires **≥ 29 closes** to seed properly (14 for SMA seed + 15 warm-up bars).
+Bar guard: `if len(closes) < 29: return 50.0`
+Signal 2 bar guard (uses `closes[:-1]`): `if len(closes) < 30`
+**Wrong**: `sum(gains[:14]) / 14` as final value — that's SMA RSI, off by 5-10 pts.
+
+### Reversal trades bypass tape hard-block
+`_score_underlying_setup(is_reversal=True)` skips the intraday direction check.
+Fading the move IS the trade — tape contradiction is intentional.
+Without `is_reversal`, reversal PUTs on up-trending stocks return score 0.0.
+
+### VIX as 5th reversal signal (+0.20)
+Bounce (CALL): VIX dropping ≥3% = fear unwinding = bullish confirmation.
+Fade (PUT): VIX rising ≥3% = fear building = bearish confirmation.
+Non-confirmation adds a note but does NOT block the trade.
+
+### Reversal strength threshold: 0.55 (not 0.40)
+At 0.40, a single RSI extreme passes on its own (0.35 + 0.20 VIX = 0.55 > 0.40).
+At 0.55, requires at least 2 independent signals.
+Configured via `settings.reversal.min_strength` (YAML + Pydantic).
+
+### Gap regime guard (directional, not blanket)
+Up-gap >1% blocks CALL bounces (chasing momentum).
+Down-gap >1% blocks PUT fades.
+Opposite-direction gaps PASS THROUGH — they support the reversal thesis.
+
+### Options max_hold_days = 0
+Options expire same day (0-DTE focus). `max_hold_days_options: 0` in YAML.
+Stocks use `max_hold_days_stocks: 20`.
+
+### Briefing S/R levels: floor pivot from Polygon /prev
+DB bars are often stale after bot restarts. S/R is computed from fresh
+Polygon `/prev` OHLC using classic floor pivot: `pivot=(H+L+C)/3`, `R1=2p-L`, `S1=2p-H`.
+This runs in the existing Phase 8 Polygon refresh loop — no extra API calls.
+
+### Phase 8 timeout = 120s
+Polygon free tier = 5 req/min → 12s sleep between calls.
+10 tickers × 12s = 120s. Must be wrapped with `asyncio.wait_for(..., timeout=120)`.
+Without it, Phase 8 hangs silently and `send_briefing()` is never called.
+
+### PDT limit: 3 day-trades per 5 rolling days
+Enforced in `risk/kill_switch.py`. `pdt_limit: 3` in YAML.
+Account < $25,000 is PDT-restricted. Gate bypassed if balance ≥ $25,000.
+
+### AI verdict policy: reject if unavailable
+`ai_unavailable_policy: reject` — if Claude API is down/over budget, trade is blocked.
+Override via `protect_mode.override_ml_threshold: 0.75`.
+
+---
+
+## Known Gotchas (things that WILL cause bugs if forgotten)
+
+1. **`market_clock` must be imported explicitly**
+   `from core.clock import market_clock` — it's not a global. Missing import
+   causes NameError only at the exact time-window check line, crashing silently.
+
+2. **`db` pool must be initialized before any query**
+   `await db.init()` must be called before any `db.fetch/fetchval/execute`.
+   In scripts: check `if not db.is_initialized: await db.init()`.
+
+3. **asyncpg returns `Record` not `dict`**
+   `row["field"]` works, but `row.get("field")` does NOT (no `.get()` method).
+   Use `row["field"] if row else None` pattern.
+
+4. **yfinance is sync; wrap in `asyncio.to_thread`**
+   `historical.py` uses `asyncio.to_thread(yf.download, ...)` — never call
+   yfinance directly in an async function without this wrapper.
+
+5. **IBKR client_id conflicts crash the connection**
+   Pre-market prep uses `client_id: 2`, main trading loop uses `client_id: 10`.
+   Never run two scripts with the same client_id simultaneously.
+
+6. **Polygon rate limit: 5 req/min free tier**
+   Add `await asyncio.sleep(12)` between sequential calls.
+   Batch requests where possible.
+
+7. **`options_mode: aggressive` changes strike selection**
+   In aggressive mode, delta range shifts to 0.35–0.55 (vs 0.30–0.50 default).
+   This is set in YAML, not code.
+
+---
+
+## Module Status
+
+| Module | Status | Notes |
+|--------|--------|-------|
+| config/ | ✅ complete | Pydantic v2 + YAML layered overrides |
+| core/ | ✅ complete | models, events, clock |
+| db/ | ✅ complete | asyncpg pool, schema.sql |
+| data/ | ✅ complete | Alpaca, Polygon, Finnhub, yfinance backfill |
+| engines/options/ | ✅ complete | direction, scanning, exits, models |
+| execution/ | ✅ complete | order_manager, fill_tracker |
+| risk/ | ✅ complete | position_sizer, kill_switch |
+| strategy/ | ✅ complete | signal_gate |
+| features/technical.py | ✅ complete | RSI, MACD, Bollinger, ATR, ADX |
+| features/pipeline.py | 🔶 partial | DB write works; not triggered pre-market |
+| ml/ | ❌ Phase 2 stub | trainer, predictor, ensemble = empty |
+| monitoring/attribution.py | ❌ Phase 5 stub | |
+| scripts/pre_market_prep.py | ✅ complete | 8-phase morning briefing |
+| scripts/full_backfill.py | ✅ complete | yfinance 2yr daily bars, all 58 instruments |
+
+---
+
+## Instrument Universe (58 tickers)
+
+Defined in `config/instruments.py`. Includes:
+- Mega-cap tech: AAPL MSFT AMZN NVDA GOOG GOOGL META TSLA AMD NFLX
+- ETFs: SPY QQQ IWM
+- Financials: JPM BAC GS V MA PYPL SQ COIN
+- More: see `config/instruments.py`
+- Leveraged ETFs: AGQ UGL (added 2026-03-25)
+
+---
+
+## Running the Bot
+
+```bash
+# Initialize DB (first time only)
+python scripts/init_db.py
+
+# Backfill all historical bars (run after DB init or after clearing DB)
+python scripts/full_backfill.py
+
+# Morning briefing (runs automatically at 07:30 ET via scheduler)
+python scripts/pre_market_prep.py
+
+# Paper trading session
+python scripts/run_paper.py
+
+# Monitor live
+python scripts/monitor_agent.py
+```
+
+---
+
+## Testing
+
+```bash
+# Run all tests
+pytest
+
+# Unit tests only (no Docker needed)
+pytest tests/unit/
+
+# Integration tests (requires Docker for Postgres)
+pytest tests/integration/
+
+# Single file
+pytest tests/unit/test_position_sizer.py -v
+```
+
+---
+
+## Config Files (layered, last wins)
+
+1. `config/settings.base.yaml` — base defaults
+2. `config/settings.paper.yaml` — paper trading overrides
+3. `config/settings.yaml` — local machine overrides (gitignored in production)
+4. `config/settings.test-overrides.yaml` — test overrides
+
+---
+
+## Branch / Commit Standards
+
+- Branch: `feature/<description>` or `fix/<description>`
+- Commit: imperative subject, ≤72 chars, `Co-Authored-By: Claude Sonnet 4.6`
+- Always update this file when design decisions change
+
+---
+
+## What to Check Before Touching a Module
+
+- `engines/options/direction.py` — re-read Wilder's RSI notes above first
+- `scripts/pre_market_prep.py` — Polygon rate limit, Phase 8 timeout, S/R pivot logic
+- Any file with SEED_INSTRUMENTS — use `config/instruments.py` instead, never duplicate
+- `strategy/signal_gate.py` — verify `from core.clock import market_clock` is present

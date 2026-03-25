@@ -1,0 +1,80 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "feature/**", "fix/**"]
+  pull_request:
+    branches: [main]
+
+jobs:
+  lint:
+    name: Lint (ruff)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install ruff==0.4.4
+      - run: ruff check .
+      - run: ruff format --check .
+
+  test-unit:
+    name: Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - run: pytest tests/unit/ -v --tb=short
+        env:
+          DB_PASSWORD: ci_placeholder
+          POLYGON_API_KEY: ci_placeholder
+          TELEGRAM_BOT_TOKEN: ci_placeholder
+          TELEGRAM_CHAT_ID: ci_placeholder
+          ANTHROPIC_API_KEY: ci_placeholder
+          ALPACA_API_KEY: ci_placeholder
+          ALPACA_API_SECRET: ci_placeholder
+          ALPACA_BASE_URL: https://paper-api.alpaca.markets
+          ALPACA_DATA_URL: https://data.alpaca.markets
+          FINNHUB_API_KEY: ci_placeholder
+
+  test-integration:
+    name: Integration Tests (Postgres)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:15
+        env:
+          POSTGRES_DB: trading_bot
+          POSTGRES_USER: bot
+          POSTGRES_PASSWORD: ci_test_pw
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - run: pytest tests/integration/ -v --tb=short
+        env:
+          DB_PASSWORD: ci_test_pw
+          POLYGON_API_KEY: ci_placeholder
+          TELEGRAM_BOT_TOKEN: ci_placeholder
+          TELEGRAM_CHAT_ID: ci_placeholder
+          ANTHROPIC_API_KEY: ci_placeholder
+          ALPACA_API_KEY: ci_placeholder
+          ALPACA_API_SECRET: ci_placeholder
+          ALPACA_BASE_URL: https://paper-api.alpaca.markets
+          ALPACA_DATA_URL: https://data.alpaca.markets
+          FINNHUB_API_KEY: ci_placeholder
