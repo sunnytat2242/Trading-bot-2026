@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from data.brokers.alpaca import AlpacaBroker
@@ -23,8 +23,8 @@ ET = ZoneInfo("US/Eastern")
 logger = logging.getLogger(__name__)
 
 # Exit thresholds
-PROFIT_TARGET_PCT = 0.50   # close when 50% of credit captured
-STOP_LOSS_MULTIPLE = 2.0   # close if debit reaches 2x entry credit
+PROFIT_TARGET_PCT = 0.50  # close when 50% of credit captured
+STOP_LOSS_MULTIPLE = 2.0  # close if debit reaches 2x entry credit
 
 
 class ZeroDTELiveSession:
@@ -114,18 +114,14 @@ class ZeroDTELiveSession:
 
         return snapshot, intraday_bars, chain
 
-    async def _estimate_vix(
-        self, broker: AlpacaBroker
-    ) -> tuple[float | None, float | None]:
+    async def _estimate_vix(self, broker: AlpacaBroker) -> tuple[float | None, float | None]:
         """Use VXX price as a VIX proxy (VXX ≈ 0.85x VIX historically).
         VIX1D is estimated as 115% of the VIX proxy for a normal term structure.
         Returns (None, None) if VXX data is unavailable.
         """
         try:
-            now = datetime.now(timezone.utc)
-            bars = await broker.get_bars(
-                "VXX", "1Min", now - timedelta(minutes=15), now, limit=5
-            )
+            now = datetime.now(UTC)
+            bars = await broker.get_bars("VXX", "1Min", now - timedelta(minutes=15), now, limit=5)
             if bars:
                 vxx = bars[-1].close
                 vix_est = round(vxx * 0.85, 2)
@@ -208,18 +204,14 @@ class ZeroDTELiveSession:
         )
         return position
 
-    async def _place_condor_legs(
-        self, broker: AlpacaBroker, candidate
-    ) -> float | None:
+    async def _place_condor_legs(self, broker: AlpacaBroker, candidate) -> float | None:
         """Place each leg as an individual limit order at mid-price.
         Returns total net credit received (dollars) or None on any failure.
         """
         total_credit = 0.0
 
         for leg in candidate.legs:
-            mid = leg.mid if leg.mid is not None else (
-                ((leg.bid or 0) + (leg.ask or 0)) / 2.0
-            )
+            mid = leg.mid if leg.mid is not None else (((leg.bid or 0) + (leg.ask or 0)) / 2.0)
             side = "sell" if leg.action == "SELL" else "buy"
             try:
                 order = await broker.place_option_order(
@@ -237,7 +229,12 @@ class ZeroDTELiveSession:
                 total_credit += sign * fill * 100  # per contract
                 logger.info(
                     "[0DTE] Leg %s (%s %s %.0f) → order=%s fill=%.2f",
-                    leg.leg_id, side, leg.right, leg.strike, order.order_id, fill,
+                    leg.leg_id,
+                    side,
+                    leg.right,
+                    leg.strike,
+                    order.order_id,
+                    fill,
                 )
             except Exception as exc:
                 logger.error("[0DTE] Leg %s placement failed: %s", leg.leg_id, exc)
@@ -267,9 +264,7 @@ class ZeroDTELiveSession:
                 severity=RiskSeverity.WARNING,
             )
 
-        candidate_data = await zero_dte_persistence.get_candidate_for_trade(
-            position.trade_id
-        )
+        candidate_data = await zero_dte_persistence.get_candidate_for_trade(position.trade_id)
         if candidate_data is None:
             logger.warning("[0DTE] No candidate data for %s", position.trade_id[:8])
             return ExitDecision(action=ExitAction.HOLD, reason_codes=["no_candidate_data"])
@@ -289,9 +284,7 @@ class ZeroDTELiveSession:
             logger.warning("[0DTE] Chain fetch failed during monitor: %s", exc)
             return ExitDecision(action=ExitAction.HOLD, reason_codes=["chain_fetch_error"])
 
-        debit_to_close = self._compute_debit_to_close(
-            candidate_data["legs"], chain_map
-        )
+        debit_to_close = self._compute_debit_to_close(candidate_data["legs"], chain_map)
         if debit_to_close is None:
             logger.debug("[0DTE] Insufficient chain data for debit estimate")
             return ExitDecision(action=ExitAction.HOLD, reason_codes=["insufficient_chain_data"])
@@ -367,12 +360,8 @@ class ZeroDTELiveSession:
             exit_decision.action.value,
         )
 
-        candidate_data = await zero_dte_persistence.get_candidate_for_trade(
-            position.trade_id
-        )
-        order_type = (
-            "market" if exit_decision.action == ExitAction.FORCE_FLAT else "limit"
-        )
+        candidate_data = await zero_dte_persistence.get_candidate_for_trade(position.trade_id)
+        order_type = "market" if exit_decision.action == ExitAction.FORCE_FLAT else "limit"
 
         exit_debit_dollars = 0.0
         if candidate_data and candidate_data.get("legs"):

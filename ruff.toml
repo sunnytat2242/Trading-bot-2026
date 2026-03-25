@@ -21,7 +21,8 @@ ignore = [
 ]
 
 # Don't flag missing imports in stub/Phase-2 files
-per-file-ignores = { "ml/*.py" = ["F401", "F811"] }
+# Scripts do sys.path.insert before imports — E402 is expected there
+per-file-ignores = { "ml/*.py" = ["F401", "F811"], "scripts/*.py" = ["E402"], "test_*.py" = ["E402"] }
 
 [format]
 quote-style = "double"

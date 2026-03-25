@@ -1,9 +1,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 from pathlib import Path
-from typing import Any, Optional
 
 import duckdb
 import pandas as pd
@@ -37,13 +36,12 @@ class PhilippOptionsDataset:
 
     def __init__(
         self,
-        connection: Optional[duckdb.DuckDBPyConnection] = None,
-        local_paths: Optional[dict[str, str | Path]] = None,
+        connection: duckdb.DuckDBPyConnection | None = None,
+        local_paths: dict[str, str | Path] | None = None,
     ):
         self._connection = connection or duckdb.connect()
         self._local_paths = {
-            ticker.upper(): str(path)
-            for ticker, path in (local_paths or {}).items()
+            ticker.upper(): str(path) for ticker, path in (local_paths or {}).items()
         }
 
     @staticmethod
@@ -69,7 +67,7 @@ class PhilippOptionsDataset:
         max_abs_delta: float = 0.8,
         target_abs_delta: float = 0.45,
         min_volume: int = 1,
-    ) -> Optional[PhilippContractRow]:
+    ) -> PhilippContractRow | None:
         query = f"""
             SELECT
                 contract_id,
@@ -170,7 +168,7 @@ class PhilippOptionsDataset:
         if df.empty:
             return quotes
         for _, row in df.sort_values("date").iterrows():
-            ts = datetime.combine(row["date"], datetime.min.time(), tzinfo=timezone.utc)
+            ts = datetime.combine(row["date"], datetime.min.time(), tzinfo=UTC)
             dte = (row["expiration"] - row["date"]).days
             quotes.append(
                 BacktestQuote(

@@ -6,7 +6,6 @@ from zoneinfo import ZoneInfo
 from engines.zero_dte.models import IntradayBar, MarketSnapshot, OptionChainQuote
 from services.zero_dte.backtest import ZeroDTEReplayFrame
 
-
 ET = ZoneInfo("US/Eastern")
 
 
@@ -122,7 +121,9 @@ def _directional_no_trade_fixture() -> list[ZeroDTEReplayFrame]:
     ]
 
 
-def _bar(hour: int, minute: int, open_: float, high: float, low: float, close: float) -> IntradayBar:
+def _bar(
+    hour: int, minute: int, open_: float, high: float, low: float, close: float
+) -> IntradayBar:
     return IntradayBar(
         timestamp=datetime(2026, 3, 23, hour, minute, tzinfo=ET),
         open=open_,
@@ -134,9 +135,13 @@ def _bar(hour: int, minute: int, open_: float, high: float, low: float, close: f
     )
 
 
-def _chain(expiry: date, quotes: dict[tuple[str, float], tuple[float, float]]) -> list[OptionChainQuote]:
+def _chain(
+    expiry: date, quotes: dict[tuple[str, float], tuple[float, float]]
+) -> list[OptionChainQuote]:
     rows: list[OptionChainQuote] = []
-    for (right, strike), (bid, ask) in sorted(quotes.items(), key=lambda item: (item[0][0], item[0][1])):
+    for (right, strike), (bid, ask) in sorted(
+        quotes.items(), key=lambda item: (item[0][0], item[0][1])
+    ):
         rows.append(
             OptionChainQuote(
                 option_symbol=f"SPX_{expiry.isoformat()}_{right}_{strike}",

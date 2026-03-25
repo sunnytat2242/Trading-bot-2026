@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -44,7 +44,7 @@ class ZeroDTEPersistence:
 
         premium_context = premium_context or {}
         metadata = metadata or {}
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
 
         async with db.acquire() as conn:
             async with conn.transaction():
@@ -194,7 +194,7 @@ class ZeroDTEPersistence:
         await self.ensure_schema()
 
         metadata = metadata or {}
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         status = "risk_approved" if decision.approved else "risk_rejected"
 
         async with db.acquire() as conn:
@@ -279,7 +279,7 @@ class ZeroDTEPersistence:
         opened_at: datetime,
     ) -> None:
         await self.ensure_schema()
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         async with db.acquire() as conn:
             await conn.execute(
                 """
@@ -311,7 +311,7 @@ class ZeroDTEPersistence:
         phase: str,
     ) -> None:
         await self.ensure_schema()
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         async with db.acquire() as conn:
             await conn.execute(
                 """
@@ -348,7 +348,7 @@ class ZeroDTEPersistence:
         closed_at: datetime,
     ) -> None:
         await self.ensure_schema()
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         async with db.acquire() as conn:
             await conn.execute(
                 """

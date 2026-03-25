@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import asdict
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from math import ceil
 
 from services.options_backtest.exit_strategies import ExitStrategyDefinition, resolve_strategy
@@ -37,7 +37,7 @@ class OptionsBacktestSimulator:
             config_hash=config_hash,
             timezone="UTC",
             random_seed=random_seed,
-            simulation_started_at=simulation_started_at or datetime(2026, 3, 19, 0, 0, tzinfo=timezone.utc),
+            simulation_started_at=simulation_started_at or datetime(2026, 3, 19, 0, 0, tzinfo=UTC),
             strategy_variants=strategy_variants,
             ticker_universe=["XOM"],
             date_range={"start": "2026-03-19", "end": "2026-03-19"},
@@ -58,9 +58,13 @@ class OptionsBacktestSimulator:
         strategy = resolve_strategy(position.strategy_variant)
         return self._replay(position, quotes, strategy)
 
-    def run(self, fixture_names: list[str] | None = None, strategy_variants: list[str] | None = None) -> dict:
+    def run(
+        self, fixture_names: list[str] | None = None, strategy_variants: list[str] | None = None
+    ) -> dict:
         resolved_fixture_names = sorted(fixture_names or FIXTURE_NAMES)
-        resolved_strategy_variants = sorted(strategy_variants or list(resolve_strategy.__globals__["STRATEGIES"].keys()))
+        resolved_strategy_variants = sorted(
+            strategy_variants or list(resolve_strategy.__globals__["STRATEGIES"].keys())
+        )
         manifest = self.build_manifest(
             strategy_variants=resolved_strategy_variants,
             fixture_names=resolved_fixture_names,
@@ -75,7 +79,8 @@ class OptionsBacktestSimulator:
             key=lambda result: (result.ticker, result.entry_timestamp, result.strategy_variant),
         )
         return {
-            "manifest": asdict(manifest) | {"simulation_started_at": manifest.simulation_started_at.isoformat()},
+            "manifest": asdict(manifest)
+            | {"simulation_started_at": manifest.simulation_started_at.isoformat()},
             "results": [result.to_dict() for result in ordered_results],
         }
 
@@ -116,7 +121,9 @@ class OptionsBacktestSimulator:
                             quote.bid,
                         )
                         events.append(event)
-                        realized_pnl += (quote.bid - position.entry_price) * remaining_contracts * 100.0
+                        realized_pnl += (
+                            (quote.bid - position.entry_price) * remaining_contracts * 100.0
+                        )
                         remaining_contracts = 0
                         exit_timestamp = quote.timestamp
                         final_exit_price = quote.bid
@@ -137,7 +144,9 @@ class OptionsBacktestSimulator:
 
             if not first_trim_hit and gain_pct >= strategy.first_trim_gain_pct:
                 contracts_to_exit = max(1, ceil(remaining_contracts * strategy.first_trim_fraction))
-                event = BacktestExitEvent(quote.timestamp, "first_trim", contracts_to_exit, quote.bid)
+                event = BacktestExitEvent(
+                    quote.timestamp, "first_trim", contracts_to_exit, quote.bid
+                )
                 events.append(event)
                 realized_pnl += (quote.bid - position.entry_price) * contracts_to_exit * 100.0
                 remaining_contracts -= contracts_to_exit
@@ -157,9 +166,13 @@ class OptionsBacktestSimulator:
                 and not second_trim_hit
                 and gain_pct >= strategy.second_trim_gain_pct
             ):
-                contracts_to_exit = max(1, ceil(remaining_contracts * strategy.second_trim_fraction))
+                contracts_to_exit = max(
+                    1, ceil(remaining_contracts * strategy.second_trim_fraction)
+                )
                 contracts_to_exit = min(contracts_to_exit, remaining_contracts)
-                event = BacktestExitEvent(quote.timestamp, "second_trim", contracts_to_exit, quote.bid)
+                event = BacktestExitEvent(
+                    quote.timestamp, "second_trim", contracts_to_exit, quote.bid
+                )
                 events.append(event)
                 realized_pnl += (quote.bid - position.entry_price) * contracts_to_exit * 100.0
                 remaining_contracts -= contracts_to_exit

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Any, Optional
+from typing import Any
 
 from services.trade_feedback.anomalies import detect_anomalies
 from services.trade_feedback.metrics import build_feedback_snapshot
@@ -13,7 +13,7 @@ from services.trade_feedback.reports import format_feedback_report
 class TradeFeedbackService:
     """Read-only service wrapper for trade feedback analytics."""
 
-    def __init__(self, queries: Optional[TradeFeedbackQueries] = None) -> None:
+    def __init__(self, queries: TradeFeedbackQueries | None = None) -> None:
         self.queries = queries or TradeFeedbackQueries()
         self.persistence = TradeFeedbackPersistence()
 

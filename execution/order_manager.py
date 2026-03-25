@@ -17,15 +17,20 @@ import asyncio
 import json
 import logging
 from dataclasses import dataclass, replace
-from datetime import datetime, timezone
-from typing import Optional
+from datetime import UTC, datetime
 
 from ib_insync import LimitOrder, MarketOrder, Option, Trade
 
 from config.settings import settings
-from core.events import event_bus, EventType
+from core.events import EventType, event_bus
 from core.models import (
-    Signal, OptionQuote, OrderAction, TradeStatus, LegType, Direction, OptionType,
+    Direction,
+    LegType,
+    OptionQuote,
+    OptionType,
+    OrderAction,
+    Signal,
+    TradeStatus,
 )
 from data.alpaca_connector import alpaca as alpaca_conn
 from data.brokers.alpaca import AlpacaBroker
@@ -45,10 +50,7 @@ PAPER_ACCOUNT_PREFIX = "DU"
 
 
 def _aggressive_options_force_market_entry() -> bool:
-    return (
-        settings.trade_mode == "options"
-        and resolve_options_policy().force_market_entry
-    )
+    return settings.trade_mode == "options" and resolve_options_policy().force_market_entry
 
 
 def _extract_alpaca_filled_quantity(order: dict) -> int:
@@ -79,10 +81,80 @@ def _assert_paper_account() -> None:
         )
 
 
+def _trade_pnl_multiplier(option_type: str | None) -> int:
+    """Return the cash multiplier used when converting premium moves into P&L."""
+    normalized = str(option_type or "").strip().lower()
+    return 1 if normalized in {"stk", "stock"} else 100
+
+
+def _realized_leg_pnl(
+    *,
+    entry_price: float,
+    exit_price: float,
+    quantity: int,
+    direction: str,
+    multiplier: int,
+) -> float:
+    """Compute realized P&L for one filled exit leg."""
+    if str(direction).lower() == Direction.SHORT.value:
+        price_delta = entry_price - exit_price
+    else:
+        price_delta = exit_price - entry_price
+    return price_delta * quantity * multiplier
+
+
+def _trade_leg_order_type(reason: str | None) -> str | None:
+    """Fit the exit reason into trade_legs.order_type without breaking writes."""
+    normalized = str(reason or "").strip()
+    return normalized[:20] or None
+
+
+async def _compute_trade_realized_pnl(trade_id: int) -> float | None:
+    """Aggregate realized P&L from recorded exit legs for one trade."""
+    trade = await db.fetchrow(
+        """
+        SELECT entry_price, direction, option_type
+        FROM trades
+        WHERE trade_id = $1
+        """,
+        trade_id,
+    )
+    if not trade:
+        return None
+
+    legs = await db.fetch(
+        """
+        SELECT fill_price, contracts
+        FROM trade_legs
+        WHERE trade_id = $1
+          AND leg_type = ANY($2::text[])
+        """,
+        trade_id,
+        [LegType.PARTIAL_EXIT.value, LegType.FULL_EXIT.value],
+    )
+
+    entry_price = float(trade["entry_price"] or 0.0)
+    direction = str(trade["direction"] or Direction.LONG.value)
+    multiplier = _trade_pnl_multiplier(trade["option_type"])
+    return round(
+        sum(
+            _realized_leg_pnl(
+                entry_price=entry_price,
+                exit_price=float(leg["fill_price"] or 0.0),
+                quantity=int(leg["contracts"] or 0),
+                direction=direction,
+                multiplier=multiplier,
+            )
+            for leg in legs
+        ),
+        2,
+    )
+
+
 # Execution policy thresholds
-_MARKETABLE_SPREAD_PCT = 0.05   # <= 5%: marketable limit
-_PASSIVE_SPREAD_PCT = 0.10      # 5-10%: passive limit with timeout
-_PASSIVE_TIMEOUT_SEC = 30       # seconds to wait for passive fill
+_MARKETABLE_SPREAD_PCT = 0.05  # <= 5%: marketable limit
+_PASSIVE_SPREAD_PCT = 0.10  # 5-10%: passive limit with timeout
+_PASSIVE_TIMEOUT_SEC = 30  # seconds to wait for passive fill
 _PASSIVE_RETRY_MARKET_MAX_SPREAD_PCT = 0.09  # aggressive paper only
 _RETRY_MARKET_TIMEOUT_SEC = 15
 
@@ -90,14 +162,15 @@ _RETRY_MARKET_TIMEOUT_SEC = 15
 @dataclass
 class OrderResult:
     """Result of an order execution attempt."""
+
     success: bool
-    trade_id: Optional[int]      # DB trade_id after recording
+    trade_id: int | None  # DB trade_id after recording
     fill_price: float
     contracts: int
-    slippage: float              # fill_price - expected_price
-    action_taken: str            # "marketable_limit", "passive_limit", "cancelled"
+    slippage: float  # fill_price - expected_price
+    action_taken: str  # "marketable_limit", "passive_limit", "cancelled"
     reason: str
-    broker_order_id: Optional[str] = None
+    broker_order_id: str | None = None
     requested_qty: int = 0
     filled_qty: int = 0
 
@@ -105,6 +178,7 @@ class OrderResult:
 @dataclass(frozen=True)
 class FillWaitResult:
     """Result of waiting on a broker order to fill."""
+
     filled: bool
     fill_price: float
     filled_qty: int = 0
@@ -163,7 +237,7 @@ class OrderManager:
         action: OrderAction,
         spread_pct: float,
         limit_price: float,
-    ) -> tuple[str, Optional[float]]:
+    ) -> tuple[str, float | None]:
         """
         Resolve Alpaca option entry order parameters.
 
@@ -203,7 +277,7 @@ class OrderManager:
         leg: str,
         action_taken: str,
         reason: str,
-    ) -> Optional[OrderResult]:
+    ) -> OrderResult | None:
         if not hasattr(alpaca_conn, "get_order"):
             return None
         order = await alpaca_conn.get_order(order_id)
@@ -242,7 +316,9 @@ class OrderManager:
         """Build an ib_insync Option contract from a Signal."""
         right = "C" if signal.option_type == OptionType.CALL else "P"
         if signal.expiry is None:
-            raise ValueError(f"Signal.expiry is None for {signal.ticker} — cannot build IBKR contract")
+            raise ValueError(
+                f"Signal.expiry is None for {signal.ticker} — cannot build IBKR contract"
+            )
         expiry_str = signal.expiry.strftime("%Y%m%d")
         return Option(
             symbol=signal.ticker,
@@ -252,9 +328,7 @@ class OrderManager:
             exchange="SMART",
         )
 
-    async def _wait_for_fill(
-        self, trade: Trade, timeout_sec: float
-    ) -> FillWaitResult:
+    async def _wait_for_fill(self, trade: Trade, timeout_sec: float) -> FillWaitResult:
         """
         Wait for a trade to fill within timeout.
 
@@ -281,9 +355,7 @@ class OrderManager:
             # Check for partial fills
             if filled_qty > 0:
                 logger.info(
-                    f"Partial fill: {filled_qty}/"
-                    f"{trade.order.totalQuantity} @ "
-                    f"{fill_price}"
+                    f"Partial fill: {filled_qty}/" f"{trade.order.totalQuantity} @ " f"{fill_price}"
                 )
 
         filled_qty = int(trade.orderStatus.filled or 0)
@@ -297,7 +369,7 @@ class OrderManager:
         contracts: int,
         slippage: float,
         leg: str,
-    ) -> Optional[int]:
+    ) -> int | None:
         """Record a new trade entry in the database. Returns trade_id."""
         try:
             if signal.expiry is None:
@@ -332,7 +404,7 @@ class OrderManager:
                 signal.strike,
                 signal.expiry,
                 signal.dte,
-                datetime.now(timezone.utc),
+                datetime.now(UTC),
                 fill_price,
                 contracts,
                 signal.risk_score,
@@ -373,9 +445,7 @@ class OrderManager:
             signal.ticker,
         )
         if not instrument_id:
-            raise RuntimeError(
-                f"Failed to resolve instrument_id for ticker {signal.ticker}"
-            )
+            raise RuntimeError(f"Failed to resolve instrument_id for ticker {signal.ticker}")
         logger.info(
             "Resolved instrument_id=%s for %s before recording trade",
             instrument_id,
@@ -392,17 +462,44 @@ class OrderManager:
     ) -> bool:
         """Update an existing trade record with exit info."""
         try:
+            trade_exists = await db.fetchval(
+                "SELECT EXISTS(SELECT 1 FROM trades WHERE trade_id = $1)",
+                trade_id,
+            )
+            if not trade_exists:
+                logger.error("Failed to record trade exit: trade_id=%s not found", trade_id)
+                return False
+
+            fill_time = datetime.now(UTC)
+            await db.execute(
+                """
+                INSERT INTO trade_legs (
+                    trade_id, leg_type, fill_time, fill_price, contracts, order_type
+                ) VALUES ($1, $2, $3, $4, $5, $6)
+                """,
+                trade_id,
+                LegType.FULL_EXIT.value,
+                fill_time,
+                exit_price,
+                contracts,
+                _trade_leg_order_type(reason),
+            )
+
+            actual_pnl = await _compute_trade_realized_pnl(trade_id)
+
             await db.execute(
                 """
                 UPDATE trades SET
                     exit_time = $1,
                     exit_price = $2,
-                    status = $3,
-                    stop_type_hit = $4
-                WHERE trade_id = $5
+                    actual_pnl = $3,
+                    status = $4,
+                    stop_type_hit = $5
+                WHERE trade_id = $6
                 """,
-                datetime.now(timezone.utc),
+                fill_time,
                 exit_price,
+                actual_pnl or 0.0,
                 TradeStatus.CLOSED.value,
                 reason,
                 trade_id,
@@ -493,25 +590,25 @@ class OrderManager:
                 "limit_price": limit_price,
                 "action": action,
                 "leg": leg,
-                "placed_at": datetime.now(timezone.utc),
+                "placed_at": datetime.now(UTC),
             }
 
             # Publish event
-            await event_bus.publish(EventType.ORDER_PLACED, {
-                "ticker": ticker,
-                "side": side,
-                "contracts": contracts,
-                "limit_price": limit_price,
-                "action": action.value,
-                "leg": leg,
-                "perm_id": perm_id,
-            })
+            await event_bus.publish(
+                EventType.ORDER_PLACED,
+                {
+                    "ticker": ticker,
+                    "side": side,
+                    "contracts": contracts,
+                    "limit_price": limit_price,
+                    "action": action.value,
+                    "leg": leg,
+                    "perm_id": perm_id,
+                },
+            )
 
             # Wait for fill
-            timeout = (
-                10.0 if action == OrderAction.MARKETABLE_LIMIT
-                else _PASSIVE_TIMEOUT_SEC
-            )
+            timeout = 10.0 if action == OrderAction.MARKETABLE_LIMIT else _PASSIVE_TIMEOUT_SEC
             fill_result = await self._wait_for_fill(trade, timeout)
 
             if fill_result.filled:
@@ -566,13 +663,16 @@ class OrderManager:
                 ibkr.ib.cancelOrder(order)
                 self._pending_orders.pop(perm_id, None)
 
-                await event_bus.publish(EventType.ORDER_TIMEOUT, {
-                    "ticker": ticker,
-                    "perm_id": perm_id,
-                    "action": action.value,
-                    "requested_qty": contracts,
-                    "filled_qty": filled_qty,
-                })
+                await event_bus.publish(
+                    EventType.ORDER_TIMEOUT,
+                    {
+                        "ticker": ticker,
+                        "perm_id": perm_id,
+                        "action": action.value,
+                        "requested_qty": contracts,
+                        "filled_qty": filled_qty,
+                    },
+                )
 
                 trade_id = await self._record_trade_entry(
                     signal=signal,
@@ -599,19 +699,20 @@ class OrderManager:
                 )
             else:
                 # Timeout — cancel the order
-                logger.warning(
-                    f"Entry timeout for {ticker} after {timeout}s — cancelling"
-                )
+                logger.warning(f"Entry timeout for {ticker} after {timeout}s — cancelling")
                 ibkr.ib.cancelOrder(order)
                 self._pending_orders.pop(perm_id, None)
 
-                await event_bus.publish(EventType.ORDER_TIMEOUT, {
-                    "ticker": ticker,
-                    "perm_id": perm_id,
-                    "action": action.value,
-                    "requested_qty": contracts,
-                    "filled_qty": 0,
-                })
+                await event_bus.publish(
+                    EventType.ORDER_TIMEOUT,
+                    {
+                        "ticker": ticker,
+                        "perm_id": perm_id,
+                        "action": action.value,
+                        "requested_qty": contracts,
+                        "filled_qty": 0,
+                    },
+                )
 
                 return OrderResult(
                     success=False,
@@ -659,12 +760,15 @@ class OrderManager:
             ibkr.ib.cancelOrder(trade.order)
             self._pending_orders.pop(perm_id, None)
 
-            await event_bus.publish(EventType.ORDER_CANCELLED, {
-                "perm_id": perm_id,
-                "ticker": order_info.get("signal", {}).ticker
-                if hasattr(order_info.get("signal"), "ticker")
-                else "unknown",
-            })
+            await event_bus.publish(
+                EventType.ORDER_CANCELLED,
+                {
+                    "perm_id": perm_id,
+                    "ticker": order_info.get("signal", {}).ticker
+                    if hasattr(order_info.get("signal"), "ticker")
+                    else "unknown",
+                },
+            )
 
             logger.info(f"Cancelled order permId={perm_id}")
             return True
@@ -681,7 +785,7 @@ class OrderManager:
         self,
         signal: Signal,
         contracts: int,
-        option_quote: "OptionQuote",
+        option_quote: OptionQuote,
         leg: str = "entry_1",
     ) -> OrderResult:
         """
@@ -705,15 +809,21 @@ class OrderManager:
                 f"{_PASSIVE_SPREAD_PCT:.0%} (too illiquid)"
             )
             return OrderResult(
-                success=False, trade_id=None, fill_price=0.0, contracts=0,
-                slippage=0.0, action_taken="cancelled",
+                success=False,
+                trade_id=None,
+                fill_price=0.0,
+                contracts=0,
+                slippage=0.0,
+                action_taken="cancelled",
                 reason=f"spread {spread_pct:.1%} exceeds illiquidity threshold",
                 requested_qty=contracts,
             )
 
         limit_price = self._compute_limit_price(
-            action=action, mid=option_quote.mid,
-            ask=option_quote.ask, bid=option_quote.bid,
+            action=action,
+            mid=option_quote.mid,
+            ask=option_quote.ask,
+            bid=option_quote.bid,
             direction=signal.direction,
         )
 
@@ -737,9 +847,7 @@ class OrderManager:
                 limit_price=limit_price,
             )
             price_label = (
-                f"market ({action.value})"
-                if order_type == "market"
-                else f"limit={limit_price:.2f}"
+                f"market ({action.value})" if order_type == "market" else f"limit={limit_price:.2f}"
             )
             logger.info(
                 f"Placing {order_type}/{action.value} option entry via {execution_broker.__class__.__name__}: "
@@ -760,34 +868,46 @@ class OrderManager:
             )
             order_id = broker_order.order_id
 
-            await event_bus.publish(EventType.ORDER_PLACED, {
-                "ticker": ticker, "side": side.upper(), "contracts": contracts,
-                "limit_price": broker_limit_price,
-                "order_type": order_type,
-                "action": action.value,
-                "leg": leg,
-                "order_id": order_id,
-            })
-
-            filled, fill_price = await alpaca_conn.wait_for_fill(
-                order_id, timeout_sec=30
+            await event_bus.publish(
+                EventType.ORDER_PLACED,
+                {
+                    "ticker": ticker,
+                    "side": side.upper(),
+                    "contracts": contracts,
+                    "limit_price": broker_limit_price,
+                    "order_type": order_type,
+                    "action": action.value,
+                    "leg": leg,
+                    "order_id": order_id,
+                },
             )
+
+            filled, fill_price = await alpaca_conn.wait_for_fill(order_id, timeout_sec=30)
 
             if filled:
                 slippage = round(fill_price - limit_price, 4)
                 trade_id = await self._record_trade_entry(
-                    signal=entry_signal, fill_price=fill_price,
-                    contracts=contracts, slippage=slippage, leg=leg,
+                    signal=entry_signal,
+                    fill_price=fill_price,
+                    contracts=contracts,
+                    slippage=slippage,
+                    leg=leg,
                 )
                 logger.info(
                     f"Option entry filled: {ticker} {contracts}x @ ${fill_price:.2f} "
                     f"(slippage={slippage:+.4f}, trade_id={trade_id})"
                 )
                 return OrderResult(
-                    success=True, trade_id=trade_id, fill_price=fill_price,
-                    contracts=contracts, slippage=slippage,
-                    action_taken=action.value, reason="filled",
-                    broker_order_id=order_id, requested_qty=contracts, filled_qty=contracts,
+                    success=True,
+                    trade_id=trade_id,
+                    fill_price=fill_price,
+                    contracts=contracts,
+                    slippage=slippage,
+                    action_taken=action.value,
+                    reason="filled",
+                    broker_order_id=order_id,
+                    requested_qty=contracts,
+                    filled_qty=contracts,
                 )
             partial_fill_result = await self._record_alpaca_partial_option_fill(
                 order_id=order_id,
@@ -820,16 +940,19 @@ class OrderManager:
                 )
                 retry_order_id = retry_order.order_id
 
-                await event_bus.publish(EventType.ORDER_PLACED, {
-                    "ticker": ticker,
-                    "side": side.upper(),
-                    "contracts": contracts,
-                    "limit_price": None,
-                    "order_type": "market",
-                    "action": f"{action.value}_retry_market",
-                    "leg": leg,
-                    "order_id": retry_order_id,
-                })
+                await event_bus.publish(
+                    EventType.ORDER_PLACED,
+                    {
+                        "ticker": ticker,
+                        "side": side.upper(),
+                        "contracts": contracts,
+                        "limit_price": None,
+                        "order_type": "market",
+                        "action": f"{action.value}_retry_market",
+                        "leg": leg,
+                        "order_id": retry_order_id,
+                    },
+                )
 
                 retry_filled, retry_fill_price = await alpaca_conn.wait_for_fill(
                     retry_order_id, timeout_sec=_RETRY_MARKET_TIMEOUT_SEC
@@ -891,16 +1014,26 @@ class OrderManager:
                 await execution_broker.cancel_order(order_id)
                 logger.warning(f"Option entry timeout for {ticker} — cancelled")
                 return OrderResult(
-                    success=False, trade_id=None, fill_price=0.0, contracts=0,
-                    slippage=0.0, action_taken="cancelled", reason="fill timeout",
-                    broker_order_id=order_id, requested_qty=contracts,
+                    success=False,
+                    trade_id=None,
+                    fill_price=0.0,
+                    contracts=0,
+                    slippage=0.0,
+                    action_taken="cancelled",
+                    reason="fill timeout",
+                    broker_order_id=order_id,
+                    requested_qty=contracts,
                 )
 
         except Exception as e:
             logger.error(f"Option execution failed for {ticker}: {e}", exc_info=True)
             return OrderResult(
-                success=False, trade_id=None, fill_price=0.0, contracts=0,
-                slippage=0.0, action_taken="cancelled",
+                success=False,
+                trade_id=None,
+                fill_price=0.0,
+                contracts=0,
+                slippage=0.0,
+                action_taken="cancelled",
                 reason=f"execution error: {e}",
                 requested_qty=contracts,
             )
@@ -918,6 +1051,8 @@ class OrderManager:
         Partial exits (is_partial=True) record to trade_legs and decrement
         trades.contracts without closing the trade. Full exits mark status='closed'.
         """
+        attempt_id: int | None = None
+        order_id: str | None = None
         try:
             row = await db.fetchrow(
                 """
@@ -931,8 +1066,12 @@ class OrderManager:
             )
             if not row:
                 return OrderResult(
-                    success=False, trade_id=trade_id, fill_price=0.0,
-                    contracts=0, slippage=0.0, action_taken="cancelled",
+                    success=False,
+                    trade_id=trade_id,
+                    fill_price=0.0,
+                    contracts=0,
+                    slippage=0.0,
+                    action_taken="cancelled",
                     reason="trade not found or not open",
                 )
 
@@ -946,6 +1085,7 @@ class OrderManager:
             side = "sell" if direction == "long" else "buy"
 
             from datetime import date as date_t
+
             if isinstance(expiry, str):
                 expiry_date = date_t(int(expiry[:4]), int(expiry[4:6]), int(expiry[6:8]))
             else:
@@ -954,11 +1094,13 @@ class OrderManager:
             # Get current mid price for slippage calc
             snapshots = await execution_broker.get_option_chain(ticker)
             current_mid = float(row["entry_price"])  # fallback
-            for snap in (snapshots or []):
+            for snap in snapshots or []:
                 c = snap.contract
-                if (c.right.upper() == right and
-                        abs(c.strike - strike) < 0.01 and
-                        c.expiry == expiry_date):
+                if (
+                    c.right.upper() == right
+                    and abs(c.strike - strike) < 0.01
+                    and c.expiry == expiry_date
+                ):
                     if snap.bid and snap.ask:
                         current_mid = (snap.bid + snap.ask) / 2
                     break
@@ -974,6 +1116,15 @@ class OrderManager:
                 limit_price=None,
             )
             order_id = broker_order.order_id
+            attempt_id = await self._create_exit_attempt(
+                trade_id=trade_id,
+                ticker=ticker,
+                asset_class="option",
+                requested_qty=contracts,
+                broker_order_id=order_id,
+                reference_price=current_mid,
+                reason=reason,
+            )
 
             logger.info(
                 f"Placing option exit: {side} {contracts}x {ticker} {right} ${strike} "
@@ -988,9 +1139,13 @@ class OrderManager:
             if filled:
                 slippage = round(fill_price - current_mid, 4)
                 if is_partial:
-                    recorded = await self._record_partial_exit(trade_id, fill_price, contracts, reason)
+                    recorded = await self._record_partial_exit(
+                        trade_id, fill_price, contracts, reason
+                    )
                 else:
-                    recorded = await self._record_trade_exit(trade_id, fill_price, contracts, reason)
+                    recorded = await self._record_trade_exit(
+                        trade_id, fill_price, contracts, reason
+                    )
 
                 # Track execution quality on exits too
                 await fill_tracker.record_fill(
@@ -1000,6 +1155,17 @@ class OrderManager:
                 )
 
                 if not recorded:
+                    await self._finalize_exit_attempt(
+                        attempt_id,
+                        trade_id=trade_id,
+                        broker_order_id=order_id,
+                        status="filled",
+                        requested_qty=contracts,
+                        filled_qty=contracts,
+                        fill_price=fill_price,
+                        slippage=slippage,
+                        reason=f"filled but DB sync failed ({reason})",
+                    )
                     logger.error(
                         "Option exit filled but trade persistence failed: trade_id=%s order_id=%s reason=%s",
                         trade_id,
@@ -1007,37 +1173,91 @@ class OrderManager:
                         reason,
                     )
                     return OrderResult(
-                        success=False, trade_id=trade_id, fill_price=fill_price,
-                        contracts=contracts, slippage=slippage,
-                        action_taken="market", reason=f"exit filled but DB sync failed ({reason})",
-                        broker_order_id=order_id, requested_qty=contracts, filled_qty=contracts,
+                        success=False,
+                        trade_id=trade_id,
+                        fill_price=fill_price,
+                        contracts=contracts,
+                        slippage=slippage,
+                        action_taken="market",
+                        reason=f"exit filled but DB sync failed ({reason})",
+                        broker_order_id=order_id,
+                        requested_qty=contracts,
+                        filled_qty=contracts,
                     )
 
+                await self._finalize_exit_attempt(
+                    attempt_id,
+                    trade_id=trade_id,
+                    broker_order_id=order_id,
+                    status="filled",
+                    requested_qty=contracts,
+                    filled_qty=contracts,
+                    fill_price=fill_price,
+                    slippage=slippage,
+                    reason=f"filled ({reason})",
+                )
                 logger.info(
                     f"Option exit filled: {ticker} {contracts}x @ ${fill_price:.2f} "
                     f"(reason={reason}, slippage={slippage:+.4f})"
                 )
                 return OrderResult(
-                    success=True, trade_id=trade_id, fill_price=fill_price,
-                    contracts=contracts, slippage=slippage,
-                    action_taken="market", reason=f"exit filled ({reason})",
-                    broker_order_id=order_id, requested_qty=contracts, filled_qty=contracts,
+                    success=True,
+                    trade_id=trade_id,
+                    fill_price=fill_price,
+                    contracts=contracts,
+                    slippage=slippage,
+                    action_taken="market",
+                    reason=f"exit filled ({reason})",
+                    broker_order_id=order_id,
+                    requested_qty=contracts,
+                    filled_qty=contracts,
                 )
             else:
                 await execution_broker.cancel_order(order_id)
+                await self._finalize_exit_attempt(
+                    attempt_id,
+                    trade_id=trade_id,
+                    broker_order_id=order_id,
+                    status="cancelled",
+                    requested_qty=contracts,
+                    filled_qty=0,
+                    fill_price=0.0,
+                    slippage=0.0,
+                    reason=f"exit timeout ({reason})",
+                )
                 logger.warning(f"Option exit timeout for {ticker} trade_id={trade_id}")
                 return OrderResult(
-                    success=False, trade_id=trade_id, fill_price=0.0,
-                    contracts=contracts, slippage=0.0,
-                    action_taken="cancelled", reason=f"exit timeout ({reason})",
-                    broker_order_id=order_id, requested_qty=contracts,
+                    success=False,
+                    trade_id=trade_id,
+                    fill_price=0.0,
+                    contracts=contracts,
+                    slippage=0.0,
+                    action_taken="cancelled",
+                    reason=f"exit timeout ({reason})",
+                    broker_order_id=order_id,
+                    requested_qty=contracts,
                 )
 
         except Exception as e:
+            await self._finalize_exit_attempt(
+                attempt_id,
+                trade_id=trade_id,
+                broker_order_id=order_id,
+                status="failed",
+                requested_qty=contracts,
+                filled_qty=0,
+                fill_price=0.0,
+                slippage=0.0,
+                reason=f"exit error: {e}",
+            )
             logger.error(f"Option exit failed for trade_id={trade_id}: {e}", exc_info=True)
             return OrderResult(
-                success=False, trade_id=trade_id, fill_price=0.0,
-                contracts=0, slippage=0.0, action_taken="cancelled",
+                success=False,
+                trade_id=trade_id,
+                fill_price=0.0,
+                contracts=0,
+                slippage=0.0,
+                action_taken="cancelled",
                 reason=f"exit error: {e}",
                 requested_qty=contracts,
             )
@@ -1056,6 +1276,7 @@ class OrderManager:
         3. If contracts remaining == 0, close the trade (status='closed').
         """
         try:
+            fill_time = datetime.now(UTC)
             # Insert exit leg
             await db.execute(
                 """
@@ -1065,10 +1286,10 @@ class OrderManager:
                 """,
                 trade_id,
                 "partial_exit",
-                datetime.now(timezone.utc),
+                fill_time,
                 exit_price,
                 contracts,
-                reason,
+                _trade_leg_order_type(reason),
             )
 
             # Decrement contracts and close if zero
@@ -1084,15 +1305,17 @@ class OrderManager:
             )
 
             if remaining is not None and remaining <= 0:
+                actual_pnl = await _compute_trade_realized_pnl(trade_id)
                 await db.execute(
                     """
                     UPDATE trades SET status = $1, exit_time = $2, exit_price = $3,
-                                      stop_type_hit = $4
-                    WHERE trade_id = $5
+                                      actual_pnl = $4, stop_type_hit = $5
+                    WHERE trade_id = $6
                     """,
                     TradeStatus.CLOSED.value,
-                    datetime.now(timezone.utc),
+                    fill_time,
                     exit_price,
+                    actual_pnl or 0.0,
                     reason,
                     trade_id,
                 )
@@ -1106,6 +1329,111 @@ class OrderManager:
         except Exception as e:
             logger.error(f"Failed to record partial exit for trade_id={trade_id}: {e}")
             return False
+
+    async def _create_exit_attempt(
+        self,
+        *,
+        trade_id: int,
+        ticker: str,
+        asset_class: str,
+        requested_qty: int,
+        broker_order_id: str,
+        reference_price: float | None,
+        reason: str,
+    ) -> int | None:
+        """Best-effort order_attempts insert for broker exits."""
+        try:
+            return await db.fetchval(
+                """
+                INSERT INTO order_attempts (
+                    trade_id, ticker, broker_order_id, action, asset_class,
+                    status, requested_qty, limit_price, reason, payload
+                ) VALUES (
+                    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb
+                )
+                RETURNING attempt_id
+                """,
+                trade_id,
+                ticker,
+                broker_order_id,
+                "exit",
+                asset_class,
+                "pending",
+                requested_qty,
+                reference_price,
+                reason,
+                json.dumps(
+                    {
+                        "reason": reason,
+                        "requested_qty": requested_qty,
+                        "broker_order_id": broker_order_id,
+                    }
+                ),
+            )
+        except Exception as exc:
+            logger.warning(
+                "Failed to create exit order_attempt for trade_id=%s order_id=%s: %s",
+                trade_id,
+                broker_order_id,
+                exc,
+            )
+            return None
+
+    async def _finalize_exit_attempt(
+        self,
+        attempt_id: int | None,
+        *,
+        trade_id: int,
+        broker_order_id: str | None,
+        status: str,
+        requested_qty: int,
+        filled_qty: int,
+        fill_price: float,
+        slippage: float,
+        reason: str,
+    ) -> None:
+        """Best-effort order_attempts update for broker exits."""
+        if attempt_id is None:
+            return
+        try:
+            await db.execute(
+                """
+                UPDATE order_attempts
+                SET trade_id = $1,
+                    broker_order_id = $2,
+                    status = $3,
+                    filled_qty = $4,
+                    fill_price = $5,
+                    reason = $6,
+                    payload = COALESCE(payload, '{}'::jsonb) || $7::jsonb,
+                    updated_at = $8
+                WHERE attempt_id = $9
+                """,
+                trade_id,
+                broker_order_id,
+                status,
+                filled_qty,
+                fill_price if fill_price > 0 else None,
+                reason,
+                json.dumps(
+                    {
+                        "requested_qty": requested_qty,
+                        "filled_qty": filled_qty,
+                        "fill_price": fill_price if fill_price > 0 else None,
+                        "slippage": slippage,
+                        "result_reason": reason,
+                    }
+                ),
+                datetime.now(UTC),
+                attempt_id,
+            )
+        except Exception as exc:
+            logger.warning(
+                "Failed to finalize exit order_attempt attempt_id=%s trade_id=%s: %s",
+                attempt_id,
+                trade_id,
+                exc,
+            )
 
     # ================================================================
     # Stock execution via execution_broker (broker-agnostic)
@@ -1141,15 +1469,18 @@ class OrderManager:
             )
             order_id = broker_order.order_id
 
-            await event_bus.publish(EventType.ORDER_PLACED, {
-                "ticker": ticker,
-                "side": side.upper(),
-                "contracts": shares,
-                "limit_price": current_price,
-                "action": "market",
-                "leg": "stock_entry",
-                "order_id": order_id,
-            })
+            await event_bus.publish(
+                EventType.ORDER_PLACED,
+                {
+                    "ticker": ticker,
+                    "side": side.upper(),
+                    "contracts": shares,
+                    "limit_price": current_price,
+                    "action": "market",
+                    "leg": "stock_entry",
+                    "order_id": order_id,
+                },
+            )
 
             if isinstance(execution_broker, AlpacaBroker):
                 filled, fill_price = await alpaca_conn.wait_for_fill(order_id, timeout_sec=30)
@@ -1218,6 +1549,8 @@ class OrderManager:
         trade_id: int,
     ) -> OrderResult:
         """Exit a stock position via execution_broker (broker-agnostic)."""
+        attempt_id: int | None = None
+        order_id: str | None = None
         try:
             row = await db.fetchrow(
                 """
@@ -1232,8 +1565,12 @@ class OrderManager:
 
             if not row:
                 return OrderResult(
-                    success=False, trade_id=trade_id, fill_price=0.0,
-                    contracts=0, slippage=0.0, action_taken="cancelled",
+                    success=False,
+                    trade_id=trade_id,
+                    fill_price=0.0,
+                    contracts=0,
+                    slippage=0.0,
+                    action_taken="cancelled",
                     reason="trade not found or not open",
                 )
 
@@ -1242,10 +1579,22 @@ class OrderManager:
             side = "sell" if row["direction"] == "long" else "buy"
 
             broker_order = await execution_broker.place_order(
-                symbol=ticker, qty=shares, side=side,
-                order_type="market", time_in_force="day",
+                symbol=ticker,
+                qty=shares,
+                side=side,
+                order_type="market",
+                time_in_force="day",
             )
             order_id = broker_order.order_id
+            attempt_id = await self._create_exit_attempt(
+                trade_id=trade_id,
+                ticker=ticker,
+                asset_class="stock",
+                requested_qty=shares,
+                broker_order_id=order_id,
+                reference_price=float(row["entry_price"] or 0.0),
+                reason="stock_exit",
+            )
 
             if isinstance(execution_broker, AlpacaBroker):
                 filled, fill_price = await alpaca_conn.wait_for_fill(order_id, timeout_sec=30)
@@ -1257,40 +1606,105 @@ class OrderManager:
                 recorded = await self._record_trade_exit(trade_id, fill_price, shares, "stock_exit")
 
                 if not recorded:
+                    await self._finalize_exit_attempt(
+                        attempt_id,
+                        trade_id=trade_id,
+                        broker_order_id=order_id,
+                        status="filled",
+                        requested_qty=shares,
+                        filled_qty=shares,
+                        fill_price=fill_price,
+                        slippage=slippage,
+                        reason="filled but DB sync failed (stock_exit)",
+                    )
                     logger.error(
                         "Stock exit filled but trade persistence failed: trade_id=%s order_id=%s",
                         trade_id,
                         order_id,
                     )
                     return OrderResult(
-                        success=False, trade_id=trade_id, fill_price=fill_price,
-                        contracts=shares, slippage=slippage,
-                        action_taken="market", reason="exit filled but DB sync failed (stock_exit)",
-                        broker_order_id=order_id, requested_qty=shares, filled_qty=shares,
+                        success=False,
+                        trade_id=trade_id,
+                        fill_price=fill_price,
+                        contracts=shares,
+                        slippage=slippage,
+                        action_taken="market",
+                        reason="exit filled but DB sync failed (stock_exit)",
+                        broker_order_id=order_id,
+                        requested_qty=shares,
+                        filled_qty=shares,
                     )
 
+                await self._finalize_exit_attempt(
+                    attempt_id,
+                    trade_id=trade_id,
+                    broker_order_id=order_id,
+                    status="filled",
+                    requested_qty=shares,
+                    filled_qty=shares,
+                    fill_price=fill_price,
+                    slippage=slippage,
+                    reason="filled",
+                )
                 logger.info(f"Stock exit filled: {ticker} {shares}sh @ ${fill_price:.2f}")
                 return OrderResult(
-                    success=True, trade_id=trade_id, fill_price=fill_price,
-                    contracts=shares, slippage=slippage,
-                    action_taken="market", reason="exit filled",
-                    broker_order_id=order_id, requested_qty=shares, filled_qty=shares,
+                    success=True,
+                    trade_id=trade_id,
+                    fill_price=fill_price,
+                    contracts=shares,
+                    slippage=slippage,
+                    action_taken="market",
+                    reason="exit filled",
+                    broker_order_id=order_id,
+                    requested_qty=shares,
+                    filled_qty=shares,
                 )
             else:
                 await execution_broker.cancel_order(order_id)
+                await self._finalize_exit_attempt(
+                    attempt_id,
+                    trade_id=trade_id,
+                    broker_order_id=order_id,
+                    status="cancelled",
+                    requested_qty=shares,
+                    filled_qty=0,
+                    fill_price=0.0,
+                    slippage=0.0,
+                    reason="exit timeout",
+                )
                 return OrderResult(
-                    success=False, trade_id=trade_id, fill_price=0.0,
-                    contracts=shares, slippage=0.0,
-                    action_taken="cancelled", reason="exit timeout",
-                    broker_order_id=order_id, requested_qty=shares,
+                    success=False,
+                    trade_id=trade_id,
+                    fill_price=0.0,
+                    contracts=shares,
+                    slippage=0.0,
+                    action_taken="cancelled",
+                    reason="exit timeout",
+                    broker_order_id=order_id,
+                    requested_qty=shares,
                 )
 
         except Exception as e:
+            await self._finalize_exit_attempt(
+                attempt_id,
+                trade_id=trade_id,
+                broker_order_id=order_id,
+                status="failed",
+                requested_qty=0,
+                filled_qty=0,
+                fill_price=0.0,
+                slippage=0.0,
+                reason=f"exit error: {e}",
+            )
             logger.error(f"Stock exit failed for trade_id={trade_id}: {e}", exc_info=True)
             return OrderResult(
-                success=False, trade_id=trade_id, fill_price=0.0,
-                contracts=0, slippage=0.0,
-                action_taken="cancelled", reason=f"exit error: {e}",
+                success=False,
+                trade_id=trade_id,
+                fill_price=0.0,
+                contracts=0,
+                slippage=0.0,
+                action_taken="cancelled",
+                reason=f"exit error: {e}",
                 requested_qty=0,
             )
 
@@ -1301,7 +1715,7 @@ class OrderManager:
         shares: int,
         slippage: float,
         alpaca_order_id: str = "",
-    ) -> Optional[int]:
+    ) -> int | None:
         """Record a stock trade in the trades table."""
         try:
             instrument_id = await self._resolve_trade_instrument_id(signal)
@@ -1325,7 +1739,7 @@ class OrderManager:
                 fill_price,  # Use fill_price as "strike" for stocks
                 None,  # No expiry for stocks
                 0,  # No DTE for stocks
-                datetime.now(timezone.utc),
+                datetime.now(UTC),
                 fill_price,
                 shares,
                 signal.risk_score,

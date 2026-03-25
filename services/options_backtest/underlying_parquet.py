@@ -7,7 +7,6 @@ from tempfile import NamedTemporaryFile
 import pandas as pd
 import pyarrow.parquet as pq
 
-
 EXPORT_COLUMNS = [
     "symbol",
     "date",
@@ -74,12 +73,26 @@ def normalize_yfinance_underlying(symbol: str, df: pd.DataFrame) -> pd.DataFrame
     frame["dividend_amount"] = frame.get("dividend_amount", 0.0)
     frame["split_coefficient"] = frame.get("split_coefficient", 1.0)
 
-    for column in ["open", "high", "low", "close", "adjusted_close", "dividend_amount", "split_coefficient"]:
+    for column in [
+        "open",
+        "high",
+        "low",
+        "close",
+        "adjusted_close",
+        "dividend_amount",
+        "split_coefficient",
+    ]:
         frame[column] = pd.to_numeric(frame[column], errors="coerce")
     frame["volume"] = pd.to_numeric(frame["volume"], errors="coerce").fillna(0).astype("int64")
 
-    frame = frame[EXPORT_COLUMNS].dropna(subset=["date", "open", "high", "low", "close", "adjusted_close"])
-    frame = frame.sort_values("date").drop_duplicates(subset=["date"], keep="last").reset_index(drop=True)
+    frame = frame[EXPORT_COLUMNS].dropna(
+        subset=["date", "open", "high", "low", "close", "adjusted_close"]
+    )
+    frame = (
+        frame.sort_values("date")
+        .drop_duplicates(subset=["date"], keep="last")
+        .reset_index(drop=True)
+    )
     return frame
 
 
@@ -122,7 +135,9 @@ def export_underlying_parquet(
     destination = Path(output_path)
     destination.parent.mkdir(parents=True, exist_ok=True)
 
-    with NamedTemporaryFile(dir=destination.parent, prefix=destination.stem + ".", suffix=".parquet", delete=False) as handle:
+    with NamedTemporaryFile(
+        dir=destination.parent, prefix=destination.stem + ".", suffix=".parquet", delete=False
+    ) as handle:
         temp_path = Path(handle.name)
     try:
         normalized.to_parquet(temp_path, index=False)

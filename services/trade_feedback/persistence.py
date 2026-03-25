@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
 
@@ -58,7 +58,7 @@ class TradeFeedbackPersistence:
             )
             RETURNING snapshot_id
             """,
-            datetime.now(timezone.utc),
+            datetime.now(UTC),
             "trade-feedback",
             lookback_days,
             json.dumps(snapshot, default=_json_default),

@@ -1,15 +1,16 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
-from datetime import datetime, timezone, date
 import re
-from typing import Any, Optional
+from dataclasses import dataclass
+from datetime import UTC, date, datetime
+from typing import Any
 
 from data.alpaca_connector import alpaca
 from services.options_backtest.models import BacktestPosition, BacktestQuote
 
-
-_OCC_OPTION_SYMBOL_RE = re.compile(r"^(?P<underlying>[A-Z]+)(?P<expiry>\d{6})(?P<right>[CP])(?P<strike>\d{8})$")
+_OCC_OPTION_SYMBOL_RE = re.compile(
+    r"^(?P<underlying>[A-Z]+)(?P<expiry>\d{6})(?P<right>[CP])(?P<strike>\d{8})$"
+)
 
 
 @dataclass(frozen=True)
@@ -54,13 +55,13 @@ class AlpacaHistoricalOptionsLoader:
         params: dict[str, Any] = {
             "symbols": ",".join(symbols),
             "timeframe": timeframe,
-            "start": start.astimezone(timezone.utc).isoformat().replace("+00:00", "Z"),
-            "end": end.astimezone(timezone.utc).isoformat().replace("+00:00", "Z"),
+            "start": start.astimezone(UTC).isoformat().replace("+00:00", "Z"),
+            "end": end.astimezone(UTC).isoformat().replace("+00:00", "Z"),
             "limit": limit,
         }
 
         bars: list[AlpacaOptionBar] = []
-        page_token: Optional[str] = None
+        page_token: str | None = None
 
         while True:
             if page_token:

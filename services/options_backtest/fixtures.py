@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import date, datetime, timezone, timedelta
+from datetime import UTC, date, datetime, timedelta
 
 from services.options_backtest.models import BacktestPosition, BacktestQuote
 
@@ -11,7 +11,7 @@ def _base_position(*, contracts: int, strategy_variant: str) -> BacktestPosition
         option_type="call",
         strike=160.0,
         expiry=date(2026, 3, 27),
-        entry_timestamp=datetime(2026, 3, 19, 15, 30, tzinfo=timezone.utc),
+        entry_timestamp=datetime(2026, 3, 19, 15, 30, tzinfo=UTC),
         entry_price=2.00,
         contracts=contracts,
         strategy_variant=strategy_variant,
@@ -33,7 +33,7 @@ def _quote(ts: datetime, mid: float, dte: int) -> BacktestQuote:
 
 
 def build_fixture(name: str, strategy_variant: str) -> tuple[BacktestPosition, list[BacktestQuote]]:
-    base_ts = datetime(2026, 3, 19, 15, 35, tzinfo=timezone.utc)
+    base_ts = datetime(2026, 3, 19, 15, 35, tzinfo=UTC)
     if name == "single_contract_winner":
         return _base_position(contracts=1, strategy_variant=strategy_variant), [
             _quote(base_ts, 2.10, 10),

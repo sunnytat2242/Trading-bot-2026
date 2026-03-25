@@ -22,19 +22,19 @@ import os
 import signal
 import sys
 import traceback
+from datetime import UTC, datetime, timedelta
 from datetime import date as date_type
-from datetime import datetime, time, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 # Apply nest_asyncio to allow nested event loops (required for ib_insync)
 import nest_asyncio
+
 nest_asyncio.apply()
 
 # Add project root to path
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from config.settings import settings
 from app.process_bootstrap import configure_process_logging, install_process_guards
 from app.runtime_state import (
     append_bootstrap_log,
@@ -43,32 +43,34 @@ from app.runtime_state import (
     write_runtime_state,
 )
 from app.service_lock import acquire_instance_lock, release_instance_lock
-from engines.options import options_orchestrator
-from core.events import event_bus, EventType
+from config.settings import settings
 from core.clock import market_clock
-from core.models import OptionType, RiskState
-from db.connection import db
-from data.ibkr_connector import ibkr           # used only for IBKR-specific paths (options, Greeks)
-from data.execution import execution_broker
+from core.events import EventType, event_bus
+from core.models import OptionQuote, OptionType, RiskState, Signal
 from data.corporate_actions import corp_action_pipeline
+from data.execution import execution_broker
+from data.ibkr_connector import ibkr  # used only for IBKR-specific paths (options, Greeks)
 from data.market import market_data_provider
 from data.research import research_service
-from strategy.regime_classifier import regime_classifier, seed_classifier_from_cached_vix
-from strategy.options_policy import resolve_options_policy
-from risk.pdt_counter import pdt_counter
-from risk.kill_switch import kill_switch
-from risk.drawdown_tracker import drawdown_tracker
-from risk.position_sizer import calculate_position_size, cap_contracts_to_premium, max_premium_check
-from execution.service import execution_service
+from db.connection import db
+from engine.scan_cycle import ScanCycleDependencies
+from engine.scan_cycle import run_full_scan_cycle as run_canonical_scan_cycle
+from engines.options import options_orchestrator
+from execution.fill_tracker import fill_tracker
+from execution.order_manager import order_manager
 from execution.reconciliation import (
     broker_identity,
     db_trade_identity,
     startup_reconciliation_service,
 )
-from execution.order_manager import order_manager
-from execution.fill_tracker import fill_tracker
-from monitoring.telegram_alerts import telegram_alerter
+from execution.service import execution_service
 from monitoring.service_health import monitoring_state
+from monitoring.telegram_alerts import telegram_alerter
+from risk.drawdown_tracker import drawdown_tracker
+from risk.kill_switch import kill_switch
+from risk.pdt_counter import pdt_counter
+from strategy.options_policy import OptionsModePolicy, resolve_options_policy
+from strategy.regime_classifier import regime_classifier, seed_classifier_from_cached_vix
 
 logger = logging.getLogger(__name__)
 
@@ -166,12 +168,13 @@ def _detect_underlying_trend_reversal(*, option_type: OptionType, bars: list) ->
     if len(bars) < 20:
         return False
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     current_bucket_minute = (now.minute // 15) * 15
     current_bucket_start = now.replace(minute=current_bucket_minute, second=0, microsecond=0)
 
     closed_bars = [
-        bar for bar in bars
+        bar
+        for bar in bars
         if getattr(bar, "timestamp", None) is not None
         and bar.timestamp < current_bucket_start
         and getattr(bar, "close", None) is not None
@@ -193,7 +196,7 @@ def _detect_underlying_trend_reversal(*, option_type: OptionType, bars: list) ->
 
     ema8 = _ema(closes, 8)
     ema20 = _ema(closes, 20)
-    last_two = list(zip(closes[-2:], ema8[-2:], ema20[-2:]))
+    last_two = list(zip(closes[-2:], ema8[-2:], ema20[-2:], strict=False))
 
     if option_type == OptionType.CALL:
         return all(close < e20 and e8 < e20 for close, e8, e20 in last_two)
@@ -232,7 +235,9 @@ async def _close_all_open_positions(reason: str) -> None:
             broker_positions = await execution_broker.get_positions()
             broker_position_map = _build_broker_position_map(broker_positions)
         except Exception as exc:
-            logger.warning("[kill_switch] Could not fetch live positions — using DB contract counts: %s", exc)
+            logger.warning(
+                "[kill_switch] Could not fetch live positions — using DB contract counts: %s", exc
+            )
             broker_position_map = {}
 
         logger.warning(
@@ -248,17 +253,23 @@ async def _close_all_open_positions(reason: str) -> None:
                 if success:
                     logger.info(
                         "[kill_switch] Closed trade_id=%s %s (%d contracts)",
-                        trade_id, ticker, contracts,
+                        trade_id,
+                        ticker,
+                        contracts,
                     )
                 else:
                     logger.error(
                         "[kill_switch] Failed to close trade_id=%s %s — manual exit required",
-                        trade_id, ticker,
+                        trade_id,
+                        ticker,
                     )
             except Exception as exc:
                 logger.error(
                     "[kill_switch] Error closing trade_id=%s %s: %s",
-                    trade_id, ticker, exc, exc_info=True,
+                    trade_id,
+                    ticker,
+                    exc,
+                    exc_info=True,
                 )
     except Exception as exc:
         logger.error("[kill_switch] _close_all_open_positions error: %s", exc, exc_info=True)
@@ -270,7 +281,8 @@ async def _on_kill_switch_triggered(event_data: dict) -> None:
     cap = event_data.get("cap", 0.0)
     logger.warning(
         "[kill_switch] Event received — closing all open positions (pnl=%.2f cap=%.2f)",
-        pnl, cap,
+        pnl,
+        cap,
     )
     await _close_all_open_positions(reason="kill_switch")
 
@@ -279,7 +291,10 @@ async def _exit_trade(trade_id: int, contracts: int, reason: str, is_partial: bo
     """Exit an open option trade via the broker execution layer."""
     try:
         result = await order_manager.execute_option_exit(
-            trade_id=trade_id, contracts=contracts, reason=reason, is_partial=is_partial,
+            trade_id=trade_id,
+            contracts=contracts,
+            reason=reason,
+            is_partial=is_partial,
         )
     except Exception as exc:
         logger.error("Trade exit execution error for trade_id=%s: %s", trade_id, exc, exc_info=True)
@@ -291,11 +306,19 @@ async def _exit_trade(trade_id: int, contracts: int, reason: str, is_partial: bo
                 error=str(exc),
             )
         except Exception as alert_error:
-            logger.warning("Failed to send trade execution error alert for trade_id=%s: %s", trade_id, alert_error)
+            logger.warning(
+                "Failed to send trade execution error alert for trade_id=%s: %s",
+                trade_id,
+                alert_error,
+            )
         return False
     if not result.success:
         try:
-            error_text = getattr(result, "reason", None) or getattr(result, "error", None) or "execution_failed"
+            error_text = (
+                getattr(result, "reason", None)
+                or getattr(result, "error", None)
+                or "execution_failed"
+            )
             await telegram_alerter.send_trade_error_alert(
                 trade_id=trade_id,
                 contracts=contracts,
@@ -303,7 +326,11 @@ async def _exit_trade(trade_id: int, contracts: int, reason: str, is_partial: bo
                 error=str(error_text),
             )
         except Exception as alert_error:
-            logger.warning("Failed to send trade execution error alert for trade_id=%s: %s", trade_id, alert_error)
+            logger.warning(
+                "Failed to send trade execution error alert for trade_id=%s: %s",
+                trade_id,
+                alert_error,
+            )
     return result.success
 
 
@@ -312,7 +339,7 @@ async def _get_nearest_earnings_date(ticker: str) -> "date_type | None":
 
     Returns None if earnings data is unavailable or no upcoming event found.
     """
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     cached = _earnings_cache.get(ticker)
     if cached is not None:
         nearest_date, fetched_at = cached
@@ -328,6 +355,7 @@ async def _get_nearest_earnings_date(ticker: str) -> "date_type | None":
             if raw_date:
                 try:
                     from datetime import date as _date
+
                     d = _date.fromisoformat(raw_date)
                     if d >= today:
                         upcoming.append(d)
@@ -356,6 +384,7 @@ def _should_force_option_exit_for_remaining_dte(
 def _is_pid_running(pid: int) -> bool:
     try:
         import os
+
         os.kill(pid, 0)
         return True
     except OSError:
@@ -390,7 +419,9 @@ def _resolve_live_contracts(trade_row, broker_position_map: dict[tuple, object])
     return live_contracts
 
 
-def _should_force_stale_option_quote_exit(*, trade_row, miss_count: int, remaining_dte: int | None) -> bool:
+def _should_force_stale_option_quote_exit(
+    *, trade_row, miss_count: int, remaining_dte: int | None
+) -> bool:
     if miss_count < 3:
         return False
     if settings.trade_mode != "options":
@@ -446,7 +477,9 @@ async def _evaluate_inherited_positions() -> None:
         try:
             snapshots = await execution_broker.get_snapshots(tickers)
         except Exception as exc:
-            logger.warning("[startup] Could not fetch snapshots for inherited position check: %s", exc)
+            logger.warning(
+                "[startup] Could not fetch snapshots for inherited position check: %s", exc
+            )
             return
 
         for row in open_trades:
@@ -481,7 +514,10 @@ async def _evaluate_inherited_positions() -> None:
             if exit_reason:
                 logger.warning(
                     "[startup] Exiting inherited position trade_id=%s %s (%s): %s",
-                    trade_id, ticker, option_type_str, exit_reason,
+                    trade_id,
+                    ticker,
+                    option_type_str,
+                    exit_reason,
                 )
                 await _exit_trade(trade_id, contracts, "inherited_tape_conflict")
     except Exception as exc:
@@ -494,10 +530,12 @@ async def _run_startup_reconciliation() -> dict:
     report = await startup_reconciliation_service.reconcile_startup_positions(live_positions)
 
     summary = report.summary()
-    summary["db_only_unmanaged_count"] = len(_collect_db_only_open_trade_ids(
-        report.items,
-        source="startup_reconciliation",
-    ))
+    summary["db_only_unmanaged_count"] = len(
+        _collect_db_only_open_trade_ids(
+            report.items,
+            source="startup_reconciliation",
+        )
+    )
     logger.info(
         "[reconcile] Startup reconciliation: matched=%s broker_only=%s db_only=%s "
         "qty_mismatch=%s repaired=%s unsupported=%s unmanaged=%s",
@@ -511,7 +549,12 @@ async def _run_startup_reconciliation() -> dict:
     )
 
     for item in report.items:
-        level = logger.warning if item.issue_type in {"db_only_open_trade", "quantity_mismatch", "unsupported_broker_position"} else logger.info
+        level = (
+            logger.warning
+            if item.issue_type
+            in {"db_only_open_trade", "quantity_mismatch", "unsupported_broker_position"}
+            else logger.info
+        )
         level(
             "[reconcile] %s action=%s label=%s broker_qty=%s db_qty=%s db_trade_id=%s",
             item.issue_type,
@@ -582,7 +625,9 @@ async def _monitor_open_option_positions() -> None:
             return
 
         broker_positions = await execution_broker.get_positions()
-        runtime_report = await startup_reconciliation_service.reconcile_runtime_positions(broker_positions)
+        runtime_report = await startup_reconciliation_service.reconcile_runtime_positions(
+            broker_positions
+        )
         ignored_db_only_trade_ids = _collect_db_only_open_trade_ids(
             runtime_report.items,
             source="runtime_reconciliation",
@@ -617,9 +662,7 @@ async def _monitor_open_option_positions() -> None:
         )
 
         option_trades = [
-            trade_row
-            for trade_row in open_trades
-            if trade_row["option_type"] not in (None, "stk")
+            trade_row for trade_row in open_trades if trade_row["option_type"] not in (None, "stk")
         ]
         if not option_trades:
             return
@@ -649,7 +692,7 @@ async def _monitor_open_option_positions() -> None:
                 if not settings.earnings.allow_hold_through_earnings:
                     nearest_earnings = await _get_nearest_earnings_date(ticker)
                     if nearest_earnings is not None:
-                        today = datetime.now(timezone.utc).date()
+                        today = datetime.now(UTC).date()
                         days_to_earnings = (nearest_earnings - today).days
                         threshold = settings.earnings.force_exit_options_days_before
                         if 0 <= days_to_earnings <= threshold:
@@ -660,7 +703,10 @@ async def _monitor_open_option_positions() -> None:
                                 days_to_earnings,
                             )
                             success = await _exit_trade(
-                                trade_id, remaining_contracts, "earnings_proximity", is_partial=False
+                                trade_id,
+                                remaining_contracts,
+                                "earnings_proximity",
+                                is_partial=False,
                             )
                             if success:
                                 _profit_targets_hit.pop(trade_id, None)
@@ -688,7 +734,9 @@ async def _monitor_open_option_positions() -> None:
                 current_underlying = float(underlying_snapshot.last)
 
                 right = "C" if (trade_row["option_type"] or "").lower() in {"call", "c"} else "P"
-                expiry_date = trade_row["expiry"] if isinstance(trade_row["expiry"], date_type) else None
+                expiry_date = (
+                    trade_row["expiry"] if isinstance(trade_row["expiry"], date_type) else None
+                )
                 strike = float(trade_row["strike"] or 0.0)
                 if expiry_date is None or strike <= 0:
                     continue
@@ -697,11 +745,19 @@ async def _monitor_open_option_positions() -> None:
                 matching_snapshot = None
                 for snap_opt in chain or []:
                     c = snap_opt.contract
-                    if c.right.upper() == right and c.expiry == expiry_date and abs(c.strike - strike) < 0.01:
+                    if (
+                        c.right.upper() == right
+                        and c.expiry == expiry_date
+                        and abs(c.strike - strike) < 0.01
+                    ):
                         matching_snapshot = snap_opt
                         break
 
-                if matching_snapshot is None or not matching_snapshot.bid or not matching_snapshot.ask:
+                if (
+                    matching_snapshot is None
+                    or not matching_snapshot.bid
+                    or not matching_snapshot.ask
+                ):
                     misses = _premium_quote_miss_counts.get(trade_id, 0) + 1
                     _premium_quote_miss_counts[trade_id] = misses
                     logger.warning(
@@ -727,8 +783,8 @@ async def _monitor_open_option_positions() -> None:
                 recent_bars = await execution_broker.get_bars(
                     ticker,
                     "15Min",
-                    datetime.now(timezone.utc) - timedelta(hours=14),
-                    datetime.now(timezone.utc),
+                    datetime.now(UTC) - timedelta(hours=14),
+                    datetime.now(UTC),
                     limit=40,
                 )
                 option_type = OptionType.CALL if right == "C" else OptionType.PUT
@@ -746,7 +802,7 @@ async def _monitor_open_option_positions() -> None:
                     entry_price=float(trade_row["entry_price"] or 0.0),
                     current_price=current_premium,
                     underlying_price=current_underlying,
-                    quote_time=datetime.now(timezone.utc),
+                    quote_time=datetime.now(UTC),
                     bid=float(matching_snapshot.bid),
                     ask=float(matching_snapshot.ask),
                     trend_reversal=trend_reversal,
@@ -1036,7 +1092,6 @@ async def _run_full_scan_cycle(*, allow_execution: bool = True):
     await _run_options_scan_cycle(allow_execution=allow_execution)
 
 
-_MIN_DIRECTION_CONFIDENCE = 0.55  # below this = market too ambiguous for new entries
 _MOMENTUM_FLAT_THRESHOLD = 0.002  # 0.2% — within this band the 15-min move is "flat"
 
 
@@ -1053,7 +1108,7 @@ async def _check_entry_momentum(ticker: str, option_type: OptionType) -> tuple[b
     Skips the check (returns True) when fewer than 2 closed bars are available.
     """
     try:
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         bars = await execution_broker.get_bars(
             ticker,
             "15Min",
@@ -1064,7 +1119,8 @@ async def _check_entry_momentum(ticker: str, option_type: OptionType) -> tuple[b
         current_bucket_minute = (now.minute // 15) * 15
         bucket_start = now.replace(minute=current_bucket_minute, second=0, microsecond=0)
         closed = [
-            b for b in bars
+            b
+            for b in bars
             if getattr(b, "timestamp", None) is not None and b.timestamp < bucket_start
         ]
         if len(closed) < 2:
@@ -1088,81 +1144,205 @@ async def _check_entry_momentum(ticker: str, option_type: OptionType) -> tuple[b
     except Exception as exc:
         logger.warning(
             "[options] Momentum check FAILED for %s: %s — fail-open, entry allowed but unconfirmed",
-            ticker, exc,
+            ticker,
+            exc,
         )
         return True, "momentum check error — fail-open"
 
 
-async def _run_options_scan_cycle(*, allow_execution: bool = True) -> None:
-    if not await _ensure_db_ready("options scan cycle"):
-        return
+def _resolve_signal_option_window(signal: Signal) -> tuple[float, int, int, int, int]:
+    policy = resolve_options_policy(settings_obj=settings)
+    is_reversal = bool(signal.fingerprint and signal.fingerprint.get("is_reversal_trade"))
 
-    # Hard gate 1: kill switch blocks new entries for the rest of the trading day.
-    # In-memory state is set when cap is hit; also reloaded from DB on restart.
-    if kill_switch.triggered:
-        logger.info("[options] Kill switch active — skipping scan cycle, no new entries today")
-        return
+    if is_reversal and policy.reversal_enabled:
+        min_dte = policy.reversal_min_dte
+        max_dte = policy.reversal_max_dte
+        preferred_min = min_dte
+        preferred_max = max_dte
+    else:
+        min_dte = policy.min_dte
+        max_dte = policy.max_dte
+        preferred_min = policy.preferred_dte_min
+        preferred_max = policy.preferred_dte_max
 
-    rows = await db.fetch(
-        "SELECT ticker FROM instruments WHERE in_watchlist = true ORDER BY ticker"
+    target_delta = float(policy.target_delta)
+    if preferred_max <= 0:
+        preferred_max = signal.dte if signal.dte > 0 else max_dte
+    return target_delta, min_dte, max_dte, preferred_min, preferred_max
+
+
+def _build_option_quote_from_snapshot(
+    signal: Signal,
+    snapshot,
+    *,
+    current_price: float,
+) -> OptionQuote | None:
+    bid = float(snapshot.bid or 0.0)
+    ask = float(snapshot.ask or 0.0)
+    if bid <= 0 or ask <= 0 or ask < bid:
+        return None
+
+    right = str(snapshot.contract.right or "").upper()
+    if right not in {"C", "P"}:
+        return None
+
+    option_type = OptionType.CALL if right == "C" else OptionType.PUT
+    mid = (bid + ask) / 2.0
+    return OptionQuote(
+        instrument_id=signal.instrument_id,
+        ticker=signal.ticker,
+        snapshot_time=datetime.now(UTC),
+        expiry=snapshot.contract.expiry,
+        strike=float(snapshot.contract.strike),
+        option_type=option_type,
+        bid=bid,
+        ask=ask,
+        mid=mid,
+        last=float(snapshot.last) if snapshot.last is not None else mid,
+        volume=int(snapshot.volume or 0),
+        open_interest=int(snapshot.open_interest or 0),
+        implied_vol=float(snapshot.iv or 0.0),
+        delta=float(snapshot.delta or 0.0),
+        gamma=float(snapshot.gamma or 0.0),
+        theta=float(snapshot.theta or 0.0),
+        vega=float(snapshot.vega or 0.0),
+        underlying_price=current_price,
+        source=f"{_BROKER_NAME}_option_chain",
     )
-    tickers = [row["ticker"] for row in rows if row.get("ticker")]
-    if not tickers:
-        logger.info("[options] No watchlist tickers available for options scan")
-        return
 
-    scan = await options_orchestrator.build_scan(tickers)
-    conflict_flag = " [INTRADAY CONFLICT]" if scan.decision.intraday_conflict else ""
+
+async def _fetch_live_option_quote(signal: Signal, current_price: float) -> OptionQuote | None:
+    """
+    Select a liquid contract for the canonical scan cycle.
+
+    The signal supplies direction and a target DTE, but not a fully specified
+    contract. We choose the best available contract from the live broker chain
+    using the active options policy.
+    """
+    try:
+        chain = await execution_broker.get_option_chain(signal.ticker)
+    except Exception as exc:
+        logger.warning("[options] Live option chain fetch failed for %s: %s", signal.ticker, exc)
+        return None
+
+    if not chain:
+        logger.warning("[options] No option chain returned for %s", signal.ticker)
+        return None
+
+    target_delta, min_dte, max_dte, preferred_min, preferred_max = _resolve_signal_option_window(
+        signal
+    )
+    target_dte = signal.dte if signal.dte > 0 else round((preferred_min + preferred_max) / 2)
+    desired_right = "C" if signal.option_type == OptionType.CALL else "P"
+    fingerprint = signal.fingerprint or {}
+    reference_price = current_price or float(
+        fingerprint.get("snapshot_price", 0.0) or signal.strike or 0.0
+    )
+
+    def _passes_base_filters(snapshot) -> bool:
+        if str(snapshot.contract.right or "").upper() != desired_right:
+            return False
+        if signal.expiry and snapshot.contract.expiry != signal.expiry:
+            return False
+        dte = (snapshot.contract.expiry - date_type.today()).days
+        if dte < min_dte or dte > max_dte:
+            return False
+        bid = float(snapshot.bid or 0.0)
+        ask = float(snapshot.ask or 0.0)
+        if bid <= 0 or ask <= 0 or ask < bid:
+            return False
+        return True
+
+    base_candidates = [snapshot for snapshot in chain if _passes_base_filters(snapshot)]
+    if not base_candidates:
+        logger.warning(
+            "[options] No contracts matched %s %s DTE window %s-%s",
+            signal.ticker,
+            desired_right,
+            min_dte,
+            max_dte,
+        )
+        return None
+
+    policy = resolve_options_policy(settings_obj=settings)
+    has_open_interest_data = any(snapshot.open_interest is not None for snapshot in base_candidates)
+
+    def _strike_distance_pct(snapshot) -> float:
+        if reference_price <= 0:
+            return 0.0
+        return abs(float(snapshot.contract.strike) - reference_price) / reference_price
+
+    strict_candidates = []
+    for snapshot in base_candidates:
+        strike_distance_pct = _strike_distance_pct(snapshot)
+        if strike_distance_pct > policy.max_strike_distance_pct:
+            continue
+        if has_open_interest_data and int(snapshot.open_interest or 0) < policy.min_open_interest:
+            continue
+        if int(snapshot.volume or 0) < policy.min_daily_volume:
+            continue
+        delta = abs(float(snapshot.delta or 0.0)) if snapshot.delta is not None else None
+        if delta is not None and not (policy.delta_min <= delta <= policy.delta_max):
+            continue
+        quote = _build_option_quote_from_snapshot(signal, snapshot, current_price=reference_price)
+        if quote is None:
+            continue
+        if quote.spread_pct > policy.max_spread_pct:
+            continue
+        strict_candidates.append(snapshot)
+
+    candidate_pool = strict_candidates or base_candidates
+    if strict_candidates:
+        logger.debug(
+            "[options] %s strict option candidates=%s", signal.ticker, len(strict_candidates)
+        )
+    else:
+        logger.warning("[options] Falling back to relaxed contract selection for %s", signal.ticker)
+
+    def _candidate_rank(snapshot) -> tuple[float, ...]:
+        dte = (snapshot.contract.expiry - date_type.today()).days
+        quote = _build_option_quote_from_snapshot(signal, snapshot, current_price=reference_price)
+        spread_pct = quote.spread_pct if quote is not None else float("inf")
+        delta_penalty = (
+            abs(abs(float(snapshot.delta or 0.0)) - target_delta)
+            if snapshot.delta is not None
+            else 9.0
+        )
+        open_interest_penalty = -float(snapshot.open_interest or 0)
+        volume_penalty = -float(snapshot.volume or 0)
+        in_preferred_window = 0.0 if preferred_min <= dte <= preferred_max else 1.0
+        return (
+            in_preferred_window,
+            abs(dte - target_dte),
+            _strike_distance_pct(snapshot),
+            delta_penalty,
+            spread_pct,
+            open_interest_penalty,
+            volume_penalty,
+        )
+
+    selected = min(candidate_pool, key=_candidate_rank)
+    quote = _build_option_quote_from_snapshot(signal, selected, current_price=reference_price)
+    if quote is None:
+        return None
+
     logger.info(
-        "[options] Direction=%s structural=%s confidence=%.2f candidates=%s rejected=%s%s",
-        scan.decision.bias.value,
-        scan.decision.structural_bias.value,
-        scan.decision.confidence,
-        len(scan.candidates),
-        len(scan.rejected),
-        conflict_flag,
+        "[options] Selected live contract %s %s %.2f exp=%s bid=%.2f ask=%.2f dte=%s",
+        signal.ticker,
+        quote.option_type.value,
+        quote.strike,
+        quote.expiry,
+        quote.bid,
+        quote.ask,
+        quote.dte,
     )
+    return quote
 
-    # Hard gate 2a: intraday conflict — structural bias opposes today's tape.
-    # Block entry when the direction engine flags a conflict regardless of confidence.
-    if scan.decision.intraday_conflict:
-        logger.info(
-            "[options] Intraday conflict: structural=%s but tape opposes it — skipping cycle",
-            scan.decision.structural_bias.value,
-        )
-        return
 
-    # Hard gate 2b: require the direction engine to be confident before entering.
-    # A low confidence reading means SPY/QQQ signals are mixed — not a good time to
-    # place a directional options trade. (MSFT loss 2026-03-23: confidence was 0.43.)
-    if scan.decision.confidence < _MIN_DIRECTION_CONFIDENCE:
-        logger.info(
-            "[options] Direction confidence %.2f below minimum %.2f — skipping cycle",
-            scan.decision.confidence,
-            _MIN_DIRECTION_CONFIDENCE,
-        )
-        return
+async def _pre_execute_signal(signal: Signal, option_quote: OptionQuote | None) -> tuple[bool, str]:
+    if settings.trade_mode != "options":
+        return True, ""
 
-    if not scan.candidates:
-        await monitoring_state.record_event(
-            "INFO",
-            "OPTIONS_SCAN_EMPTY",
-            "Options engine found no candidates",
-            payload={
-                "bias": scan.decision.bias.value,
-                "rejected_count": len(scan.rejected),
-            },
-        )
-        return
-
-    plan = options_orchestrator.build_entry_plan(scan, contracts=1)
-    if plan is None:
-        return
-
-    # Hard gate 3: one entry per ticker per trading day.
-    # If the thesis was already wrong once today (stop-out or trend-reversal exit),
-    # re-entering the same ticker compounds a bad thesis.  Different strikes/expiries
-    # are still the same directional bet on the same underlying.
     today_ticker_count = await db.fetchrow(
         """
         SELECT COUNT(*) AS cnt
@@ -1172,129 +1352,59 @@ async def _run_options_scan_cycle(*, allow_execution: bool = True) -> None:
           AND DATE(t.entry_time AT TIME ZONE 'America/New_York')
               = (CURRENT_TIMESTAMP AT TIME ZONE 'America/New_York')::date
         """,
-        plan.signal.ticker,
+        signal.ticker,
     )
-    if today_ticker_count and today_ticker_count["cnt"] > 0:
-        logger.info(
-            "[options] Max entries per ticker: %s already has %d trade(s) today — skipping",
-            plan.signal.ticker,
-            today_ticker_count["cnt"],
-        )
-        return
-
-    risk_state = await _build_risk_state()
-    regime_multiplier = max(0.0, scan.decision.confidence)
-    stop_price = max(plan.option_quote.mid * 0.75, 0.01)
-    spread_cost = max(plan.option_quote.ask - plan.option_quote.bid, 0.01)
-    size_result = calculate_position_size(
-        account_value=risk_state.account_value,
-        entry_price=plan.option_quote.ask,
-        stop_price=stop_price,
-        spread_cost=spread_cost,
-        regime_multiplier=regime_multiplier,
-        streak_multiplier=risk_state.size_multiplier_streak,
-        drawdown_multiplier=risk_state.size_multiplier_drawdown,
-        mode_multiplier=fill_tracker.size_multiplier,
-    )
-
-    if size_result.contracts <= 0:
-        logger.info(
-            "[options] Skipping %s: sizing rejected (%s)",
-            plan.signal.ticker,
-            size_result.reason or "contracts=0",
-        )
-        return
-
-    capped_contracts, cap_reason = cap_contracts_to_premium(
-        size_result.contracts,
-        plan.option_quote.ask,
-        risk_state.account_value,
-    )
-    if capped_contracts <= 0:
-        logger.info("[options] Skipping %s: %s", plan.signal.ticker, cap_reason)
-        return
-    if capped_contracts < size_result.contracts:
-        logger.info(
-            "[options] Resized %s from %s to %s contracts to satisfy premium cap",
-            plan.signal.ticker,
-            size_result.contracts,
-            capped_contracts,
+    if today_ticker_count and int(today_ticker_count["cnt"] or 0) > 0:
+        return (
+            False,
+            f"Max entries per ticker: {signal.ticker} already has {today_ticker_count['cnt']} trade(s) today",
         )
 
-    premium_ok, premium_reason = max_premium_check(
-        capped_contracts,
-        plan.option_quote.ask,
-        risk_state.account_value,
-    )
-    if not premium_ok:
-        logger.info("[options] Skipping %s: %s", plan.signal.ticker, premium_reason)
-        return
-
-    plan = options_orchestrator.build_entry_plan(scan, contracts=capped_contracts)
-    if plan is None:
-        return
-
-    logger.info(
-        "[options] Top candidate %s %s strike=%.2f exp=%s qty=%s mid=%.2f ask=%.2f",
-        plan.signal.ticker,
-        plan.signal.option_type.value,
-        plan.signal.strike,
-        plan.signal.expiry,
-        plan.quantity,
-        plan.option_quote.mid,
-        plan.option_quote.ask,
-    )
-
-    await monitoring_state.record_event(
-        "INFO",
-        "OPTIONS_SCAN_TOP_CANDIDATE",
-        "Options engine selected a top contract",
-        payload={
-            "ticker": plan.signal.ticker,
-            "option_type": plan.signal.option_type.value,
-            "strike": plan.signal.strike,
-            "expiry": plan.signal.expiry.isoformat(),
-            "quantity": plan.quantity,
-            "bias": scan.decision.bias.value,
-        },
-    )
-
-    if not allow_execution:
-        logger.info("[options] Execution disabled in off-hours test mode")
-        return
-
-    # Hard gate 3: 15-minute momentum confirmation.
-    # The underlying must be moving in the thesis direction (or flat) on the last
-    # closed 15-min bar.  Entering a PUT on a stock that just printed a strong up-bar
-    # — or a CALL on a stock printing a down-bar — is fighting the immediate tape.
-    momentum_ok, momentum_reason = await _check_entry_momentum(
-        plan.signal.ticker, plan.signal.option_type
-    )
-    logger.info("[options] Momentum check: %s", momentum_reason)
+    momentum_ok, momentum_reason = await _check_entry_momentum(signal.ticker, signal.option_type)
     if not momentum_ok:
         await monitoring_state.record_event(
             "INFO",
             "OPTIONS_ENTRY_BLOCKED_MOMENTUM",
             momentum_reason,
-            payload={"ticker": plan.signal.ticker, "option_type": plan.signal.option_type.value},
+            payload={
+                "ticker": signal.ticker,
+                "option_type": signal.option_type.value,
+                "strike": option_quote.strike if option_quote is not None else signal.strike,
+                "expiry": (
+                    option_quote.expiry.isoformat()
+                    if option_quote is not None and option_quote.expiry
+                    else signal.expiry.isoformat()
+                    if signal.expiry
+                    else None
+                ),
+            },
         )
+        return False, momentum_reason
+
+    return True, momentum_reason
+
+
+def _build_scan_cycle_deps(*, allow_execution: bool) -> ScanCycleDependencies:
+    return ScanCycleDependencies(
+        ensure_db_ready=_ensure_db_ready,
+        enrich_candidate=research_service.enrich_candidate,
+        build_risk_state=_build_risk_state,
+        fetch_live_option_quote=_fetch_live_option_quote,
+        logger=logger,
+        et=ET,
+        allow_execution=allow_execution,
+        pre_execute_signal=_pre_execute_signal,
+    )
+
+
+async def _run_options_scan_cycle(*, allow_execution: bool = True) -> None:
+    # Hard gate 1: kill switch blocks new entries for the rest of the trading day.
+    # In-memory state is set when cap is hit; also reloaded from DB on restart.
+    if kill_switch.triggered:
+        logger.info("[options] Kill switch active — skipping scan cycle, no new entries today")
         return
 
-    result = await options_orchestrator.trading.execute_entry(plan)
-    if result.success:
-        logger.info(
-            "[options] Executed entry: %s qty=%s fill=%.2f trade_id=%s",
-            plan.signal.ticker,
-            result.contracts,
-            result.fill_price,
-            result.trade_id,
-        )
-    else:
-        logger.warning(
-            "[options] Entry failed for %s: %s",
-            plan.signal.ticker,
-            result.reason,
-        )
+    await run_canonical_scan_cycle(_build_scan_cycle_deps(allow_execution=allow_execution))
 
 
 async def main_loop():
@@ -1341,9 +1451,7 @@ async def main_loop():
                 if not await _ensure_db_ready("pre-market snapshot scan"):
                     await asyncio.sleep(30)
                     continue
-                rows = await db.fetch(
-                    "SELECT ticker FROM instruments WHERE in_watchlist = true"
-                )
+                rows = await db.fetch("SELECT ticker FROM instruments WHERE in_watchlist = true")
                 watchlist = [r["ticker"] for r in rows]
                 await market_data_provider.stage1_snapshot_scan(watchlist)
                 await asyncio.sleep(300)
@@ -1446,6 +1554,7 @@ async def _daily_reset_loop():
             midnight = now_et.replace(hour=0, minute=0, second=0, microsecond=0)
             if now_et >= midnight:
                 from datetime import timedelta
+
                 midnight += timedelta(days=1)
 
             wait_seconds = (midnight - now_et).total_seconds()
@@ -1459,9 +1568,12 @@ async def _daily_reset_loop():
             await kill_switch.daily_reset()
             await pdt_counter.daily_reset()
             await fill_tracker.daily_reset()
-            await event_bus.publish(EventType.DAILY_RESET, {
-                "date": datetime.now(ET).date().isoformat(),
-            })
+            await event_bus.publish(
+                EventType.DAILY_RESET,
+                {
+                    "date": datetime.now(ET).date().isoformat(),
+                },
+            )
             logger.info("Daily reset complete")
 
         except asyncio.CancelledError:
