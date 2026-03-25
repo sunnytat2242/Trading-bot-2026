@@ -1281,9 +1281,19 @@ async def run() -> dict:
             briefing["readiness"] = {"total": len(watchlist), "ready": 0, "stale": [], "insufficient": [], "bar_counts": {}}
 
         # Phase 8: Top 10 Trending Stocks (expanded scan)
+        # Wrapped in a 120s timeout — Polygon free tier is 5 req/min so fetching
+        # prev-day data for 10 stocks takes ~2 min at most. If it hangs longer
+        # (silent API stall), we skip it and send the briefing without Top 10
+        # rather than never sending at all.
         try:
-            briefing["top10"] = await _phase_top10_trending(scan_tickers, briefing)
+            briefing["top10"] = await asyncio.wait_for(
+                _phase_top10_trending(scan_tickers, briefing),
+                timeout=120,
+            )
             logger.info(f"Phase 8 (Top 10) complete — {len(briefing['top10'])} trending stocks ranked")
+        except asyncio.TimeoutError:
+            logger.warning("Phase 8 (Top 10) timed out after 120s — sending briefing without Top 10")
+            briefing["top10"] = []
         except Exception as e:
             logger.warning(f"Phase 8 (Top 10) failed: {e}")
             briefing["top10"] = []
