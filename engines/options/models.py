@@ -1,9 +1,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 from enum import Enum
-from typing import Optional
 
 from core.models import Direction, OptionQuote, OptionType, Regime, RiskState, Signal
 from data.brokers.base import OptionContract, OptionSnapshot
@@ -25,6 +24,7 @@ class ReversalInfo:
     strength: confluence score 0.0–1.0 (≥0.40 required to fire).
     signals: human-readable list of confirming indicators.
     """
+
     reversal_type: str
     strength: float
     signals: list[str] = field(default_factory=list)
@@ -44,7 +44,9 @@ class DirectionDecision:
     structural_bias: MarketBias = MarketBias.NEUTRAL
     # Non-None when the direction engine detected a counter-trend reversal setup.
     # Downstream consumers check .is_reversal to apply reduced sizing and tighter exits.
-    reversal_info: Optional[ReversalInfo] = None
+    reversal_info: ReversalInfo | None = None
+    # VIX level at the time of assessment — recorded on the Signal so it lands in the DB.
+    vix_level: float = 0.0
 
     @property
     def is_reversal(self) -> bool:
@@ -162,9 +164,8 @@ def build_signal_from_candidate(
         instrument_id=0,
         ticker=candidate.ticker,
         direction=Direction.LONG,
-        option_type=decision.option_type or (
-            OptionType.CALL if candidate.contract.right == "C" else OptionType.PUT
-        ),
+        option_type=decision.option_type
+        or (OptionType.CALL if candidate.contract.right == "C" else OptionType.PUT),
         strike=candidate.contract.strike,
         expiry=candidate.contract.expiry,
         dte=(candidate.contract.expiry - date.today()).days,
@@ -183,7 +184,7 @@ def build_signal_from_candidate(
             "delta": candidate.snapshot.delta,
             "iv": candidate.snapshot.iv,
         },
-        signal_time=datetime.now(timezone.utc),
+        signal_time=datetime.now(UTC),
         thesis_direction=thesis_direction,
     )
 
@@ -195,7 +196,7 @@ def build_option_quote_from_candidate(candidate: OptionCandidate) -> OptionQuote
     return OptionQuote(
         instrument_id=0,
         ticker=candidate.ticker,
-        snapshot_time=datetime.now(timezone.utc),
+        snapshot_time=datetime.now(UTC),
         expiry=candidate.contract.expiry,
         strike=candidate.contract.strike,
         option_type=OptionType.CALL if candidate.contract.right == "C" else OptionType.PUT,

@@ -9,14 +9,13 @@ All timestamps are UTC internally.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime, date
+from datetime import date, datetime
 from enum import Enum
-from typing import Optional
-
 
 # ============================================================
 # Enums
 # ============================================================
+
 
 class Timeframe(Enum):
     M5 = "5m"
@@ -64,54 +63,58 @@ class TradeStatus(Enum):
 
 
 class LegType(Enum):
-    ENTRY_1 = "entry_1"       # 50% initial
-    PYRAMID_2 = "pyramid_2"   # 30% add
-    PYRAMID_3 = "pyramid_3"   # 20% add
+    ENTRY_1 = "entry_1"  # 50% initial
+    PYRAMID_2 = "pyramid_2"  # 30% add
+    PYRAMID_3 = "pyramid_3"  # 20% add
     PARTIAL_EXIT = "partial_exit"
     FULL_EXIT = "full_exit"
 
 
 class MarketDataStage(Enum):
     """Three-stage market data pipeline stages."""
-    SNAPSHOT = "snapshot"           # Stage 1: consumes 0 persistent lines
-    GREEKS_STREAM = "greeks_stream" # Stage 2: brief stream for Greeks
-    PERSISTENT = "persistent"       # Stage 3: held open for duration of trade
+
+    SNAPSHOT = "snapshot"  # Stage 1: consumes 0 persistent lines
+    GREEKS_STREAM = "greeks_stream"  # Stage 2: brief stream for Greeks
+    PERSISTENT = "persistent"  # Stage 3: held open for duration of trade
 
 
 # ============================================================
 # Data Classes — Market Data
 # ============================================================
 
+
 @dataclass
 class Bar:
     """Single OHLCV bar — the canonical unit of price data."""
+
     instrument_id: int
     ticker: str
     timeframe: Timeframe
-    bar_time: datetime        # UTC
+    bar_time: datetime  # UTC
     open: float
     high: float
     low: float
     close: float
     volume: int
-    vwap: Optional[float] = None
-    adj_factor: float = 1.0   # cumulative corporate action adjustment
+    vwap: float | None = None
+    adj_factor: float = 1.0  # cumulative corporate action adjustment
     source: str = "ibkr"
 
 
 @dataclass
 class OptionQuote:
     """Single options contract snapshot with Greeks."""
+
     instrument_id: int
     ticker: str
-    snapshot_time: datetime   # UTC
+    snapshot_time: datetime  # UTC
     expiry: date
     strike: float
     option_type: OptionType
     bid: float
     ask: float
     mid: float
-    last: Optional[float] = None
+    last: float | None = None
     volume: int = 0
     open_interest: int = 0
     implied_vol: float = 0.0
@@ -119,7 +122,7 @@ class OptionQuote:
     gamma: float = 0.0
     theta: float = 0.0
     vega: float = 0.0
-    iv_rank: float = 0.0     # 0–100 percentile
+    iv_rank: float = 0.0  # 0–100 percentile
     underlying_price: float = 0.0
     source: str = "ibkr"
 
@@ -156,6 +159,7 @@ class OptionQuote:
 @dataclass
 class Instrument:
     """Reference data for a tradeable instrument."""
+
     instrument_id: int
     ticker: str
     name: str = ""
@@ -170,14 +174,16 @@ class Instrument:
 # Data Classes — Features
 # ============================================================
 
+
 @dataclass
 class FeatureVector:
     """Complete feature set for one ticker at one point in time."""
+
     instrument_id: int
     ticker: str
     feature_time: datetime
     timeframe: Timeframe
-    features: dict[str, float]   # {"rsi_14": 55.2, "macd": 0.45, ...}
+    features: dict[str, float]  # {"rsi_14": 55.2, "macd": 0.45, ...}
     adj_version: int = 1
 
 
@@ -185,9 +191,11 @@ class FeatureVector:
 # Data Classes — Signals & Trading
 # ============================================================
 
+
 @dataclass
 class Signal:
     """Output of the signal gate — a qualified trade candidate."""
+
     instrument_id: int
     ticker: str
     direction: Direction
@@ -197,14 +205,15 @@ class Signal:
     dte: int
     ml_confidence: float
     confirming_indicators: list[str]
-    expected_return: Optional[float]  # None in Phase 2, populated Phase 2b+
+    expected_return: float | None  # None in Phase 2, populated Phase 2b+
     risk_score: float
     execution_cost: float
     alpha_score: float
     regime: Regime
-    fingerprint: dict               # Rule 2 setup fingerprint
+    fingerprint: dict  # Rule 2 setup fingerprint
     signal_time: datetime
-    thesis_direction: Optional[Direction] = None
+    thesis_direction: Direction | None = None
+    vix_at_entry: float = 0.0
 
     @property
     def passes_edge_threshold(self) -> bool:
@@ -222,25 +231,26 @@ class Signal:
 @dataclass
 class TradeRecord:
     """Complete record of a trade for logging and attribution."""
-    trade_id: Optional[int] = None
+
+    trade_id: int | None = None
     instrument_id: int = 0
     ticker: str = ""
     option_contract: str = ""
     direction: Direction = Direction.LONG
     option_type: OptionType = OptionType.CALL
     strike: float = 0.0
-    expiry: Optional[date] = None
+    expiry: date | None = None
     dte_at_entry: int = 0
-    entry_time: Optional[datetime] = None
-    exit_time: Optional[datetime] = None
-    entry_price: float = 0.0        # actual fill price (ask side)
-    exit_price: float = 0.0         # actual fill price (bid side)
+    entry_time: datetime | None = None
+    exit_time: datetime | None = None
+    entry_price: float = 0.0  # actual fill price (ask side)
+    exit_price: float = 0.0  # actual fill price (bid side)
     contracts: int = 0
-    planned_risk: float = 0.0       # risk budget allocated
+    planned_risk: float = 0.0  # risk budget allocated
     actual_pnl: float = 0.0
-    slippage_entry: float = 0.0     # fill vs mid at signal time
+    slippage_entry: float = 0.0  # fill vs mid at signal time
     slippage_exit: float = 0.0
-    stop_type_hit: Optional[StopType] = None
+    stop_type_hit: StopType | None = None
     status: TradeStatus = TradeStatus.OPEN
     # Context at time of trade
     regime: Regime = Regime.UNKNOWN
@@ -248,16 +258,17 @@ class TradeRecord:
     ensemble_score: float = 0.0
     alpha_score: float = 0.0
     models_agreeing: int = 0
-    fingerprint: Optional[dict] = None
+    fingerprint: dict | None = None
     vix_at_entry: float = 0.0
     iv_rank_at_entry: float = 0.0
     signal_source: str = ""
-    blocked_reason: Optional[str] = None
+    blocked_reason: str | None = None
 
 
 # ============================================================
 # Data Classes — Risk State
 # ============================================================
+
 
 @dataclass
 class RiskState:
@@ -265,20 +276,21 @@ class RiskState:
     Snapshot of current risk state — rebuilt on reconnect.
     This is the bot's "vital signs" at any given moment.
     """
+
     account_value: float = 0.0
     account_peak: float = 0.0
     drawdown_pct: float = 0.0
     daily_realized_pnl: float = 0.0
     daily_unrealized_pnl: float = 0.0
-    kill_switch_pnl: float = 0.0       # realized + min(unrealized, 0)
+    kill_switch_pnl: float = 0.0  # realized + min(unrealized, 0)
     day_trade_count: int = 0
-    streak_count: int = 0              # positive = wins, negative = losses
+    streak_count: int = 0  # positive = wins, negative = losses
     protect_mode: bool = False
     swing_only_mode: bool = False
     open_positions: int = 0
     portfolio_beta: float = 0.0
     sector_exposure: dict[str, int] = field(default_factory=dict)
-    correlation_pairs_above: int = 0   # how many pairs > 0.75
+    correlation_pairs_above: int = 0  # how many pairs > 0.75
 
     @property
     def size_multiplier_streak(self) -> float:
@@ -299,7 +311,7 @@ class RiskState:
         if self.drawdown_pct >= 15:
             return -1  # full stop — manual review
         elif self.drawdown_pct >= 10:
-            return 0   # pause 3 days
+            return 0  # pause 3 days
         elif self.drawdown_pct >= 8:
             return 0.50
         elif self.drawdown_pct >= 5:
@@ -326,27 +338,30 @@ class RiskState:
 @dataclass
 class ConnectionState:
     """IBKR connection health — updated by watchdog."""
+
     connected: bool = False
-    last_heartbeat: Optional[datetime] = None
+    last_heartbeat: datetime | None = None
     reconnect_count: int = 0
     missed_heartbeats: int = 0
-    last_disconnect: Optional[datetime] = None
+    last_disconnect: datetime | None = None
     offline_fills_pending: int = 0
-    data_lines_in_use: int = 0         # track against 100-line limit
+    data_lines_in_use: int = 0  # track against 100-line limit
 
 
 # ============================================================
 # Data Classes — Corporate Actions
 # ============================================================
 
+
 @dataclass
 class CorporateAction:
     """A corporate action event affecting stored bar data."""
-    action_id: Optional[int] = None
+
+    action_id: int | None = None
     instrument_id: int = 0
     ticker: str = ""
-    action_date: Optional[date] = None
-    action_type: str = ""        # 'split', 'reverse_split', 'dividend', 'spinoff'
-    factor: float = 1.0          # e.g. 2.0 for 2:1 split
-    raw_payload: Optional[dict] = None
+    action_date: date | None = None
+    action_type: str = ""  # 'split', 'reverse_split', 'dividend', 'spinoff'
+    factor: float = 1.0  # e.g. 2.0 for 2:1 split
+    raw_payload: dict | None = None
     applied: bool = False

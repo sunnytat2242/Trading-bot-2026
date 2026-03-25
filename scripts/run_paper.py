@@ -1343,21 +1343,35 @@ async def _pre_execute_signal(signal: Signal, option_quote: OptionQuote | None) 
     if settings.trade_mode != "options":
         return True, ""
 
-    today_ticker_count = await db.fetchrow(
+    # Block if there is already an open position in this ticker.
+    open_count = await db.fetchval(
         """
-        SELECT COUNT(*) AS cnt
-        FROM trades t
+        SELECT COUNT(*) FROM trades t
+        JOIN instruments i ON t.instrument_id = i.instrument_id
+        WHERE i.ticker = $1 AND t.status = 'open'
+        """,
+        signal.ticker,
+    )
+    if int(open_count or 0) > 0:
+        return False, f"{signal.ticker} already has an open position — skipping"
+
+    # Block re-entry after a stop-loss exit on the same ticker today.
+    # Chasing a losing trade on the same day compounds losses (NVDA 2026-03-23 lesson).
+    stop_loss_today = await db.fetchval(
+        """
+        SELECT COUNT(*) FROM trades t
         JOIN instruments i ON t.instrument_id = i.instrument_id
         WHERE i.ticker = $1
-          AND DATE(t.entry_time AT TIME ZONE 'America/New_York')
+          AND t.stop_type_hit = 'stop_loss'
+          AND DATE(t.exit_time AT TIME ZONE 'America/New_York')
               = (CURRENT_TIMESTAMP AT TIME ZONE 'America/New_York')::date
         """,
         signal.ticker,
     )
-    if today_ticker_count and int(today_ticker_count["cnt"] or 0) > 0:
+    if int(stop_loss_today or 0) > 0:
         return (
             False,
-            f"Max entries per ticker: {signal.ticker} already has {today_ticker_count['cnt']} trade(s) today",
+            f"{signal.ticker} hit a stop-loss earlier today — no re-entry allowed same day",
         )
 
     momentum_ok, momentum_reason = await _check_entry_momentum(signal.ticker, signal.option_type)

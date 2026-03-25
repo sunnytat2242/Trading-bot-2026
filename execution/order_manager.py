@@ -390,10 +390,10 @@ class OrderManager:
                     instrument_id, option_contract, direction, option_type,
                     strike, expiry, dte_at_entry, entry_time, entry_price,
                     contracts, planned_risk, slippage_entry, status,
-                    regime, ml_confidence, alpha_score, fingerprint
+                    regime, ml_confidence, alpha_score, fingerprint, vix_at_entry
                 ) VALUES (
                     $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13,
-                    $14, $15, $16, $17
+                    $14, $15, $16, $17, $18
                 )
                 RETURNING trade_id
                 """,
@@ -414,6 +414,7 @@ class OrderManager:
                 signal.ml_confidence,
                 signal.alpha_score,
                 json.dumps(signal.fingerprint) if signal.fingerprint else "{}",
+                signal.vix_at_entry or None,
             )
             logger.info(f"Recorded trade entry: trade_id={trade_id} {signal.ticker}")
             return trade_id
@@ -1725,10 +1726,10 @@ class OrderManager:
                     instrument_id, option_contract, direction, option_type,
                     strike, expiry, dte_at_entry, entry_time, entry_price,
                     contracts, planned_risk, slippage_entry, status,
-                    regime, ml_confidence, alpha_score, fingerprint
+                    regime, ml_confidence, alpha_score, fingerprint, vix_at_entry
                 ) VALUES (
                     $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13,
-                    $14, $15, $16, $17
+                    $14, $15, $16, $17, $18
                 )
                 RETURNING trade_id
                 """,
@@ -1749,6 +1750,7 @@ class OrderManager:
                 signal.ml_confidence,
                 signal.alpha_score,
                 json.dumps(signal.fingerprint) if signal.fingerprint else "{}",
+                signal.vix_at_entry or None,
             )
             logger.info(f"Recorded stock trade: trade_id={trade_id} {signal.ticker} {shares}sh")
             return trade_id

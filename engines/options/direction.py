@@ -1,7 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
-from typing import Optional
+from datetime import UTC, datetime, timedelta
 
 from config.settings import settings
 from data.brokers.base import BrokerBar, BrokerBase, BrokerSnapshot
@@ -14,10 +13,12 @@ class DirectionEngine:
         self._broker = broker
 
     async def assess(self) -> DirectionDecision:
-        end = datetime.now(timezone.utc)
+        end = datetime.now(UTC)
         start = end - timedelta(days=45)
         spy_bars, qqq_bars = await self._load_market_bars(start=start, end=end)
         snapshots = await self._load_market_snapshots(["SPY", "QQQ", "VIX"])
+        _vix_snap = snapshots.get("VIX")
+        vix_level = float(_vix_snap.last or 0.0) if _vix_snap else 0.0
 
         bullish_score = 0
         bearish_score = 0
@@ -51,9 +52,7 @@ class DirectionEngine:
             # Intraday conflict: structural BULLISH but tape is net bearish today.
             # Surface the conflict in the decision object; the policy layer blocks entry.
             if intraday_bearish_total > intraday_bullish_total:
-                reasons.append(
-                    "BULLISH structural signal conflicts with net-bearish intraday tape"
-                )
+                reasons.append("BULLISH structural signal conflicts with net-bearish intraday tape")
                 reversal = self._assess_reversal(
                     structural=structural,
                     spy_bars=spy_bars,
@@ -74,6 +73,7 @@ class DirectionEngine:
                         intraday_conflict=True,
                         structural_bias=structural,
                         reversal_info=reversal,
+                        vix_level=vix_level,
                     )
                 return DirectionDecision(
                     bias=MarketBias.NEUTRAL,
@@ -81,6 +81,7 @@ class DirectionEngine:
                     reasons=reasons,
                     intraday_conflict=True,
                     structural_bias=structural,
+                    vix_level=vix_level,
                 )
             return DirectionDecision(
                 bias=structural,
@@ -88,6 +89,7 @@ class DirectionEngine:
                 reasons=reasons,
                 intraday_conflict=False,
                 structural_bias=structural,
+                vix_level=vix_level,
             )
         if bearish_score >= bullish_score + 2:
             structural = MarketBias.BEARISH
@@ -95,9 +97,7 @@ class DirectionEngine:
             # Intraday conflict: structural BEARISH but tape is net bullish today.
             # Surface the conflict; policy layer blocks PUT entries on green tape days.
             if intraday_bullish_total > intraday_bearish_total:
-                reasons.append(
-                    "BEARISH structural signal conflicts with net-bullish intraday tape"
-                )
+                reasons.append("BEARISH structural signal conflicts with net-bullish intraday tape")
                 reversal = self._assess_reversal(
                     structural=structural,
                     spy_bars=spy_bars,
@@ -118,6 +118,7 @@ class DirectionEngine:
                         intraday_conflict=True,
                         structural_bias=structural,
                         reversal_info=reversal,
+                        vix_level=vix_level,
                     )
                 return DirectionDecision(
                     bias=MarketBias.NEUTRAL,
@@ -125,6 +126,7 @@ class DirectionEngine:
                     reasons=reasons,
                     intraday_conflict=True,
                     structural_bias=structural,
+                    vix_level=vix_level,
                 )
             return DirectionDecision(
                 bias=structural,
@@ -132,6 +134,7 @@ class DirectionEngine:
                 reasons=reasons,
                 intraday_conflict=False,
                 structural_bias=structural,
+                vix_level=vix_level,
             )
         return DirectionDecision(
             bias=MarketBias.NEUTRAL,
@@ -139,6 +142,7 @@ class DirectionEngine:
             reasons=reasons or ["Market internals are mixed"],
             intraday_conflict=False,
             structural_bias=MarketBias.NEUTRAL,
+            vix_level=vix_level,
         )
 
     def _score_daily_trend(
@@ -205,7 +209,9 @@ class DirectionEngine:
                 reasons.append(f"{symbol} is up {intraday_change:.1%} intraday versus prior close")
             elif intraday_change <= -0.005:
                 bearish_score += 2
-                reasons.append(f"{symbol} is down {abs(intraday_change):.1%} intraday versus prior close")
+                reasons.append(
+                    f"{symbol} is down {abs(intraday_change):.1%} intraday versus prior close"
+                )
 
         if day_open > 0:
             open_change = (last / day_open) - 1.0
@@ -240,7 +246,7 @@ class DirectionEngine:
         spy_snapshot: BrokerSnapshot | None,
         qqq_snapshot: BrokerSnapshot | None,
         vix_snapshot: BrokerSnapshot | None = None,
-    ) -> Optional[ReversalInfo]:
+    ) -> ReversalInfo | None:
         """Score counter-trend reversal confluence for SPY + QQQ.
 
         Returns a ReversalInfo if confluence ≥ min_strength, otherwise None.
@@ -366,7 +372,9 @@ class DirectionEngine:
                 elif bounce and vix_chg_pct > 0:
                     signals.append(f"VIX non-confirmation: rising {vix_chg_pct:.1%} during bounce")
                 elif not bounce and vix_chg_pct < 0:
-                    signals.append(f"VIX non-confirmation: falling {abs(vix_chg_pct):.1%} during fade")
+                    signals.append(
+                        f"VIX non-confirmation: falling {abs(vix_chg_pct):.1%} during fade"
+                    )
 
         if score < _MIN_STRENGTH:
             return None

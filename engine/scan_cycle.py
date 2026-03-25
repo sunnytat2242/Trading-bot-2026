@@ -996,6 +996,7 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
             execution_cost=0.02,
             alpha_score=0.0,
             regime=current_regime,
+            vix_at_entry=_direction_decision.vix_level if _direction_decision else 0.0,
             fingerprint={
                 "stage2": candidate["stage2"],
                 "stage4": candidate["stage4"],
