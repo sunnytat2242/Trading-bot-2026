@@ -26,16 +26,14 @@ from pathlib import Path
 from typing import Any
 
 import nest_asyncio
-from ib_insync import Contract, IB
+from ib_insync import IB, Contract
 
 nest_asyncio.apply()
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from engines.options.exits import ExitStrategy
 from engines.options.models import OptionType
 from engines.options.monitoring import MonitoringEngine
 from risk.position_sizer import calculate_position_size
-
 
 ETF_PRIORITY_STANDARD = {"SPY": 1.0, "QQQ": 0.98, "IWM": 0.96}
 ETF_PRIORITY_QQQ_FIRST = {"QQQ": 1.0, "SPY": 0.98, "IWM": 0.96}
@@ -81,7 +79,7 @@ def _trend_reversal_from_15m(*, option_right: str, underlying_bars_until_now: li
     closes = [bar["close"] for bar in closed_15m]
     ema8 = _ema(closes, 8)
     ema20 = _ema(closes, 20)
-    last_two = list(zip(closes[-2:], ema8[-2:], ema20[-2:]))
+    last_two = list(zip(closes[-2:], ema8[-2:], ema20[-2:], strict=False))
     if option_right == "C":
         return all(close < e20 and e8 < e20 for close, e8, e20 in last_two)
     return all(close > e20 and e8 > e20 for close, e8, e20 in last_two)
@@ -123,7 +121,9 @@ def _group_bars_by_day(bars: list) -> dict[date, list]:
     return dict(grouped)
 
 
-def _daily_closes_before(ib: IB, conid: int, session_day: date, duration: str = "120 D") -> list[float]:
+def _daily_closes_before(
+    ib: IB, conid: int, session_day: date, duration: str = "120 D"
+) -> list[float]:
     stock = Contract(conId=int(conid), exchange="SMART", secType="STK")
     bars = ib.reqHistoricalData(
         stock,
@@ -343,6 +343,7 @@ def _replay_day(
         spread_cost=spread_proxy,
         regime_multiplier=max(0.25, regime_multiplier),
         max_risk_pct=max_risk_pct,
+        leg="options_entry",
     )
     if size.contracts <= 0:
         return {"status": "skipped", "reason": size.reason or "position size rejected"}
@@ -419,7 +420,9 @@ def _build_payload(
             "win_rate": round(len(wins) / len(ok), 4) if ok else 0.0,
             "gross_premium": gross_premium,
             "net_pnl_dollars": net_pnl_dollars,
-            "roi_on_premium": round((net_pnl_dollars / gross_premium) * 100, 2) if gross_premium > 0 else 0.0,
+            "roi_on_premium": round((net_pnl_dollars / gross_premium) * 100, 2)
+            if gross_premium > 0
+            else 0.0,
             "started_at": started.isoformat(),
             "finished_at": finished_at.isoformat(),
             "call_report": args.call_report,
@@ -460,21 +463,37 @@ def main() -> None:
     parser.add_argument("--priority-mode", choices=["standard", "qqq_first"], default="standard")
     parser.add_argument("--intraday-duration", default="5 D")
     parser.add_argument("--symbols", help="Comma-separated symbol allowlist")
-    parser.add_argument("--max-premium", type=float, default=0.0, help="Skip entries whose premium exceeds this dollar amount; 0 disables")
+    parser.add_argument(
+        "--max-premium",
+        type=float,
+        default=0.0,
+        help="Skip entries whose premium exceeds this dollar amount; 0 disables",
+    )
     parser.add_argument("--entry-slippage-pct", type=float, default=0.0)
     parser.add_argument("--exit-slippage-pct", type=float, default=0.0)
     parser.add_argument("--min-entry-volume", type=float, default=1.0)
     parser.add_argument("--account-value", type=float, default=30000.0)
-    parser.add_argument("--max-risk-pct", type=float, default=None, help="Override per-trade risk cap, e.g. 0.02 for 2%")
+    parser.add_argument(
+        "--max-risk-pct",
+        type=float,
+        default=None,
+        help="Override per-trade risk cap, e.g. 0.02 for 2%",
+    )
     parser.add_argument("--warmup-bars", type=int, default=6)
     parser.add_argument("--breakout-buffer", type=float, default=0.0)
-    parser.add_argument("--ignore-bias", action="store_true", help="Diagnostic mode: ignore regime side selection and evaluate both call and put candidates")
+    parser.add_argument(
+        "--ignore-bias",
+        action="store_true",
+        help="Diagnostic mode: ignore regime side selection and evaluate both call and put candidates",
+    )
     parser.add_argument("--output-dir", default="logs")
     args = parser.parse_args()
 
     allowed_symbols = None
     if args.symbols:
-        allowed_symbols = {symbol.strip().upper() for symbol in args.symbols.split(",") if symbol.strip()}
+        allowed_symbols = {
+            symbol.strip().upper() for symbol in args.symbols.split(",") if symbol.strip()
+        }
 
     call_rows = {
         row["symbol"]: row
@@ -504,7 +523,10 @@ def main() -> None:
 
     ib = IB()
     started = datetime.now()
-    out = Path(args.output_dir) / f"walkforward_realistic_stress_{started.strftime('%Y%m%d_%H%M%S_%f')}.json"
+    out = (
+        Path(args.output_dir)
+        / f"walkforward_realistic_stress_{started.strftime('%Y%m%d_%H%M%S_%f')}.json"
+    )
     results: list[dict[str, Any]] = []
     direction_diagnostics: list[dict[str, Any]] = []
     setup_score_cache: dict[tuple[int, str, date], tuple[float, list[str]]] = {}
@@ -550,12 +572,20 @@ def main() -> None:
 
                 if symbol in ETF_SYMBOLS:
                     if args.ignore_bias:
-                        call_row = _row_for_direction(symbol=symbol, option_right="C", call_rows=call_rows, put_rows=put_rows)
-                        put_row = _row_for_direction(symbol=symbol, option_right="P", call_rows=call_rows, put_rows=put_rows)
+                        call_row = _row_for_direction(
+                            symbol=symbol, option_right="C", call_rows=call_rows, put_rows=put_rows
+                        )
+                        put_row = _row_for_direction(
+                            symbol=symbol, option_right="P", call_rows=call_rows, put_rows=put_rows
+                        )
                         if call_row is not None:
-                            bull_score, bull_reasons = _setup_score_for_day(ib, call_row, session_day)
+                            bull_score, bull_reasons = _setup_score_for_day(
+                                ib, call_row, session_day
+                            )
                         if put_row is not None:
-                            bear_score, bear_reasons = _setup_score_for_day(ib, put_row, session_day)
+                            bear_score, bear_reasons = _setup_score_for_day(
+                                ib, put_row, session_day
+                            )
                         direction_margin = round(abs(bull_score - bear_score), 4)
                         if max(bull_score, bear_score) < 0.6:
                             direction_skip_reason = "direction score too weak"
@@ -569,12 +599,24 @@ def main() -> None:
                             row = put_row
                             setup_score = bear_score
                             setup_reasons = bear_reasons
-                        selected_by = "etf_ignore_bias_picker" if direction_skip_reason is None else None
+                        selected_by = (
+                            "etf_ignore_bias_picker" if direction_skip_reason is None else None
+                        )
                     else:
                         if bias == "bullish":
-                            row = _row_for_direction(symbol=symbol, option_right="C", call_rows=call_rows, put_rows=put_rows)
+                            row = _row_for_direction(
+                                symbol=symbol,
+                                option_right="C",
+                                call_rows=call_rows,
+                                put_rows=put_rows,
+                            )
                         elif bias == "bearish":
-                            row = _row_for_direction(symbol=symbol, option_right="P", call_rows=call_rows, put_rows=put_rows)
+                            row = _row_for_direction(
+                                symbol=symbol,
+                                option_right="P",
+                                call_rows=call_rows,
+                                put_rows=put_rows,
+                            )
                         else:
                             direction_skip_reason = "neutral regime"
                         if row is not None:
@@ -588,8 +630,12 @@ def main() -> None:
                             if setup_score < 0.55:
                                 direction_skip_reason = "setup score below threshold"
                 else:
-                    call_row = _row_for_direction(symbol=symbol, option_right="C", call_rows=call_rows, put_rows=put_rows)
-                    put_row = _row_for_direction(symbol=symbol, option_right="P", call_rows=call_rows, put_rows=put_rows)
+                    call_row = _row_for_direction(
+                        symbol=symbol, option_right="C", call_rows=call_rows, put_rows=put_rows
+                    )
+                    put_row = _row_for_direction(
+                        symbol=symbol, option_right="P", call_rows=call_rows, put_rows=put_rows
+                    )
                     stock_row = call_row or put_row
                     if stock_row is None:
                         direction_skip_reason = "missing stock rows"
@@ -626,23 +672,32 @@ def main() -> None:
                             setup_reasons = bear_reasons
                         if row is not None and row["option_right"] == "P":
                             direction_skip_reason = "stock_put_blocked_diagnostic"
-                        selected_by = "stock_direction_picker" if direction_skip_reason is None else None
+                        selected_by = (
+                            "stock_direction_picker" if direction_skip_reason is None else None
+                        )
 
-                direction_diagnostics.append({
-                    "day": str(session_day),
-                    "symbol": symbol,
-                    "bull_score": round(bull_score, 4),
-                    "bear_score": round(bear_score, 4),
-                    "bull_reasons": bull_reasons,
-                    "bear_reasons": bear_reasons,
-                    "direction_selected": row["option_right"] if row is not None and direction_skip_reason is None else None,
-                    "direction_margin": direction_margin,
-                    "direction_skip_reason": direction_skip_reason,
-                    "selected_by": selected_by,
-                    "is_stock_put_selected": bool(
-                        row is not None and direction_skip_reason is None and symbol not in ETF_SYMBOLS and row["option_right"] == "P"
-                    ),
-                })
+                direction_diagnostics.append(
+                    {
+                        "day": str(session_day),
+                        "symbol": symbol,
+                        "bull_score": round(bull_score, 4),
+                        "bear_score": round(bear_score, 4),
+                        "bull_reasons": bull_reasons,
+                        "bear_reasons": bear_reasons,
+                        "direction_selected": row["option_right"]
+                        if row is not None and direction_skip_reason is None
+                        else None,
+                        "direction_margin": direction_margin,
+                        "direction_skip_reason": direction_skip_reason,
+                        "selected_by": selected_by,
+                        "is_stock_put_selected": bool(
+                            row is not None
+                            and direction_skip_reason is None
+                            and symbol not in ETF_SYMBOLS
+                            and row["option_right"] == "P"
+                        ),
+                    }
+                )
 
                 if direction_skip_reason or row is None:
                     continue
@@ -650,7 +705,9 @@ def main() -> None:
                     continue
                 option_cache_key = (int(row["option_conId"]), session_day)
                 if option_cache_key not in option_day_bars_cache:
-                    option = Contract(conId=int(row["option_conId"]), exchange="SMART", secType="OPT")
+                    option = Contract(
+                        conId=int(row["option_conId"]), exchange="SMART", secType="OPT"
+                    )
                     bars = ib.reqHistoricalData(
                         option,
                         endDateTime="",
@@ -684,30 +741,34 @@ def main() -> None:
                 underlying_day_bars = stock_day_bars_cache[stock_cache_key]
                 if not underlying_day_bars:
                     continue
-                day_rows.append({
-                    **row,
-                    "setup_score": setup_score,
-                    "setup_reasons": setup_reasons,
-                    "selected_by": selected_by,
-                    "bull_score_at_selection": round(bull_score, 4),
-                    "bear_score_at_selection": round(bear_score, 4),
-                    "direction_margin": direction_margin,
-                    "priority": _priority(symbol, priority_mode=args.priority_mode),
-                    "day_bars": day_bars,
-                    "underlying_day_bars": underlying_day_bars,
-                })
+                day_rows.append(
+                    {
+                        **row,
+                        "setup_score": setup_score,
+                        "setup_reasons": setup_reasons,
+                        "selected_by": selected_by,
+                        "bull_score_at_selection": round(bull_score, 4),
+                        "bear_score_at_selection": round(bear_score, 4),
+                        "direction_margin": direction_margin,
+                        "priority": _priority(symbol, priority_mode=args.priority_mode),
+                        "day_bars": day_bars,
+                        "underlying_day_bars": underlying_day_bars,
+                    }
+                )
 
             day_rows.sort(key=lambda r: (r["priority"], r["setup_score"]), reverse=True)
             chosen = day_rows[: args.max_trades_per_day]
             if not chosen:
-                results.append({
-                    "day": str(session_day),
-                    "status": "skipped",
-                    "reason": "no candidate met setup threshold",
-                    "bias": bias,
-                    "bias_confidence": bias_conf,
-                    "bias_reasons": bias_reasons,
-                })
+                results.append(
+                    {
+                        "day": str(session_day),
+                        "status": "skipped",
+                        "reason": "no candidate met setup threshold",
+                        "bias": bias,
+                        "bias_confidence": bias_conf,
+                        "bias_reasons": bias_reasons,
+                    }
+                )
                 continue
 
             for row in chosen:
@@ -733,21 +794,23 @@ def main() -> None:
                         "status": "skipped",
                         "reason": f"premium exceeds cap {args.max_premium:.0f}",
                     }
-                results.append({
-                    "day": str(session_day),
-                    "symbol": row["symbol"],
-                    "option_right": row["option_right"],
-                    "setup_score": row["setup_score"],
-                    "setup_reasons": row["setup_reasons"],
-                    "selected_by": row["selected_by"],
-                    "bull_score_at_selection": row["bull_score_at_selection"],
-                    "bear_score_at_selection": row["bear_score_at_selection"],
-                    "direction_margin": row["direction_margin"],
-                    "bias": bias,
-                    "bias_confidence": bias_conf,
-                    "bias_reasons": bias_reasons,
-                    **replay,
-                })
+                results.append(
+                    {
+                        "day": str(session_day),
+                        "symbol": row["symbol"],
+                        "option_right": row["option_right"],
+                        "setup_score": row["setup_score"],
+                        "setup_reasons": row["setup_reasons"],
+                        "selected_by": row["selected_by"],
+                        "bull_score_at_selection": row["bull_score_at_selection"],
+                        "bear_score_at_selection": row["bear_score_at_selection"],
+                        "direction_margin": row["direction_margin"],
+                        "bias": bias,
+                        "bias_confidence": bias_conf,
+                        "bias_reasons": bias_reasons,
+                        **replay,
+                    }
+                )
             payload = _build_payload(
                 args=args,
                 started=started,
