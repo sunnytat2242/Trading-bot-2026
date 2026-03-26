@@ -632,16 +632,17 @@ def _build_live_portfolio_state(
 
 
 def _estimate_live_option_premium(position: object) -> float:
+    """Return the cash committed (cost basis) for an open option position.
+
+    Uses avg_entry_price × qty × 100 — the actual capital deployed — rather
+    than current market_value.  Market value grows as winning positions move in
+    our favour, which would incorrectly crowd out new entries even though no
+    additional cash has been committed.  Cost basis is constant after entry and
+    accurately reflects how much premium budget is consumed.
+    """
     asset_class = str(getattr(position, "asset_class", "") or "").lower()
     if asset_class not in {"option", "us_option"}:
         return 0.0
-
-    try:
-        market_value = abs(float(getattr(position, "market_value", 0.0) or 0.0))
-    except (TypeError, ValueError):
-        market_value = 0.0
-    if market_value > 0:
-        return market_value
 
     try:
         qty = abs(int(getattr(position, "qty", 0) or 0))

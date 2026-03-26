@@ -276,14 +276,15 @@ class TestPremiumCapContractResize:
         assert reason == "ok"
 
     def test_reduces_contracts_to_fit_premium_cap(self):
+        # 15% cap: $95,446 × 15% = $14,316. 50 × $3.38 × 100 = $16,900 → capped to 42.
         contracts, reason = cap_contracts_to_premium(
-            contracts=39,
+            contracts=50,
             entry_price=3.38,
             account_value=95_446.15,
         )
 
-        assert contracts == 22
-        assert "capped from 39 to 22" in reason
+        assert contracts == 42
+        assert "capped from 50 to 42" in reason
 
     def test_returns_zero_when_one_contract_exceeds_premium_cap(self):
         contracts, reason = cap_contracts_to_premium(

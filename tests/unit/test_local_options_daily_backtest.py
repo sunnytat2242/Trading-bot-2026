@@ -56,7 +56,9 @@ def test_next_trading_day_returns_following_session():
         }
     )
 
-    assert mod._next_trading_day(underlying, pd.Timestamp("2024-01-02")) == pd.Timestamp("2024-01-04")
+    assert mod._next_trading_day(underlying, pd.Timestamp("2024-01-02")) == pd.Timestamp(
+        "2024-01-04"
+    )
     assert mod._next_trading_day(underlying, pd.Timestamp("2024-01-05")) is None
 
 
@@ -155,9 +157,14 @@ def test_run_portfolio_logs_missing_next_session_option_data(monkeypatch):
     assert book_state["peak"]["open_positions"] == 0
 
 
-def test_run_portfolio_blocks_overlapping_entries_when_open_premium_cap_would_be_exceeded(monkeypatch):
+def test_run_portfolio_blocks_overlapping_entries_when_open_premium_cap_would_be_exceeded(
+    monkeypatch,
+):
     monkeypatch.setattr(mod, "_setup_direction_for_symbol", lambda *args, **kwargs: "put")
     monkeypatch.setattr(mod, "_candidate_score", lambda *args, **kwargs: 1.0)
+    # Pin to 8% so the test is independent of the global max_premium_at_risk_pct setting.
+    # At $30k account: cap=$2,400. SPY ($1,210) fits; SPY+QQQ ($2,420) exceeds cap → blocks QQQ.
+    monkeypatch.setattr(mod.settings.risk, "max_premium_at_risk_pct", 0.08)
 
     underlying = pd.DataFrame(
         {
@@ -611,11 +618,11 @@ def test_etf_put_fires_in_downtrend_with_partial_weekly_recovery():
             "sma20": 455.0,
             "sma50": 460.0,
             "ret1": -0.006,
-            "ret5": +0.002,   # slight bounce within a downtrend (IV compressed)
+            "ret5": +0.002,  # slight bounce within a downtrend (IV compressed)
             "ret21": -0.025,
             "ret63": -0.040,
             "prev_high": 445.0,
-            "prev_low": 442.0,   # close < prev_low (fresh continuation)
+            "prev_low": 442.0,  # close < prev_low (fresh continuation)
             "prior_high20": 462.0,
             "prior_low20": 438.0,  # close <= prior_low20 * 1.015
             "bars_since_breakout": 30.0,
@@ -639,7 +646,7 @@ def test_etf_put_blocked_when_deeply_oversold_and_no_fresh_breakdown():
             "sma20": 455.0,
             "sma50": 460.0,
             "ret1": -0.010,
-            "ret5": -0.095,   # deeply oversold — ret5 > -0.08 fails (0 pts)
+            "ret5": -0.095,  # deeply oversold — ret5 > -0.08 fails (0 pts)
             "ret21": -0.080,
             "ret63": -0.100,
             "prev_high": 400.0,
@@ -647,7 +654,7 @@ def test_etf_put_blocked_when_deeply_oversold_and_no_fresh_breakdown():
             "prior_high20": 462.0,
             "prior_low20": 392.0,  # close NOT below prior_low20 * 1.015 (0 pts)
             "bars_since_breakout": 30.0,
-            "bars_since_breakdown": 0.0,   # fresh breakdown but no price confirm
+            "bars_since_breakdown": 0.0,  # fresh breakdown but no price confirm
         }
     )
     config = _config(etf_symbols=["spy"], etf_allowed_directions=["put"])
@@ -659,8 +666,8 @@ def test_etf_put_blocked_when_deeply_oversold_and_no_fresh_breakdown():
 def test_load_underlying_applies_split_adjustment():
     """_load_underlying must replace close/high/low with split-adjusted values
     so that momentum features are continuous across stock splits."""
-    import io
     import tempfile
+
     import pyarrow as pa
     import pyarrow.parquet as pq
 
@@ -669,10 +676,10 @@ def test_load_underlying_applies_split_adjustment():
     raw_data = {
         "symbol": ["TEST"] * 3,
         "date": dates,
-        "open":   [198.0, 199.0, 101.0],
-        "high":   [202.0, 201.0, 103.0],
-        "low":    [197.0, 198.0,  99.0],
-        "close":  [200.0, 200.0, 101.0],   # jump from 200 → 101 on split day
+        "open": [198.0, 199.0, 101.0],
+        "high": [202.0, 201.0, 103.0],
+        "low": [197.0, 198.0, 99.0],
+        "close": [200.0, 200.0, 101.0],  # jump from 200 → 101 on split day
         "adjusted_close": [100.0, 100.0, 101.0],  # smooth adjusted series
         "volume": [1_000_000] * 3,
     }
@@ -695,7 +702,7 @@ def test_load_underlying_applies_split_adjustment():
     assert not pre_split.empty
     # adjusted_close was 100, raw close was 200, factor = 0.5
     assert abs(float(pre_split["close"].iloc[0]) - 100.0) < 0.01
-    assert abs(float(pre_split["high"].iloc[0]) - 101.0) < 0.01   # 202 * 0.5
+    assert abs(float(pre_split["high"].iloc[0]) - 101.0) < 0.01  # 202 * 0.5
 
 
 def test_stock_movement_sufficiency_blocks_low_movement_option_trades():
@@ -712,7 +719,9 @@ def test_stock_movement_sufficiency_blocks_low_movement_option_trades():
     fast_entry_row = pd.Series({"avg_abs_ret20": 0.0142, "close": 181.0})
     fast_contract = pd.Series({"option_price": 3.0, "delta": 0.35})
 
-    passes, fast_metrics = mod._stock_movement_sufficiency(fast_signal_row, fast_entry_row, fast_contract)
+    passes, fast_metrics = mod._stock_movement_sufficiency(
+        fast_signal_row, fast_entry_row, fast_contract
+    )
 
     assert passes is True
     assert fast_metrics["realized_move_pct"] >= fast_metrics["required_move_pct"]
@@ -796,7 +805,9 @@ def test_run_portfolio_applies_stop_cooldown_after_underlying_invalidation(monke
 
     underlying = pd.DataFrame(
         {
-            "date": pd.to_datetime(["2024-01-02", "2024-01-03", "2024-01-04", "2024-01-05", "2024-01-06"]),
+            "date": pd.to_datetime(
+                ["2024-01-02", "2024-01-03", "2024-01-04", "2024-01-05", "2024-01-06"]
+            ),
             "close": [100.0, 100.0, 99.0, 101.0, 102.0],
             "sma20": [100.0, 100.0, 100.0, 100.5, 101.0],
             "sma50": [99.0, 99.0, 99.0, 99.5, 100.0],
