@@ -1761,26 +1761,46 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                 if not premium_ok:
                     logger.info("  SKIP %s: %s", sig.ticker, premium_reason)
                     continue
-                proposed_premium = size_result.contracts * option_quote.ask * 100.0
                 max_total_premium = account_value * settings.risk.max_premium_at_risk_pct
-                projected_total_premium = (
-                    current_live_option_premium + cycle_option_premium_reserved + proposed_premium
+                premium_headroom = (
+                    max_total_premium - current_live_option_premium - cycle_option_premium_reserved
                 )
-                if projected_total_premium > max_total_premium:
+                if premium_headroom <= 0:
                     logger.info(
-                        "  SKIP %s: projected total premium $%.0f exceeds %.0f%% cap ($%.0f)",
+                        "  SKIP %s: no premium headroom (used $%.0f of $%.0f cap)",
                         sig.ticker,
-                        projected_total_premium,
-                        settings.risk.max_premium_at_risk_pct * 100.0,
+                        current_live_option_premium + cycle_option_premium_reserved,
                         max_total_premium,
                     )
                     continue
+                contracts_for_execution = size_result.contracts
+                proposed_premium = contracts_for_execution * option_quote.ask * 100.0
+                if proposed_premium > premium_headroom:
+                    contracts_for_execution = max(
+                        0, math.floor(premium_headroom / (option_quote.ask * 100.0))
+                    )
+                    if contracts_for_execution <= 0:
+                        logger.info(
+                            "  SKIP %s: headroom $%.0f too small for 1 contract at $%.2f",
+                            sig.ticker,
+                            premium_headroom,
+                            option_quote.ask,
+                        )
+                        continue
+                    logger.info(
+                        "  TRIM %s: reduced from %d to %d contracts to fit $%.0f headroom",
+                        sig.ticker,
+                        size_result.contracts,
+                        contracts_for_execution,
+                        premium_headroom,
+                    )
+                    proposed_premium = contracts_for_execution * option_quote.ask * 100.0
 
                 order_result = await execution_service.execute(
                     ExecutionIntent(
                         signal=sig,
                         asset_class="option",
-                        quantity=size_result.contracts,
+                        quantity=contracts_for_execution,
                         current_price=current_price,
                         option_quote=option_quote,
                         risk_budget=size_result.risk_budget,
