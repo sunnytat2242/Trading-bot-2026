@@ -7,14 +7,16 @@ from .models import ExitDecision, MonitoredPosition
 
 @dataclass(frozen=True)
 class ExitRules:
-    take_profit_pct: float = 0.35
-    stop_loss_pct: float = 0.25
+    # TP=100%/SL=50% → break-even win rate = 33%.  Prior defaults (35%/25%)
+    # required 42% win rate — structurally unprofitable at the bot's observed 36%.
+    take_profit_pct: float = 1.00
+    stop_loss_pct: float = 0.50
     min_dte_exit: int = 3
     max_spread_pct: float = 0.18
     # Tighter exits for reversal/counter-trend trades.
     # Reversals have lower conviction and must be cut quickly.
-    reversal_take_profit_pct: float = 0.20
-    reversal_stop_loss_pct: float = 0.12
+    reversal_take_profit_pct: float = 0.50
+    reversal_stop_loss_pct: float = 0.25
     reversal_min_dte_exit: int = 2
 
 

@@ -206,6 +206,7 @@ earnings:
   force_exit_stocks_days_before: 1
   force_exit_options_days_before: 1
   allow_hold_through_earnings: false
+  entry_blackout_days_before: 2
 
 # ---- AI Verdict ----
 ai_verdict:

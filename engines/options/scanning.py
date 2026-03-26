@@ -1,11 +1,27 @@
 from __future__ import annotations
 
+import math
 from collections import Counter, defaultdict
 from datetime import UTC, datetime, timedelta
 
 from data.brokers.base import BrokerBase, OptionSnapshot
 
 from .models import DirectionDecision, FilterThresholds, OptionCandidate, OptionType, ScanResult
+
+
+def _compute_hv(closes: list[float], *, window: int = 20) -> float:
+    """Return annualised historical volatility from the last `window` daily closes.
+
+    Uses log returns.  Returns 0.0 if there is insufficient data.
+    """
+    if len(closes) < window + 1:
+        return 0.0
+    sample = closes[-(window + 1) :]
+    log_returns = [math.log(sample[i] / sample[i - 1]) for i in range(1, len(sample))]
+    n = len(log_returns)
+    mean = sum(log_returns) / n
+    variance = sum((r - mean) ** 2 for r in log_returns) / (n - 1)
+    return math.sqrt(variance * 252)
 
 
 class ScanFilterEngine:
@@ -51,7 +67,7 @@ class ScanFilterEngine:
                 rejected[ticker].append("underlying volume too low")
                 continue
 
-            setup_score, setup_reasons = await self._score_underlying_setup(
+            setup_score, setup_reasons, hv_20 = await self._score_underlying_setup(
                 ticker=ticker,
                 snapshot=snapshot,
                 option_type=direction.option_type,
@@ -81,6 +97,7 @@ class ScanFilterEngine:
                 underlying_price=float(snapshot.last),
                 setup_score=setup_score,
                 setup_reasons=setup_reasons,
+                hv_20=hv_20,
             )
             if not contract_candidates[0]:
                 rejected[ticker].append(
@@ -117,6 +134,7 @@ class ScanFilterEngine:
         underlying_price: float,
         setup_score: float,
         setup_reasons: list[str],
+        hv_20: float = 0.0,
     ) -> tuple[list[OptionCandidate], Counter[str]]:
         accepted: list[OptionCandidate] = []
         rejection_counts: Counter[str] = Counter()
@@ -174,6 +192,15 @@ class ScanFilterEngine:
             if ask > self._thresholds.max_ask_price:
                 rejection_counts["ask_price"] += 1
                 continue
+
+            # IV/HV ratio gate: expensive options (IV > HV * threshold) waste premium.
+            # Only active when we have valid HV data and the threshold is set > 0.
+            iv = float(snapshot.iv or 0.0)
+            max_iv_hv = self._thresholds.max_iv_over_hv
+            if max_iv_hv > 0 and hv_20 > 0 and iv > 0:
+                if iv > hv_20 * max_iv_hv:
+                    rejection_counts["iv_expensive"] += 1
+                    continue
 
             reasons: list[str] = []
             delta_score = max(
@@ -238,10 +265,10 @@ class ScanFilterEngine:
         start: datetime,
         end: datetime,
         is_reversal: bool = False,
-    ) -> tuple[float, list[str]]:
+    ) -> tuple[float, list[str], float]:
         bars = await self._broker.get_bars(ticker, "1Day", start, end, limit=90)
         if len(bars) < self._thresholds.min_trend_bars:
-            return 0.0, ["insufficient underlying trend history"]
+            return 0.0, ["insufficient underlying trend history"], 0.0
 
         # Tape confirmation gate.
         # Normal trades: hard-block when ticker moves against the option direction.
@@ -264,17 +291,25 @@ class ScanFilterEngine:
             )
             if option_type == OptionType.PUT and intraday_chg > tape_threshold:
                 if not is_reversal:
-                    return 0.0, [
-                        f"PUT rejected: {ticker} is up {intraday_chg:.1%} today — tape does not confirm bearish entry"
-                    ]
+                    return (
+                        0.0,
+                        [
+                            f"PUT rejected: {ticker} is up {intraday_chg:.1%} today — tape does not confirm bearish entry"
+                        ],
+                        0.0,
+                    )
                 tape_notes.append(
                     f"reversal PUT: {ticker} up {intraday_chg:.1%} intraday — tape conflict intentional"
                 )
             elif option_type == OptionType.CALL and intraday_chg < -tape_threshold:
                 if not is_reversal:
-                    return 0.0, [
-                        f"CALL rejected: {ticker} is down {abs(intraday_chg):.1%} today — tape does not confirm bullish entry"
-                    ]
+                    return (
+                        0.0,
+                        [
+                            f"CALL rejected: {ticker} is down {abs(intraday_chg):.1%} today — tape does not confirm bullish entry"
+                        ],
+                        0.0,
+                    )
                 tape_notes.append(
                     f"reversal CALL: {ticker} down {abs(intraday_chg):.1%} intraday — tape conflict intentional"
                 )
@@ -358,7 +393,11 @@ class ScanFilterEngine:
         score += intraday_score
         reasons.extend(intraday_reasons)
 
-        return round(score, 4), reasons
+        # 20-day historical volatility (annualised) — used by _filter_chain
+        # to reject contracts where IV is elevated relative to recent realised vol.
+        hv_20 = _compute_hv(closes, window=20)
+
+        return round(score, 4), reasons, hv_20
 
     def _score_intraday_setup(
         self,

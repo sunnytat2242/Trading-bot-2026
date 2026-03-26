@@ -25,8 +25,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
-from datetime import date, datetime, timezone
-from typing import Optional
+from datetime import UTC, date, datetime, timedelta
 
 from config.settings import settings
 from core.models import Regime
@@ -95,7 +94,7 @@ class MacroFilter:
         regime: Regime,
         vix: float,
         ticker: str,
-        spy_intraday_return: Optional[float] = None,
+        spy_intraday_return: float | None = None,
     ) -> MacroFilterResult:
         """
         Run all macro-level checks before allowing a trade.
@@ -110,7 +109,7 @@ class MacroFilter:
         Returns:
             MacroFilterResult with allowed flag, size multiplier, and reason.
         """
-        today = datetime.now(timezone.utc).date()
+        today = datetime.now(UTC).date()
         checks: dict[str, bool] = {}
 
         # ---- Hard block 1: CRISIS regime ----
@@ -118,9 +117,7 @@ class MacroFilter:
         checks["regime_crisis"] = not crisis_blocked
 
         if crisis_blocked:
-            logger.warning(
-                f"Macro filter BLOCKED {ticker}: regime is CRISIS (VIX={vix:.1f})"
-            )
+            logger.warning(f"Macro filter BLOCKED {ticker}: regime is CRISIS (VIX={vix:.1f})")
             return MacroFilterResult(
                 allowed=False,
                 size_multiplier=0.0,
@@ -138,9 +135,7 @@ class MacroFilter:
                     f"Macro filter override active in paper mode: allowing {ticker} on FOMC day ({today})"
                 )
             else:
-                logger.warning(
-                    f"Macro filter BLOCKED {ticker}: FOMC meeting day ({today})"
-                )
+                logger.warning(f"Macro filter BLOCKED {ticker}: FOMC meeting day ({today})")
                 return MacroFilterResult(
                     allowed=False,
                     size_multiplier=0.0,
@@ -148,18 +143,24 @@ class MacroFilter:
                     checks=checks,
                 )
 
-        # ---- Hard block 3: Earnings day for this ticker ----
-        has_earnings = await self._has_earnings_today(ticker, today)
-        checks["earnings_clear"] = not has_earnings
+        # ---- Hard block 3: Earnings day or upcoming blackout window ----
+        earnings_date = await self._find_upcoming_earnings(ticker, today)
+        checks["earnings_clear"] = earnings_date is None
 
-        if has_earnings:
-            logger.warning(
-                f"Macro filter BLOCKED {ticker}: earnings report today ({today})"
-            )
+        if earnings_date is not None:
+            days_away = (earnings_date - today).days
+            if days_away == 0:
+                reason_str = f"{ticker} reports earnings today ({today})"
+            else:
+                reason_str = (
+                    f"{ticker} reports earnings in {days_away} day(s) ({earnings_date}) "
+                    f"— entry blocked {settings.earnings.entry_blackout_days_before} days before"
+                )
+            logger.warning(f"Macro filter BLOCKED {ticker}: {reason_str}")
             return MacroFilterResult(
                 allowed=False,
                 size_multiplier=0.0,
-                reason=f"{ticker} reports earnings today ({today})",
+                reason=reason_str,
                 checks=checks,
             )
 
@@ -177,9 +178,7 @@ class MacroFilter:
             return MacroFilterResult(
                 allowed=False,
                 size_multiplier=0.0,
-                reason=(
-                    f"Circuit breaker: SPY down {spy_intraday_return:.2%} intraday"
-                ),
+                reason=(f"Circuit breaker: SPY down {spy_intraday_return:.2%} intraday"),
                 checks=checks,
             )
 
@@ -209,26 +208,42 @@ class MacroFilter:
         """Check if today is an FOMC meeting day (statement release day)."""
         return today in _FOMC_DATES_2026
 
-    async def _has_earnings_today(self, ticker: str, today: date) -> bool:
+    async def _find_upcoming_earnings(self, ticker: str, today: date) -> date | None:
         """
-        Check if the ticker has an earnings report scheduled for today.
+        Return the next earnings date within the blackout window, or None.
 
-        Uses Finnhub earnings calendar with a per-day cache to avoid
-        redundant API calls for the same ticker within a scan cycle.
+        Checks today through today + entry_blackout_days_before calendar days.
+        Uses a per-day cache to avoid redundant Finnhub calls within a scan cycle.
         """
         today_str = today.isoformat()
         cache_key = (ticker, today_str)
 
         if cache_key in self._earnings_cache:
-            return self._earnings_cache[cache_key]
+            cached = self._earnings_cache[cache_key]
+            # Cached value is a date string or None
+            return date.fromisoformat(cached) if cached else None
+
+        blackout_days = settings.earnings.entry_blackout_days_before
+        cutoff = today + timedelta(days=blackout_days)
 
         try:
             earnings = await finnhub.get_earnings_calendar(ticker)
-            has_earnings = any(
-                entry.get("date") == today_str for entry in earnings
-            )
-            self._earnings_cache[cache_key] = has_earnings
-            return has_earnings
+            earnings_date: date | None = None
+            for entry in earnings:
+                entry_date_str = entry.get("date")
+                if not entry_date_str:
+                    continue
+                try:
+                    entry_date = date.fromisoformat(entry_date_str)
+                except ValueError:
+                    continue
+                if today <= entry_date <= cutoff:
+                    # Pick the soonest earnings date in the window
+                    if earnings_date is None or entry_date < earnings_date:
+                        earnings_date = entry_date
+
+            self._earnings_cache[cache_key] = earnings_date.isoformat() if earnings_date else None
+            return earnings_date
 
         except Exception as e:
             logger.error(
@@ -236,8 +251,8 @@ class MacroFilter:
                 "Assuming no earnings (fail-open to avoid blocking trades "
                 "due to API errors)."
             )
-            self._earnings_cache[cache_key] = False
-            return False
+            self._earnings_cache[cache_key] = None
+            return None
 
     def clear_cache(self) -> None:
         """Clear the earnings cache. Call at start of each trading day."""
@@ -246,7 +261,7 @@ class MacroFilter:
 
     def get_status(self) -> dict:
         """Return current filter status for dashboard/monitoring."""
-        today = datetime.now(timezone.utc).date()
+        today = datetime.now(UTC).date()
         return {
             "fomc_today": self._is_fomc_day(today),
             "earnings_cache_size": len(self._earnings_cache),

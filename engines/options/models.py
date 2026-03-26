@@ -85,6 +85,11 @@ class FilterThresholds:
     min_volume: int = 100
     max_spread_pct: float = 0.10
     max_ask_price: float = 8.0
+    # IV/HV ratio gate: reject contracts where implied vol exceeds historical vol
+    # by this multiple.  IV > HV * 1.5 means the market is pricing in fear/event
+    # premium you cannot reliably capture — you are buying expensive options.
+    # Set to 0.0 to disable.
+    max_iv_over_hv: float = 1.5
 
 
 @dataclass(frozen=True)

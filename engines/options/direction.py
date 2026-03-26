@@ -46,6 +46,22 @@ class DirectionEngine:
             reasons.extend(intraday_reasons)
             max_score += 7.0
 
+        # ---- Bull market PUT-bias guard ----
+        # SMA crossover (5>20) is structurally bearish during range-bound markets,
+        # producing a systematic PUT bias even when the broader trend is up.
+        # When SPY is above its 20-day SMA AND VIX < 20 (low-fear bull regime),
+        # raise the bearish threshold: require +3 over bullish (not just +2) so
+        # a single SMA crossover can't tip us into PUT-only mode on its own.
+        bearish_threshold = 2
+        if len(spy_bars) >= 20 and vix_level > 0 and vix_level < 20:
+            spy_closes = [float(b.close) for b in spy_bars]
+            spy_sma20 = sum(spy_closes[-20:]) / 20
+            if spy_closes[-1] > spy_sma20:
+                bearish_threshold = 3
+                reasons.append(
+                    "bull market mode (SPY > SMA-20, VIX < 20): PUT requires +3 conviction margin"
+                )
+
         if bullish_score >= bearish_score + 2:
             structural = MarketBias.BULLISH
             structural_confidence = min(1.0, bullish_score / max(max_score, 1.0))
@@ -91,7 +107,7 @@ class DirectionEngine:
                 structural_bias=structural,
                 vix_level=vix_level,
             )
-        if bearish_score >= bullish_score + 2:
+        if bearish_score >= bullish_score + bearish_threshold:
             structural = MarketBias.BEARISH
             structural_confidence = min(1.0, bearish_score / max(max_score, 1.0))
             # Intraday conflict: structural BEARISH but tape is net bullish today.

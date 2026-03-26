@@ -17,7 +17,7 @@ import logging
 import os
 import re
 from pathlib import Path
-from typing import Any, Literal, Optional
+from typing import Any, Literal
 
 import yaml
 from pydantic import BaseModel, Field, model_validator
@@ -52,10 +52,12 @@ def _resolve_env_vars(obj: Any, secrets: dict[str, str]) -> Any:
     """Recursively resolve ${VAR} references in config values."""
     if isinstance(obj, str):
         pattern = re.compile(r"\$\{(\w+)\}")
+
         def replacer(match):
             var_name = match.group(1)
             # Check secrets.env first, then OS env
             return secrets.get(var_name, os.environ.get(var_name, match.group(0)))
+
         return pattern.sub(replacer, obj)
     elif isinstance(obj, dict):
         return {k: _resolve_env_vars(v, secrets) for k, v in obj.items()}
@@ -77,11 +79,7 @@ def _deep_merge(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str, Any]
     """Recursively merge overlay into base without mutating inputs."""
     merged = dict(base)
     for key, value in overlay.items():
-        if (
-            key in merged
-            and isinstance(merged[key], dict)
-            and isinstance(value, dict)
-        ):
+        if key in merged and isinstance(merged[key], dict) and isinstance(value, dict):
             merged[key] = _deep_merge(merged[key], value)
         else:
             merged[key] = value
@@ -132,15 +130,11 @@ def _load_yaml(config_path: Path | None = None) -> tuple[dict[str, Any], list[st
     for profile_name in active_profiles:
         profile_path = _profile_path(config_dir, profile_name)
         if not profile_path.exists():
-            raise FileNotFoundError(
-                f"Config profile '{profile_name}' not found at {profile_path}"
-            )
+            raise FileNotFoundError(f"Config profile '{profile_name}' not found at {profile_path}")
         merged = _deep_merge(merged, _load_yaml_file(profile_path))
 
     manifest_overrides = {
-        key: value
-        for key, value in raw.items()
-        if key not in {"profiles", "overrides"}
+        key: value for key, value in raw.items() if key not in {"profiles", "overrides"}
     }
     if manifest_overrides:
         merged = _deep_merge(merged, manifest_overrides)
@@ -153,6 +147,7 @@ def _load_yaml(config_path: Path | None = None) -> tuple[dict[str, Any], list[st
 # ---- Config models (Pydantic v2) ----
 # These provide attribute access with runtime validation.
 # Any new section in settings.yaml needs a corresponding class here.
+
 
 class IBKRConfig(BaseModel):
     host: str = "127.0.0.1"
@@ -189,7 +184,9 @@ class DatabaseConfig(BaseModel):
 
     @property
     def async_dsn(self) -> str:
-        return f"postgresql+asyncpg://{self.user}:{self.password}@{self.host}:{self.port}/{self.name}"
+        return (
+            f"postgresql+asyncpg://{self.user}:{self.password}@{self.host}:{self.port}/{self.name}"
+        )
 
 
 class PolygonConfig(BaseModel):
@@ -240,13 +237,18 @@ class RiskConfig(BaseModel):
 
 
 class SizingConfig(BaseModel):
-    streak_scale: dict = Field(default_factory=lambda: {
-        "loss_2": 0.75, "loss_3": 0.50, "loss_4_plus": 0.25,
-        "win_3": 1.00, "win_5_plus": 1.25
-    })
-    drawdown_ladder: dict = Field(default_factory=lambda: {
-        "pct_5": 0.75, "pct_8": 0.50, "pct_10": 0, "pct_15": -1
-    })
+    streak_scale: dict = Field(
+        default_factory=lambda: {
+            "loss_2": 0.75,
+            "loss_3": 0.50,
+            "loss_4_plus": 0.25,
+            "win_3": 1.00,
+            "win_5_plus": 1.25,
+        }
+    )
+    drawdown_ladder: dict = Field(
+        default_factory=lambda: {"pct_5": 0.75, "pct_8": 0.50, "pct_10": 0, "pct_15": -1}
+    )
 
     model_config = {"frozen": False}
 
@@ -321,7 +323,9 @@ class RegimeConfig(BaseModel):
 
     @model_validator(mode="after")
     def check_vix_percentiles(self):
-        if not (self.vix_low_vol_percentile < self.vix_high_vol_percentile < self.vix_crisis_percentile):
+        if not (
+            self.vix_low_vol_percentile < self.vix_high_vol_percentile < self.vix_crisis_percentile
+        ):
             raise ValueError(
                 f"VIX percentiles must be in order: "
                 f"low ({self.vix_low_vol_percentile}) < "
@@ -388,6 +392,9 @@ class EarningsConfig(BaseModel):
     force_exit_stocks_days_before: int = Field(default=1, ge=0)
     force_exit_options_days_before: int = Field(default=1, ge=0)
     allow_hold_through_earnings: bool = False
+    # Block new entries this many calendar days before earnings.
+    # Avoids entering a trade that will be forced-exited the next day.
+    entry_blackout_days_before: int = Field(default=2, ge=0)
 
     model_config = {"frozen": False}
 
@@ -440,6 +447,7 @@ class ReversalConfig(BaseModel):
     it fires reversal_info on the DirectionDecision.  These settings control
     what happens next: sizing, DTE window, max concurrent, and thresholds.
     """
+
     enabled: bool = True
     # Raised from 0.40 → 0.55: requires ≥2 independent signals to pass.
     # At 0.40, a single RSI extreme alone could reach threshold; 0.55 forces
@@ -488,6 +496,7 @@ _SENSITIVE_FIELDS = {"password", "api_key", "api_secret", "bot_token"}
 
 # ---- Master settings object ----
 
+
 class Settings:
     """
     Master configuration — loaded once at startup.
@@ -513,8 +522,12 @@ class Settings:
         # Temporary paper-testing escape hatch for strategy validation days.
         # Kept top-level so it is easy to toggle without touching live settings.
         self.paper_test_ignore_fomc: bool = bool(raw.get("paper_test_ignore_fomc", False))
-        self.paper_test_ignore_kill_switch: bool = bool(raw.get("paper_test_ignore_kill_switch", False))
-        self.paper_test_ignore_close_window: bool = bool(raw.get("paper_test_ignore_close_window", False))
+        self.paper_test_ignore_kill_switch: bool = bool(
+            raw.get("paper_test_ignore_kill_switch", False)
+        )
+        self.paper_test_ignore_close_window: bool = bool(
+            raw.get("paper_test_ignore_close_window", False)
+        )
         self.ibkr = IBKRConfig(**raw.get("ibkr", {}))
         self.database = DatabaseConfig(**raw.get("database", {}))
         self.polygon = PolygonConfig(**raw.get("polygon", {}))
