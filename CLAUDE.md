@@ -177,31 +177,39 @@ Lesson from 2026-03-25 SPY PUT: OI=0 contract passed because `has_open_interest_
 
 ## Known Gotchas (things that WILL cause bugs if forgotten)
 
-1. **`market_clock` must be imported explicitly**
+1. **`IBKR:FAIL` in morning briefing does NOT block trading**
+   `pre_market_prep.py` Phase 1 does a TCP socket test to the TWS/Gateway port and
+   reports it in the status line. The actual execution broker is resolved in `run_paper.py`
+   as `settings.broker or ("alpaca" if settings.alpaca.enabled else "ibkr")`. With no
+   `broker:` key in any config and `alpaca.enabled: true` in `settings.base.yaml`, the
+   bot defaults to **Alpaca**. IBKR:FAIL means TWS/Gateway is unreachable — irrelevant
+   unless the config explicitly sets `broker: ibkr`.
+
+2. **`market_clock` must be imported explicitly**
    `from core.clock import market_clock` — it's not a global. Missing import
    causes NameError only at the exact time-window check line, crashing silently.
 
-2. **`db` pool must be initialized before any query**
+3. **`db` pool must be initialized before any query**
    `await db.init()` must be called before any `db.fetch/fetchval/execute`.
    In scripts: check `if not db.is_initialized: await db.init()`.
 
-3. **asyncpg returns `Record` not `dict`**
+4. **asyncpg returns `Record` not `dict`**
    `row["field"]` works, but `row.get("field")` does NOT (no `.get()` method).
    Use `row["field"] if row else None` pattern.
 
-4. **yfinance is sync; wrap in `asyncio.to_thread`**
+5. **yfinance is sync; wrap in `asyncio.to_thread`**
    `historical.py` uses `asyncio.to_thread(yf.download, ...)` — never call
    yfinance directly in an async function without this wrapper.
 
-5. **IBKR client_id conflicts crash the connection**
+6. **IBKR client_id conflicts crash the connection**
    Pre-market prep uses `client_id: 2`, main trading loop uses `client_id: 10`.
    Never run two scripts with the same client_id simultaneously.
 
-6. **Polygon rate limit: 5 req/min free tier**
+7. **Polygon rate limit: 5 req/min free tier**
    Add `await asyncio.sleep(12)` between sequential calls.
    Batch requests where possible.
 
-7. **`options_mode: aggressive` changes strike selection**
+8. **`options_mode: aggressive` changes strike selection**
    In aggressive mode, delta range shifts to 0.35–0.55 (vs 0.30–0.50 default).
    This is set in YAML, not code.
 
