@@ -22,28 +22,35 @@ Files traced directly:
 - `db/schema.sql`
 - selected tests in `tests/unit/*`
 
-The important conclusion is simple:
+**NOTE — updated 2026-03-25: the conclusion below was accurate as of 2026-03-21 but is now
+stale. The live entry path was migrated back to `engine/scan_cycle.py`. See the corrected
+section below.**
 
-1. The active runtime is no longer the older `engine/scan_cycle.py` pipeline.
-2. The active runtime is the newer clean-slate options lane under `engines/options/*`.
-3. The repo still contains the older pipeline, older tests, and older assumptions, which now create logic drift.
+The original 2026-03-21 conclusion (crossed out — no longer accurate):
+
+> 1. ~~The active runtime is no longer the older `engine/scan_cycle.py` pipeline.~~
+> 2. ~~The active runtime is the newer clean-slate options lane under `engines/options/*`.~~
+> 3. ~~The repo still contains the older pipeline, older tests, and older assumptions, which now create logic drift.~~
 
 ## What Is Actually Live Today
 
-The live path is:
+**Updated 2026-03-25.**
+
+The live entry path is `engine/scan_cycle.py` via `run_canonical_scan_cycle`:
 
 1. `scripts/scheduler.py` starts the day, runs pre-market prep, then launches `scripts/run_paper.py`.
 2. `scripts/run_paper.py` only allows `trade_mode == "options"`.
-3. `run_paper` builds entries through `options_orchestrator.build_scan()` and `options_orchestrator.trading.execute_entry()`.
-4. Open positions are monitored by `run_paper` through `options_orchestrator.monitoring` plus `options_orchestrator.exits`.
-5. The older `engine/scan_cycle.py` path is still in the repo, but it is not called by `run_paper`.
+3. `run_paper._run_options_scan_cycle()` calls `await run_canonical_scan_cycle(deps)` (line ~1421),
+   which maps to `engine.scan_cycle.run_full_scan_cycle`.
+4. The orchestrator (`engines/options/orchestrator.py`) handles **exits and monitoring only**:
+   `options_orchestrator.monitoring.build_snapshot()` and `options_orchestrator.exits.decide()`.
+   It is NOT called for entries.
 
 Evidence:
 
-- `config/settings.yaml` activates `paper` and `alpaca-options`.
-- `config/settings.alpaca-options.yaml` sets `broker: alpaca` and `trade_mode: options`.
-- `scripts/run_paper.py` rejects non-options mode.
-- `tests/unit/test_scan_cycle_options_thresholds.py` is skipped with the reason that the legacy scan-cycle path is retired from the runtime.
+- `scripts/run_paper.py` imports `run_full_scan_cycle as run_canonical_scan_cycle` from `engine.scan_cycle`.
+- `run_paper._run_options_scan_cycle()` → `await run_canonical_scan_cycle(deps)`.
+- No call to `options_orchestrator.build_scan()` or `options_orchestrator.trading.execute_entry()` in `run_paper.py`.
 
 ## Detailed Current Workflow
 
@@ -109,24 +116,21 @@ Code reference:
 
 ### 4. Current entry workflow
 
-`_run_options_scan_cycle()` is now the active entry workflow.
+**Updated 2026-03-25: this section described the now-retired orchestrator entry path.
+The active entry workflow is `run_canonical_scan_cycle` in `engine/scan_cycle.py`.**
 
-Current behavior:
+`_run_options_scan_cycle()` calls `await run_canonical_scan_cycle(deps)`, which runs the full
+scan-cycle pipeline: Minervini stage checks → freshness gate → signal gate → AI verdict →
+portfolio construction → execution. See `engine/scan_cycle.py` for the current implementation.
 
-1. Query watchlist tickers from `instruments`.
-2. Call `options_orchestrator.build_scan(tickers)`.
-3. If no candidates survive, write a monitoring event and stop.
-4. Build an entry plan from the single top-ranked candidate only.
-5. Build a risk snapshot.
-6. Size the position using:
-   - account value
-   - option ask
-   - a synthetic stop of `mid * 0.75`
-   - spread cost
-   - direction confidence as the regime multiplier
-7. Apply the premium-at-risk cap.
-8. Rebuild the plan with the final contract count.
-9. Execute the order immediately through `options_orchestrator.trading.execute_entry(plan)`.
+~~Original description (stale — describes the retired orchestrator path):~~
+
+~~1. Query watchlist tickers from `instruments`.~~
+~~2. Call `options_orchestrator.build_scan(tickers)`.~~
+~~3. If no candidates survive, write a monitoring event and stop.~~
+~~4. Build an entry plan from the single top-ranked candidate only.~~
+~~5. Build a risk snapshot.~~
+~~9. Execute the order immediately through `options_orchestrator.trading.execute_entry(plan)`.~~
 
 Code reference:
 
@@ -586,4 +590,3 @@ Focused test runs performed during this review:
    - passes
 4. `tests/unit/test_run_paper_option_policy.py`
    - fails because `_fetch_live_option_quote` no longer exists
-

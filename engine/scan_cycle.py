@@ -469,11 +469,12 @@ def _passes_freshness_gate(
     """
     if len(bars) < 22:
         # Not enough history — fail open rather than blocking a valid trade.
-        return True, "insufficient bars — freshness gate skipped"
+        return True, "insufficient bars — freshness gate skipped", {}
 
     lows = [b.low for b in bars]
     highs = [b.high for b in bars]
     closes = [b.close for b in bars]
+    volumes = [b.volume for b in bars]
 
     # Prior 20-bar extreme, excluding today (consistent with backtest's shift(1)).
     # bars[-1] is yesterday's completed bar; bars[-21:-1] are the 20 before that.
@@ -490,33 +491,59 @@ def _passes_freshness_gate(
         (snap_last / prev_close_proxy) - 1.0 if snap_last > 0 and prev_close_proxy > 0 else 0.0
     )
 
+    # Volume ratio: today's snapshot volume vs 20-bar average bar volume.
+    avg_vol_20 = sum(volumes[-21:-1]) / 20.0 if len(volumes) >= 21 else 0.0
+    snap_volume = float(snap.get("volume") or 0.0)
+    volume_ratio = snap_volume / avg_vol_20 if avg_vol_20 > 0 else 0.0
+
     etf_label = "index ETF" if ticker in INDEX_ETF_TICKERS else "stock"
 
     if option_type == OptionType.PUT:
+        # bars_since_event: bars back to most recent close at/below prior_low20.
+        bse = next((i for i, c in enumerate(reversed(closes)) if c <= prior_low20), -1)
+        meta = {
+            "prior_level": prior_low20,
+            "bars_since_event": bse,
+            "intraday_chg": intraday_chg,
+            "volume_ratio": volume_ratio,
+        }
         # Require: at least one of the last max_bars completed closes broke below
         # the 20-day low.  No breakdown = stock is just drifting in Stage 4.
         recent_closes = closes[-max_bars:]
         if not any(c <= prior_low20 for c in recent_closes):
-            return False, (
-                f"stale PUT: no close at/below 20-day low within {max_bars} bars ({etf_label})"
+            return (
+                False,
+                (f"stale PUT: no close at/below 20-day low within {max_bars} bars ({etf_label})"),
+                meta,
             )
         # Require: stock is not strongly up intraday — a PUT on a stock that is
         # surging today burns premium while waiting for direction.
         if intraday_chg > 0.005:
-            return False, (f"PUT freshness blocked: {ticker} up {intraday_chg:.1%} intraday")
-        return True, f"fresh PUT breakdown confirmed ({etf_label}, {max_bars}-bar window)"
+            return False, (f"PUT freshness blocked: {ticker} up {intraday_chg:.1%} intraday"), meta
+        return True, f"fresh PUT breakdown confirmed ({etf_label}, {max_bars}-bar window)", meta
 
     else:  # CALL
+        bse = next((i for i, c in enumerate(reversed(closes)) if c >= prior_high20), -1)
+        meta = {
+            "prior_level": prior_high20,
+            "bars_since_event": bse,
+            "intraday_chg": intraday_chg,
+            "volume_ratio": volume_ratio,
+        }
         recent_closes = closes[-max_bars:]
         if not any(c >= prior_high20 for c in recent_closes):
-            return False, (
-                f"stale CALL: no close at/above 20-day high within {max_bars} bars ({etf_label})"
+            return (
+                False,
+                (f"stale CALL: no close at/above 20-day high within {max_bars} bars ({etf_label})"),
+                meta,
             )
         if intraday_chg < -0.005:
-            return False, (
-                f"CALL freshness blocked: {ticker} down {abs(intraday_chg):.1%} intraday"
+            return (
+                False,
+                (f"CALL freshness blocked: {ticker} down {abs(intraday_chg):.1%} intraday"),
+                meta,
             )
-        return True, f"fresh CALL breakout confirmed ({etf_label}, {max_bars}-bar window)"
+        return True, f"fresh CALL breakout confirmed ({etf_label}, {max_bars}-bar window)", meta
 
 
 def _classify_local_readiness(
@@ -1023,17 +1050,22 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
             option_type = OptionType.CALL if s2_pass else OptionType.PUT
             _is_reversal_trade = False
 
-        # ---- Freshness gate (options mode, non-reversal entries only) ----
-        # Reversal trades are deliberately counter-trend — bypassed unconditionally.
-        if settings.trade_mode == "options" and not _is_reversal_trade:
-            _fresh, _fresh_reason = _passes_freshness_gate(ticker, option_type, bar_list, snap)
-            if not _fresh:
-                logger.info("  %s: freshness gate blocked — %s", ticker, _fresh_reason)
-                scan_summary["freshness_blocked"] = (
-                    int(scan_summary.get("freshness_blocked", 0)) + 1
-                )
-                continue
-            logger.debug("  %s: freshness gate passed — %s", ticker, _fresh_reason)
+        # ---- Freshness gate (options mode) ----
+        # Always compute for telemetry. Gate blocks entry only for non-reversal trades.
+        # Reversal entries are deliberately counter-trend and bypass the block.
+        _fresh_meta: dict = {}
+        if settings.trade_mode == "options":
+            _fresh, _fresh_reason, _fresh_meta = _passes_freshness_gate(
+                ticker, option_type, bar_list, snap
+            )
+            if not _is_reversal_trade:
+                if not _fresh:
+                    logger.info("  %s: freshness gate blocked — %s", ticker, _fresh_reason)
+                    scan_summary["freshness_blocked"] = (
+                        int(scan_summary.get("freshness_blocked", 0)) + 1
+                    )
+                    continue
+                logger.debug("  %s: freshness gate passed — %s", ticker, _fresh_reason)
 
         qualified.append(
             {
@@ -1052,6 +1084,7 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                 "snapshot_price": float(snap.get("last", 0.0) or 0.0),
                 "avg_dollar_volume_20": avg_dollar_volume_20,
                 "is_reversal_trade": _is_reversal_trade,
+                "freshness_meta": _fresh_meta,
             }
         )
 
@@ -1121,6 +1154,15 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                     if _direction_decision and _direction_decision.is_reversal
                     else ""
                 ),
+                # Freshness telemetry — persisted for postmortem analysis.
+                # prior_level: 20-day low (PUT) or high (CALL) at entry time.
+                # bars_since_event: bars back to most recent qualifying close (-1 = none).
+                # entry_intraday_chg: live price vs prior daily close at scan time.
+                # entry_volume_ratio: today's snapshot volume vs 20-bar avg bar volume.
+                "prior_level": candidate.get("freshness_meta", {}).get("prior_level"),
+                "bars_since_event": candidate.get("freshness_meta", {}).get("bars_since_event", -1),
+                "entry_intraday_chg": candidate.get("freshness_meta", {}).get("intraday_chg", 0.0),
+                "entry_volume_ratio": candidate.get("freshness_meta", {}).get("volume_ratio", 0.0),
             },
             signal_time=datetime.now(ET),
         )

@@ -200,7 +200,7 @@ async def test_scan_cycle_skips_live_execution_when_allow_execution_is_false():
                 patch.object(sc, "check_stage4", return_value=(False, ["not bearish"]))
             )
             stack.enter_context(
-                patch("engine.scan_cycle._passes_freshness_gate", return_value=(True, "mocked"))
+                patch("engine.scan_cycle._passes_freshness_gate", return_value=(True, "mocked", {}))
             )
             stack.enter_context(
                 patch.object(sc.execution_broker, "get_positions", AsyncMock(return_value=[]))
@@ -403,7 +403,7 @@ async def test_scan_cycle_pre_execute_hook_blocks_option_execution():
                 patch.object(sc, "check_stage4", return_value=(False, ["not bearish"]))
             )
             stack.enter_context(
-                patch("engine.scan_cycle._passes_freshness_gate", return_value=(True, "mocked"))
+                patch("engine.scan_cycle._passes_freshness_gate", return_value=(True, "mocked", {}))
             )
             stack.enter_context(
                 patch.object(sc.execution_broker, "get_positions", AsyncMock(return_value=[]))
@@ -692,7 +692,7 @@ async def test_scan_cycle_paper_aggressive_uses_mechanical_preflight_instead_of_
                 patch.object(sc, "check_stage4", return_value=(False, ["not bearish"]))
             )
             stack.enter_context(
-                patch("engine.scan_cycle._passes_freshness_gate", return_value=(True, "mocked"))
+                patch("engine.scan_cycle._passes_freshness_gate", return_value=(True, "mocked", {}))
             )
             stack.enter_context(
                 patch.object(sc.execution_broker, "get_positions", AsyncMock(return_value=[]))
@@ -927,7 +927,7 @@ async def test_scan_cycle_normalizes_option_holdings_to_underlying_slots():
                 patch.object(sc, "check_stage4", return_value=(False, ["not bearish"]))
             )
             stack.enter_context(
-                patch("engine.scan_cycle._passes_freshness_gate", return_value=(True, "mocked"))
+                patch("engine.scan_cycle._passes_freshness_gate", return_value=(True, "mocked", {}))
             )
             stack.enter_context(
                 patch.object(
@@ -1356,7 +1356,7 @@ async def test_scan_cycle_enrolls_missing_instrument_into_same_cycle():
                 patch.object(sc, "check_stage4", return_value=(False, ["not bearish"]))
             )
             stack.enter_context(
-                patch("engine.scan_cycle._passes_freshness_gate", return_value=(True, "mocked"))
+                patch("engine.scan_cycle._passes_freshness_gate", return_value=(True, "mocked", {}))
             )
             stack.enter_context(
                 patch.object(sc.execution_broker, "get_positions", AsyncMock(return_value=[]))
@@ -1887,7 +1887,7 @@ async def test_scan_cycle_reports_readiness_partition_invariant():
                 patch.object(sc, "check_stage4", return_value=(False, ["not bearish"]))
             )
             stack.enter_context(
-                patch("engine.scan_cycle._passes_freshness_gate", return_value=(True, "mocked"))
+                patch("engine.scan_cycle._passes_freshness_gate", return_value=(True, "mocked", {}))
             )
             stack.enter_context(
                 patch.object(sc.execution_broker, "get_positions", AsyncMock(return_value=[]))

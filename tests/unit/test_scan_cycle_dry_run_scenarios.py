@@ -278,7 +278,7 @@ async def test_off_hours_dry_run_scenario_matrix(scenario):
             stack.enter_context(patch.object(sc, "check_stage2", return_value=stage2_result))
             stack.enter_context(patch.object(sc, "check_stage4", return_value=stage4_result))
             stack.enter_context(
-                patch("engine.scan_cycle._passes_freshness_gate", return_value=(True, "mocked"))
+                patch("engine.scan_cycle._passes_freshness_gate", return_value=(True, "mocked", {}))
             )
             stack.enter_context(
                 patch.object(sc.execution_broker, "get_positions", AsyncMock(return_value=[]))

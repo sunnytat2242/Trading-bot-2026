@@ -362,9 +362,6 @@ class ScanFilterEngine:
             elif last > prior_20_high:
                 score += 0.08
                 reasons.append("price broke 20-day high (volume not elevated)")
-            elif last >= prior_20_high * 0.97:
-                score += 0.03
-                reasons.append("price approaching 20-day high — no breakout yet")
             else:
                 reasons.append("price has not broken out of 20-day range")
         else:
@@ -389,9 +386,6 @@ class ScanFilterEngine:
             elif last < prior_20_low:
                 score += 0.08
                 reasons.append("price broke 20-day low (volume not elevated)")
-            elif last <= prior_20_low * 1.03:
-                score += 0.03
-                reasons.append("price approaching 20-day low — no breakdown yet")
             else:
                 reasons.append("price has not broken down from 20-day range")
 
