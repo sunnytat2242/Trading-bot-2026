@@ -175,6 +175,20 @@ Lesson from 2026-03-25 SPY PUT: OI=0 contract passed because `has_open_interest_
 
 ---
 
+## Position Sizing: leg parameter
+
+`calculate_position_size(leg=...)` controls the pyramid budget allocation:
+- `"options_entry"` → **1.0** (full budget — options enter a complete position at once)
+- `"stock_entry"` → **1.0** (full budget — stock single-entry, non-pyramid)
+- `"entry_1"` → **0.50** (stock pyramid leg 1 — only for adding to existing stock positions)
+- `"pyramid_2"` → **0.30**, `"pyramid_3"` → **0.20**
+
+Always pass `leg="options_entry"` for options in `scan_cycle.py`.
+**Never pass `leg="entry_1"` for options** — it silently halves the budget, causing 0 contracts
+on expensive underlyings (confirmed: killed META PUT on 2026-03-26 with $92k account).
+
+---
+
 ## Known Gotchas (things that WILL cause bugs if forgotten)
 
 1. **`IBKR:FAIL` in morning briefing does NOT block trading**

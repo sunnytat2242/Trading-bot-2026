@@ -16,27 +16,30 @@ from __future__ import annotations
 import logging
 import math
 from dataclasses import dataclass
-from typing import Optional
 
 from config.settings import settings
-from core.models import Regime
 
 logger = logging.getLogger(__name__)
 
 # Options multiplier (1 contract = 100 shares)
 OPTIONS_MULTIPLIER = 100
 
-# Pyramiding allocation (must sum to 1.0)
+# Pyramiding allocation for stocks (must sum to 1.0 across all legs).
+# Options enter the full position at once — no pyramiding.
+# Unknown legs fall back to 1.0 (full budget) via dict.get default.
 PYRAMID_ALLOCATION = {
-    "entry_1": 0.50,
-    "pyramid_2": 0.30,
-    "pyramid_3": 0.20,
+    "entry_1": 0.50,  # stock pyramid leg 1
+    "pyramid_2": 0.30,  # stock pyramid leg 2
+    "pyramid_3": 0.20,  # stock pyramid leg 3
+    "options_entry": 1.0,  # options: full budget, no pyramiding
+    "stock_entry": 1.0,  # stock single-entry (non-pyramid path)
 }
 
 
 @dataclass
 class PositionSizeResult:
     """Result of position sizing calculation."""
+
     contracts: int
     risk_per_contract: float
     total_risk: float
@@ -46,7 +49,7 @@ class PositionSizeResult:
     regime_multiplier: float
     mode_multiplier: float
     combined_multiplier: float
-    reason: Optional[str] = None  # set when contracts=0
+    reason: str | None = None  # set when contracts=0
 
 
 def calculate_position_size(
@@ -72,16 +75,15 @@ def calculate_position_size(
         regime_multiplier: From regime classifier (0.0 for crisis, 1.0 for trending).
         streak_multiplier: From RiskState.size_multiplier_streak.
         drawdown_multiplier: From drawdown_tracker.get_size_multiplier().
-        leg: Pyramid leg — "entry_1" (50%), "pyramid_2" (30%), "pyramid_3" (20%).
+        leg: Position leg — "options_entry" (100%), "stock_entry" (100%),
+             "entry_1" (50%), "pyramid_2" (30%), "pyramid_3" (20%).
 
     Returns:
         PositionSizeResult with contract count and breakdown.
     """
     # Risk budget: 1% of account (configurable)
     resolved_max_risk_pct = (
-        settings.risk.max_risk_per_trade_pct
-        if max_risk_pct is None
-        else max_risk_pct
+        settings.risk.max_risk_per_trade_pct if max_risk_pct is None else max_risk_pct
     )
     full_risk_budget = account_value * resolved_max_risk_pct
 
@@ -96,7 +98,9 @@ def calculate_position_size(
     # Sanity checks
     if effective_stop <= 0:
         return PositionSizeResult(
-            contracts=0, risk_per_contract=0, total_risk=0,
+            contracts=0,
+            risk_per_contract=0,
+            total_risk=0,
             risk_budget=risk_budget,
             streak_multiplier=streak_multiplier,
             drawdown_multiplier=drawdown_multiplier,
@@ -108,7 +112,9 @@ def calculate_position_size(
 
     if account_value <= 0:
         return PositionSizeResult(
-            contracts=0, risk_per_contract=0, total_risk=0,
+            contracts=0,
+            risk_per_contract=0,
+            total_risk=0,
             risk_budget=0,
             streak_multiplier=streak_multiplier,
             drawdown_multiplier=drawdown_multiplier,

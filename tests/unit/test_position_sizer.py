@@ -1,12 +1,11 @@
 """Tests for risk/position_sizer.py — formula-driven position sizing."""
 
 import pytest
+
 from risk.position_sizer import (
-    cap_contracts_to_premium,
     calculate_position_size,
+    cap_contracts_to_premium,
     max_premium_check,
-    OPTIONS_MULTIPLIER,
-    PYRAMID_ALLOCATION,
 )
 
 
@@ -30,27 +29,39 @@ class TestBasicSizing:
     def test_spread_cost_matters(self):
         """Wider spread should reduce contract count."""
         narrow = calculate_position_size(
-            account_value=100_000, entry_price=5.00, stop_price=3.00,
-            spread_cost=0.05, regime_multiplier=1.0,
+            account_value=100_000,
+            entry_price=5.00,
+            stop_price=3.00,
+            spread_cost=0.05,
+            regime_multiplier=1.0,
         )
         wide = calculate_position_size(
-            account_value=100_000, entry_price=5.00, stop_price=3.00,
-            spread_cost=1.00, regime_multiplier=1.0,
+            account_value=100_000,
+            entry_price=5.00,
+            stop_price=3.00,
+            spread_cost=1.00,
+            regime_multiplier=1.0,
         )
         assert wide.contracts <= narrow.contracts
 
     def test_zero_stop_returns_zero(self):
         result = calculate_position_size(
-            account_value=100_000, entry_price=5.00, stop_price=5.00,
-            spread_cost=0.0, regime_multiplier=1.0,
+            account_value=100_000,
+            entry_price=5.00,
+            stop_price=5.00,
+            spread_cost=0.0,
+            regime_multiplier=1.0,
         )
         assert result.contracts == 0
         assert "effective_stop" in result.reason
 
     def test_zero_account_returns_zero(self):
         result = calculate_position_size(
-            account_value=0, entry_price=5.00, stop_price=3.00,
-            spread_cost=0.10, regime_multiplier=1.0,
+            account_value=0,
+            entry_price=5.00,
+            stop_price=3.00,
+            spread_cost=0.10,
+            regime_multiplier=1.0,
         )
         assert result.contracts == 0
 
@@ -58,23 +69,33 @@ class TestBasicSizing:
 class TestMultipliers:
     def test_regime_crisis_zeros_out(self):
         result = calculate_position_size(
-            account_value=100_000, entry_price=5.00, stop_price=3.00,
-            spread_cost=0.10, regime_multiplier=0.0,
+            account_value=100_000,
+            entry_price=5.00,
+            stop_price=3.00,
+            spread_cost=0.10,
+            regime_multiplier=0.0,
         )
         assert result.contracts == 0
 
     def test_drawdown_paused_zeros_out(self):
         result = calculate_position_size(
-            account_value=100_000, entry_price=5.00, stop_price=3.00,
-            spread_cost=0.10, regime_multiplier=1.0, drawdown_multiplier=0.0,
+            account_value=100_000,
+            entry_price=5.00,
+            stop_price=3.00,
+            spread_cost=0.10,
+            regime_multiplier=1.0,
+            drawdown_multiplier=0.0,
         )
         assert result.contracts == 0
 
     def test_drawdown_overrides_streak(self):
         """When drawdown multiplier < 1.0, streak is ignored."""
         result = calculate_position_size(
-            account_value=100_000, entry_price=5.00, stop_price=3.00,
-            spread_cost=0.10, regime_multiplier=1.0,
+            account_value=100_000,
+            entry_price=5.00,
+            stop_price=3.00,
+            spread_cost=0.10,
+            regime_multiplier=1.0,
             streak_multiplier=1.25,  # winning streak (ignored)
             drawdown_multiplier=0.50,  # 8% drawdown
         )
@@ -83,8 +104,11 @@ class TestMultipliers:
 
     def test_streak_used_when_no_drawdown(self):
         result = calculate_position_size(
-            account_value=100_000, entry_price=5.00, stop_price=3.00,
-            spread_cost=0.10, regime_multiplier=1.0,
+            account_value=100_000,
+            entry_price=5.00,
+            stop_price=3.00,
+            spread_cost=0.10,
+            regime_multiplier=1.0,
             streak_multiplier=0.50,  # losing streak
             drawdown_multiplier=1.0,  # no drawdown
         )
@@ -135,25 +159,86 @@ class TestMultipliers:
 
 
 class TestPyramiding:
+    def test_options_entry_gets_full_budget(self):
+        """Options enter a full position at once — no pyramid split."""
+        result = calculate_position_size(
+            account_value=100_000,
+            entry_price=5.00,
+            stop_price=3.00,
+            spread_cost=0.10,
+            regime_multiplier=1.0,
+            leg="options_entry",
+        )
+        # 100% of full budget: 100k * 0.10 = $10,000
+        assert result.risk_budget == pytest.approx(10_000.0)
+
+    def test_stock_entry_gets_full_budget(self):
+        """Stock single-entry uses full budget (no pyramiding)."""
+        result = calculate_position_size(
+            account_value=100_000,
+            entry_price=5.00,
+            stop_price=3.00,
+            spread_cost=0.10,
+            regime_multiplier=1.0,
+            leg="stock_entry",
+        )
+        assert result.risk_budget == pytest.approx(10_000.0)
+
+    def test_options_entry_gives_more_contracts_than_entry_1(self):
+        """Regression: options_entry must never produce fewer contracts than entry_1."""
+        options = calculate_position_size(
+            account_value=92_000,
+            entry_price=19.42,
+            stop_price=11.65,
+            spread_cost=0.25,
+            regime_multiplier=0.5,
+            leg="options_entry",
+            max_risk_pct=0.02,
+        )
+        pyramid = calculate_position_size(
+            account_value=92_000,
+            entry_price=19.42,
+            stop_price=11.65,
+            spread_cost=0.25,
+            regime_multiplier=0.5,
+            leg="entry_1",
+            max_risk_pct=0.02,
+        )
+        # options_entry should yield >= 1 contract; entry_1 was the bug (0 contracts)
+        assert options.contracts >= 1
+        assert options.contracts > pyramid.contracts
+
     def test_entry_1_gets_50pct(self):
         result = calculate_position_size(
-            account_value=100_000, entry_price=5.00, stop_price=3.00,
-            spread_cost=0.10, regime_multiplier=1.0, leg="entry_1",
+            account_value=100_000,
+            entry_price=5.00,
+            stop_price=3.00,
+            spread_cost=0.10,
+            regime_multiplier=1.0,
+            leg="entry_1",
         )
         # 50% of full budget
         assert result.risk_budget == pytest.approx(5000.0)
 
     def test_pyramid_2_gets_30pct(self):
         result = calculate_position_size(
-            account_value=100_000, entry_price=5.00, stop_price=3.00,
-            spread_cost=0.10, regime_multiplier=1.0, leg="pyramid_2",
+            account_value=100_000,
+            entry_price=5.00,
+            stop_price=3.00,
+            spread_cost=0.10,
+            regime_multiplier=1.0,
+            leg="pyramid_2",
         )
         assert result.risk_budget == pytest.approx(3000.0)
 
     def test_pyramid_3_gets_20pct(self):
         result = calculate_position_size(
-            account_value=100_000, entry_price=5.00, stop_price=3.00,
-            spread_cost=0.10, regime_multiplier=1.0, leg="pyramid_3",
+            account_value=100_000,
+            entry_price=5.00,
+            stop_price=3.00,
+            spread_cost=0.10,
+            regime_multiplier=1.0,
+            leg="pyramid_3",
         )
         assert result.risk_budget == pytest.approx(2000.0)
 
@@ -161,14 +246,18 @@ class TestPyramiding:
 class TestMaxPremiumCheck:
     def test_within_limit(self):
         ok, reason = max_premium_check(
-            contracts=2, entry_price=5.00, account_value=100_000,
+            contracts=2,
+            entry_price=5.00,
+            account_value=100_000,
         )
         # 2 * 5 * 100 = $1000, limit = 100k * 0.08 = $8000
         assert ok
 
     def test_exceeds_limit(self):
         ok, reason = max_premium_check(
-            contracts=50, entry_price=20.00, account_value=100_000,
+            contracts=50,
+            entry_price=20.00,
+            account_value=100_000,
         )
         # 50 * 20 * 100 = $100,000 > $8,000 limit
         assert not ok
@@ -178,7 +267,9 @@ class TestMaxPremiumCheck:
 class TestPremiumCapContractResize:
     def test_keeps_contracts_when_within_premium_cap(self):
         contracts, reason = cap_contracts_to_premium(
-            contracts=10, entry_price=5.00, account_value=100_000,
+            contracts=10,
+            entry_price=5.00,
+            account_value=100_000,
         )
 
         assert contracts == 10
@@ -186,7 +277,9 @@ class TestPremiumCapContractResize:
 
     def test_reduces_contracts_to_fit_premium_cap(self):
         contracts, reason = cap_contracts_to_premium(
-            contracts=39, entry_price=3.38, account_value=95_446.15,
+            contracts=39,
+            entry_price=3.38,
+            account_value=95_446.15,
         )
 
         assert contracts == 22
@@ -194,7 +287,9 @@ class TestPremiumCapContractResize:
 
     def test_returns_zero_when_one_contract_exceeds_premium_cap(self):
         contracts, reason = cap_contracts_to_premium(
-            contracts=3, entry_price=100.00, account_value=10_000,
+            contracts=3,
+            entry_price=100.00,
+            account_value=10_000,
         )
 
         assert contracts == 0

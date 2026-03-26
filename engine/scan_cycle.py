@@ -1746,7 +1746,7 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                     streak_multiplier=risk_state.size_multiplier_streak,
                     drawdown_multiplier=risk_state.size_multiplier_drawdown,
                     mode_multiplier=_mode_mult,
-                    leg="entry_1",
+                    leg="options_entry",
                 )
 
                 if size_result.contracts <= 0:
@@ -1786,7 +1786,7 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                         risk_budget=size_result.risk_budget,
                         ai_conviction=alloc.ai_conviction,
                         allocation_reason=alloc.reason,
-                        leg="entry_1",
+                        leg="options_entry",
                     )
                 )
 
