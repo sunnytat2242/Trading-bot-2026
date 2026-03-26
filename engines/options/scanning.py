@@ -280,12 +280,19 @@ class ScanFilterEngine:
                 )
 
         closes = [float(bar.close) for bar in bars]
+        volumes = [float(bar.volume) for bar in bars]
         last = closes[-1]
         sma_20 = sum(closes[-20:]) / 20
         sma_50 = sum(closes[-50:]) / 50
         five_day_return = (last / closes[-6]) - 1.0 if closes[-6] > 0 else 0.0
-        twenty_day_high = max(closes[-20:])
-        twenty_day_low = min(closes[-20:])
+
+        # Donchian channel: prior 20 days excluding today — a genuine new-high/new-low
+        # signal requires price to cross a level it hasn't seen in 20 sessions.
+        # Volume confirmation (≥1.3x average) distinguishes real breaks from noise.
+        prior_20_high = max(closes[-21:-1]) if len(closes) >= 22 else max(closes[-20:])
+        prior_20_low = min(closes[-21:-1]) if len(closes) >= 22 else min(closes[-20:])
+        vol_20_avg = sum(volumes[-21:-1]) / 20 if len(volumes) >= 22 else sum(volumes[-20:]) / 20
+        vol_surge = volumes[-1] / vol_20_avg if vol_20_avg > 0 else 1.0
 
         score = 0.0
         reasons: list[str] = tape_notes
@@ -306,11 +313,17 @@ class ScanFilterEngine:
                 reasons.append("underlying gained over the last week")
             else:
                 reasons.append("underlying lacks positive 5-day momentum")
-            if last >= twenty_day_high * 0.97:
+            if last > prior_20_high and vol_surge >= 1.3:
                 score += 0.15
-                reasons.append("price is pressing recent highs")
+                reasons.append(f"confirmed breakout above 20-day high ({vol_surge:.1f}x volume)")
+            elif last > prior_20_high:
+                score += 0.08
+                reasons.append("price broke 20-day high (volume not elevated)")
+            elif last >= prior_20_high * 0.97:
+                score += 0.03
+                reasons.append("price approaching 20-day high — no breakout yet")
             else:
-                reasons.append("price is not near a recent breakout zone")
+                reasons.append("price has not broken out of 20-day range")
         else:
             if last < sma_20:
                 score += 0.35
@@ -327,11 +340,17 @@ class ScanFilterEngine:
                 reasons.append("underlying lost over the last week")
             else:
                 reasons.append("underlying lacks negative 5-day momentum")
-            if last <= twenty_day_low * 1.03:
+            if last < prior_20_low and vol_surge >= 1.3:
                 score += 0.15
-                reasons.append("price is pressing recent lows")
+                reasons.append(f"confirmed breakdown below 20-day low ({vol_surge:.1f}x volume)")
+            elif last < prior_20_low:
+                score += 0.08
+                reasons.append("price broke 20-day low (volume not elevated)")
+            elif last <= prior_20_low * 1.03:
+                score += 0.03
+                reasons.append("price approaching 20-day low — no breakdown yet")
             else:
-                reasons.append("price is not near a recent breakdown zone")
+                reasons.append("price has not broken down from 20-day range")
 
         intraday_score, intraday_reasons = self._score_intraday_setup(
             snapshot=snapshot, option_type=option_type

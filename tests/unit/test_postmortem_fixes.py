@@ -287,13 +287,13 @@ async def test_momentum_check_fail_open_on_broker_error():
 
 
 # ===========================================================================
-# Fix #3 — Max one entry per ticker per day
+# Fix #3 — Block open position re-entry + same-day stop-loss re-entry
 # ===========================================================================
 
 
 @pytest.mark.asyncio
-async def test_scan_cycle_skips_when_ticker_already_traded_today():
-    """If ticker was already entered today, the pre-execution hook blocks re-entry."""
+async def test_scan_cycle_skips_when_open_position_exists():
+    """Block re-entry when ticker already has an open position."""
     import scripts.run_paper as rp
 
     original_trade_mode = rp.settings.trade_mode
@@ -306,8 +306,9 @@ async def test_scan_cycle_skips_when_ticker_already_traded_today():
             expiry=date.today(),
             fingerprint={},
         )
+        # First fetchval (open position check) returns 1 — position is open
         with (
-            patch.object(rp.db, "fetchrow", AsyncMock(return_value={"cnt": 1})),
+            patch.object(rp.db, "fetchval", AsyncMock(return_value=1)),
             patch.object(rp, "_check_entry_momentum", new_callable=AsyncMock) as mock_momentum,
         ):
             allowed, reason = await rp._pre_execute_signal(signal, None)
@@ -315,13 +316,13 @@ async def test_scan_cycle_skips_when_ticker_already_traded_today():
         rp.settings.trade_mode = original_trade_mode
 
     assert allowed is False
-    assert "already has 1 trade(s) today" in reason
+    assert "open position" in reason
     mock_momentum.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-async def test_scan_cycle_allows_entry_when_ticker_not_traded_today():
-    """Ticker with no trades today passes the pre-execution re-entry gate."""
+async def test_scan_cycle_skips_when_stop_loss_hit_today():
+    """Block re-entry when ticker hit a stop-loss earlier today (NVDA 2026-03-23 lesson)."""
     import scripts.run_paper as rp
 
     original_trade_mode = rp.settings.trade_mode
@@ -334,8 +335,38 @@ async def test_scan_cycle_allows_entry_when_ticker_not_traded_today():
             expiry=date.today(),
             fingerprint={},
         )
+        # First fetchval (open position) returns 0, second (stop_loss today) returns 1
         with (
-            patch.object(rp.db, "fetchrow", AsyncMock(return_value={"cnt": 0})),
+            patch.object(rp.db, "fetchval", AsyncMock(side_effect=[0, 1])),
+            patch.object(rp, "_check_entry_momentum", new_callable=AsyncMock) as mock_momentum,
+        ):
+            allowed, reason = await rp._pre_execute_signal(signal, None)
+    finally:
+        rp.settings.trade_mode = original_trade_mode
+
+    assert allowed is False
+    assert "stop-loss" in reason
+    mock_momentum.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_scan_cycle_allows_entry_when_no_open_position_and_no_stop_loss_today():
+    """Ticker with no open position and no stop-loss today passes the gate."""
+    import scripts.run_paper as rp
+
+    original_trade_mode = rp.settings.trade_mode
+    rp.settings.trade_mode = "options"
+    try:
+        signal = SimpleNamespace(
+            ticker="NVDA",
+            option_type=OptionType.PUT,
+            strike=175.0,
+            expiry=date.today(),
+            fingerprint={},
+        )
+        # Both fetchval calls return 0 — no open position, no stop-loss today
+        with (
+            patch.object(rp.db, "fetchval", AsyncMock(return_value=0)),
             patch.object(
                 rp, "_check_entry_momentum", AsyncMock(return_value=(True, "momentum ok"))
             ),

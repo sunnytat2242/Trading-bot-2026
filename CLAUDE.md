@@ -108,6 +108,21 @@ Effective min_setup_score = 0.55 × 1.20 = **0.66** for index ETFs.
 Tape confirmation threshold also tighter: **0.3%** (vs 0.5% for stocks).
 Lesson from 2026-03-25 SPY PUT: index passed 0.55 threshold with marginal signals.
 
+### Donchian channel breakout/breakdown replaces proximity check
+Setup score check for "pressing highs/lows" was upgraded to require an actual channel break.
+- **Confirmed** (price crossed 20-day high/low + volume ≥ 1.3x avg): +0.15 (full weight)
+- **Weak break** (price crossed level, volume below threshold): +0.08
+- **Approaching** (within 3% but not crossed): +0.03
+- **No break**: +0.00
+
+Prior 20 days excludes today (`closes[-21:-1]`) so crossing is a genuine new event.
+Volume is compared against the same prior-20-day average — not inflated by the breakout bar itself.
+Both `scanning.py._score_underlying_setup` and `features/technical.py` (ML features) implement this.
+
+`volume_surge_ratio` in `features/technical.py` is also aliased as `volume_surge` — the key
+`scan_cycle.py` confirming-indicators lookup uses. Previously a silent mismatch meant volume
+surge never appeared in confirming indicators.
+
 ### OI bypass when broker returns no OI data
 If Alpaca chain returns `open_interest=None` for all contracts, the `min_open_interest=500`
 filter is bypassed entirely. Fix: require `min_volume * 5` (500) instead of `min_volume`

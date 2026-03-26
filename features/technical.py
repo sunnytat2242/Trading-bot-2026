@@ -20,7 +20,6 @@ Usage:
 from __future__ import annotations
 
 import numpy as np
-from typing import Optional
 
 from core.models import Bar
 
@@ -66,13 +65,16 @@ def compute_technical_features(bars: list[Bar]) -> dict[str, float]:
 
     # EMA alignment score: +1 for each pair in correct order (bullish)
     emas = [features["ema_9"], features["ema_21"], features["ema_50"], features["ema_200"]]
-    features["ema_alignment"] = sum(
-        1 if emas[i] > emas[i + 1] else -1 for i in range(len(emas) - 1)
-    ) / 3.0  # normalized to [-1, 1]
+    features["ema_alignment"] = (
+        sum(1 if emas[i] > emas[i + 1] else -1 for i in range(len(emas) - 1)) / 3.0
+    )  # normalized to [-1, 1]
 
     # Volume surge ratio
+    # NOTE: stored under both keys — "volume_surge_ratio" for scripts/validate_system,
+    # "volume_surge" for scan_cycle confirming-indicators lookup.
     vol_20_avg = np.mean(volumes[-20:])
     features["volume_surge_ratio"] = volumes[-1] / vol_20_avg if vol_20_avg > 0 else 1.0
+    features["volume_surge"] = features["volume_surge_ratio"]
 
     # Price vs MAs
     price = closes[-1]
@@ -83,7 +85,9 @@ def compute_technical_features(bars: list[Bar]) -> dict[str, float]:
     features["atr_14"] = _atr(highs, lows, closes, 14)
     if len(bars) > 20:
         atr_prev = _atr(highs[:-5], lows[:-5], closes[:-5], 14)
-        features["atr_direction"] = (features["atr_14"] - atr_prev) / atr_prev if atr_prev > 0 else 0
+        features["atr_direction"] = (
+            (features["atr_14"] - atr_prev) / atr_prev if atr_prev > 0 else 0
+        )
 
     # ---- Model D: Mean Reversion ----
     bb_upper, bb_lower, bb_mid = _bollinger_bands(closes, 20, 2)
@@ -112,12 +116,32 @@ def compute_technical_features(bars: list[Bar]) -> dict[str, float]:
     features["adx_14"] = _adx(highs, lows, closes, 14)
     features["hurst"] = _hurst_exponent(closes[-60:])  # 60-day lookback per settings
 
+    # ---- Donchian channel breakout/breakdown (20-day) ----
+    # Uses prior 20 bars (excludes today) so crossing the channel is a genuine new event.
+    # volume_confirmed = today's volume >= 1.3x the prior 20-day average.
+    if len(closes) >= 22:
+        prior_20_high = float(np.max(highs[-21:-1]))
+        prior_20_low = float(np.min(lows[-21:-1]))
+        prior_vol_avg = float(np.mean(volumes[-21:-1])) if np.mean(volumes[-21:-1]) > 0 else 1.0
+        vol_confirmed = volumes[-1] >= prior_vol_avg * 1.3
+        features["donchian_upper_20"] = prior_20_high
+        features["donchian_lower_20"] = prior_20_low
+        features["donchian_breakout"] = 1.0 if closes[-1] > prior_20_high and vol_confirmed else 0.0
+        features["donchian_breakdown"] = 1.0 if closes[-1] < prior_20_low and vol_confirmed else 0.0
+        features["donchian_breakout_weak"] = (
+            1.0 if closes[-1] > prior_20_high and not vol_confirmed else 0.0
+        )
+        features["donchian_breakdown_weak"] = (
+            1.0 if closes[-1] < prior_20_low and not vol_confirmed else 0.0
+        )
+
     return features
 
 
 # ================================================================
 # Indicator implementations
 # ================================================================
+
 
 def _ema(data: np.ndarray, period: int) -> float:
     """Exponential moving average — returns latest value."""
@@ -216,7 +240,9 @@ def _atr(highs: np.ndarray, lows: np.ndarray, closes: np.ndarray, period: int) -
     return float(atr)
 
 
-def _bollinger_bands(closes: np.ndarray, period: int, std_mult: float) -> tuple[float, float, float]:
+def _bollinger_bands(
+    closes: np.ndarray, period: int, std_mult: float
+) -> tuple[float, float, float]:
     """Bollinger Bands — upper, lower, middle. Uses sample std (ddof=1)."""
     sma = np.mean(closes[-period:])
     std = np.std(closes[-period:], ddof=1)
@@ -224,8 +250,11 @@ def _bollinger_bands(closes: np.ndarray, period: int, std_mult: float) -> tuple[
 
 
 def _stochastic(
-    highs: np.ndarray, lows: np.ndarray, closes: np.ndarray,
-    k_period: int = 14, d_period: int = 3,
+    highs: np.ndarray,
+    lows: np.ndarray,
+    closes: np.ndarray,
+    k_period: int = 14,
+    d_period: int = 3,
 ) -> tuple[float, float]:
     """
     Stochastic oscillator %K and %D.
@@ -266,7 +295,10 @@ def _stochastic(
 
 
 def _adx(
-    highs: np.ndarray, lows: np.ndarray, closes: np.ndarray, period: int = 14,
+    highs: np.ndarray,
+    lows: np.ndarray,
+    closes: np.ndarray,
+    period: int = 14,
 ) -> float:
     """
     Average Directional Index — measures trend strength (not direction).
@@ -375,7 +407,7 @@ def _hurst_exponent(closes: np.ndarray, max_lag: int = 20) -> float:
 
         rs_for_lag = []
         for chunk_idx in range(n_chunks):
-            chunk = returns[chunk_idx * lag: (chunk_idx + 1) * lag]
+            chunk = returns[chunk_idx * lag : (chunk_idx + 1) * lag]
             mean_chunk = np.mean(chunk)
             cumdev = np.cumsum(chunk - mean_chunk)
             R = np.max(cumdev) - np.min(cumdev)
@@ -398,9 +430,9 @@ def _hurst_exponent(closes: np.ndarray, max_lag: int = 20) -> float:
     sum_x = np.sum(log_lags)
     sum_y = np.sum(log_rs)
     sum_xy = np.sum(log_lags * log_rs)
-    sum_x2 = np.sum(log_lags ** 2)
+    sum_x2 = np.sum(log_lags**2)
 
-    denom = n_pts * sum_x2 - sum_x ** 2
+    denom = n_pts * sum_x2 - sum_x**2
     if denom == 0:
         return 0.5
 

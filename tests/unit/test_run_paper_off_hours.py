@@ -209,8 +209,9 @@ async def test_pre_execute_signal_blocks_same_day_reentry_before_momentum_check(
             expiry=None,
             fingerprint={},
         )
+        # fetchval returns 1 = open position exists
         with (
-            patch.object(rp.db, "fetchrow", AsyncMock(return_value={"cnt": 1})),
+            patch.object(rp.db, "fetchval", AsyncMock(return_value=1)),
             patch.object(rp, "_check_entry_momentum", new_callable=AsyncMock) as mock_momentum,
         ):
             allowed, reason = await rp._pre_execute_signal(signal, None)
@@ -218,7 +219,7 @@ async def test_pre_execute_signal_blocks_same_day_reentry_before_momentum_check(
         rp.settings.trade_mode = original_trade_mode
 
     assert allowed is False
-    assert "already has 1 trade(s) today" in reason
+    assert "open position" in reason
     mock_momentum.assert_not_awaited()
 
 
@@ -236,8 +237,9 @@ async def test_pre_execute_signal_allows_clean_entry_after_momentum_confirmation
             expiry=None,
             fingerprint={},
         )
+        # Both fetchval calls return 0 — no open position, no stop-loss today
         with (
-            patch.object(rp.db, "fetchrow", AsyncMock(return_value={"cnt": 0})),
+            patch.object(rp.db, "fetchval", AsyncMock(return_value=0)),
             patch.object(
                 rp, "_check_entry_momentum", AsyncMock(return_value=(True, "momentum ok"))
             ),
@@ -266,7 +268,7 @@ async def test_pre_execute_signal_records_momentum_block_event():
         )
         option_quote = Mock(strike=651.0, expiry=None)
         with (
-            patch.object(rp.db, "fetchrow", AsyncMock(return_value={"cnt": 0})),
+            patch.object(rp.db, "fetchval", AsyncMock(return_value=0)),
             patch.object(
                 rp,
                 "_check_entry_momentum",
