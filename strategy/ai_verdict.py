@@ -21,7 +21,7 @@ import asyncio
 import json
 import logging
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
 import anthropic
@@ -33,17 +33,22 @@ logger = logging.getLogger(__name__)
 
 APPROVING_RECOMMENDATIONS = {"buy", "strong_buy"}
 
+# Sent at most once per process lifetime so a billing outage doesn't flood Telegram.
+_billing_alert_sent: bool = False
+
 # ---------------------------------------------------------------------------
 # Result dataclass
 # ---------------------------------------------------------------------------
 
+
 @dataclass
 class AIVerdictResult:
     """Structured result from the AI verdict evaluation."""
-    conviction: int = 0              # 0-100
+
+    conviction: int = 0  # 0-100
     recommendation: str = "neutral"  # strong_buy | buy | neutral | avoid
-    reasoning: str = ""              # 2-3 sentence explanation
-    key_risk: str = ""               # single biggest risk
+    reasoning: str = ""  # 2-3 sentence explanation
+    key_risk: str = ""  # single biggest risk
     input_tokens: int = 0
     output_tokens: int = 0
     cost_usd: float = 0.0
@@ -121,6 +126,7 @@ Return JSON exactly like this (no other text):
 # ---------------------------------------------------------------------------
 # Formatting helpers
 # ---------------------------------------------------------------------------
+
 
 def _format_dict(d: dict, indent: int = 0) -> str:
     """Format a dict into readable key: value lines."""
@@ -243,7 +249,7 @@ def _format_options_semantics(trade_context: dict[str, Any] | None) -> str:
 
 def _needs_semantic_retry(
     trade_context: dict[str, Any] | None,
-    result: "AIVerdictResult",
+    result: AIVerdictResult,
 ) -> bool:
     """Detect the known AI failure mode that misreads options semantics."""
     if not trade_context or trade_context.get("trade_mode") != "options":
@@ -301,6 +307,7 @@ def _needs_semantic_retry(
 # JSON parsing with fallback
 # ---------------------------------------------------------------------------
 
+
 def _parse_verdict_json(text: str) -> dict[str, Any]:
     """Parse the verdict JSON from Claude's response, with fallback extraction.
 
@@ -349,17 +356,43 @@ def is_approving_recommendation(recommendation: str | None) -> bool:
     return str(recommendation or "").lower() in APPROVING_RECOMMENDATIONS
 
 
-def is_ai_trade_approved(result: "AIVerdictResult", min_conviction: int) -> bool:
+def is_ai_trade_approved(result: AIVerdictResult, min_conviction: int) -> bool:
     """Return True when conviction and recommendation both approve the trade."""
-    return (
-        result.conviction >= min_conviction
-        and is_approving_recommendation(result.recommendation)
+    return result.conviction >= min_conviction and is_approving_recommendation(
+        result.recommendation
     )
+
+
+# ---------------------------------------------------------------------------
+# Billing failure notifier
+# ---------------------------------------------------------------------------
+
+
+async def _notify_billing_failure(error_detail: str) -> None:
+    """Send a one-time Telegram alert when Claude API billing is exhausted."""
+    global _billing_alert_sent
+    if _billing_alert_sent:
+        return
+    _billing_alert_sent = True
+    try:
+        from monitoring.telegram_alerts import telegram_alerter  # avoid circular import
+
+        await telegram_alerter.send_message(
+            "⚠️ <b>Claude API billing error — AI verdict disabled</b>\n\n"
+            "All trades requiring AI approval are now <b>blocked</b> until the "
+            "balance is topped up.\n\n"
+            f"Error: <code>{error_detail[:300]}</code>\n\n"
+            "Top up at: console.anthropic.com → Billing",
+            alert_type="billing_error",
+        )
+    except Exception:
+        logger.exception("Failed to send billing alert via Telegram")
 
 
 # ---------------------------------------------------------------------------
 # AIVerdict singleton
 # ---------------------------------------------------------------------------
+
 
 class AIVerdict:
     """AI-powered conviction scorer for pre-screened trade signals.
@@ -408,7 +441,9 @@ class AIVerdict:
             if not ok:
                 logger.warning(
                     "AI verdict budget exceeded ($%.2f / $%.2f) — skipping %s",
-                    spent, limit, ticker,
+                    spent,
+                    limit,
+                    ticker,
                 )
                 return AIVerdictResult(
                     conviction=0,
@@ -433,7 +468,8 @@ class AIVerdict:
             earnings_text=_format_earnings(earnings_calendar),
             regime=regime,
             gate_checks_text="\n".join(f"  ✓ {c}" for c in signal_gate_checks)
-                             if signal_gate_checks else "  (none recorded)",
+            if signal_gate_checks
+            else "  (none recorded)",
         )
 
         # ---- Call Claude (sync client in a thread) -----------------------
@@ -446,16 +482,28 @@ class AIVerdict:
                 asyncio.to_thread(self._call_claude, model, max_tokens, user_prompt),
                 timeout=timeout_sec,
             )
-        except asyncio.TimeoutError:
+        except TimeoutError:
             logger.warning(
                 "Claude API call timed out after %.1fs for %s (policy=%s)",
-                timeout_sec, ticker, settings.ai_verdict.ai_unavailable_policy,
+                timeout_sec,
+                ticker,
+                settings.ai_verdict.ai_unavailable_policy,
             )
             return AIVerdictResult(
                 conviction=0,
                 recommendation="avoid",
                 reasoning=f"AI call timed out after {timeout_sec:.1f}s.",
                 key_risk="ai_timeout",
+            )
+        except anthropic.PermissionDeniedError as exc:
+            # 403 from Anthropic = billing issue (credit balance exhausted or key revoked).
+            logger.error("Claude API billing error for %s: %s", ticker, exc)
+            await _notify_billing_failure(str(exc))
+            return AIVerdictResult(
+                conviction=0,
+                recommendation="avoid",
+                reasoning=f"Claude API billing error — trades blocked: {exc}",
+                key_risk="api_billing",
             )
         except Exception as exc:
             logger.exception("Claude API call failed for %s", ticker)
@@ -511,8 +559,8 @@ class AIVerdict:
                 + "\n\nIMPORTANT CORRECTION:\n"
                 + _format_options_semantics(trade_context)
                 + "\n  Re-evaluate using the authoritative mapping above. "
-                  "Do not treat BUY PUT as bullish or contradictory to a bearish thesis. "
-                  "Do not treat BUY CALL as bearish or contradictory to a bullish thesis."
+                "Do not treat BUY PUT as bullish or contradictory to a bearish thesis. "
+                "Do not treat BUY CALL as bearish or contradictory to a bullish thesis."
             )
             try:
                 retry_response = await asyncio.wait_for(
@@ -557,7 +605,10 @@ class AIVerdict:
 
         logger.info(
             "AI verdict for %s: conviction=%d rec=%s cost=$%.4f",
-            ticker, result.conviction, result.recommendation, result.cost_usd,
+            ticker,
+            result.conviction,
+            result.recommendation,
+            result.cost_usd,
         )
         return result
 
