@@ -747,6 +747,14 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
         )
 
     async def send_scan_summary(skipped_reason: str | None = None) -> None:
+        # Only alert when there is something actionable: a trade executed,
+        # or at least one signal survived all mechanical filters (ai_approved).
+        # Silent cycles (all blocked early) generate too much noise.
+        trades_executed = int(scan_summary["trades_executed"])
+        mech_approvals = len(scan_summary.get("ai_approved", []))
+        if trades_executed == 0 and mech_approvals == 0:
+            logger.debug("Suppressing scan summary alert — no actionable signals this cycle")
+            return
         await telegram_alerter.send_scan_summary(
             scanner_count=int(scan_summary["scanner_count"]),
             merged_count=int(scan_summary["merged_count"]),

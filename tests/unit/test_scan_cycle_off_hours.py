@@ -1709,14 +1709,14 @@ async def test_scan_cycle_marks_invalid_bars_as_unavailable():
                     AsyncMock(return_value=123),
                 )
             )
-            stack.enter_context(
+            mock_finish_cycle = stack.enter_context(
                 patch.object(
                     sc.monitoring_state,
                     "finish_scan_cycle",
                     AsyncMock(),
                 )
             )
-            mock_send_summary = stack.enter_context(
+            stack.enter_context(
                 patch.object(
                     sc.telegram_alerter,
                     "send_scan_summary",
@@ -1729,10 +1729,14 @@ async def test_scan_cycle_marks_invalid_bars_as_unavailable():
         sc.regime_classifier._current_regime = original_regime
 
     mock_signal_gate.assert_not_awaited()
-    assert mock_send_summary.await_args.kwargs["priced_count"] == 1
-    assert mock_send_summary.await_args.kwargs["ready_count"] == 0
-    assert mock_send_summary.await_args.kwargs["warming_count"] == 0
-    assert mock_send_summary.await_args.kwargs["unavailable_count"] == 1
+    # Bar-quality counters are tracked in scan_summary passed to finish_scan_cycle
+    # (second positional arg). Telegram send_scan_summary is suppressed when there
+    # are no actionable signals, so we verify via the always-fired finish_scan_cycle.
+    finished_summary = mock_finish_cycle.await_args.args[1]
+    assert finished_summary["priced_count"] == 1
+    assert finished_summary["ready_count"] == 0
+    assert finished_summary["warming_count"] == 0
+    assert finished_summary["unavailable_count"] == 1
 
 
 @pytest.mark.asyncio

@@ -53,6 +53,7 @@ SCENARIOS = [
         "stage": "no_candidates",
         "expected_reason": "No candidates were available for this cycle.",
         "expected_trades_allocated": 0,
+        "expect_telegram_summary": False,  # suppressed: no ai_approved, no trades
     },
     {
         "name": "stocks_no_minervini_matches",
@@ -61,6 +62,7 @@ SCENARIOS = [
         "stage": "no_qualified",
         "expected_reason": "No candidates had a clear Minervini directional thesis (S2 or S4).",
         "expected_trades_allocated": 0,
+        "expect_telegram_summary": False,  # suppressed: no ai_approved, no trades
     },
     {
         "name": "stocks_gate_blocks_all",
@@ -69,6 +71,7 @@ SCENARIOS = [
         "stage": "gate_blocked",
         "expected_reason": "No signals passed the mechanical gate.",
         "expected_trades_allocated": 0,
+        "expect_telegram_summary": False,  # suppressed: AI never ran, ai_approved=[]
     },
     {
         "name": "stocks_ai_rejects_all",
@@ -77,6 +80,7 @@ SCENARIOS = [
         "stage": "ai_rejected",
         "expected_reason": "AI did not approve any gated signals.",
         "expected_trades_allocated": 0,
+        "expect_telegram_summary": False,  # suppressed: AI rejected all, ai_approved=[]
     },
     {
         "name": "stocks_macro_blocks_all",
@@ -86,6 +90,7 @@ SCENARIOS = [
         "expected_reason": "Macro filter blocked all AI-approved signals.",
         "direction_setup": "stage4",
         "expected_trades_allocated": 0,
+        "expect_telegram_summary": True,  # AI approved signals → actionable (macro blocked them)
     },
     {
         "name": "stocks_allocated_but_execution_disabled",
@@ -94,6 +99,7 @@ SCENARIOS = [
         "stage": "allocated_off_hours",
         "expected_reason": "Execution disabled in off-hours test mode.",
         "expected_trades_allocated": 1,
+        "expect_telegram_summary": True,  # trade allocated → actionable
     },
     {
         "name": "options_aggressive_no_candidates",
@@ -102,6 +108,7 @@ SCENARIOS = [
         "stage": "no_candidates",
         "expected_reason": "No candidates were available for this cycle.",
         "expected_trades_allocated": 0,
+        "expect_telegram_summary": False,  # suppressed: no candidates at all
     },
     {
         "name": "options_aggressive_allocated_but_execution_disabled",
@@ -111,6 +118,7 @@ SCENARIOS = [
         "expected_reason": "Execution disabled in off-hours test mode.",
         "ai_conviction": 62,
         "expected_trades_allocated": 1,
+        "expect_telegram_summary": True,  # trade allocated → actionable
     },
     {
         "name": "options_stable_ai_rejects_all",
@@ -120,6 +128,7 @@ SCENARIOS = [
         "expected_reason": "AI did not approve any gated signals.",
         "ai_conviction": 62,
         "expected_trades_allocated": 0,
+        "expect_telegram_summary": False,  # suppressed: AI rejected all, ai_approved=[]
     },
     {
         "name": "options_stable_allocated_but_execution_disabled",
@@ -129,6 +138,7 @@ SCENARIOS = [
         "expected_reason": "Execution disabled in off-hours test mode.",
         "direction_setup": "stage4",
         "expected_trades_allocated": 1,
+        "expect_telegram_summary": True,  # trade allocated → actionable
     },
 ]
 
@@ -363,12 +373,15 @@ async def test_off_hours_dry_run_scenario_matrix(scenario):
 
     mock_execute.assert_not_awaited()
     deps.fetch_live_option_quote.assert_not_awaited()
-    mock_send_summary.assert_awaited_once()
-    assert mock_send_summary.await_args.kwargs["skipped_reason"] == scenario["expected_reason"]
-    assert (
-        mock_send_summary.await_args.kwargs["trades_allocated"]
-        == scenario["expected_trades_allocated"]
-    )
+    if scenario.get("expect_telegram_summary", True):
+        mock_send_summary.assert_awaited_once()
+        assert mock_send_summary.await_args.kwargs["skipped_reason"] == scenario["expected_reason"]
+        assert (
+            mock_send_summary.await_args.kwargs["trades_allocated"]
+            == scenario["expected_trades_allocated"]
+        )
+    else:
+        mock_send_summary.assert_not_awaited()
     mock_finish_cycle.assert_awaited_once()
     assert mock_finish_cycle.await_args.kwargs["trades_executed_count"] == 0
 

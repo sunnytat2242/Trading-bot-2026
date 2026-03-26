@@ -24,29 +24,29 @@ Usage:
 from __future__ import annotations
 
 import asyncio
-from collections import deque
 import html
 import logging
+from collections import deque
 from datetime import datetime, time, timedelta
-from typing import Any, Optional
+from typing import Any
 from zoneinfo import ZoneInfo
 
 import telegram
 
 from config.settings import settings
-from core.events import event_bus, EventType
 from core.clock import market_clock
+from core.events import EventType, event_bus
 from monitoring.db_queries import monitoring_queries
 from monitoring.reporting import (
     ScanSummaryView,
     format_operator_snapshot,
-    render_position_heartbeat,
     render_open_positions_block,
+    render_position_heartbeat,
     render_scan_summary,
     render_shutdown_message,
     render_startup_message,
 )
-from monitoring.service_health import OperatorSnapshot, monitoring_state
+from monitoring.service_health import monitoring_state
 
 logger = logging.getLogger(__name__)
 
@@ -59,7 +59,7 @@ RATE_LIMIT_SECONDS = 60
 HEALTH_CHECK_INTERVAL = 300  # 5 minutes
 
 # Position heartbeat interval during market hours (seconds)
-POSITION_HEARTBEAT_INTERVAL = 900  # 15 minutes
+POSITION_HEARTBEAT_INTERVAL = 3600  # 60 minutes
 
 # Data gap threshold: alert if no bars collected for this many minutes
 DATA_GAP_THRESHOLD_MIN = 15
@@ -75,16 +75,17 @@ class TelegramAlerter:
     """
 
     def __init__(self):
-        self._bot: Optional[telegram.Bot] = None
+        self._bot: telegram.Bot | None = None
         self._chat_id: str = ""
         self._enabled: bool = False
-        self._health_task: Optional[asyncio.Task] = None
-        self._position_task: Optional[asyncio.Task] = None
-        self._eod_task: Optional[asyncio.Task] = None
+        self._health_task: asyncio.Task | None = None
+        self._position_task: asyncio.Task | None = None
+        self._eod_task: asyncio.Task | None = None
         self._last_alert_times: dict[str, datetime] = {}
         self._running: bool = False
         self._ai_cycle_history: deque[dict[str, int]] = deque(maxlen=20)
-        self._last_ai_approval_at: Optional[datetime] = None
+        self._last_ai_approval_at: datetime | None = None
+        self._last_known_regime: str | None = None  # suppress restart spam
 
     # ── Lifecycle ─────────────────────────────────────────────────
 
@@ -278,11 +279,13 @@ class TelegramAlerter:
         if approval_mode == "ai" and ai_approved:
             self._last_ai_approval_at = now_et
         if approval_mode == "ai" and ai_evaluated > 0:
-            self._ai_cycle_history.append({
-                "evaluated": ai_evaluated,
-                "timeouts": ai_timeouts,
-                "approved": len(ai_approved),
-            })
+            self._ai_cycle_history.append(
+                {
+                    "evaluated": ai_evaluated,
+                    "timeouts": ai_timeouts,
+                    "approved": len(ai_approved),
+                }
+            )
 
         positions_summary = await self._build_positions_summary()
         msg = render_scan_summary(
@@ -450,6 +453,14 @@ class TelegramAlerter:
             new = data.get("new_regime", "?")
         else:
             old, new = "?", str(data or "?")
+        # Suppress restart spam: only alert when the regime actually changes
+        new_str = str(new)
+        if new_str == self._last_known_regime:
+            logger.debug(
+                "Suppressing regime_changed alert — same regime as before restart (%s)", new_str
+            )
+            return
+        self._last_known_regime = new_str
         msg = (
             f"<b>Market Regime Changed</b>\n"
             f"\n"
@@ -532,7 +543,7 @@ class TelegramAlerter:
             action = "BOUGHT" if is_buy else "SOLD"
 
             # Build contract description
-            if hasattr(contract, 'strike') and contract.strike:
+            if hasattr(contract, "strike") and contract.strike:
                 contract_desc = (
                     f"{contract.symbol} "
                     f"${contract.strike:.0f} "
@@ -665,9 +676,7 @@ class TelegramAlerter:
                     continue
 
                 # Check for data gaps only in workflows that should be writing bars.
-                bars_recent = await monitoring_queries.get_bars_count_since(
-                    DATA_GAP_THRESHOLD_MIN
-                )
+                bars_recent = await monitoring_queries.get_bars_count_since(DATA_GAP_THRESHOLD_MIN)
 
                 if bars_recent == 0:
                     msg = (
@@ -852,7 +861,7 @@ class TelegramAlerter:
                     msg += f"  Worst: {worst['ticker']} ${worst['pnl']:,.2f}\n"
 
             # Individual trade lines
-            msg += f"\n<b>Trade Details:</b>\n"
+            msg += "\n<b>Trade Details:</b>\n"
             for t in trades:
                 pnl = t["pnl"]
                 status = t["status"]
@@ -876,7 +885,7 @@ class TelegramAlerter:
                 )
 
         else:
-            msg += f"\n<i>No trades today (Phase 1: data collection)</i>\n"
+            msg += "\n<i>No trades today (Phase 1: data collection)</i>\n"
 
         # ── Part 3: Open Positions ──
         open_positions = await monitoring_queries.get_open_positions()
@@ -911,16 +920,16 @@ class TelegramAlerter:
             cycle_meta = latest_cycle.get("metadata") or {}
             approval_mode = str(cycle_meta.get("approval_mode", "ai") or "ai")
             approval_label = (
-                "Mechanical preflight"
-                if approval_mode == "mechanical_options"
-                else "AI"
+                "Mechanical preflight" if approval_mode == "mechanical_options" else "AI"
             )
             source_counts = cycle_meta.get("source_bucket_counts") or {}
             source_line = ""
             if source_counts:
-                source_line = "  Sources " + " | ".join(
-                    f"{label} {count}" for label, count in source_counts.items()
-                ) + "\n"
+                source_line = (
+                    "  Sources "
+                    + " | ".join(f"{label} {count}" for label, count in source_counts.items())
+                    + "\n"
+                )
             ai_queue_line = (
                 f"{approval_label} queue {cycle_meta.get('ai_queue_count', 0)}/"
                 f"{cycle_meta.get('ai_queue_cap', 0)} | "
@@ -956,7 +965,7 @@ class TelegramAlerter:
             actions.append("Risk events — run eod_report.py for details")
 
         if actions:
-            msg += f"\n\n<b>Action needed:</b>\n"
+            msg += "\n\n<b>Action needed:</b>\n"
             for a in actions:
                 msg += f"  - {a}\n"
 
