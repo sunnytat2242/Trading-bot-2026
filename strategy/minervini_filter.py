@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import logging
 import math
-from typing import Optional
 
 from core.models import Bar
 
@@ -27,8 +26,15 @@ logger = logging.getLogger(__name__)
 # Minimum bars needed: 252 (for 52-week high/low) + 200 MA warmup
 MIN_BARS = 252
 
+# Tolerance for 200 MA slope direction.
+# Allows up to 0.5%/month drift before blocking a stage classification.
+# Captures stocks where the 200 MA is nearly flat from lingering prior-trend
+# momentum (e.g. AMZN +0.3%, BA +0.4%) while still blocking stocks with a
+# genuinely contradictory structural trend (>0.5%/month ≈ >6%/yr).
+_MA200_SLOPE_TOLERANCE: float = 0.005
 
-def _sma(closes: list[float], period: int) -> Optional[float]:
+
+def _sma(closes: list[float], period: int) -> float | None:
     """Simple moving average of the last `period` values."""
     if len(closes) < period:
         return None
@@ -81,29 +87,27 @@ def check_stage2(bars: list[Bar]) -> tuple[bool, list[str]]:
     if ma150 <= ma200:
         failures.append(f"150 MA {ma150:.2f} <= 200 MA {ma200:.2f}")
 
-    # 3. 200 MA trending up (current > 1 month ago)
-    if ma200 <= ma200_month_ago:
+    # 3. 200 MA not declining too fast (allow up to 0.5%/month residual slope)
+    if ma200 < ma200_month_ago * (1 - _MA200_SLOPE_TOLERANCE):
         failures.append(
-            f"200 MA not trending up: {ma200:.2f} <= {ma200_month_ago:.2f} (1mo ago)"
+            f"200 MA declining: {ma200:.2f} < {ma200_month_ago:.2f} × {1 - _MA200_SLOPE_TOLERANCE:.3f} (1mo ago)"
         )
 
     # 4. Price at least 30% above 52-week low
     pct_above_low = (price - week52_low) / week52_low if week52_low > 0 else 0
     if pct_above_low < 0.30:
-        failures.append(
-            f"price only {pct_above_low:.1%} above 52w low {week52_low:.2f} (need 30%)"
-        )
+        failures.append(f"price only {pct_above_low:.1%} above 52w low {week52_low:.2f} (need 30%)")
 
     # 5. Price within 25% of 52-week high
     pct_below_high = (week52_high - price) / week52_high if week52_high > 0 else 0
     if pct_below_high > 0.25:
-        failures.append(
-            f"price {pct_below_high:.1%} below 52w high {week52_high:.2f} (max 25%)"
-        )
+        failures.append(f"price {pct_below_high:.1%} below 52w high {week52_high:.2f} (max 25%)")
 
     passed = len(failures) == 0
     if passed:
-        logger.debug(f"Stage 2 PASS: price={price:.2f} ma50={ma50:.2f} ma150={ma150:.2f} ma200={ma200:.2f}")
+        logger.debug(
+            f"Stage 2 PASS: price={price:.2f} ma50={ma50:.2f} ma150={ma150:.2f} ma200={ma200:.2f}"
+        )
     else:
         logger.debug(f"Stage 2 FAIL: {failures}")
 
@@ -153,25 +157,21 @@ def check_stage4(bars: list[Bar]) -> tuple[bool, list[str]]:
     if ma150 >= ma200:
         failures.append(f"150 MA {ma150:.2f} >= 200 MA {ma200:.2f}")
 
-    # 3. 200 MA trending down
-    if ma200 >= ma200_month_ago:
+    # 3. 200 MA not rising too fast (allow up to 0.5%/month residual slope)
+    if ma200 > ma200_month_ago * (1 + _MA200_SLOPE_TOLERANCE):
         failures.append(
-            f"200 MA not trending down: {ma200:.2f} >= {ma200_month_ago:.2f} (1mo ago)"
+            f"200 MA rising: {ma200:.2f} > {ma200_month_ago:.2f} × {1 + _MA200_SLOPE_TOLERANCE:.3f} (1mo ago)"
         )
 
     # 4. Price within 30% of 52-week low (close to lows)
     pct_above_low = (price - week52_low) / week52_low if week52_low > 0 else 0
     if pct_above_low > 0.30:
-        failures.append(
-            f"price {pct_above_low:.1%} above 52w low (need within 30%)"
-        )
+        failures.append(f"price {pct_above_low:.1%} above 52w low (need within 30%)")
 
     # 5. Price at least 25% below 52-week high
     pct_below_high = (week52_high - price) / week52_high if week52_high > 0 else 0
     if pct_below_high < 0.25:
-        failures.append(
-            f"price only {pct_below_high:.1%} below 52w high (need 25%+)"
-        )
+        failures.append(f"price only {pct_below_high:.1%} below 52w high (need 25%+)")
 
     passed = len(failures) == 0
     if passed:

@@ -83,6 +83,23 @@ Opposite-direction gaps PASS THROUGH — they support the reversal thesis.
 Options expire same day (0-DTE focus). `max_hold_days_options: 0` in YAML.
 Stocks use `max_hold_days_stocks: 20`.
 
+### 200 MA slope tolerance: ±0.5%/month for Minervini Stage 2/4
+The strict "200 MA must be trending up/down" check is relaxed by `_MA200_SLOPE_TOLERANCE = 0.005`
+in `strategy/minervini_filter.py`.
+
+- **Stage 4 (PUT entries)**: passes if `ma200 ≤ ma200_month_ago × 1.005` (rising ≤ 0.5%/mo).
+  Stocks where the 200 MA has barely risen from prior uptrend momentum still qualify.
+- **Stage 2 (CALL entries)**: passes if `ma200 ≥ ma200_month_ago × 0.995` (declining ≤ 0.5%/mo).
+  A flat or marginally declining 200 MA no longer blocks call entries — this is a deliberate relaxation.
+
+**Why**: +0.5%/month ≈ +6%/year is still effectively flat. +1%/month ≈ +12%/year is a real structural
+bull trend that contradicts the Stage 4 thesis — those are blocked. Example calibration:
+AMZN +0.3%, BA +0.4% → pass | TSLA +1.8%, AVGO +3.1% → blocked.
+
+**Comparison window**: `ma200_month_ago = _sma(closes[:-22], 200)` (22 trading days ≈ 1 month).
+When `len(closes) < 222`, falls back to `ma200_month_ago = ma200` — slope condition trivially passes
+(this code path is unreachable in practice since `MIN_BARS = 252` guards entry to the function).
+
 ### Briefing S/R levels: floor pivot from Polygon /prev
 DB bars are often stale after bot restarts. S/R is computed from fresh
 Polygon `/prev` OHLC using classic floor pivot: `pivot=(H+L+C)/3`, `R1=2p-L`, `S1=2p-H`.
