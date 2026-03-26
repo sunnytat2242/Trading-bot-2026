@@ -16,7 +16,7 @@ from .models import (
 )
 
 
-def _compute_hv(closes: list[float], *, window: int = 20) -> float:
+def compute_hv(closes: list[float], *, window: int = 20) -> float:
     """Return annualised historical volatility from the last `window` daily closes.
 
     Uses log returns.  Returns 0.0 if there is insufficient data.
@@ -397,7 +397,7 @@ class ScanFilterEngine:
 
         # 20-day historical volatility (annualised) — used by _filter_chain
         # to reject contracts where IV is elevated relative to recent realised vol.
-        hv_20 = _compute_hv(closes, window=20)
+        hv_20 = compute_hv(closes, window=20)
 
         return round(score, 4), reasons, hv_20
 

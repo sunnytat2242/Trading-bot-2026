@@ -350,6 +350,7 @@ async def test_scan_cycle_pre_execute_hook_blocks_option_execution():
                 open_interest=1000,
                 spread_pct=0.02,
                 dte=21,
+                implied_vol=0.0,
             )
         ),
         logger=logger,
@@ -1074,6 +1075,7 @@ async def test_scan_cycle_skips_option_execution_when_total_premium_cap_would_be
                 open_interest=1000,
                 spread_pct=0.02,
                 dte=21,
+                implied_vol=0.0,
             )
         ),
         logger=logger,

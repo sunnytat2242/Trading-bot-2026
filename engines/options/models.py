@@ -155,6 +155,9 @@ class MonitoredPosition:
     # True when this position was entered as a counter-trend reversal trade.
     # Used by ExitStrategy to apply tighter TP/SL thresholds.
     is_reversal_trade: bool = False
+    # Calendar days since entry — populated from trades.entry_time.
+    # Used by ExitStrategy for the time stop ("kill theta bleeders").
+    holding_days: int = 0
 
 
 @dataclass(frozen=True)

@@ -20,6 +20,7 @@ from data.market import market_data_provider
 from db.connection import db
 from engines.options.direction import DirectionEngine
 from engines.options.models import INDEX_ETF_TICKERS, MarketBias
+from engines.options.scanning import compute_hv as _compute_hv
 from execution.models import ExecutionIntent
 from execution.pyramid_manager import pyramid_manager
 from execution.reconciliation import broker_identity
@@ -433,6 +434,9 @@ async def _prepare_priced_tickers_for_scan(
 # a macro bet on SPY/QQQ/IWM must be anchored to a confirmed recent move.
 _FRESHNESS_MAX_BARS_STOCK = 4
 _FRESHNESS_MAX_BARS_ETF = 2
+# IV expensiveness gate: reject a contract when its implied vol exceeds HV20
+# by this multiple.  Matches FilterThresholds.max_iv_over_hv in scanning.py.
+_MAX_IV_OVER_HV: float = 1.5
 
 
 def _passes_freshness_gate(
@@ -1114,6 +1118,8 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
         ticker = candidate["snap"]["ticker"]
         price = candidate["snap"].get("last", 0.0)
         features = candidate["features"]
+        _sig_closes = [b.close for b in candidate["bars"]]
+        _sig_hv20 = _compute_hv(_sig_closes)
 
         sig = Signal(
             instrument_id=candidate.get("instrument_id", 0),
@@ -1163,6 +1169,9 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                 "bars_since_event": candidate.get("freshness_meta", {}).get("bars_since_event", -1),
                 "entry_intraday_chg": candidate.get("freshness_meta", {}).get("intraday_chg", 0.0),
                 "entry_volume_ratio": candidate.get("freshness_meta", {}).get("volume_ratio", 0.0),
+                # 20-day historical volatility (annualised) at signal time.
+                # Used at contract selection to reject IV-expensive options.
+                "hv_20": _sig_hv20,
             },
             signal_time=datetime.now(ET),
         )
@@ -1306,6 +1315,29 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                             "recommendation": "avoid",
                             "reason": "no tradable live option contract/quote",
                             "key_risk": "contract_unavailable",
+                        }
+                    )
+                    continue
+                _hv20 = float(sig.fingerprint.get("hv_20") or 0.0)
+                if _hv20 > 0 and option_quote.implied_vol > _hv20 * _MAX_IV_OVER_HV:
+                    logger.info(
+                        "  MECH REJECT: %s — IV too expensive (IV=%.0f%% > %.1fx HV20=%.0f%%)",
+                        sig.ticker,
+                        option_quote.implied_vol * 100,
+                        _MAX_IV_OVER_HV,
+                        _hv20 * 100,
+                    )
+                    ai_rejected_items.append(
+                        {
+                            "ticker": sig.ticker,
+                            "direction": sig.resolved_thesis_direction.name,
+                            "conviction": 0,
+                            "recommendation": "avoid",
+                            "reason": (
+                                f"IV too expensive: {option_quote.implied_vol:.0%} > "
+                                f"{_MAX_IV_OVER_HV}x HV20 ({_hv20:.0%})"
+                            ),
+                            "key_risk": "iv_expensiveness",
                         }
                     )
                     continue
@@ -1675,6 +1707,17 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                     option_quote = preflight_option_quote_lookup.get(sig.ticker)
                 if not option_quote:
                     logger.warning(f"  SKIP {sig.ticker}: could not get live option quote")
+                    continue
+
+                _hv20 = float(sig.fingerprint.get("hv_20") or 0.0)
+                if _hv20 > 0 and option_quote.implied_vol > _hv20 * _MAX_IV_OVER_HV:
+                    logger.info(
+                        "  SKIP %s: IV too expensive (IV=%.0f%% > %.1fx HV20=%.0f%%)",
+                        sig.ticker,
+                        option_quote.implied_vol * 100,
+                        _MAX_IV_OVER_HV,
+                        _hv20 * 100,
+                    )
                     continue
 
                 if deps.pre_execute_signal is not None:

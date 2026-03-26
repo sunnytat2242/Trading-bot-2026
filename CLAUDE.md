@@ -143,6 +143,22 @@ Test overlap subtlety: bars[-2:] through bars[-4:] appear in BOTH `recent_closes
 `lows[-21:-1]`. A breakdown bar in that window drags `prior_low20` down to its low — so
 `close <= prior_low20` only holds when `close == low` at that bar. Tests use `_make_bar(X, low=X)`.
 
+### Time stop: kill theta bleeders
+Exit if `holding_days >= time_stop_days AND unrealized_pnl_pct < time_stop_min_gain_pct`.
+Defined in `OptionsModePolicy`: aggressive=10d/10%, stable=14d/10%.
+`ExitRules` carries the values; `ExitStrategy.decide()` enforces them. `run_paper.py` builds
+a policy-aware `ExitStrategy` before the monitoring loop from the active policy.
+`holding_days` is computed in `MonitoringEngine.build_snapshot()` from `trades.entry_time`.
+
+### IV expensiveness filter: reject contracts priced above 1.5x HV20
+Buying overpriced IV is a structural edge killer — paying 1.5x HV20 means the market
+expects more movement than the stock has historically delivered.
+At contract selection in `engine/scan_cycle.py`, after `fetch_live_option_quote`:
+`if option_quote.implied_vol > hv_20 * _MAX_IV_OVER_HV (1.5)` → skip.
+`hv_20` is computed from the prior 20-bar log returns and stored in the signal fingerprint
+during the signal-building loop. Both the mechanical-pre-AI path and the AI execution path
+enforce the check. The check is silently bypassed if `hv_20 == 0` (insufficient bars).
+
 ### OI bypass when broker returns no OI data
 If Alpaca chain returns `open_interest=None` for all contracts, the `min_open_interest=500`
 filter is bypassed entirely. Fix: require `min_volume * 5` (500) instead of `min_volume`

@@ -56,6 +56,7 @@ from db.connection import db
 from engine.scan_cycle import ScanCycleDependencies
 from engine.scan_cycle import run_full_scan_cycle as run_canonical_scan_cycle
 from engines.options import options_orchestrator
+from engines.options.exits import ExitRules, ExitStrategy
 from execution.fill_tracker import fill_tracker
 from execution.order_manager import order_manager
 from execution.reconciliation import (
@@ -682,6 +683,17 @@ async def _monitor_open_option_positions() -> None:
             f"(next interval={_current_monitor_interval}s)"
         )
 
+        # Build a policy-aware ExitStrategy so the time stop threshold comes from
+        # the active OptionsModePolicy (aggressive=10d, stable=14d) rather than
+        # the default-disabled ExitRules defaults.
+        _active_policy = resolve_options_policy(settings_obj=settings)
+        _exit_strategy = ExitStrategy(
+            ExitRules(
+                time_stop_days=_active_policy.time_stop_days,
+                time_stop_min_gain_pct=_active_policy.time_stop_min_gain_pct,
+            )
+        )
+
         for trade_row in managed_open_trades:
             trade_id = trade_row["trade_id"]
             ticker = trade_row["ticker"]
@@ -806,8 +818,9 @@ async def _monitor_open_option_positions() -> None:
                     bid=float(matching_snapshot.bid),
                     ask=float(matching_snapshot.ask),
                     trend_reversal=trend_reversal,
+                    entry_time=trade_row["entry_time"],
                 )
-                exit_decision = options_orchestrator.exits.decide(position_view)
+                exit_decision = _exit_strategy.decide(position_view)
                 if exit_decision.action == "exit":
                     logger.warning(
                         "[monitor] EXIT decision: trade_id=%s %s reason=%s pnl=%.1f%% dte=%s spread=%.1f%%",

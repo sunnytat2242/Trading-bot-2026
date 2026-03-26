@@ -23,6 +23,7 @@ class MonitoringEngine:
         ask: float,
         trend_reversal: bool = False,
         is_reversal_trade: bool = False,
+        entry_time: datetime | None = None,
     ) -> MonitoredPosition:
         pnl_pct = 0.0
         if entry_price > 0:
@@ -30,6 +31,9 @@ class MonitoringEngine:
         mid = current_price if current_price > 0 else (bid + ask) / 2
         spread_pct = ((ask - bid) / mid) if mid > 0 and ask >= bid else float("inf")
         dte = (expiry - quote_time.date()).days
+        holding_days = 0
+        if entry_time is not None:
+            holding_days = max(0, (quote_time.date() - entry_time.date()).days)
         return MonitoredPosition(
             trade_id=trade_id,
             ticker=ticker,
@@ -46,4 +50,5 @@ class MonitoringEngine:
             spread_pct=spread_pct,
             trend_reversal=trend_reversal,
             is_reversal_trade=is_reversal_trade,
+            holding_days=holding_days,
         )

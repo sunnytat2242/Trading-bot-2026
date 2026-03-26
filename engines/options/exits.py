@@ -18,6 +18,11 @@ class ExitRules:
     reversal_take_profit_pct: float = 0.50
     reversal_stop_loss_pct: float = 0.25
     reversal_min_dte_exit: int = 2
+    # Time stop: kill theta bleeders that haven't moved enough after N days.
+    # Exit if holding_days >= time_stop_days AND unrealized_pnl < time_stop_min_gain_pct.
+    # 0 disables the check (default — must be set from active OptionsModePolicy).
+    time_stop_days: int = 0
+    time_stop_min_gain_pct: float = 0.0
 
 
 class ExitStrategy:
@@ -43,6 +48,21 @@ class ExitStrategy:
             return ExitDecision(action="exit", reason="stop_loss", confidence=0.95)
         if position.dte <= min_dte:
             return ExitDecision(action="exit", reason="low_dte", confidence=0.90)
+
+        # Time stop: exit theta bleeders that are stuck after N days without
+        # sufficient gain.  Only fires when time_stop_days > 0 (set from policy).
+        if (
+            self._rules.time_stop_days > 0
+            and position.holding_days >= self._rules.time_stop_days
+            and position.unrealized_pnl_pct < self._rules.time_stop_min_gain_pct
+        ):
+            return ExitDecision(
+                action="exit",
+                reason=f"time_stop ({position.holding_days}d held, "
+                f"{position.unrealized_pnl_pct:.1%} < {self._rules.time_stop_min_gain_pct:.0%} threshold)",
+                confidence=0.88,
+            )
+
         if position.spread_pct >= self._rules.max_spread_pct:
             return ExitDecision(action="review", reason="spread_widening", confidence=0.75)
         return ExitDecision(action="hold", reason="within_exit_bounds", confidence=0.80)
