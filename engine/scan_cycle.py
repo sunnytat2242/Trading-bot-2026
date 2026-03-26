@@ -36,7 +36,6 @@ from strategy.macro_filter import macro_filter
 from strategy.minervini_filter import check_stage2, check_stage4
 from strategy.options_policy import (
     OptionsModePolicy,
-    is_aggressive_paper_options_mode,
     resolve_options_policy,
 )
 from strategy.portfolio_constructor import portfolio_constructor
@@ -90,10 +89,10 @@ def _resolve_active_options_position_size_multiplier(
 def _use_mechanical_paper_aggressive_approval(
     options_policy: OptionsModePolicy | None = None,
 ) -> bool:
-    if not is_aggressive_paper_options_mode(settings_obj=settings):
-        return False
-    policy = options_policy or _resolve_active_options_policy()
-    return policy is not None and policy.mode_name == "aggressive"
+    # AI verdict is now enabled in all modes (including aggressive paper trading).
+    # Haiku cost is negligible (~$0.002/call) and the AI gate catches news/earnings
+    # risks the mechanical filters miss.
+    return False
 
 
 def _average_dollar_volume_lookback(

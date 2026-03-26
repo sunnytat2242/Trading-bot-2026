@@ -385,12 +385,7 @@ async def test_off_hours_dry_run_scenario_matrix(scenario):
     mock_finish_cycle.assert_awaited_once()
     assert mock_finish_cycle.await_args.kwargs["trades_executed_count"] == 0
 
-    # Determine whether this scenario uses mechanical approval (paper aggressive options)
-    # rather than AI-based approval.
-    uses_mechanical_approval = (
-        scenario["trade_mode"] == "options" and scenario["options_mode"] == "aggressive"
-    )
-
+    # AI verdict runs in all modes (aggressive and stable).
     if stage in {"no_candidates", "no_qualified"}:
         deps.enrich_candidate.assert_not_awaited()
         mock_signal_gate.assert_not_awaited()
@@ -402,39 +397,20 @@ async def test_off_hours_dry_run_scenario_matrix(scenario):
         mock_ai_evaluate.assert_not_awaited()
         mock_macro_check.assert_not_awaited()
     elif stage == "ai_rejected":
-        if uses_mechanical_approval:
-            # Mechanical approval: no enrichment or AI call
-            deps.enrich_candidate.assert_not_awaited()
-            mock_signal_gate.assert_awaited_once()
-            mock_ai_evaluate.assert_not_awaited()
-            mock_macro_check.assert_not_awaited()
-        else:
-            deps.enrich_candidate.assert_awaited_once()
-            mock_signal_gate.assert_awaited_once()
-            mock_ai_evaluate.assert_awaited_once()
-            mock_macro_check.assert_not_awaited()
+        deps.enrich_candidate.assert_awaited_once()
+        mock_signal_gate.assert_awaited_once()
+        mock_ai_evaluate.assert_awaited_once()
+        mock_macro_check.assert_not_awaited()
     elif stage == "macro_blocked":
-        if uses_mechanical_approval:
-            deps.enrich_candidate.assert_not_awaited()
-            mock_signal_gate.assert_awaited_once()
-            mock_ai_evaluate.assert_not_awaited()
-            mock_macro_check.assert_awaited_once()
-        else:
-            deps.enrich_candidate.assert_awaited_once()
-            mock_signal_gate.assert_awaited_once()
-            mock_ai_evaluate.assert_awaited_once()
-            mock_macro_check.assert_awaited_once()
+        deps.enrich_candidate.assert_awaited_once()
+        mock_signal_gate.assert_awaited_once()
+        mock_ai_evaluate.assert_awaited_once()
+        mock_macro_check.assert_awaited_once()
     elif stage == "allocated_off_hours":
-        if uses_mechanical_approval:
-            deps.enrich_candidate.assert_not_awaited()
-            mock_signal_gate.assert_awaited_once()
-            mock_ai_evaluate.assert_not_awaited()
-            mock_macro_check.assert_awaited_once()
-        else:
-            deps.enrich_candidate.assert_awaited_once()
-            mock_signal_gate.assert_awaited_once()
-            mock_ai_evaluate.assert_awaited_once()
-            mock_macro_check.assert_awaited_once()
+        deps.enrich_candidate.assert_awaited_once()
+        mock_signal_gate.assert_awaited_once()
+        mock_ai_evaluate.assert_awaited_once()
+        mock_macro_check.assert_awaited_once()
 
     if stage == "allocated_off_hours":
         mock_construct.assert_awaited_once()
@@ -446,10 +422,7 @@ async def test_off_hours_dry_run_scenario_matrix(scenario):
         if scenario["trade_mode"] == "options":
             assert gated_signal.direction.name == "LONG"
             assert gated_signal.thesis_direction.name == "SHORT"
-            if (
-                stage in {"ai_rejected", "macro_blocked", "allocated_off_hours"}
-                and not uses_mechanical_approval
-            ):
+            if stage in {"ai_rejected", "macro_blocked", "allocated_off_hours"}:
                 trade_context = mock_ai_evaluate.await_args.kwargs["trade_context"]
                 assert trade_context["thesis_direction"] == "short"
                 assert trade_context["position_side"] == "long"

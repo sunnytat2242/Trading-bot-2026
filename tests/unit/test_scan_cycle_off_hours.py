@@ -227,6 +227,21 @@ async def test_scan_cycle_skips_live_execution_when_allow_execution_is_false():
             )
             stack.enter_context(
                 patch.object(
+                    sc.ai_verdict,
+                    "evaluate",
+                    AsyncMock(
+                        return_value=SimpleNamespace(
+                            conviction=72,
+                            recommendation="buy",
+                            cost_usd=0.001,
+                            reasoning="trend confirmed",
+                            key_risk="none",
+                        )
+                    ),
+                )
+            )
+            stack.enter_context(
+                patch.object(
                     sc.macro_filter,
                     "check",
                     AsyncMock(
@@ -283,7 +298,7 @@ async def test_scan_cycle_skips_live_execution_when_allow_execution_is_false():
     deps.fetch_live_option_quote.assert_not_awaited()
     mock_execute.assert_not_awaited()
     mock_send_summary.assert_awaited_once()
-    assert mock_send_summary.await_args.kwargs["approval_mode"] == "mechanical_options"
+    assert mock_send_summary.await_args.kwargs["approval_mode"] == "ai"
     assert (
         mock_send_summary.await_args.kwargs["skipped_reason"]
         == "Execution disabled in off-hours test mode."
@@ -578,7 +593,7 @@ async def test_scan_cycle_uses_cached_vix_for_regime_classification():
 
 
 @pytest.mark.asyncio
-async def test_scan_cycle_paper_aggressive_uses_mechanical_preflight_instead_of_ai():
+async def test_scan_cycle_paper_aggressive_uses_ai_verdict_in_all_modes():
     import engine.scan_cycle as sc
 
     original_regime = sc.regime_classifier._current_regime
@@ -789,9 +804,9 @@ async def test_scan_cycle_paper_aggressive_uses_mechanical_preflight_instead_of_
         sc.regime_classifier._current_regime = original_regime
 
     assert mock_signal_gate.await_count == len(tickers)
-    deps.enrich_candidate.assert_not_awaited()
-    mock_ai_evaluate.assert_not_awaited()
-    deps.fetch_live_option_quote.assert_not_awaited()
+    deps.enrich_candidate.assert_awaited()
+    mock_ai_evaluate.assert_awaited()
+    deps.fetch_live_option_quote.assert_not_awaited()  # skipped: allow_execution=False
     assert mock_send_summary.await_args.kwargs["source_bucket_counts"] == {
         "top_perc_gain": len(tickers),
         "db_watchlist": 0,
@@ -800,7 +815,7 @@ async def test_scan_cycle_paper_aggressive_uses_mechanical_preflight_instead_of_
     assert mock_send_summary.await_args.kwargs["warming_count"] == 0
     assert mock_send_summary.await_args.kwargs["unavailable_count"] == 0
     assert mock_send_summary.await_args.kwargs["signals_built_count"] == len(tickers)
-    assert mock_send_summary.await_args.kwargs["approval_mode"] == "mechanical_options"
+    assert mock_send_summary.await_args.kwargs["approval_mode"] == "ai"
     assert mock_send_summary.await_args.kwargs["ai_queue_count"] == len(tickers)
     assert mock_send_summary.await_args.kwargs["ai_queue_cap"] == len(tickers)
     assert mock_send_summary.await_args.kwargs["ai_deferred_count"] == 0
