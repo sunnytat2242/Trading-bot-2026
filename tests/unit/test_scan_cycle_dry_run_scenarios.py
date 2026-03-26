@@ -373,7 +373,7 @@ async def test_off_hours_dry_run_scenario_matrix(scenario):
 
     mock_execute.assert_not_awaited()
     deps.fetch_live_option_quote.assert_not_awaited()
-    if scenario.get("expect_telegram_summary", True):
+    if scenario["expect_telegram_summary"]:
         mock_send_summary.assert_awaited_once()
         assert mock_send_summary.await_args.kwargs["skipped_reason"] == scenario["expected_reason"]
         assert (

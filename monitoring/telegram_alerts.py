@@ -454,13 +454,12 @@ class TelegramAlerter:
         else:
             old, new = "?", str(data or "?")
         # Suppress restart spam: only alert when the regime actually changes
-        new_str = str(new)
-        if new_str == self._last_known_regime:
+        if new == self._last_known_regime:
             logger.debug(
-                "Suppressing regime_changed alert — same regime as before restart (%s)", new_str
+                "Suppressing regime_changed alert — same regime as before restart (%s)", new
             )
             return
-        self._last_known_regime = new_str
+        self._last_known_regime = new
         msg = (
             f"<b>Market Regime Changed</b>\n"
             f"\n"
