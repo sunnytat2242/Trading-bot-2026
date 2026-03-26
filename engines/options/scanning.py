@@ -6,7 +6,14 @@ from datetime import UTC, datetime, timedelta
 
 from data.brokers.base import BrokerBase, OptionSnapshot
 
-from .models import DirectionDecision, FilterThresholds, OptionCandidate, OptionType, ScanResult
+from .models import (
+    INDEX_ETF_TICKERS,
+    DirectionDecision,
+    FilterThresholds,
+    OptionCandidate,
+    OptionType,
+    ScanResult,
+)
 
 
 def _compute_hv(closes: list[float], *, window: int = 20) -> float:
@@ -253,7 +260,8 @@ class ScanFilterEngine:
 
     # Index ETFs need stronger setup conviction — a directional bet on SPY/QQQ/IWM
     # is a macro call, not a stock pick.  Require 20% higher setup score than single stocks.
-    _INDEX_ETF_TICKERS = frozenset({"SPY", "QQQ", "IWM", "DIA", "VTI", "VOO"})
+    # Shared constant lives in models.py so the scan-cycle freshness gate can use it too.
+    _INDEX_ETF_TICKERS = INDEX_ETF_TICKERS
     _INDEX_ETF_SETUP_SCORE_MULTIPLIER = 1.20
 
     async def _score_underlying_setup(

@@ -7,6 +7,12 @@ from enum import Enum
 from core.models import Direction, OptionQuote, OptionType, Regime, RiskState, Signal
 from data.brokers.base import OptionContract, OptionSnapshot
 
+# Broad index ETFs that require higher entry conviction.
+# A directional bet on these is a macro call, not a stock pick.
+# Used by ScanFilterEngine (stricter setup score) and the scan-cycle
+# freshness gate (stricter bars_since_event threshold).
+INDEX_ETF_TICKERS: frozenset[str] = frozenset({"SPY", "QQQ", "IWM", "DIA", "VTI", "VOO"})
+
 
 class MarketBias(str, Enum):
     BULLISH = "bullish"

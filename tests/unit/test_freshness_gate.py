@@ -1,0 +1,283 @@
+"""
+Unit tests for engine.scan_cycle._passes_freshness_gate.
+
+The gate is a lightweight event-based filter that blocks Minervini Stage 2/4
+candidates where no fresh price event (breakdown / breakout) has occurred within
+the last N bars.  Reversal trades bypass the gate at the call site.
+
+Key implementation detail the tests must account for:
+  - `prior_low20 = min(lows[-21:-1])` includes bars[-21] through bars[-2].
+  - `recent_closes = closes[-max_bars:]` includes bars[-max_bars] through bars[-1].
+  - Bars in positions [-max_bars:-1] appear in BOTH windows.
+    Consequence: a breakdown bar at bars[-N] for N >= 2 also sets the prior_low20.
+    The check `close <= prior_low20` is only True when `close == low` at that bar
+    (the bar's close touches its own low, which becomes the prior window floor).
+  - bars[-1] is excluded from prior_low20 — a breakdown there is always clean.
+  - `prev_close_proxy = closes[-1]` is yesterday's close. `snap["last"]` is today's
+    live price. For PUTs: snap_last must not be up > 0.5% vs closes[-1].
+"""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+
+from core.models import Bar, OptionType, Timeframe
+from engine.scan_cycle import _passes_freshness_gate
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
+def _make_bar(
+    close: float,
+    *,
+    low: float | None = None,
+    high: float | None = None,
+) -> Bar:
+    return Bar(
+        instrument_id=0,
+        ticker="TEST",
+        timeframe=Timeframe.D1,
+        bar_time=datetime.now(UTC),
+        open=close,
+        high=high if high is not None else close + 1.0,
+        low=low if low is not None else close - 1.0,
+        close=close,
+        volume=1_000_000,
+    )
+
+
+def _flat_bars(n: int = 60, close: float = 100.0) -> list[Bar]:
+    return [_make_bar(close) for _ in range(n)]
+
+
+def _snap(last: float) -> dict:
+    return {"last": last, "ticker": "TEST"}
+
+
+# ---------------------------------------------------------------------------
+# PUT tests — stocks (max_bars = 4)
+# ---------------------------------------------------------------------------
+
+
+def test_fresh_put_breakdown_on_last_bar_passes():
+    """
+    Breakdown on bars[-1] — excluded from prior_low20 window — is the cleanest case.
+    prior_low20 = 99.0 (all background lows), closes[-4:] includes 98.0 <= 99.0.
+    """
+    bars = _flat_bars(60, close=100.0)  # lows = 99.0
+    bars[-1] = _make_bar(98.0)  # breakdown: 98.0 <= prior_low20=99.0
+    # snap_last must not be > closes[-1] * 1.005 = 98.0 * 1.005 = 98.49
+    passed, reason = _passes_freshness_gate("AAPL", OptionType.PUT, bars, _snap(last=97.5))
+    assert passed, reason
+
+
+def test_stale_put_blocked_when_no_recent_breakdown():
+    """
+    No bar in the last 4 has a close at/below prior_low20 — stale Stage 4 drift.
+    All bars at flat 100.0, prior_low20=99.0, recent closes all 100.0 → blocked.
+    """
+    bars = _flat_bars(60, close=100.0)
+    passed, reason = _passes_freshness_gate("AAPL", OptionType.PUT, bars, _snap(last=100.0))
+    assert not passed, f"Expected blocked but got: {reason}"
+    assert "stale PUT" in reason
+
+
+def test_fresh_put_breakdown_3_bars_ago_passes():
+    """
+    Breakdown at bars[-3] (within 4-bar stock window).
+
+    bars[-3] is in lows[-21:-1], so prior_low20 is dragged down to that bar's low.
+    By setting close=low=198.0, the check close <= prior_low20 holds exactly.
+    snap_last (199.0) vs closes[-1] (200.0) = -0.5% → intraday check does not block.
+    """
+    bars = _flat_bars(60, close=200.0)  # lows = 199.0
+    bars[-3] = _make_bar(198.0, low=198.0)  # close == low → sets prior_low20=198.0
+    # closes[-4:] = [200, 198, 200, 200]; 198 <= 198 → breakdown ✓
+    # snap_last=199 vs closes[-1]=200: -0.5% → OK
+    passed, reason = _passes_freshness_gate("AAPL", OptionType.PUT, bars, _snap(last=199.0))
+    assert passed, reason
+
+
+def test_put_breakdown_5_bars_ago_blocked():
+    """
+    Breakdown at bars[-5] is outside the 4-bar window — blocked.
+    bars[-5] is in prior_low20 window, dragging it to 198.0.
+    recent_closes[-4:] are all 200.0 → none <= 198.0 → blocked.
+    """
+    bars = _flat_bars(60, close=200.0)
+    bars[-5] = _make_bar(198.0, low=198.0)  # sets prior_low20=198.0
+    # closes[-4:] = [200, 200, 200, 200]; none <= 198 → blocked ✓
+    passed, reason = _passes_freshness_gate("AAPL", OptionType.PUT, bars, _snap(last=200.0))
+    assert not passed, f"Expected blocked but got: {reason}"
+    assert "stale PUT" in reason
+
+
+def test_put_blocked_when_stock_up_intraday():
+    """
+    PUT with fresh breakdown blocked when stock is up >0.5% intraday.
+    bars[-1] = 98.0 (breakdown); snap_last = 99.0 → +1.0% vs 98.0 → tape blocks.
+    """
+    bars = _flat_bars(60, close=100.0)
+    bars[-1] = _make_bar(98.0)
+    # 99.0 / 98.0 - 1 = +1.02% > 0.5% → blocked by intraday check
+    passed, reason = _passes_freshness_gate("AAPL", OptionType.PUT, bars, _snap(last=99.0))
+    assert not passed, f"Expected blocked but got: {reason}"
+    assert "intraday" in reason
+
+
+def test_put_passes_when_stock_flat_intraday():
+    """Fresh breakdown passes when intraday change is within the ±0.5% band."""
+    bars = _flat_bars(60, close=100.0)
+    bars[-1] = _make_bar(98.0)
+    # 98.3 / 98.0 - 1 = +0.3% → within threshold → passes
+    passed, reason = _passes_freshness_gate("AAPL", OptionType.PUT, bars, _snap(last=98.3))
+    assert passed, reason
+
+
+def test_put_passes_when_stock_down_intraday():
+    """Fresh breakdown passes when stock is down on the day — thesis confirmed."""
+    bars = _flat_bars(60, close=100.0)
+    bars[-1] = _make_bar(98.0)
+    # 97.5 / 98.0 - 1 = -0.5% → down today → passes
+    passed, reason = _passes_freshness_gate("AAPL", OptionType.PUT, bars, _snap(last=97.5))
+    assert passed, reason
+
+
+# ---------------------------------------------------------------------------
+# CALL tests — stocks (max_bars = 4)
+# ---------------------------------------------------------------------------
+
+
+def test_fresh_call_breakout_on_last_bar_passes():
+    """
+    Breakout on bars[-1] — excluded from prior_high20 window — cleanest case.
+    prior_high20 = 101.0 (background highs), closes[-4:] includes 103.0 >= 101.0.
+    """
+    bars = _flat_bars(60, close=100.0)  # highs = 101.0
+    bars[-1] = _make_bar(103.0, high=104.0)  # breakout: 103.0 >= prior_high20=101.0
+    # snap_last must not be < closes[-1] * 0.995 = 103.0 * 0.995 = 102.49
+    passed, reason = _passes_freshness_gate("AAPL", OptionType.CALL, bars, _snap(last=103.5))
+    assert passed, reason
+
+
+def test_stale_call_blocked():
+    """No breakout above 20-day high in last 4 bars — blocked."""
+    bars = _flat_bars(60, close=100.0)  # highs = 101.0
+    # recent closes all 100.0 < prior_high20=101.0 → blocked
+    passed, reason = _passes_freshness_gate("AAPL", OptionType.CALL, bars, _snap(last=100.5))
+    assert not passed, f"Expected blocked but got: {reason}"
+    assert "stale CALL" in reason
+
+
+def test_fresh_call_breakout_3_bars_ago_passes():
+    """
+    Breakout at bars[-3] within the 4-bar stock window.
+    bars[-3] is in prior_high20 window; close=high=102.0 so close >= prior_high20 exactly.
+    """
+    bars = _flat_bars(60, close=100.0)  # highs = 101.0
+    bars[-3] = _make_bar(102.0, high=102.0)  # close == high → sets prior_high20=102.0
+    # closes[-4:] = [100, 102, 100, 100]; 102 >= 102 → breakout ✓
+    # snap_last=101 vs closes[-1]=100: +1.0% → OK (not down enough to block CALL)
+    passed, reason = _passes_freshness_gate("AAPL", OptionType.CALL, bars, _snap(last=101.0))
+    assert passed, reason
+
+
+def test_call_breakout_5_bars_ago_blocked():
+    """Breakout 5 bars ago → outside 4-bar window → blocked."""
+    bars = _flat_bars(60, close=100.0)
+    bars[-5] = _make_bar(102.0, high=102.0)  # sets prior_high20=102.0
+    # closes[-4:] = [100, 100, 100, 100]; none >= 102 → blocked
+    passed, reason = _passes_freshness_gate("AAPL", OptionType.CALL, bars, _snap(last=100.0))
+    assert not passed, f"Expected blocked but got: {reason}"
+    assert "stale CALL" in reason
+
+
+def test_call_blocked_when_stock_down_intraday():
+    """CALL with fresh breakout blocked when stock is down >0.5% intraday."""
+    bars = _flat_bars(60, close=100.0)
+    bars[-1] = _make_bar(103.0, high=104.0)
+    # 101.5 / 103.0 - 1 = -1.46% < -0.5% → blocked
+    passed, reason = _passes_freshness_gate("AAPL", OptionType.CALL, bars, _snap(last=101.5))
+    assert not passed, f"Expected blocked but got: {reason}"
+    assert "intraday" in reason
+
+
+# ---------------------------------------------------------------------------
+# Index ETF tests — stricter 2-bar threshold
+# ---------------------------------------------------------------------------
+
+
+def test_etf_put_fresh_on_last_bar_passes():
+    """SPY PUT with breakdown on bars[-1] — within 2-bar ETF threshold."""
+    bars = _flat_bars(60, close=500.0)
+    bars[-1] = _make_bar(498.0)  # 498.0 <= prior_low20=499.0
+    passed, reason = _passes_freshness_gate("SPY", OptionType.PUT, bars, _snap(last=497.5))
+    assert passed, reason
+    assert "index ETF" in reason
+
+
+def test_etf_put_breakdown_2_bars_ago_passes():
+    """SPY PUT: breakdown exactly 2 bars ago is at the ETF limit — passes."""
+    bars = _flat_bars(60, close=500.0)  # lows = 499.0
+    bars[-2] = _make_bar(498.0, low=498.0)  # close=low=498.0 → prior_low20=498.0
+    # closes[-2:] = [498, 500]; 498 <= 498 → breakdown ✓
+    # snap_last=499 vs closes[-1]=500: -0.2% → OK
+    passed, reason = _passes_freshness_gate("SPY", OptionType.PUT, bars, _snap(last=499.0))
+    assert passed, reason
+    assert "index ETF" in reason
+
+
+def test_etf_put_breakdown_3_bars_ago_blocked():
+    """SPY PUT: breakdown 3 bars ago → outside 2-bar ETF threshold → blocked."""
+    bars = _flat_bars(60, close=500.0)
+    bars[-3] = _make_bar(498.0, low=498.0)  # sets prior_low20=498.0
+    # closes[-2:] = [500, 500]; none <= 498 → blocked
+    passed, reason = _passes_freshness_gate("SPY", OptionType.PUT, bars, _snap(last=500.0))
+    assert not passed, f"Expected blocked but got: {reason}"
+    assert "stale PUT" in reason
+    assert "index ETF" in reason
+
+
+def test_qqq_uses_etf_threshold():
+    """QQQ breakdown 3 bars ago is blocked by the 2-bar ETF rule."""
+    bars = _flat_bars(60, close=450.0)
+    bars[-3] = _make_bar(448.0, low=448.0)
+    passed, reason = _passes_freshness_gate("QQQ", OptionType.PUT, bars, _snap(last=450.0))
+    assert not passed
+    assert "index ETF" in reason
+
+
+def test_non_etf_breakdown_3_bars_ago_passes():
+    """NVDA is not an index ETF; breakdown 3 bars ago is within the 4-bar threshold."""
+    bars = _flat_bars(60, close=200.0)
+    bars[-3] = _make_bar(198.0, low=198.0)
+    # snap_last=199 vs closes[-1]=200: -0.5% → OK
+    passed, reason = _passes_freshness_gate("NVDA", OptionType.PUT, bars, _snap(last=199.0))
+    assert passed, reason
+    assert "stock" in reason
+
+
+# ---------------------------------------------------------------------------
+# Edge cases
+# ---------------------------------------------------------------------------
+
+
+def test_insufficient_bars_fails_open():
+    """Gate skips (passes) when bar history is too short to compute threshold."""
+    bars = _flat_bars(10, close=100.0)
+    passed, reason = _passes_freshness_gate("AAPL", OptionType.PUT, bars, _snap(last=95.0))
+    assert passed
+    assert "skipped" in reason
+
+
+def test_missing_snap_last_skips_intraday_check():
+    """
+    When snap["last"] is None, intraday check is skipped.
+    A fresh breakdown should still pass.
+    """
+    bars = _flat_bars(60, close=100.0)
+    bars[-1] = _make_bar(98.0)
+    passed, reason = _passes_freshness_gate("AAPL", OptionType.PUT, bars, {"last": None})
+    assert passed, reason

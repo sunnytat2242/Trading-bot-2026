@@ -19,7 +19,7 @@ from data.historical import backfill
 from data.market import market_data_provider
 from db.connection import db
 from engines.options.direction import DirectionEngine
-from engines.options.models import MarketBias
+from engines.options.models import INDEX_ETF_TICKERS, MarketBias
 from execution.models import ExecutionIntent
 from execution.pyramid_manager import pyramid_manager
 from execution.reconciliation import broker_identity
@@ -424,6 +424,99 @@ async def _prepare_priced_tickers_for_scan(
         "SELECT instrument_id, ticker, gics_sector, beta_to_spy FROM instruments"
     )
     return _build_instrument_map(refreshed_rows), prep_stats
+
+
+# ---------------------------------------------------------------------------
+# Freshness gate — lightweight event-based entry filter
+# ---------------------------------------------------------------------------
+# Staleness thresholds: index ETFs require a more recent price event because
+# a macro bet on SPY/QQQ/IWM must be anchored to a confirmed recent move.
+_FRESHNESS_MAX_BARS_STOCK = 4
+_FRESHNESS_MAX_BARS_ETF = 2
+
+
+def _passes_freshness_gate(
+    ticker: str,
+    option_type: OptionType,
+    bars: list[Bar],
+    snap: dict,
+) -> tuple[bool, str]:
+    """
+    Lightweight event-based freshness check for Minervini-derived candidates.
+
+    Blocks entries where the underlying has drifted into Stage 2/4 territory with
+    no recent price event — the Minervini condition can persist for months, but
+    options are time-limited and theta costs money every day without a catalyst.
+
+    Design: this is a freshness overlay only.  It does NOT replicate the full
+    backtest confirmation-score composite (bearish_score >= 5, confirmation >= 6).
+    That is an explicit choice — the composite requires multi-month return windows
+    (ret21/ret63/ret126/RS) that the live snapshot path does not expose cleanly.
+
+    Reference: validated in scripts/run_local_options_daily_backtest.py Phase 3
+    review — bars_since_breakdown <= 4 gate converted ETF PnL from -$2,349 to
+    +$615 and overall PnL from -$2,237 to +$205.
+
+    Implementation notes:
+    - Uses bar lows/highs for prior_low20/prior_high20 (not closes), matching
+      the backtest's df["low"].rolling(20).min().shift(1) logic.
+    - Today's intraday direction uses snap["last"] vs bar_list[-1].close (last
+      completed daily bar = yesterday's close), because today's bar does not
+      exist mid-session.
+    - Reversal trades must NOT call this gate — they are deliberately counter-
+      trend and will always fail a freshness check in the wrong direction.
+    - Index ETFs (INDEX_ETF_TICKERS) use a 2-bar threshold; stocks use 4.
+    """
+    if len(bars) < 22:
+        # Not enough history — fail open rather than blocking a valid trade.
+        return True, "insufficient bars — freshness gate skipped"
+
+    lows = [b.low for b in bars]
+    highs = [b.high for b in bars]
+    closes = [b.close for b in bars]
+
+    # Prior 20-bar extreme, excluding today (consistent with backtest's shift(1)).
+    # bars[-1] is yesterday's completed bar; bars[-21:-1] are the 20 before that.
+    prior_low20 = min(lows[-21:-1])
+    prior_high20 = max(highs[-21:-1])
+
+    max_bars = _FRESHNESS_MAX_BARS_ETF if ticker in INDEX_ETF_TICKERS else _FRESHNESS_MAX_BARS_STOCK
+
+    # Today's intraday change vs yesterday's close.
+    # snap["last"] is the live price; closes[-1] is the last completed daily bar.
+    snap_last = float(snap.get("last") or 0.0)
+    prev_close_proxy = closes[-1]
+    intraday_chg = (
+        (snap_last / prev_close_proxy) - 1.0 if snap_last > 0 and prev_close_proxy > 0 else 0.0
+    )
+
+    etf_label = "index ETF" if ticker in INDEX_ETF_TICKERS else "stock"
+
+    if option_type == OptionType.PUT:
+        # Require: at least one of the last max_bars completed closes broke below
+        # the 20-day low.  No breakdown = stock is just drifting in Stage 4.
+        recent_closes = closes[-max_bars:]
+        if not any(c <= prior_low20 for c in recent_closes):
+            return False, (
+                f"stale PUT: no close at/below 20-day low within {max_bars} bars ({etf_label})"
+            )
+        # Require: stock is not strongly up intraday — a PUT on a stock that is
+        # surging today burns premium while waiting for direction.
+        if intraday_chg > 0.005:
+            return False, (f"PUT freshness blocked: {ticker} up {intraday_chg:.1%} intraday")
+        return True, f"fresh PUT breakdown confirmed ({etf_label}, {max_bars}-bar window)"
+
+    else:  # CALL
+        recent_closes = closes[-max_bars:]
+        if not any(c >= prior_high20 for c in recent_closes):
+            return False, (
+                f"stale CALL: no close at/above 20-day high within {max_bars} bars ({etf_label})"
+            )
+        if intraday_chg < -0.005:
+            return False, (
+                f"CALL freshness blocked: {ticker} down {abs(intraday_chg):.1%} intraday"
+            )
+        return True, f"fresh CALL breakout confirmed ({etf_label}, {max_bars}-bar window)"
 
 
 def _classify_local_readiness(
@@ -929,6 +1022,18 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
             direction = thesis_direction
             option_type = OptionType.CALL if s2_pass else OptionType.PUT
             _is_reversal_trade = False
+
+        # ---- Freshness gate (options mode, non-reversal entries only) ----
+        # Reversal trades are deliberately counter-trend — bypassed unconditionally.
+        if settings.trade_mode == "options" and not _is_reversal_trade:
+            _fresh, _fresh_reason = _passes_freshness_gate(ticker, option_type, bar_list, snap)
+            if not _fresh:
+                logger.info("  %s: freshness gate blocked — %s", ticker, _fresh_reason)
+                scan_summary["freshness_blocked"] = (
+                    int(scan_summary.get("freshness_blocked", 0)) + 1
+                )
+                continue
+            logger.debug("  %s: freshness gate passed — %s", ticker, _fresh_reason)
 
         qualified.append(
             {

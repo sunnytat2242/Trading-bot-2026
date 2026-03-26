@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from contextlib import ExitStack, contextmanager
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -26,19 +26,21 @@ def _temporary_trade_settings(*, trade_mode: str, options_mode: str):
 
 
 def _make_bar_rows(instrument_id: int, count: int) -> list[dict]:
-    start = datetime.now(timezone.utc) - timedelta(days=count)
+    start = datetime.now(UTC) - timedelta(days=count)
     rows: list[dict] = []
     for index in range(count):
         close = 100.0 + index
-        rows.append({
-            "instrument_id": instrument_id,
-            "bar_time": start + timedelta(days=index),
-            "open": close - 1.0,
-            "high": close + 1.0,
-            "low": close - 2.0,
-            "close": close,
-            "volume": 1_000_000,
-        })
+        rows.append(
+            {
+                "instrument_id": instrument_id,
+                "bar_time": start + timedelta(days=index),
+                "open": close - 1.0,
+                "high": close + 1.0,
+                "low": close - 2.0,
+                "close": close,
+                "volume": 1_000_000,
+            }
+        )
     rows.reverse()
     return rows
 
@@ -150,12 +152,14 @@ async def test_off_hours_dry_run_scenario_matrix(scenario):
                 return []
             return [{"ticker": "PFE"}]
         if query == "SELECT instrument_id, ticker, gics_sector, beta_to_spy FROM instruments":
-            return [{
-                "instrument_id": 1,
-                "ticker": "PFE",
-                "gics_sector": "Health Care",
-                "beta_to_spy": 0.8,
-            }]
+            return [
+                {
+                    "instrument_id": 1,
+                    "ticker": "PFE",
+                    "gics_sector": "Health Care",
+                    "beta_to_spy": 0.8,
+                }
+            ]
         if query == "SELECT ticker, gics_sector FROM instruments":
             return [{"ticker": "PFE", "gics_sector": "Health Care"}]
         if "SELECT * FROM bars WHERE instrument_id = $1 AND timeframe = '1d'" in query:
@@ -168,8 +172,9 @@ async def test_off_hours_dry_run_scenario_matrix(scenario):
             return {"instrument_id": 999}
         if "SELECT COUNT(*) AS cnt, MAX(bar_time) AS last_bar" in query:
             # Return coverage indicating bars are already loaded (no warmup needed)
-            from datetime import datetime, timezone
-            return {"cnt": 252, "last_bar": datetime.now(timezone.utc)}
+            from datetime import datetime
+
+            return {"cnt": 252, "last_bar": datetime.now(UTC)}
         raise AssertionError(f"Unexpected fetchrow query: {query}")
 
     logger = Mock()
@@ -179,22 +184,28 @@ async def test_off_hours_dry_run_scenario_matrix(scenario):
 
     deps = ScanCycleDependencies(
         ensure_db_ready=AsyncMock(return_value=True),
-        enrich_candidate=AsyncMock(return_value={
-            "price": 120.0,
-            "analyst_consensus": {},
-            "news_headlines": [],
-            "sentiment_score": 0.0,
-            "earnings_calendar": [],
-        }),
-        build_risk_state=AsyncMock(return_value=RiskState(account_value=100000.0, account_peak=100000.0)),
+        enrich_candidate=AsyncMock(
+            return_value={
+                "price": 120.0,
+                "analyst_consensus": {},
+                "news_headlines": [],
+                "sentiment_score": 0.0,
+                "earnings_calendar": [],
+            }
+        ),
+        build_risk_state=AsyncMock(
+            return_value=RiskState(account_value=100000.0, account_peak=100000.0)
+        ),
         fetch_live_option_quote=AsyncMock(),
         logger=logger,
-        et=timezone.utc,
+        et=UTC,
         allow_execution=False,
     )
 
     stage0_tickers = [] if stage == "no_candidates" else ["PFE"]
-    stage1_snapshots = [] if stage == "no_candidates" else [{"ticker": "PFE", "last": 120.0, "volume": 2_000_000}]
+    stage1_snapshots = (
+        [] if stage == "no_candidates" else [{"ticker": "PFE", "last": 120.0, "volume": 2_000_000}]
+    )
     if stage == "no_qualified":
         stage2_result = (False, ["not bullish"])
         stage4_result = (False, ["not bearish"])
@@ -219,91 +230,132 @@ async def test_off_hours_dry_run_scenario_matrix(scenario):
 
     try:
         with ExitStack() as stack:
-            stack.enter_context(_temporary_trade_settings(
-                trade_mode=scenario["trade_mode"],
-                options_mode=scenario["options_mode"],
-            ))
-            stack.enter_context(patch.object(
-                sc.market_data_provider,
-                "stage0_scanner_discovery_details",
-                AsyncMock(return_value={
-                    "tickers": stage0_tickers,
-                    "source_bucket_counts": {"top_perc_gain": len(stage0_tickers)},
-                }),
-            ))
-            stack.enter_context(patch.object(
-                sc.market_data_provider,
-                "stage1_snapshot_scan",
-                AsyncMock(return_value=stage1_snapshots),
-            ))
-            stack.enter_context(patch.object(sc.db, "fetch", AsyncMock(side_effect=fetch_side_effect)))
-            stack.enter_context(patch.object(sc.db, "fetchrow", AsyncMock(side_effect=fetchrow_side_effect)))
-            stack.enter_context(patch.object(
-                sc.regime_classifier,
-                "classify",
-                AsyncMock(side_effect=classify_side_effect),
-            ))
-            stack.enter_context(patch.object(
-                sc,
-                "compute_technical_features",
-                return_value={"atr_14": 5.0, "rsi_14": 60.0, "adx_14": 30.0},
-            ))
+            stack.enter_context(
+                _temporary_trade_settings(
+                    trade_mode=scenario["trade_mode"],
+                    options_mode=scenario["options_mode"],
+                )
+            )
+            stack.enter_context(
+                patch.object(
+                    sc.market_data_provider,
+                    "stage0_scanner_discovery_details",
+                    AsyncMock(
+                        return_value={
+                            "tickers": stage0_tickers,
+                            "source_bucket_counts": {"top_perc_gain": len(stage0_tickers)},
+                        }
+                    ),
+                )
+            )
+            stack.enter_context(
+                patch.object(
+                    sc.market_data_provider,
+                    "stage1_snapshot_scan",
+                    AsyncMock(return_value=stage1_snapshots),
+                )
+            )
+            stack.enter_context(
+                patch.object(sc.db, "fetch", AsyncMock(side_effect=fetch_side_effect))
+            )
+            stack.enter_context(
+                patch.object(sc.db, "fetchrow", AsyncMock(side_effect=fetchrow_side_effect))
+            )
+            stack.enter_context(
+                patch.object(
+                    sc.regime_classifier,
+                    "classify",
+                    AsyncMock(side_effect=classify_side_effect),
+                )
+            )
+            stack.enter_context(
+                patch.object(
+                    sc,
+                    "compute_technical_features",
+                    return_value={"atr_14": 5.0, "rsi_14": 60.0, "adx_14": 30.0},
+                )
+            )
             stack.enter_context(patch.object(sc, "check_stage2", return_value=stage2_result))
             stack.enter_context(patch.object(sc, "check_stage4", return_value=stage4_result))
-            stack.enter_context(patch.object(sc.execution_broker, "get_positions", AsyncMock(return_value=[])))
-            stack.enter_context(patch.object(
-                sc.execution_broker,
-                "get_account",
-                AsyncMock(return_value=SimpleNamespace(equity=100000.0)),
-            ))
-            mock_signal_gate = stack.enter_context(patch.object(
-                sc.signal_gate,
-                "evaluate",
-                AsyncMock(return_value=gate_result),
-            ))
-            mock_ai_evaluate = stack.enter_context(patch.object(
-                sc.ai_verdict,
-                "evaluate",
-                AsyncMock(return_value=SimpleNamespace(
-                    conviction=ai_conviction,
-                    recommendation="buy" if ai_conviction >= 50 else "avoid",
-                    cost_usd=0.001,
-                    reasoning="scenario test",
-                    key_risk="none",
-                )),
-            ))
-            mock_macro_check = stack.enter_context(patch.object(
-                sc.macro_filter,
-                "check",
-                AsyncMock(return_value=macro_result),
-            ))
-            mock_construct = stack.enter_context(patch.object(
-                sc.portfolio_constructor,
-                "construct",
-                AsyncMock(return_value=allocations),
-            ))
-            stack.enter_context(patch.object(
-                sc.monitoring_state,
-                "start_scan_cycle",
-                AsyncMock(return_value=123),
-            ))
-            mock_finish_cycle = stack.enter_context(patch.object(
-                sc.monitoring_state,
-                "finish_scan_cycle",
-                AsyncMock(),
-            ))
-            mock_send_summary = stack.enter_context(patch.object(
-                sc.telegram_alerter,
-                "send_scan_summary",
-                AsyncMock(),
-            ))
+            stack.enter_context(
+                patch("engine.scan_cycle._passes_freshness_gate", return_value=(True, "mocked"))
+            )
+            stack.enter_context(
+                patch.object(sc.execution_broker, "get_positions", AsyncMock(return_value=[]))
+            )
+            stack.enter_context(
+                patch.object(
+                    sc.execution_broker,
+                    "get_account",
+                    AsyncMock(return_value=SimpleNamespace(equity=100000.0)),
+                )
+            )
+            mock_signal_gate = stack.enter_context(
+                patch.object(
+                    sc.signal_gate,
+                    "evaluate",
+                    AsyncMock(return_value=gate_result),
+                )
+            )
+            mock_ai_evaluate = stack.enter_context(
+                patch.object(
+                    sc.ai_verdict,
+                    "evaluate",
+                    AsyncMock(
+                        return_value=SimpleNamespace(
+                            conviction=ai_conviction,
+                            recommendation="buy" if ai_conviction >= 50 else "avoid",
+                            cost_usd=0.001,
+                            reasoning="scenario test",
+                            key_risk="none",
+                        )
+                    ),
+                )
+            )
+            mock_macro_check = stack.enter_context(
+                patch.object(
+                    sc.macro_filter,
+                    "check",
+                    AsyncMock(return_value=macro_result),
+                )
+            )
+            mock_construct = stack.enter_context(
+                patch.object(
+                    sc.portfolio_constructor,
+                    "construct",
+                    AsyncMock(return_value=allocations),
+                )
+            )
+            stack.enter_context(
+                patch.object(
+                    sc.monitoring_state,
+                    "start_scan_cycle",
+                    AsyncMock(return_value=123),
+                )
+            )
+            mock_finish_cycle = stack.enter_context(
+                patch.object(
+                    sc.monitoring_state,
+                    "finish_scan_cycle",
+                    AsyncMock(),
+                )
+            )
+            mock_send_summary = stack.enter_context(
+                patch.object(
+                    sc.telegram_alerter,
+                    "send_scan_summary",
+                    AsyncMock(),
+                )
+            )
             stack.enter_context(patch.object(sc.event_bus, "publish", AsyncMock()))
             stack.enter_context(patch.object(sc.portfolio_risk, "update_positions", Mock()))
-            mock_execute = stack.enter_context(patch.object(
-                sc.execution_service,
-                "execute",
-                AsyncMock(),
-            ))
+            mock_execute = stack.enter_context(
+                patch.object(
+                    sc.execution_service,
+                    "execute",
+                    AsyncMock(),
+                )
+            )
 
             await run_full_scan_cycle(deps)
     finally:
@@ -313,15 +365,17 @@ async def test_off_hours_dry_run_scenario_matrix(scenario):
     deps.fetch_live_option_quote.assert_not_awaited()
     mock_send_summary.assert_awaited_once()
     assert mock_send_summary.await_args.kwargs["skipped_reason"] == scenario["expected_reason"]
-    assert mock_send_summary.await_args.kwargs["trades_allocated"] == scenario["expected_trades_allocated"]
+    assert (
+        mock_send_summary.await_args.kwargs["trades_allocated"]
+        == scenario["expected_trades_allocated"]
+    )
     mock_finish_cycle.assert_awaited_once()
     assert mock_finish_cycle.await_args.kwargs["trades_executed_count"] == 0
 
     # Determine whether this scenario uses mechanical approval (paper aggressive options)
     # rather than AI-based approval.
     uses_mechanical_approval = (
-        scenario["trade_mode"] == "options"
-        and scenario["options_mode"] == "aggressive"
+        scenario["trade_mode"] == "options" and scenario["options_mode"] == "aggressive"
     )
 
     if stage in {"no_candidates", "no_qualified"}:
@@ -379,7 +433,10 @@ async def test_off_hours_dry_run_scenario_matrix(scenario):
         if scenario["trade_mode"] == "options":
             assert gated_signal.direction.name == "LONG"
             assert gated_signal.thesis_direction.name == "SHORT"
-            if stage in {"ai_rejected", "macro_blocked", "allocated_off_hours"} and not uses_mechanical_approval:
+            if (
+                stage in {"ai_rejected", "macro_blocked", "allocated_off_hours"}
+                and not uses_mechanical_approval
+            ):
                 trade_context = mock_ai_evaluate.await_args.kwargs["trade_context"]
                 assert trade_context["thesis_direction"] == "short"
                 assert trade_context["position_side"] == "long"

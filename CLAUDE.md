@@ -123,6 +123,26 @@ Both `scanning.py._score_underlying_setup` and `features/technical.py` (ML featu
 `scan_cycle.py` confirming-indicators lookup uses. Previously a silent mismatch meant volume
 surge never appeared in confirming indicators.
 
+### Freshness gate: event-based entry filter (not condition-based)
+Minervini Stage 2/4 is a multi-week condition. Options are time-limited; entering without a
+recent price catalyst means paying theta for stale momentum. The freshness gate blocks options
+entries where no fresh breakout/breakdown occurred recently.
+
+Implemented in `engine/scan_cycle._passes_freshness_gate()`:
+- **PUT**: requires at least one close at/below the 20-day low within the last N bars.
+- **CALL**: requires at least one close at/above the 20-day high within the last N bars.
+- **Stocks**: N = 4 bars. **Index ETFs** (SPY/QQQ/IWM/DIA/VTI/VOO): N = 2 bars (stricter).
+- **Intraday direction check**: PUT blocked if stock up >0.5% vs prior close; CALL blocked if down >0.5%.
+- **Prior 20-day window**: uses `lows[-21:-1]` / `highs[-21:-1]` (excludes today so bar[-1] is always clean).
+- **Intraday close proxy**: `closes[-1]` (last completed daily bar). `snap["last"]` is today's live price.
+- **Reversal trades bypass the gate entirely** — fading the move IS the trade; the tape contradiction is intentional.
+- **`INDEX_ETF_TICKERS`** constant lives in `engines/options/models.py`; imported by both `scanning.py` and `scan_cycle.py`.
+- Gate fires only when `settings.trade_mode == "options" and not _is_reversal_trade`.
+
+Test overlap subtlety: bars[-2:] through bars[-4:] appear in BOTH `recent_closes[-max_bars:]` AND
+`lows[-21:-1]`. A breakdown bar in that window drags `prior_low20` down to its low — so
+`close <= prior_low20` only holds when `close == low` at that bar. Tests use `_make_bar(X, low=X)`.
+
 ### OI bypass when broker returns no OI data
 If Alpaca chain returns `open_interest=None` for all contracts, the `min_open_interest=500`
 filter is bypassed entirely. Fix: require `min_volume * 5` (500) instead of `min_volume`
