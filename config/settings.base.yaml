@@ -113,7 +113,7 @@ regime:
   vix_low_vol_percentile: 20
   realized_vol_high_ratio: 1.5
   spy_direction_change_choppy: 3
-  update_interval_min: 30
+  update_interval_min: 15
   hurst_lookback_days: 60
 
 # ---- Market Hours ----
