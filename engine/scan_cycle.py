@@ -19,7 +19,7 @@ from data.historical import backfill
 from data.market import market_data_provider
 from db.connection import db
 from engines.options.direction import DirectionEngine
-from engines.options.models import INDEX_ETF_TICKERS, MarketBias
+from engines.options.models import INDEX_ETF_TICKERS, FilterThresholds, MarketBias
 from engines.options.scanning import compute_hv as _compute_hv
 from execution.models import ExecutionIntent
 from execution.pyramid_manager import pyramid_manager
@@ -435,8 +435,8 @@ async def _prepare_priced_tickers_for_scan(
 _FRESHNESS_MAX_BARS_STOCK = 4
 _FRESHNESS_MAX_BARS_ETF = 2
 # IV expensiveness gate: reject a contract when its implied vol exceeds HV20
-# by this multiple.  Matches FilterThresholds.max_iv_over_hv in scanning.py.
-_MAX_IV_OVER_HV: float = 1.5
+# by this multiple.  Single source of truth: FilterThresholds.max_iv_over_hv.
+_MAX_IV_OVER_HV: float = FilterThresholds().max_iv_over_hv
 
 
 def _passes_freshness_gate(
@@ -1319,11 +1319,12 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                     )
                     continue
                 _hv20 = float(sig.fingerprint.get("hv_20") or 0.0)
-                if _hv20 > 0 and option_quote.implied_vol > _hv20 * _MAX_IV_OVER_HV:
+                _quote_iv = float(getattr(option_quote, "implied_vol", 0.0) or 0.0)
+                if _hv20 > 0 and _quote_iv > _hv20 * _MAX_IV_OVER_HV:
                     logger.info(
                         "  MECH REJECT: %s — IV too expensive (IV=%.0f%% > %.1fx HV20=%.0f%%)",
                         sig.ticker,
-                        option_quote.implied_vol * 100,
+                        _quote_iv * 100,
                         _MAX_IV_OVER_HV,
                         _hv20 * 100,
                     )
@@ -1334,7 +1335,7 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                             "conviction": 0,
                             "recommendation": "avoid",
                             "reason": (
-                                f"IV too expensive: {option_quote.implied_vol:.0%} > "
+                                f"IV too expensive: {_quote_iv:.0%} > "
                                 f"{_MAX_IV_OVER_HV}x HV20 ({_hv20:.0%})"
                             ),
                             "key_risk": "iv_expensiveness",
@@ -1710,11 +1711,12 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                     continue
 
                 _hv20 = float(sig.fingerprint.get("hv_20") or 0.0)
-                if _hv20 > 0 and option_quote.implied_vol > _hv20 * _MAX_IV_OVER_HV:
+                _quote_iv = float(getattr(option_quote, "implied_vol", 0.0) or 0.0)
+                if _hv20 > 0 and _quote_iv > _hv20 * _MAX_IV_OVER_HV:
                     logger.info(
                         "  SKIP %s: IV too expensive (IV=%.0f%% > %.1fx HV20=%.0f%%)",
                         sig.ticker,
-                        option_quote.implied_vol * 100,
+                        _quote_iv * 100,
                         _MAX_IV_OVER_HV,
                         _hv20 * 100,
                     )

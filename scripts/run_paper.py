@@ -651,7 +651,7 @@ async def _monitor_open_option_positions() -> None:
         open_trades = await db.fetch(
             """
             SELECT t.trade_id, i.ticker, t.direction, t.contracts, t.entry_price, t.option_type,
-                   t.strike, t.expiry, t.entry_time,
+                   t.strike, t.expiry, t.entry_time, t.is_reversal_trade,
                    CASE WHEN t.expiry IS NOT NULL
                         THEN (t.expiry - CURRENT_DATE)
                         ELSE NULL END AS dte
@@ -818,6 +818,7 @@ async def _monitor_open_option_positions() -> None:
                     bid=float(matching_snapshot.bid),
                     ask=float(matching_snapshot.ask),
                     trend_reversal=trend_reversal,
+                    is_reversal_trade=bool(trade_row["is_reversal_trade"]),
                     entry_time=trade_row["entry_time"],
                 )
                 exit_decision = _exit_strategy.decide(position_view)

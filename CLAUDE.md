@@ -149,6 +149,11 @@ Defined in `OptionsModePolicy`: aggressive=10d/10%, stable=14d/10%.
 `ExitRules` carries the values; `ExitStrategy.decide()` enforces them. `run_paper.py` builds
 a policy-aware `ExitStrategy` before the monitoring loop from the active policy.
 `holding_days` is computed in `MonitoringEngine.build_snapshot()` from `trades.entry_time`.
+**Calendar vs trading-day gap**: live counts calendar days; `quick_optimize.py` iterates
+trading bars. 10 calendar days ≈ 7 trading days — live stops fire ~30% earlier than the
+tuned values imply. For 0-DTE focus this rarely matters (DTE exit fires first); matters
+only for longer-dated weekly holds. Do not adjust the policy values without a trading-day-
+aware `holding_days` counter.
 
 ### IV expensiveness filter: reject contracts priced above 1.5x HV20
 Buying overpriced IV is a structural edge killer — paying 1.5x HV20 means the market
@@ -158,6 +163,9 @@ At contract selection in `engine/scan_cycle.py`, after `fetch_live_option_quote`
 `hv_20` is computed from the prior 20-bar log returns and stored in the signal fingerprint
 during the signal-building loop. Both the mechanical-pre-AI path and the AI execution path
 enforce the check. The check is silently bypassed if `hv_20 == 0` (insufficient bars).
+**Single source of truth**: `_MAX_IV_OVER_HV` in `scan_cycle.py` reads from
+`FilterThresholds().max_iv_over_hv` — change the threshold in `engines/options/models.py`
+only. `implied_vol` is read via `getattr(..., 0.0)` to stay safe with partial mock objects.
 
 ### OI bypass when broker returns no OI data
 If Alpaca chain returns `open_interest=None` for all contracts, the `min_open_interest=500`

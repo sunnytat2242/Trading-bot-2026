@@ -38,6 +38,7 @@ async def test_options_monitor_exits_position_on_take_profit_signal():
             "expiry": date.today() + timedelta(days=10),
             "entry_time": datetime.now(UTC) - timedelta(days=1),
             "dte": 10,
+            "is_reversal_trade": False,
         }
 
         with (
@@ -143,6 +144,7 @@ async def test_options_monitor_exits_position_on_trend_reversal():
             "expiry": date.today() + timedelta(days=20),
             "entry_time": datetime.now(UTC) - timedelta(days=1),
             "dte": 20,
+            "is_reversal_trade": False,
         }
 
         base = datetime.now(UTC) - timedelta(hours=12)
