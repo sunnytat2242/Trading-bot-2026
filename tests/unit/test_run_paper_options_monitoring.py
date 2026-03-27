@@ -7,6 +7,12 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 
+def _reset_monitor_state(rp) -> None:
+    rp._profit_targets_hit.clear()
+    rp._premium_quote_miss_counts.clear()
+    rp._runner_peak_pnl_pct.clear()
+
+
 @pytest.mark.asyncio
 async def test_options_monitor_exits_position_on_take_profit_signal():
     import scripts.run_paper as rp
@@ -14,6 +20,7 @@ async def test_options_monitor_exits_position_on_take_profit_signal():
 
     original_trade_mode = rp.settings.trade_mode
     rp.settings.trade_mode = "options"
+    _reset_monitor_state(rp)
     try:
         runtime_report = SimpleNamespace(
             items=[],
@@ -108,6 +115,7 @@ async def test_options_monitor_exits_position_on_take_profit_signal():
         ):
             await rp._monitor_open_positions()
     finally:
+        _reset_monitor_state(rp)
         rp.settings.trade_mode = original_trade_mode
 
     mock_exit.assert_awaited_once_with(11, 1, "take_profit", is_partial=False)
@@ -120,6 +128,7 @@ async def test_options_monitor_exits_position_on_trend_reversal():
 
     original_trade_mode = rp.settings.trade_mode
     rp.settings.trade_mode = "options"
+    _reset_monitor_state(rp)
     try:
         runtime_report = SimpleNamespace(
             items=[],
@@ -209,6 +218,339 @@ async def test_options_monitor_exits_position_on_trend_reversal():
         ):
             await rp._monitor_open_positions()
     finally:
+        _reset_monitor_state(rp)
         rp.settings.trade_mode = original_trade_mode
 
     mock_exit.assert_awaited_once_with(21, 1, "trend_reversal", is_partial=False)
+
+
+@pytest.mark.asyncio
+async def test_options_monitor_takes_first_profit_trim_for_multi_contract_winner():
+    import scripts.run_paper as rp
+    from data.brokers.base import BrokerSnapshot, OptionContract, OptionSnapshot
+
+    original_trade_mode = rp.settings.trade_mode
+    rp.settings.trade_mode = "options"
+    _reset_monitor_state(rp)
+    try:
+        runtime_report = SimpleNamespace(
+            items=[],
+            repair_actions_count=0,
+            summary=lambda: {
+                "matched_count": 0,
+                "broker_only_count": 0,
+                "db_only_count": 0,
+                "qty_mismatch_count": 0,
+                "repair_actions_count": 0,
+                "unsupported_count": 0,
+            },
+        )
+        open_trade = {
+            "trade_id": 31,
+            "ticker": "AMD",
+            "direction": "long",
+            "contracts": 4,
+            "entry_price": 2.0,
+            "option_type": "call",
+            "strike": 170.0,
+            "expiry": date.today() + timedelta(days=18),
+            "entry_time": datetime.now(UTC) - timedelta(days=2),
+            "dte": 18,
+            "is_reversal_trade": False,
+            "exited_contracts": 0,
+            "original_contracts": 4,
+        }
+
+        with (
+            patch.object(rp, "_ensure_db_ready", AsyncMock(return_value=True)),
+            patch.object(rp.execution_broker, "get_positions", AsyncMock(return_value=[])),
+            patch.object(
+                rp.startup_reconciliation_service,
+                "reconcile_runtime_positions",
+                AsyncMock(return_value=runtime_report),
+            ),
+            patch.object(rp.db, "fetch", AsyncMock(return_value=[open_trade])),
+            patch.object(
+                rp.execution_broker,
+                "get_snapshots",
+                AsyncMock(
+                    return_value={
+                        "AMD": BrokerSnapshot(
+                            symbol="AMD",
+                            last=172.0,
+                            bid=171.9,
+                            ask=172.1,
+                            volume=1_500_000,
+                            spread=0.2,
+                            source="alpaca",
+                        )
+                    }
+                ),
+            ),
+            patch.object(
+                rp.execution_broker,
+                "get_option_chain",
+                AsyncMock(
+                    return_value=[
+                        OptionSnapshot(
+                            contract=OptionContract(
+                                underlying="AMD",
+                                contract_id="AMD260417C00170000",
+                                expiry=open_trade["expiry"],
+                                strike=170.0,
+                                right="C",
+                            ),
+                            bid=2.65,
+                            ask=2.75,  # mid=2.70 -> +35% vs entry 2.0
+                            volume=400,
+                            open_interest=900,
+                            delta=0.42,
+                        )
+                    ]
+                ),
+            ),
+            patch.object(
+                rp.execution_broker,
+                "get_bars",
+                AsyncMock(
+                    return_value=[
+                        SimpleNamespace(
+                            close=160.0 + i,
+                            timestamp=datetime.now(UTC)
+                            - timedelta(hours=12)
+                            + timedelta(minutes=15 * i),
+                        )
+                        for i in range(24)
+                    ]
+                ),
+            ),
+            patch.object(rp, "_exit_trade", AsyncMock(return_value=True)) as mock_exit,
+        ):
+            await rp._monitor_open_positions()
+    finally:
+        _reset_monitor_state(rp)
+        rp.settings.trade_mode = original_trade_mode
+
+    mock_exit.assert_awaited_once_with(31, 1, "profit_trim_1", is_partial=True)
+
+
+@pytest.mark.asyncio
+async def test_options_monitor_exits_runner_on_post_trim_giveback():
+    import scripts.run_paper as rp
+    from data.brokers.base import BrokerSnapshot, OptionContract, OptionSnapshot
+
+    original_trade_mode = rp.settings.trade_mode
+    rp.settings.trade_mode = "options"
+    _reset_monitor_state(rp)
+    rp._profit_targets_hit[41] = {"trim1"}
+    rp._runner_peak_pnl_pct[41] = 0.55
+    try:
+        runtime_report = SimpleNamespace(
+            items=[],
+            repair_actions_count=0,
+            summary=lambda: {
+                "matched_count": 0,
+                "broker_only_count": 0,
+                "db_only_count": 0,
+                "qty_mismatch_count": 0,
+                "repair_actions_count": 0,
+                "unsupported_count": 0,
+            },
+        )
+        open_trade = {
+            "trade_id": 41,
+            "ticker": "QQQ",
+            "direction": "short",
+            "contracts": 3,
+            "entry_price": 4.0,
+            "option_type": "put",
+            "strike": 500.0,
+            "expiry": date.today() + timedelta(days=12),
+            "entry_time": datetime.now(UTC) - timedelta(days=2),
+            "dte": 12,
+            "is_reversal_trade": False,
+            "exited_contracts": 1,
+            "original_contracts": 4,
+        }
+
+        with (
+            patch.object(rp, "_ensure_db_ready", AsyncMock(return_value=True)),
+            patch.object(rp.execution_broker, "get_positions", AsyncMock(return_value=[])),
+            patch.object(
+                rp.startup_reconciliation_service,
+                "reconcile_runtime_positions",
+                AsyncMock(return_value=runtime_report),
+            ),
+            patch.object(rp.db, "fetch", AsyncMock(return_value=[open_trade])),
+            patch.object(
+                rp.execution_broker,
+                "get_snapshots",
+                AsyncMock(
+                    return_value={
+                        "QQQ": BrokerSnapshot(
+                            symbol="QQQ",
+                            last=497.0,
+                            bid=496.9,
+                            ask=497.1,
+                            volume=2_200_000,
+                            spread=0.2,
+                            source="alpaca",
+                        )
+                    }
+                ),
+            ),
+            patch.object(
+                rp.execution_broker,
+                "get_option_chain",
+                AsyncMock(
+                    return_value=[
+                        OptionSnapshot(
+                            contract=OptionContract(
+                                underlying="QQQ",
+                                contract_id="QQQ260409P00500000",
+                                expiry=open_trade["expiry"],
+                                strike=500.0,
+                                right="P",
+                            ),
+                            bid=5.45,
+                            ask=5.59,  # mid=5.52 -> +38%, 17pt giveback from 55%
+                            volume=600,
+                            open_interest=1300,
+                            delta=-0.38,
+                        )
+                    ]
+                ),
+            ),
+            patch.object(
+                rp.execution_broker,
+                "get_bars",
+                AsyncMock(
+                    return_value=[
+                        SimpleNamespace(
+                            close=510.0 - i,
+                            timestamp=datetime.now(UTC)
+                            - timedelta(hours=12)
+                            + timedelta(minutes=15 * i),
+                        )
+                        for i in range(24)
+                    ]
+                ),
+            ),
+            patch.object(rp, "_exit_trade", AsyncMock(return_value=True)) as mock_exit,
+        ):
+            await rp._monitor_open_positions()
+    finally:
+        _reset_monitor_state(rp)
+        rp.settings.trade_mode = original_trade_mode
+
+    mock_exit.assert_awaited_once_with(41, 3, "post_trim_giveback", is_partial=False)
+
+
+@pytest.mark.asyncio
+async def test_options_monitor_uses_dte_aware_decay_stop_loss():
+    import scripts.run_paper as rp
+    from data.brokers.base import BrokerSnapshot, OptionContract, OptionSnapshot
+
+    original_trade_mode = rp.settings.trade_mode
+    rp.settings.trade_mode = "options"
+    _reset_monitor_state(rp)
+    try:
+        runtime_report = SimpleNamespace(
+            items=[],
+            repair_actions_count=0,
+            summary=lambda: {
+                "matched_count": 0,
+                "broker_only_count": 0,
+                "db_only_count": 0,
+                "qty_mismatch_count": 0,
+                "repair_actions_count": 0,
+                "unsupported_count": 0,
+            },
+        )
+        open_trade = {
+            "trade_id": 51,
+            "ticker": "NFLX",
+            "direction": "long",
+            "contracts": 2,
+            "entry_price": 2.0,
+            "option_type": "call",
+            "strike": 1000.0,
+            "expiry": date.today() + timedelta(days=20),
+            "entry_time": datetime.now(UTC) - timedelta(days=1),
+            "dte": 20,
+            "is_reversal_trade": False,
+            "exited_contracts": 0,
+            "original_contracts": 2,
+        }
+
+        with (
+            patch.object(rp, "_ensure_db_ready", AsyncMock(return_value=True)),
+            patch.object(rp.execution_broker, "get_positions", AsyncMock(return_value=[])),
+            patch.object(
+                rp.startup_reconciliation_service,
+                "reconcile_runtime_positions",
+                AsyncMock(return_value=runtime_report),
+            ),
+            patch.object(rp.db, "fetch", AsyncMock(return_value=[open_trade])),
+            patch.object(
+                rp.execution_broker,
+                "get_snapshots",
+                AsyncMock(
+                    return_value={
+                        "NFLX": BrokerSnapshot(
+                            symbol="NFLX",
+                            last=995.0,
+                            bid=994.8,
+                            ask=995.2,
+                            volume=1_200_000,
+                            spread=0.4,
+                            source="alpaca",
+                        )
+                    }
+                ),
+            ),
+            patch.object(
+                rp.execution_broker,
+                "get_option_chain",
+                AsyncMock(
+                    return_value=[
+                        OptionSnapshot(
+                            contract=OptionContract(
+                                underlying="NFLX",
+                                contract_id="NFLX260416C01000000",
+                                expiry=open_trade["expiry"],
+                                strike=1000.0,
+                                right="C",
+                            ),
+                            bid=1.20,
+                            ask=1.30,  # mid=1.25 -> -37.5% vs entry 2.0
+                            volume=250,
+                            open_interest=800,
+                            delta=0.35,
+                        )
+                    ]
+                ),
+            ),
+            patch.object(
+                rp.execution_broker,
+                "get_bars",
+                AsyncMock(
+                    return_value=[
+                        SimpleNamespace(
+                            close=995.0 + (i * 0.2),
+                            timestamp=datetime.now(UTC)
+                            - timedelta(hours=12)
+                            + timedelta(minutes=15 * i),
+                        )
+                        for i in range(24)
+                    ]
+                ),
+            ),
+            patch.object(rp, "_exit_trade", AsyncMock(return_value=True)) as mock_exit,
+        ):
+            await rp._monitor_open_positions()
+    finally:
+        _reset_monitor_state(rp)
+        rp.settings.trade_mode = original_trade_mode
+
+    mock_exit.assert_awaited_once_with(51, 2, "stop_loss", is_partial=False)

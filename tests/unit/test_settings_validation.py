@@ -13,8 +13,14 @@ import pytest
 from pydantic import ValidationError
 
 from config.settings import (
-    RiskConfig, OptionsConfig, RegimeConfig, IBKRConfig,
-    DatabaseConfig, SignalConfig, Settings,
+    DatabaseConfig,
+    FreshnessGateConfig,
+    IBKRConfig,
+    OptionsConfig,
+    RegimeConfig,
+    RiskConfig,
+    Settings,
+    SizingCascadeConfig,
 )
 
 
@@ -98,6 +104,34 @@ class TestRegimeConfigValidation:
             )
 
 
+class TestFreshnessGateConfigValidation:
+    def test_valid_defaults(self):
+        config = FreshnessGateConfig()
+        assert config.max_bars_stock == 4
+        assert config.max_bars_index_etf == 2
+        assert config.first_bar_exception_volume_ratio_min == 3.0
+
+    def test_invalid_bar_window_rejected(self):
+        with pytest.raises(ValidationError):
+            FreshnessGateConfig(max_bars_stock=0)
+
+    def test_invalid_break_distance_rejected(self):
+        with pytest.raises(ValidationError):
+            FreshnessGateConfig(first_bar_exception_break_distance_min=0.0)
+
+
+class TestSizingCascadeConfigValidation:
+    def test_valid_defaults(self):
+        config = SizingCascadeConfig()
+        assert config.vix_high_threshold == 22.0
+        assert config.confirmation_mult_bar0 == 0.5
+        assert config.htf_bias_penalty == 0.80
+
+    def test_invalid_confirmation_multiplier_rejected(self):
+        with pytest.raises(ValidationError):
+            SizingCascadeConfig(confirmation_mult_bar0=1.2)
+
+
 class TestIBKRConfigValidation:
     def test_valid_defaults(self):
         config = IBKRConfig()
@@ -120,6 +154,8 @@ class TestSettingsSingleton:
         assert settings.ibkr.port > 0
         assert 0 < settings.risk.max_risk_per_trade_pct <= 0.10
         assert settings.active_profiles == ["paper", "alpaca-options"]
+        assert settings.freshness_gate.max_bars_stock >= settings.freshness_gate.max_bars_index_etf
+        assert settings.sizing_cascade.confirmation_mult_bar0 <= 1.0
 
     def test_dsn_property(self):
         config = DatabaseConfig(host="localhost", port=5432, name="test", user="u", password="p")
@@ -139,10 +175,17 @@ database:
   password: "${DB_PASSWORD}"
 risk:
   max_risk_per_trade_pct: 0.01
+freshness_gate:
+  max_bars_stock: 5
+  max_bars_index_etf: 3
+sizing_cascade:
+  confirmation_mult_bar0: 0.6
             """.strip()
         )
         (tmp_path / "settings.paper.yaml").write_text("mode: paper\n")
-        (tmp_path / "settings.alpaca-options.yaml").write_text("broker: alpaca\ntrade_mode: options\n")
+        (tmp_path / "settings.alpaca-options.yaml").write_text(
+            "broker: alpaca\ntrade_mode: options\n"
+        )
         (tmp_path / "settings.test-overrides.yaml").write_text(
             "paper_test_ignore_fomc: true\npaper_test_ignore_kill_switch: true\n"
         )
@@ -162,11 +205,15 @@ profiles:
         assert settings.active_profiles == ["paper", "alpaca-options"]
         assert settings.database.password == "secret"
         assert settings.options.options_mode == "aggressive"
+        assert settings.freshness_gate.max_bars_stock == 5
+        assert settings.sizing_cascade.confirmation_mult_bar0 == 0.6
 
     def test_extra_profile_load(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         (tmp_path / "settings.base.yaml").write_text("risk:\n  max_risk_per_trade_pct: 0.01\n")
         (tmp_path / "settings.paper.yaml").write_text("mode: paper\n")
-        (tmp_path / "settings.alpaca-options.yaml").write_text("broker: alpaca\ntrade_mode: options\n")
+        (tmp_path / "settings.alpaca-options.yaml").write_text(
+            "broker: alpaca\ntrade_mode: options\n"
+        )
         (tmp_path / "settings.test-overrides.yaml").write_text(
             "paper_test_ignore_fomc: true\npaper_test_ignore_kill_switch: true\npaper_test_ignore_close_window: true\n"
         )
@@ -189,8 +236,12 @@ profiles:
         (tmp_path / "settings.base.yaml").write_text("risk:\n  max_risk_per_trade_pct: 0.01\n")
         (tmp_path / "settings.paper.yaml").write_text("mode: paper\n")
         (tmp_path / "settings.live.yaml").write_text("mode: live\n")
-        (tmp_path / "settings.alpaca-options.yaml").write_text("broker: alpaca\ntrade_mode: options\n")
-        (tmp_path / "settings.alpaca-stocks.yaml").write_text("broker: alpaca\ntrade_mode: stocks\n")
+        (tmp_path / "settings.alpaca-options.yaml").write_text(
+            "broker: alpaca\ntrade_mode: options\n"
+        )
+        (tmp_path / "settings.alpaca-stocks.yaml").write_text(
+            "broker: alpaca\ntrade_mode: stocks\n"
+        )
         (tmp_path / "settings.yaml").write_text(
             """
 profiles:

@@ -136,6 +136,62 @@ class TestMultipliers:
         assert aggressive.mode_multiplier == pytest.approx(1.0)
         assert stable.mode_multiplier == pytest.approx(0.85)
 
+    def test_vix_multiplier_reduces_contracts_when_enabled(self):
+        base = calculate_position_size(
+            account_value=100_000,
+            entry_price=5.00,
+            stop_price=4.00,
+            spread_cost=0.10,
+            regime_multiplier=1.0,
+        )
+        penalized = calculate_position_size(
+            account_value=100_000,
+            entry_price=5.00,
+            stop_price=4.00,
+            spread_cost=0.10,
+            regime_multiplier=1.0,
+            vix_multiplier=0.70,
+        )
+
+        assert penalized.contracts < base.contracts
+        assert penalized.vix_multiplier == pytest.approx(0.70)
+
+    def test_confirmation_multiplier_reduces_contracts_when_enabled(self):
+        base = calculate_position_size(
+            account_value=100_000,
+            entry_price=5.00,
+            stop_price=4.00,
+            spread_cost=0.10,
+            regime_multiplier=1.0,
+        )
+        penalized = calculate_position_size(
+            account_value=100_000,
+            entry_price=5.00,
+            stop_price=4.00,
+            spread_cost=0.10,
+            regime_multiplier=1.0,
+            confirmation_multiplier=0.50,
+        )
+
+        assert penalized.contracts < base.contracts
+        assert penalized.confirmation_multiplier == pytest.approx(0.50)
+
+    def test_cascade_multipliers_stack_multiplicatively(self):
+        result = calculate_position_size(
+            account_value=100_000,
+            entry_price=5.00,
+            stop_price=4.00,
+            spread_cost=0.10,
+            regime_multiplier=0.90,
+            streak_multiplier=0.80,
+            drawdown_multiplier=1.0,
+            mode_multiplier=0.85,
+            vix_multiplier=0.70,
+            confirmation_multiplier=0.50,
+        )
+
+        assert result.combined_multiplier == pytest.approx(0.2142)
+
     def test_max_risk_pct_override_increases_contract_budget(self):
         base = calculate_position_size(
             account_value=100_000,

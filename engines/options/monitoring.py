@@ -1,8 +1,21 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime, timedelta
 
 from .models import MonitoredPosition
+
+
+def _business_days_held(entry_date: date, current_date: date) -> int:
+    if current_date <= entry_date:
+        return 0
+
+    days = 0
+    cursor = entry_date + timedelta(days=1)
+    while cursor <= current_date:
+        if cursor.weekday() < 5:
+            days += 1
+        cursor += timedelta(days=1)
+    return days
 
 
 class MonitoringEngine:
@@ -33,7 +46,7 @@ class MonitoringEngine:
         dte = (expiry - quote_time.date()).days
         holding_days = 0
         if entry_time is not None:
-            holding_days = max(0, (quote_time.date() - entry_time.date()).days)
+            holding_days = _business_days_held(entry_time.date(), quote_time.date())
         return MonitoredPosition(
             trade_id=trade_id,
             ticker=ticker,

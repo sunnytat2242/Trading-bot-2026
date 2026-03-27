@@ -23,11 +23,25 @@ class ExitRules:
     # 0 disables the check (default — must be set from active OptionsModePolicy).
     time_stop_days: int = 0
     time_stop_min_gain_pct: float = 0.0
+    # DTE-aware premium decay stops for long options.
+    # When set (>0), they override the generic stop_loss_pct for normal trades.
+    decay_stop_short_dte_pct: float = 0.0  # applies when DTE <= 14
+    decay_stop_mid_dte_pct: float = 0.0  # applies when 15 <= DTE <= 30
 
 
 class ExitStrategy:
     def __init__(self, rules: ExitRules | None = None) -> None:
         self._rules = rules or ExitRules()
+
+    def _resolve_stop_loss_pct(self, position: MonitoredPosition) -> float:
+        if position.is_reversal_trade:
+            return self._rules.reversal_stop_loss_pct
+
+        if position.dte <= 14 and self._rules.decay_stop_short_dte_pct > 0:
+            return self._rules.decay_stop_short_dte_pct
+        if position.dte <= 30 and self._rules.decay_stop_mid_dte_pct > 0:
+            return self._rules.decay_stop_mid_dte_pct
+        return self._rules.stop_loss_pct
 
     def decide(self, position: MonitoredPosition) -> ExitDecision:
         if position.trend_reversal:
@@ -35,12 +49,11 @@ class ExitStrategy:
 
         if position.is_reversal_trade:
             tp = self._rules.reversal_take_profit_pct
-            sl = self._rules.reversal_stop_loss_pct
             min_dte = self._rules.reversal_min_dte_exit
         else:
             tp = self._rules.take_profit_pct
-            sl = self._rules.stop_loss_pct
             min_dte = self._rules.min_dte_exit
+        sl = self._resolve_stop_loss_pct(position)
 
         if position.unrealized_pnl_pct >= tp:
             return ExitDecision(action="exit", reason="take_profit", confidence=0.95)

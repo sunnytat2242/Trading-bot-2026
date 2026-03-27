@@ -19,7 +19,7 @@ from data.historical import backfill
 from data.market import market_data_provider
 from db.connection import db
 from engines.options.direction import DirectionEngine
-from engines.options.models import INDEX_ETF_TICKERS, FilterThresholds, MarketBias
+from engines.options.models import INDEX_ETF_TICKERS, MEGA_CAP_TICKERS, FilterThresholds, MarketBias
 from engines.options.scanning import compute_hv as _compute_hv
 from execution.models import ExecutionIntent
 from execution.pyramid_manager import pyramid_manager
@@ -84,6 +84,32 @@ def _resolve_active_options_position_size_multiplier(
     if settings.trade_mode != "options":
         return 1.0
     return (options_policy or _resolve_active_options_policy()).position_size_multiplier
+
+
+def _resolve_live_vix_value(
+    *,
+    features: dict | None = None,
+    direction_decision=None,
+    default: float = 20.0,
+) -> float:
+    """Return the best available live VIX reading for scan-cycle decisions."""
+    if features:
+        raw = features.get("vix")
+        if raw is not None:
+            try:
+                value = float(raw)
+            except (TypeError, ValueError):
+                value = 0.0
+            if value > 0:
+                return value
+    if direction_decision is not None:
+        try:
+            value = float(getattr(direction_decision, "vix_level", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            value = 0.0
+        if value > 0:
+            return value
+    return float(regime_classifier.get_latest_vix(default))
 
 
 def _use_mechanical_paper_aggressive_approval(
@@ -429,13 +455,11 @@ async def _prepare_priced_tickers_for_scan(
 # ---------------------------------------------------------------------------
 # Freshness gate — lightweight event-based entry filter
 # ---------------------------------------------------------------------------
-# Staleness thresholds: index ETFs require a more recent price event because
-# a macro bet on SPY/QQQ/IWM must be anchored to a confirmed recent move.
-_FRESHNESS_MAX_BARS_STOCK = 4
-_FRESHNESS_MAX_BARS_ETF = 2
 # IV expensiveness gate: reject a contract when its implied vol exceeds HV20
 # by this multiple.  Single source of truth: FilterThresholds.max_iv_over_hv.
 _MAX_IV_OVER_HV: float = FilterThresholds().max_iv_over_hv
+# Higher-timeframe SMA period for bias alignment check.
+_HTF_SMA_PERIOD = 50
 
 
 def _passes_freshness_gate(
@@ -443,7 +467,7 @@ def _passes_freshness_gate(
     option_type: OptionType,
     bars: list[Bar],
     snap: dict,
-) -> tuple[bool, str]:
+) -> tuple[bool, str, dict[str, float | int | bool | None]]:
     """
     Lightweight event-based freshness check for Minervini-derived candidates.
 
@@ -474,6 +498,7 @@ def _passes_freshness_gate(
         # Not enough history — fail open rather than blocking a valid trade.
         return True, "insufficient bars — freshness gate skipped", {}
 
+    cfg = settings.freshness_gate
     lows = [b.low for b in bars]
     highs = [b.high for b in bars]
     closes = [b.close for b in bars]
@@ -484,7 +509,9 @@ def _passes_freshness_gate(
     prior_low20 = min(lows[-21:-1])
     prior_high20 = max(highs[-21:-1])
 
-    max_bars = _FRESHNESS_MAX_BARS_ETF if ticker in INDEX_ETF_TICKERS else _FRESHNESS_MAX_BARS_STOCK
+    is_index_etf = ticker in INDEX_ETF_TICKERS
+    is_mega_cap = ticker in MEGA_CAP_TICKERS
+    max_bars = cfg.max_bars_index_etf if is_index_etf else cfg.max_bars_stock
 
     # Today's intraday change vs yesterday's close.
     # snap["last"] is the live price; closes[-1] is the last completed daily bar.
@@ -499,16 +526,22 @@ def _passes_freshness_gate(
     snap_volume = float(snap.get("volume") or 0.0)
     volume_ratio = snap_volume / avg_vol_20 if avg_vol_20 > 0 else 0.0
 
-    etf_label = "index ETF" if ticker in INDEX_ETF_TICKERS else "stock"
+    etf_label = "index ETF" if is_index_etf else "stock"
 
     if option_type == OptionType.PUT:
         # bars_since_event: bars back to most recent close at/below prior_low20.
         bse = next((i for i, c in enumerate(reversed(closes)) if c <= prior_low20), -1)
+        break_distance = (prior_low20 - closes[-1]) / prior_low20 if prior_low20 > 0 else 0.0
+        first_bar_exception_used = False
         meta = {
             "prior_level": prior_low20,
             "bars_since_event": bse,
             "intraday_chg": intraday_chg,
             "volume_ratio": volume_ratio,
+            "break_distance_pct": break_distance,
+            "first_bar_exception_used": first_bar_exception_used,
+            "is_index_etf": is_index_etf,
+            "is_mega_cap": is_mega_cap,
         }
         # Require: at least one of the last max_bars completed closes broke below
         # the 20-day low.  No breakdown = stock is just drifting in Stage 4.
@@ -519,6 +552,38 @@ def _passes_freshness_gate(
                 (f"stale PUT: no close at/below 20-day low within {max_bars} bars ({etf_label})"),
                 meta,
             )
+        # Mega-cap hard block: no same-bar entries for high-fakeout names.
+        # No exceptions — institutional participation on these names means the
+        # first breakdown bar is frequently faded before continuation.
+        if bse == 0 and is_mega_cap:
+            return (
+                False,
+                (
+                    f"mega-cap follow-through required: {ticker} bars_since_event=0 "
+                    f"(need >= {cfg.mega_cap_min_bars_since_event})"
+                ),
+                meta,
+            )
+        # General first-bar fakeout guard: bse == 0 requires both exceptional
+        # volume (> 3x avg) AND a meaningful break below the level (> 0.5%).
+        # Either criterion alone is insufficient — both must hold.
+        if bse == 0:
+            exceptional = (
+                volume_ratio > cfg.first_bar_exception_volume_ratio_min
+                and break_distance > cfg.first_bar_exception_break_distance_min
+            )
+            if not exceptional:
+                return (
+                    False,
+                    (
+                        f"first-bar block: {ticker} PUT breakdown on bar[-1] "
+                        f"(vol={volume_ratio:.1f}x, break={break_distance:.2%}) — "
+                        f"needs vol>{cfg.first_bar_exception_volume_ratio_min}x "
+                        f"AND break>{cfg.first_bar_exception_break_distance_min:.1%}"
+                    ),
+                    meta,
+                )
+            meta["first_bar_exception_used"] = True
         # Require: stock is not strongly up intraday — a PUT on a stock that is
         # surging today burns premium while waiting for direction.
         if intraday_chg > 0.005:
@@ -527,11 +592,17 @@ def _passes_freshness_gate(
 
     else:  # CALL
         bse = next((i for i, c in enumerate(reversed(closes)) if c >= prior_high20), -1)
+        break_distance = (closes[-1] - prior_high20) / prior_high20 if prior_high20 > 0 else 0.0
+        first_bar_exception_used = False
         meta = {
             "prior_level": prior_high20,
             "bars_since_event": bse,
             "intraday_chg": intraday_chg,
             "volume_ratio": volume_ratio,
+            "break_distance_pct": break_distance,
+            "first_bar_exception_used": first_bar_exception_used,
+            "is_index_etf": is_index_etf,
+            "is_mega_cap": is_mega_cap,
         }
         recent_closes = closes[-max_bars:]
         if not any(c >= prior_high20 for c in recent_closes):
@@ -540,6 +611,34 @@ def _passes_freshness_gate(
                 (f"stale CALL: no close at/above 20-day high within {max_bars} bars ({etf_label})"),
                 meta,
             )
+        # Mega-cap hard block (symmetric with PUT branch above).
+        if bse == 0 and is_mega_cap:
+            return (
+                False,
+                (
+                    f"mega-cap follow-through required: {ticker} bars_since_event=0 "
+                    f"(need >= {cfg.mega_cap_min_bars_since_event})"
+                ),
+                meta,
+            )
+        # General first-bar fakeout guard for CALLs.
+        if bse == 0:
+            exceptional = (
+                volume_ratio > cfg.first_bar_exception_volume_ratio_min
+                and break_distance > cfg.first_bar_exception_break_distance_min
+            )
+            if not exceptional:
+                return (
+                    False,
+                    (
+                        f"first-bar block: {ticker} CALL breakout on bar[-1] "
+                        f"(vol={volume_ratio:.1f}x, break={break_distance:.2%}) — "
+                        f"needs vol>{cfg.first_bar_exception_volume_ratio_min}x "
+                        f"AND break>{cfg.first_bar_exception_break_distance_min:.1%}"
+                    ),
+                    meta,
+                )
+            meta["first_bar_exception_used"] = True
         if intraday_chg < -0.005:
             return (
                 False,
@@ -1034,6 +1133,12 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
         except Exception as e:
             logger.warning(f"Feature computation failed for {ticker}: {e}")
             features = {}
+        if settings.trade_mode == "options":
+            features["vix"] = _resolve_live_vix_value(
+                features=features,
+                direction_decision=_direction_decision,
+                default=20.0,
+            )
 
         avg_dollar_volume_20 = _average_dollar_volume_lookback(bar_list, lookback=20)
 
@@ -1061,6 +1166,35 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
             direction = thesis_direction
             option_type = OptionType.CALL if s2_pass else OptionType.PUT
             _is_reversal_trade = False
+
+        # ---- Higher-timeframe SMA-50 bias check (options mode, non-reversal) ----
+        # Stage 2 (CALL): price should trade above SMA-50 for trend alignment.
+        # Stage 4 (PUT): price should trade below SMA-50.
+        # Misalignment → 20% size penalty stored in fingerprint; not a hard block.
+        # Reversal trades bypass — they are counter-trend by design.
+        _htf_bias_aligned = True
+        _sma50: float | None = None
+        _price_vs_sma50_pct = 0.0
+        if settings.trade_mode == "options" and not _is_reversal_trade:
+            _sig_closes_htf = [b.close for b in bar_list]
+            if len(_sig_closes_htf) >= _HTF_SMA_PERIOD:
+                _sma50 = sum(_sig_closes_htf[-_HTF_SMA_PERIOD:]) / _HTF_SMA_PERIOD
+                _cur_price = float(snap.get("last") or _sig_closes_htf[-1])
+                _price_vs_sma50_pct = ((_cur_price / _sma50) - 1.0) if _sma50 > 0 else 0.0
+                if option_type == OptionType.PUT:
+                    _htf_bias_aligned = _cur_price < _sma50
+                else:
+                    _htf_bias_aligned = _cur_price > _sma50
+                if not _htf_bias_aligned:
+                    logger.debug(
+                        "  %s: HTF bias misaligned (price=%.2f vs SMA50=%.2f, %s) — size penalty",
+                        ticker,
+                        _cur_price,
+                        _sma50,
+                        "PUT needs price<SMA50"
+                        if option_type == OptionType.PUT
+                        else "CALL needs price>SMA50",
+                    )
 
         # ---- Freshness gate (options mode) ----
         # Always compute for telemetry. Gate blocks entry only for non-reversal trades.
@@ -1097,6 +1231,9 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                 "avg_dollar_volume_20": avg_dollar_volume_20,
                 "is_reversal_trade": _is_reversal_trade,
                 "freshness_meta": _fresh_meta,
+                "htf_bias_aligned": _htf_bias_aligned,
+                "sma_50": _sma50,
+                "price_vs_sma50_pct": _price_vs_sma50_pct,
             }
         )
 
@@ -1148,7 +1285,11 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
             execution_cost=0.02,
             alpha_score=0.0,
             regime=current_regime,
-            vix_at_entry=_direction_decision.vix_level if _direction_decision else 0.0,
+            vix_at_entry=_resolve_live_vix_value(
+                features=features,
+                direction_decision=_direction_decision,
+                default=20.0,
+            ),
             fingerprint={
                 "stage2": candidate["stage2"],
                 "stage4": candidate["stage4"],
@@ -1177,9 +1318,22 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                 "bars_since_event": candidate.get("freshness_meta", {}).get("bars_since_event", -1),
                 "entry_intraday_chg": candidate.get("freshness_meta", {}).get("intraday_chg", 0.0),
                 "entry_volume_ratio": candidate.get("freshness_meta", {}).get("volume_ratio", 0.0),
+                "break_distance_pct": candidate.get("freshness_meta", {}).get(
+                    "break_distance_pct", 0.0
+                ),
+                "first_bar_exception_used": candidate.get("freshness_meta", {}).get(
+                    "first_bar_exception_used", False
+                ),
+                "is_index_etf": candidate.get("freshness_meta", {}).get("is_index_etf", False),
+                "is_mega_cap": candidate.get("freshness_meta", {}).get("is_mega_cap", False),
                 # 20-day historical volatility (annualised) at signal time.
                 # Used at contract selection to reject IV-expensive options.
                 "hv_20": _sig_hv20,
+                # Higher-timeframe bias: True when price aligns with SMA-50 direction.
+                # False triggers a size penalty at execution (not a hard block).
+                "htf_bias_aligned": candidate.get("htf_bias_aligned", True),
+                "sma_50": candidate.get("sma_50"),
+                "price_vs_sma50_pct": candidate.get("price_vs_sma50_pct", 0.0),
             },
             signal_time=datetime.now(ET),
         )
@@ -1455,7 +1609,11 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                         "bars_since_event": sig.fingerprint.get("bars_since_event", -1),
                         "entry_intraday_chg": sig.fingerprint.get("entry_intraday_chg", 0.0),
                         "beta": sig.fingerprint.get("beta", 1.0),
-                        "vix": features.get("vix", 0.0),
+                        "vix": _resolve_live_vix_value(
+                            features=features,
+                            direction_decision=_direction_decision,
+                            default=20.0,
+                        ),
                     },
                 )
                 return ("ok", sig, verdict, enrichment)
@@ -1605,7 +1763,10 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
     _features_lookup = _sig_features
     macro_passed = []
     for sig, verdict, enrichment, option_quote in ai_approved:
-        vix = _sig_features.get(sig.ticker, {}).get("vix", 20.0)
+        vix = _resolve_live_vix_value(
+            features=_sig_features.get(sig.ticker),
+            default=(sig.vix_at_entry or 20.0),
+        )
         macro_result = await macro_filter.check(current_regime, vix, sig.ticker)
         if macro_result.allowed:
             logger.info(f"  MACRO OK: {sig.ticker} — size_mult={macro_result.size_multiplier}")
@@ -1768,6 +1929,32 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                     _mode_mult = active_options_policy.reversal_position_size_multiplier
                 else:
                     _mode_mult = _resolve_active_options_position_size_multiplier(options_policy)
+
+                # HTF bias penalty folds into mode_multiplier so it shows in the
+                # combined_multiplier audit trail without adding a new parameter.
+                _htf_aligned = bool(sig.fingerprint.get("htf_bias_aligned", True))
+                if not _htf_aligned:
+                    _mode_mult *= settings.sizing_cascade.htf_bias_penalty
+
+                # Cascade: VIX-based penalty and confirmation-timing penalty.
+                # These are independent risk dimensions and stack multiplicatively.
+                _cascade = settings.sizing_cascade
+                _vix_val = _resolve_live_vix_value(
+                    features=_features_lookup.get(sig.ticker),
+                    default=(sig.vix_at_entry or 20.0),
+                )
+                _vix_mult = (
+                    _cascade.vix_multiplier_high if _vix_val >= _cascade.vix_high_threshold else 1.0
+                )
+                _bse_raw = sig.fingerprint.get("bars_since_event")
+                _bse = int(_bse_raw) if _bse_raw is not None else -1
+                if _bse == 0:
+                    _confirm_mult = _cascade.confirmation_mult_bar0
+                elif _bse == 1:
+                    _confirm_mult = _cascade.confirmation_mult_bar1
+                else:
+                    _confirm_mult = 1.0
+
                 size_result = calculate_position_size(
                     account_value=account_value,
                     entry_price=option_quote.ask,
@@ -1779,7 +1966,22 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                     drawdown_multiplier=risk_state.size_multiplier_drawdown,
                     mode_multiplier=_mode_mult,
                     leg="options_entry",
+                    vix_multiplier=_vix_mult,
+                    confirmation_multiplier=_confirm_mult,
                 )
+                if _vix_mult < 1.0 or _confirm_mult < 1.0:
+                    logger.info(
+                        "  %s: cascade size penalty — VIX=%.1f (×%.2f), bse=%d (×%.2f), "
+                        "HTF=%s (×%.2f) → %d contracts",
+                        sig.ticker,
+                        _vix_val,
+                        _vix_mult,
+                        _bse,
+                        _confirm_mult,
+                        "aligned" if _htf_aligned else "misaligned",
+                        1.0 if _htf_aligned else settings.sizing_cascade.htf_bias_penalty,
+                        size_result.contracts,
+                    )
 
                 if size_result.contracts <= 0:
                     logger.info(f"  SKIP {sig.ticker}: position sizer returned 0 contracts")

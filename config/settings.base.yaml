@@ -265,3 +265,23 @@ data:
   iv_surface_history_weeks: 52
   bar_partition_months: 12
   feature_warmup_bars: 252
+
+# ---- Entry Freshness Gate ----
+# Lightweight event-freshness overlay for the canonical options scan cycle.
+# Keeps short-dated premium focused on recent breakouts / breakdowns.
+freshness_gate:
+  max_bars_stock: 4                         # stocks: require event within last 4 completed bars
+  max_bars_index_etf: 2                     # broad index ETFs: stricter 2-bar freshness
+  first_bar_exception_volume_ratio_min: 3.0 # allow same-bar entry only with >3x avg volume
+  first_bar_exception_break_distance_min: 0.005 # and >0.5% break beyond the 20-day level
+  mega_cap_min_bars_since_event: 1          # mega-caps require at least one full follow-through bar
+
+# ---- Sizing Cascade Multipliers ----
+# These stack on top of regime/streak/drawdown multipliers.
+# Each addresses a separate risk dimension independently.
+sizing_cascade:
+  vix_high_threshold: 22.0       # VIX >= this triggers the VIX penalty
+  vix_multiplier_high: 0.7       # 30% size reduction when VIX >= 22
+  confirmation_mult_bar0: 0.5    # 50% size on same-bar entry (bars_since_event == 0)
+  confirmation_mult_bar1: 0.75   # 25% reduction on next-bar entry (bars_since_event == 1)
+  htf_bias_penalty: 0.80         # 20% penalty when price is on wrong side of SMA-50

@@ -85,6 +85,7 @@ _BROKER_NAME: str = settings.broker or ("alpaca" if settings.alpaca.enabled else
 
 _profit_targets_hit: dict[int, set] = {}
 _premium_quote_miss_counts: dict[int, int] = {}
+_runner_peak_pnl_pct: dict[int, float] = {}
 
 # Earnings proximity cache — ticker → (nearest_earnings_date | None, fetched_at)
 # TTL: 4 hours. Prevents hammering Finnhub once per monitor loop iteration.
@@ -437,6 +438,140 @@ def _should_force_stale_option_quote_exit(
     return int(remaining_dte) <= threshold
 
 
+def _clear_trade_monitor_state(trade_id: int) -> None:
+    _profit_targets_hit.pop(trade_id, None)
+    _premium_quote_miss_counts.pop(trade_id, None)
+    _runner_peak_pnl_pct.pop(trade_id, None)
+
+
+def _prune_monitor_state(open_trade_ids: set[int]) -> None:
+    for cache in (_profit_targets_hit, _premium_quote_miss_counts, _runner_peak_pnl_pct):
+        stale_trade_ids = set(cache) - open_trade_ids
+        for trade_id in stale_trade_ids:
+            cache.pop(trade_id, None)
+
+
+def _row_value(row, key: str, default=None):
+    try:
+        value = row[key]
+    except (KeyError, TypeError, IndexError):
+        return default
+    return default if value is None else value
+
+
+def _round_half_up(value: float) -> int:
+    return int(value + 0.5)
+
+
+def _cumulative_trim_target(original_contracts: int, cumulative_fraction: float) -> int:
+    if original_contracts <= 1 or cumulative_fraction <= 0:
+        return 0
+    return max(
+        1,
+        min(original_contracts - 1, _round_half_up(original_contracts * cumulative_fraction)),
+    )
+
+
+def _restore_profit_target_state(
+    *,
+    trade_id: int,
+    trade_row,
+    remaining_contracts: int,
+    policy: "OptionsModePolicy",
+) -> tuple[set[str], int, int]:
+    state = _profit_targets_hit.setdefault(trade_id, set())
+    exited_contracts = int(_row_value(trade_row, "exited_contracts", 0) or 0)
+    original_contracts = int(
+        _row_value(trade_row, "original_contracts", remaining_contracts + exited_contracts)
+    )
+    original_contracts = max(original_contracts, remaining_contracts)
+    already_exited = max(0, original_contracts - remaining_contracts)
+
+    first_target = _cumulative_trim_target(original_contracts, policy.first_profit_trim_fraction)
+    second_target = _cumulative_trim_target(
+        original_contracts,
+        policy.first_profit_trim_fraction + policy.second_profit_trim_fraction,
+    )
+    if first_target > 0 and already_exited >= first_target:
+        state.add("trim1")
+    if second_target > first_target and already_exited >= second_target:
+        state.add("trim2")
+
+    return state, original_contracts, already_exited
+
+
+def _runner_giveback_threshold(position_dte: int, policy: "OptionsModePolicy") -> float:
+    low_dte_threshold = max(policy.min_remaining_dte_exit + 1, 7)
+    if position_dte <= low_dte_threshold:
+        return policy.low_dte_post_trim_giveback_exit_pct
+    return policy.post_trim_giveback_exit_pct
+
+
+def _update_runner_peak(trade_id: int, pnl_pct: float) -> float:
+    peak = max(_runner_peak_pnl_pct.get(trade_id, pnl_pct), pnl_pct)
+    _runner_peak_pnl_pct[trade_id] = peak
+    return peak
+
+
+def _plan_profit_ladder_action(
+    *,
+    trade_id: int,
+    trade_row,
+    remaining_contracts: int,
+    position_view,
+    policy: "OptionsModePolicy",
+) -> tuple[int, str, bool, set[str]] | None:
+    if position_view.is_reversal_trade or remaining_contracts <= 0:
+        return None
+
+    state, original_contracts, already_exited = _restore_profit_target_state(
+        trade_id=trade_id,
+        trade_row=trade_row,
+        remaining_contracts=remaining_contracts,
+        policy=policy,
+    )
+    peak_pnl_pct = _update_runner_peak(trade_id, position_view.unrealized_pnl_pct)
+
+    if "trim1" in state:
+        giveback_exit_pct = _runner_giveback_threshold(position_view.dte, policy)
+        if (
+            peak_pnl_pct > position_view.unrealized_pnl_pct
+            and (peak_pnl_pct - position_view.unrealized_pnl_pct) >= giveback_exit_pct
+        ):
+            return remaining_contracts, "post_trim_giveback", False, set()
+
+    if remaining_contracts <= 1:
+        return None
+
+    first_target = _cumulative_trim_target(original_contracts, policy.first_profit_trim_fraction)
+    second_target = _cumulative_trim_target(
+        original_contracts,
+        policy.first_profit_trim_fraction + policy.second_profit_trim_fraction,
+    )
+    remaining_room = max(0, remaining_contracts - 1)
+
+    if (
+        policy.second_profit_trim_gain_pct > 0
+        and "trim2" not in state
+        and position_view.unrealized_pnl_pct >= policy.second_profit_trim_gain_pct
+        and second_target > first_target
+    ):
+        contracts_to_exit = min(max(0, second_target - already_exited), remaining_room)
+        if contracts_to_exit > 0:
+            return contracts_to_exit, "profit_trim_2", True, {"trim1", "trim2"}
+
+    if (
+        policy.first_profit_trim_gain_pct > 0
+        and "trim1" not in state
+        and position_view.unrealized_pnl_pct >= policy.first_profit_trim_gain_pct
+    ):
+        contracts_to_exit = min(max(0, first_target - already_exited), remaining_room)
+        if contracts_to_exit > 0:
+            return contracts_to_exit, "profit_trim_1", True, {"trim1"}
+
+    return None
+
+
 async def _evaluate_inherited_positions() -> None:
     """
     Re-evaluate positions inherited from a prior session against today's intraday tape.
@@ -652,6 +787,18 @@ async def _monitor_open_option_positions() -> None:
             """
             SELECT t.trade_id, i.ticker, t.direction, t.contracts, t.entry_price, t.option_type,
                    t.strike, t.expiry, t.entry_time, t.is_reversal_trade,
+                   COALESCE((
+                       SELECT SUM(tl.contracts)
+                       FROM trade_legs tl
+                       WHERE tl.trade_id = t.trade_id
+                         AND tl.leg_type = 'partial_exit'
+                   ), 0) AS exited_contracts,
+                   t.contracts + COALESCE((
+                       SELECT SUM(tl.contracts)
+                       FROM trade_legs tl
+                       WHERE tl.trade_id = t.trade_id
+                         AND tl.leg_type = 'partial_exit'
+                   ), 0) AS original_contracts,
                    CASE WHEN t.expiry IS NOT NULL
                         THEN (t.expiry - CURRENT_DATE)
                         ELSE NULL END AS dte
@@ -666,6 +813,7 @@ async def _monitor_open_option_positions() -> None:
             trade_row for trade_row in open_trades if trade_row["option_type"] not in (None, "stk")
         ]
         if not option_trades:
+            _prune_monitor_state(set())
             return
 
         managed_open_trades = [
@@ -674,7 +822,9 @@ async def _monitor_open_option_positions() -> None:
             if trade_row["trade_id"] not in ignored_db_only_trade_ids
         ]
         if not managed_open_trades:
+            _prune_monitor_state(set())
             return
+        _prune_monitor_state({int(trade_row["trade_id"]) for trade_row in managed_open_trades})
 
         global _current_monitor_interval
         _current_monitor_interval = _get_monitor_interval(managed_open_trades)
@@ -683,14 +833,17 @@ async def _monitor_open_option_positions() -> None:
             f"(next interval={_current_monitor_interval}s)"
         )
 
-        # Build a policy-aware ExitStrategy so the time stop threshold comes from
-        # the active OptionsModePolicy (aggressive=10d, stable=14d) rather than
-        # the default-disabled ExitRules defaults.
+        # Build a policy-aware ExitStrategy so the live monitor uses the active
+        # options policy for final profit exits, time stops, and DTE-aware decay
+        # stops. Partial trims and post-trim giveback exits are handled below.
         _active_policy = resolve_options_policy(settings_obj=settings)
         _exit_strategy = ExitStrategy(
             ExitRules(
+                take_profit_pct=_active_policy.final_profit_exit_gain_pct,
                 time_stop_days=_active_policy.time_stop_days,
                 time_stop_min_gain_pct=_active_policy.time_stop_min_gain_pct,
+                decay_stop_short_dte_pct=_active_policy.decay_stop_short_dte_pct,
+                decay_stop_mid_dte_pct=_active_policy.decay_stop_mid_dte_pct,
             )
         )
 
@@ -721,7 +874,7 @@ async def _monitor_open_option_positions() -> None:
                                 is_partial=False,
                             )
                             if success:
-                                _profit_targets_hit.pop(trade_id, None)
+                                _clear_trade_monitor_state(trade_id)
                             continue
 
                 if _should_force_option_exit_for_remaining_dte(remaining_dte=trade_dte):
@@ -735,7 +888,7 @@ async def _monitor_open_option_positions() -> None:
                         trade_id, remaining_contracts, "remaining_dte_floor", is_partial=False
                     )
                     if success:
-                        _profit_targets_hit.pop(trade_id, None)
+                        _clear_trade_monitor_state(trade_id)
                     continue
 
                 underlying_snapshot_map = await execution_broker.get_snapshots([ticker])
@@ -787,7 +940,7 @@ async def _monitor_open_option_positions() -> None:
                             trade_id, remaining_contracts, "stale_option_quote", is_partial=False
                         )
                         if success:
-                            _premium_quote_miss_counts.pop(trade_id, None)
+                            _clear_trade_monitor_state(trade_id)
                     continue
                 _premium_quote_miss_counts.pop(trade_id, None)
 
@@ -832,13 +985,49 @@ async def _monitor_open_option_positions() -> None:
                         position_view.dte,
                         position_view.spread_pct * 100,
                     )
-                    await _exit_trade(
+                    success = await _exit_trade(
                         trade_id,
                         remaining_contracts,
                         exit_decision.reason,
                         is_partial=False,
                     )
-                elif exit_decision.action == "review":
+                    if success:
+                        _clear_trade_monitor_state(trade_id)
+                    continue
+
+                ladder_action = _plan_profit_ladder_action(
+                    trade_id=trade_id,
+                    trade_row=trade_row,
+                    remaining_contracts=remaining_contracts,
+                    position_view=position_view,
+                    policy=_active_policy,
+                )
+                if ladder_action is not None:
+                    contracts_to_exit, reason, is_partial, milestones = ladder_action
+                    logger.warning(
+                        "[monitor] LADDER decision: trade_id=%s %s reason=%s qty=%s pnl=%.1f%% dte=%s",
+                        trade_id,
+                        ticker,
+                        reason,
+                        contracts_to_exit,
+                        position_view.unrealized_pnl_pct * 100,
+                        position_view.dte,
+                    )
+                    success = await _exit_trade(
+                        trade_id,
+                        contracts_to_exit,
+                        reason,
+                        is_partial=is_partial,
+                    )
+                    if success:
+                        if is_partial:
+                            _profit_targets_hit.setdefault(trade_id, set()).update(milestones)
+                            _runner_peak_pnl_pct[trade_id] = position_view.unrealized_pnl_pct
+                        else:
+                            _clear_trade_monitor_state(trade_id)
+                    continue
+
+                if exit_decision.action == "review":
                     logger.warning(
                         "[monitor] REVIEW decision: trade_id=%s %s reason=%s",
                         trade_id,

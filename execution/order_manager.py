@@ -17,7 +17,9 @@ import asyncio
 import json
 import logging
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
+from types import SimpleNamespace
+from zlib import crc32
 
 from ib_insync import LimitOrder, MarketOrder, Option, Trade
 
@@ -107,6 +109,34 @@ def _trade_leg_order_type(reason: str | None) -> str | None:
     """Fit the exit reason into trade_legs.order_type without breaking writes."""
     normalized = str(reason or "").strip()
     return normalized[:20] or None
+
+
+def _format_contract_expiry(expiry: date | datetime | str | None) -> str:
+    """Normalize a contract expiry into YYYYMMDD for alerts and PDT tracking."""
+    if expiry is None:
+        return ""
+    if isinstance(expiry, datetime):
+        return expiry.strftime("%Y%m%d")
+    if isinstance(expiry, date):
+        return expiry.strftime("%Y%m%d")
+    digits = "".join(ch for ch in str(expiry) if ch.isdigit())
+    return digits[:8] if len(digits) >= 8 else str(expiry)
+
+
+def _stable_contract_id(*parts: object) -> int:
+    """Create a deterministic positive pseudo-conId for non-IBKR fill events."""
+    key = "|".join(str(part) for part in parts)
+    return crc32(key.encode("utf-8")) & 0xFFFFFFFF
+
+
+def _format_option_local_symbol(
+    ticker: str, expiry_yyyymmdd: str, right: str, strike: float
+) -> str:
+    """Best-effort OSI-style local symbol for alert formatting."""
+    if not expiry_yyyymmdd:
+        return ticker
+    strike_component = int(round(float(strike) * 1000))
+    return f"{ticker}{expiry_yyyymmdd[2:]}{right}{strike_component:08d}"
 
 
 async def _compute_trade_realized_pnl(trade_id: int) -> float | None:
@@ -267,6 +297,117 @@ class OrderManager:
             and spread_pct <= _PASSIVE_RETRY_MARKET_MAX_SPREAD_PCT
         )
 
+    async def _publish_order_placed_event(
+        self,
+        *,
+        ticker: str,
+        side: str,
+        quantity: int,
+        order_type: str,
+        order_id: str | int | None,
+        limit_price: float | None,
+        action: str,
+        leg: str,
+        asset_class: str,
+        reason: str | None = None,
+    ) -> None:
+        """Publish a normalized order-placed payload for monitoring/Telegram."""
+        side_label = str(side or "?").upper()
+        payload = {
+            "ticker": ticker,
+            "direction": side_label,
+            "side": side_label,
+            "contracts": quantity,
+            "limit_price": limit_price,
+            "order_type": order_type,
+            "action": action,
+            "leg": leg,
+            "order_id": order_id,
+            "asset_class": asset_class,
+        }
+        if reason:
+            payload["reason"] = reason
+        await event_bus.publish(EventType.ORDER_PLACED, payload)
+
+    async def _publish_fill_received_event(
+        self,
+        *,
+        ticker: str,
+        asset_class: str,
+        side: str,
+        quantity: int,
+        fill_price: float,
+        order_id: str | int | None,
+        trade_id: int | None = None,
+        reason: str | None = None,
+        is_partial: bool = False,
+        realized_pnl: float | None = None,
+        expiry: date | datetime | str | None = None,
+        strike: float | None = None,
+        right: str | None = None,
+    ) -> None:
+        """Publish a broker-agnostic fill event for Alpaca/live monitoring."""
+        timestamp = datetime.now(UTC)
+        side_label = str(side or "").upper()
+        execution_side = {"BUY": "BOT", "SELL": "SLD"}.get(side_label, side_label)
+
+        if asset_class == "option":
+            expiry_yyyymmdd = _format_contract_expiry(expiry)
+            normalized_right = str(right or "").upper()
+            normalized_strike = float(strike or 0.0)
+            con_id = _stable_contract_id(
+                "option",
+                ticker,
+                expiry_yyyymmdd,
+                normalized_right,
+                f"{normalized_strike:.3f}",
+            )
+            contract = SimpleNamespace(
+                localSymbol=_format_option_local_symbol(
+                    ticker, expiry_yyyymmdd, normalized_right, normalized_strike
+                ),
+                symbol=ticker,
+                strike=normalized_strike,
+                right=normalized_right,
+                lastTradeDateOrContractMonth=expiry_yyyymmdd,
+                conId=con_id,
+            )
+        else:
+            con_id = _stable_contract_id("stock", ticker)
+            contract = SimpleNamespace(
+                localSymbol=ticker,
+                symbol=ticker,
+                strike=0.0,
+                right="",
+                lastTradeDateOrContractMonth="",
+                conId=con_id,
+            )
+
+        execution = SimpleNamespace(
+            side=execution_side,
+            shares=int(quantity),
+            price=float(fill_price),
+            realizedPNL=float(realized_pnl or 0.0),
+            time=timestamp,
+        )
+        fill = SimpleNamespace(contract=contract, execution=execution)
+        trade = SimpleNamespace(order=SimpleNamespace(permId=order_id))
+
+        await event_bus.publish(
+            EventType.FILL_RECEIVED,
+            {
+                "trade": trade,
+                "fill": fill,
+                "perm_id": order_id,
+                "con_id": con_id,
+                "time": timestamp,
+                "trade_id": trade_id,
+                "reason": reason,
+                "is_partial": is_partial,
+                "asset_class": asset_class,
+            },
+        )
+
     async def _record_alpaca_partial_option_fill(
         self,
         *,
@@ -293,6 +434,20 @@ class OrderManager:
             contracts=filled_qty,
             slippage=slippage,
             leg=leg,
+        )
+        await self._publish_fill_received_event(
+            ticker=signal.ticker,
+            asset_class="option",
+            side="buy" if signal.direction == Direction.LONG else "sell",
+            quantity=filled_qty,
+            fill_price=fill_price,
+            order_id=order_id,
+            trade_id=trade_id,
+            reason=reason,
+            is_partial=True,
+            expiry=signal.expiry,
+            strike=signal.strike,
+            right="C" if signal.option_type == OptionType.CALL else "P",
         )
         logger.warning(
             f"Option entry partially filled before timeout: {signal.ticker} "
@@ -595,17 +750,16 @@ class OrderManager:
             }
 
             # Publish event
-            await event_bus.publish(
-                EventType.ORDER_PLACED,
-                {
-                    "ticker": ticker,
-                    "side": side,
-                    "contracts": contracts,
-                    "limit_price": limit_price,
-                    "action": action.value,
-                    "leg": leg,
-                    "perm_id": perm_id,
-                },
+            await self._publish_order_placed_event(
+                ticker=ticker,
+                side=side,
+                quantity=contracts,
+                order_type=order.__class__.__name__,
+                order_id=perm_id,
+                limit_price=limit_price,
+                action=action.value,
+                leg=leg,
+                asset_class="option",
             )
 
             # Wait for fill
@@ -869,18 +1023,16 @@ class OrderManager:
             )
             order_id = broker_order.order_id
 
-            await event_bus.publish(
-                EventType.ORDER_PLACED,
-                {
-                    "ticker": ticker,
-                    "side": side.upper(),
-                    "contracts": contracts,
-                    "limit_price": broker_limit_price,
-                    "order_type": order_type,
-                    "action": action.value,
-                    "leg": leg,
-                    "order_id": order_id,
-                },
+            await self._publish_order_placed_event(
+                ticker=ticker,
+                side=side,
+                quantity=contracts,
+                order_type=order_type,
+                order_id=order_id,
+                limit_price=broker_limit_price,
+                action=action.value,
+                leg=leg,
+                asset_class="option",
             )
 
             filled, fill_price = await alpaca_conn.wait_for_fill(order_id, timeout_sec=30)
@@ -893,6 +1045,19 @@ class OrderManager:
                     contracts=contracts,
                     slippage=slippage,
                     leg=leg,
+                )
+                await self._publish_fill_received_event(
+                    ticker=ticker,
+                    asset_class="option",
+                    side=side,
+                    quantity=contracts,
+                    fill_price=fill_price,
+                    order_id=order_id,
+                    trade_id=trade_id,
+                    reason="entry_fill",
+                    expiry=expiry,
+                    strike=option_quote.strike,
+                    right=right,
                 )
                 logger.info(
                     f"Option entry filled: {ticker} {contracts}x @ ${fill_price:.2f} "
@@ -941,18 +1106,16 @@ class OrderManager:
                 )
                 retry_order_id = retry_order.order_id
 
-                await event_bus.publish(
-                    EventType.ORDER_PLACED,
-                    {
-                        "ticker": ticker,
-                        "side": side.upper(),
-                        "contracts": contracts,
-                        "limit_price": None,
-                        "order_type": "market",
-                        "action": f"{action.value}_retry_market",
-                        "leg": leg,
-                        "order_id": retry_order_id,
-                    },
+                await self._publish_order_placed_event(
+                    ticker=ticker,
+                    side=side,
+                    quantity=contracts,
+                    order_type="market",
+                    order_id=retry_order_id,
+                    limit_price=None,
+                    action=f"{action.value}_retry_market",
+                    leg=leg,
+                    asset_class="option",
                 )
 
                 retry_filled, retry_fill_price = await alpaca_conn.wait_for_fill(
@@ -967,6 +1130,19 @@ class OrderManager:
                         contracts=contracts,
                         slippage=slippage,
                         leg=leg,
+                    )
+                    await self._publish_fill_received_event(
+                        ticker=ticker,
+                        asset_class="option",
+                        side=side,
+                        quantity=contracts,
+                        fill_price=retry_fill_price,
+                        order_id=retry_order_id,
+                        trade_id=trade_id,
+                        reason="entry_fill_after_retry",
+                        expiry=expiry,
+                        strike=option_quote.strike,
+                        right=right,
                     )
                     logger.info(
                         f"Option entry filled after passive->market retry: {ticker} "
@@ -1126,6 +1302,18 @@ class OrderManager:
                 reference_price=current_mid,
                 reason=reason,
             )
+            await self._publish_order_placed_event(
+                ticker=ticker,
+                side=side,
+                quantity=contracts,
+                order_type="market",
+                order_id=order_id,
+                limit_price=None,
+                action="market",
+                leg="partial_exit" if is_partial else "full_exit",
+                asset_class="option",
+                reason=reason,
+            )
 
             logger.info(
                 f"Placing option exit: {side} {contracts}x {ticker} {right} ${strike} "
@@ -1139,6 +1327,13 @@ class OrderManager:
 
             if filled:
                 slippage = round(fill_price - current_mid, 4)
+                realized_pnl = _realized_leg_pnl(
+                    entry_price=float(row["entry_price"] or 0.0),
+                    exit_price=fill_price,
+                    quantity=contracts,
+                    direction=direction,
+                    multiplier=_trade_pnl_multiplier(option_type),
+                )
                 if is_partial:
                     recorded = await self._record_partial_exit(
                         trade_id, fill_price, contracts, reason
@@ -1197,6 +1392,22 @@ class OrderManager:
                     slippage=slippage,
                     reason=f"filled ({reason})",
                 )
+                if isinstance(execution_broker, AlpacaBroker):
+                    await self._publish_fill_received_event(
+                        ticker=ticker,
+                        asset_class="option",
+                        side=side,
+                        quantity=contracts,
+                        fill_price=fill_price,
+                        order_id=order_id,
+                        trade_id=trade_id,
+                        reason=reason,
+                        is_partial=is_partial,
+                        realized_pnl=realized_pnl,
+                        expiry=expiry_date,
+                        strike=strike,
+                        right=right,
+                    )
                 logger.info(
                     f"Option exit filled: {ticker} {contracts}x @ ${fill_price:.2f} "
                     f"(reason={reason}, slippage={slippage:+.4f})"
@@ -1470,17 +1681,16 @@ class OrderManager:
             )
             order_id = broker_order.order_id
 
-            await event_bus.publish(
-                EventType.ORDER_PLACED,
-                {
-                    "ticker": ticker,
-                    "side": side.upper(),
-                    "contracts": shares,
-                    "limit_price": current_price,
-                    "action": "market",
-                    "leg": "stock_entry",
-                    "order_id": order_id,
-                },
+            await self._publish_order_placed_event(
+                ticker=ticker,
+                side=side,
+                quantity=shares,
+                order_type="market",
+                order_id=order_id,
+                limit_price=current_price,
+                action="market",
+                leg="stock_entry",
+                asset_class="stock",
             )
 
             if isinstance(execution_broker, AlpacaBroker):
@@ -1500,6 +1710,17 @@ class OrderManager:
                     slippage=slippage,
                     alpaca_order_id=order_id,
                 )
+                if isinstance(execution_broker, AlpacaBroker):
+                    await self._publish_fill_received_event(
+                        ticker=ticker,
+                        asset_class="stock",
+                        side=side,
+                        quantity=shares,
+                        fill_price=fill_price,
+                        order_id=order_id,
+                        trade_id=trade_id,
+                        reason="stock_entry_fill",
+                    )
 
                 logger.info(
                     f"Stock entry filled: {ticker} {shares}sh @ ${fill_price:.2f} "
@@ -1596,6 +1817,18 @@ class OrderManager:
                 reference_price=float(row["entry_price"] or 0.0),
                 reason="stock_exit",
             )
+            await self._publish_order_placed_event(
+                ticker=ticker,
+                side=side,
+                quantity=shares,
+                order_type="market",
+                order_id=order_id,
+                limit_price=None,
+                action="market",
+                leg="stock_exit",
+                asset_class="stock",
+                reason="stock_exit",
+            )
 
             if isinstance(execution_broker, AlpacaBroker):
                 filled, fill_price = await alpaca_conn.wait_for_fill(order_id, timeout_sec=30)
@@ -1604,6 +1837,13 @@ class OrderManager:
 
             if filled:
                 slippage = round(fill_price - float(row["entry_price"]), 4)
+                realized_pnl = _realized_leg_pnl(
+                    entry_price=float(row["entry_price"] or 0.0),
+                    exit_price=fill_price,
+                    quantity=int(shares or 0),
+                    direction=row["direction"],
+                    multiplier=1,
+                )
                 recorded = await self._record_trade_exit(trade_id, fill_price, shares, "stock_exit")
 
                 if not recorded:
@@ -1647,6 +1887,18 @@ class OrderManager:
                     slippage=slippage,
                     reason="filled",
                 )
+                if isinstance(execution_broker, AlpacaBroker):
+                    await self._publish_fill_received_event(
+                        ticker=ticker,
+                        asset_class="stock",
+                        side=side,
+                        quantity=int(shares or 0),
+                        fill_price=fill_price,
+                        order_id=order_id,
+                        trade_id=trade_id,
+                        reason="stock_exit",
+                        realized_pnl=realized_pnl,
+                    )
                 logger.info(f"Stock exit filled: {ticker} {shares}sh @ ${fill_price:.2f}")
                 return OrderResult(
                     success=True,

@@ -515,6 +515,10 @@ class TelegramAlerter:
 
         fill = data.get("fill")
         trade = data.get("trade")
+        reason = data.get("reason")
+        trade_id = data.get("trade_id")
+        is_partial = bool(data.get("is_partial"))
+        asset_class = str(data.get("asset_class") or "").lower()
 
         if not fill or not trade:
             # Minimal fill data — still send basic alert
@@ -536,31 +540,49 @@ class TelegramAlerter:
             qty = execution.shares
             price = execution.price
             perm_id = trade.order.permId
+            realized_pnl = getattr(execution, "realizedPNL", 0.0) or 0.0
 
             # Determine if this is an entry or exit
             is_buy = side in ("BOT", "BUY")
             action = "BOUGHT" if is_buy else "SOLD"
 
             # Build contract description
-            if hasattr(contract, "strike") and contract.strike:
+            is_option = asset_class == "option" or bool(
+                getattr(contract, "right", "")
+                and getattr(contract, "lastTradeDateOrContractMonth", "")
+            )
+            if is_option:
                 contract_desc = (
                     f"{contract.symbol} "
                     f"${contract.strike:.0f} "
                     f"{contract.right} "
                     f"{contract.lastTradeDateOrContractMonth}"
                 )
+                total_cost = qty * price * 100
+                qty_label = "contract(s)"
             else:
                 contract_desc = symbol
+                total_cost = qty * price
+                qty_label = "share(s)"
 
-            # Calculate cost
-            total_cost = qty * price * 100  # Options are 100 shares per contract
+            detail_lines = []
+            if trade_id is not None:
+                detail_lines.append(f"Trade ID: {trade_id}")
+            if reason:
+                detail_lines.append(f"Reason: {reason}")
+            if realized_pnl:
+                detail_lines.append(f"Realized P/L: ${realized_pnl:,.2f}")
+            detail_text = "\n".join(detail_lines)
+            if detail_text:
+                detail_text = f"{detail_text}\n"
 
             msg = (
                 f"<b>Trade Executed</b>\n"
                 f"\n"
-                f"{action}: {contract_desc}\n"
-                f"Qty: {qty} contract(s) @ ${price:.2f}\n"
+                f"{'PARTIAL ' if is_partial else ''}{action}: {contract_desc}\n"
+                f"Qty: {qty} {qty_label} @ ${price:.2f}\n"
                 f"Total: ${total_cost:,.2f}\n"
+                f"{detail_text}"
                 f"Time: {datetime.now(ET).strftime('%H:%M:%S ET')}\n"
                 f"Order ID: {perm_id}"
             )
@@ -584,10 +606,11 @@ class TelegramAlerter:
             return
 
         ticker = data.get("ticker", "?")
-        direction = data.get("direction", "?")
+        direction = data.get("direction") or data.get("side") or "?"
         contracts = data.get("contracts", "?")
         order_type = data.get("order_type", "?")
         limit_price = data.get("limit_price")
+        qty_label = "share(s)" if data.get("asset_class") == "stock" else "contract(s)"
 
         price_str = f" @ ${limit_price:.2f}" if limit_price else ""
 
@@ -595,7 +618,7 @@ class TelegramAlerter:
             f"<b>Order Placed</b>\n"
             f"\n"
             f"{direction.upper()} {ticker}\n"
-            f"Qty: {contracts} contract(s){price_str}\n"
+            f"Qty: {contracts} {qty_label}{price_str}\n"
             f"Type: {order_type}\n"
             f"Time: {datetime.now(ET).strftime('%H:%M:%S ET')}"
         )

@@ -49,6 +49,8 @@ class PositionSizeResult:
     regime_multiplier: float
     mode_multiplier: float
     combined_multiplier: float
+    vix_multiplier: float = 1.0  # 0.7 when VIX elevated, else 1.0
+    confirmation_multiplier: float = 1.0  # 0.5/0.75 based on bars_since_event
     reason: str | None = None  # set when contracts=0
 
 
@@ -63,6 +65,8 @@ def calculate_position_size(
     drawdown_multiplier: float = 1.0,
     mode_multiplier: float = 1.0,
     leg: str = "entry_1",
+    vix_multiplier: float = 1.0,
+    confirmation_multiplier: float = 1.0,
 ) -> PositionSizeResult:
     """
     Calculate number of option contracts for a trade.
@@ -130,7 +134,9 @@ def calculate_position_size(
     # Raw contract count before multipliers
     raw_contracts = risk_budget / risk_per_contract
 
-    # Combined multiplier: drawdown overrides streak when active (Rule 7)
+    # Combined multiplier: drawdown overrides streak when active (Rule 7).
+    # vix_multiplier and confirmation_multiplier stack on top — they represent
+    # independent risk dimensions (vol regime and timing confirmation).
     if drawdown_multiplier <= 0:
         combined = 0.0  # paused or stopped
     elif drawdown_multiplier < 1.0:
@@ -138,6 +144,8 @@ def calculate_position_size(
     else:
         combined = streak_multiplier * regime_multiplier
     combined *= mode_multiplier
+    combined *= vix_multiplier
+    combined *= confirmation_multiplier
 
     # Apply multiplier and floor
     final_contracts = max(0, math.floor(raw_contracts * combined))
@@ -154,6 +162,8 @@ def calculate_position_size(
         regime_multiplier=regime_multiplier,
         mode_multiplier=mode_multiplier,
         combined_multiplier=round(combined, 4),
+        vix_multiplier=vix_multiplier,
+        confirmation_multiplier=confirmation_multiplier,
     )
 
     if final_contracts == 0 and combined > 0:

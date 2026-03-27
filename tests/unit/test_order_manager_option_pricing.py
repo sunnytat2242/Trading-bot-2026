@@ -1,16 +1,16 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 from types import SimpleNamespace
 
 import pytest
 
 from config.settings import settings
-from core.models import OptionQuote, OptionType, Regime, Signal
+from core.events import EventType
+from core.models import Direction, OptionQuote, OptionType, OrderAction, Regime, Signal
 from data.brokers.alpaca import AlpacaBroker
 from execution.order_manager import OrderManager
-from core.models import Direction, OrderAction
 
 
 @contextmanager
@@ -137,7 +137,8 @@ def _make_signal(
         instrument_id=1,
         ticker="MSFT",
         direction=direction,
-        option_type=option_type or (OptionType.CALL if direction == Direction.LONG else OptionType.PUT),
+        option_type=option_type
+        or (OptionType.CALL if direction == Direction.LONG else OptionType.PUT),
         strike=385.0,
         expiry=date(2026, 4, 2),
         dte=14,
@@ -149,7 +150,7 @@ def _make_signal(
         alpha_score=0.8,
         regime=Regime.HIGH_VOL,
         fingerprint={"setup": "unit-test"},
-        signal_time=datetime.now(timezone.utc),
+        signal_time=datetime.now(UTC),
         thesis_direction=thesis_direction,
     )
 
@@ -159,7 +160,7 @@ def _make_option_quote(*, bid: float, ask: float, option_type: OptionType) -> Op
     return OptionQuote(
         instrument_id=1,
         ticker="MSFT",
-        snapshot_time=datetime.now(timezone.utc),
+        snapshot_time=datetime.now(UTC),
         expiry=date(2026, 4, 2),
         strike=385.0,
         option_type=option_type,
@@ -219,7 +220,16 @@ async def test_execute_option_entry_uses_market_order_for_aggressive_paper(monke
     assert captured["right"] == "P"
     assert captured["order_type"] == "market"
     assert captured["limit_price"] is None
-    assert any(payload["order_type"] == "market" and payload["limit_price"] is None for _, payload in published_events)
+    assert any(
+        payload["order_type"] == "market" and payload["limit_price"] is None
+        for _, payload in published_events
+    )
+    assert any(
+        event_type == EventType.FILL_RECEIVED
+        and payload["trade_id"] == 101
+        and payload["reason"] == "entry_fill"
+        for event_type, payload in published_events
+    )
 
 
 @pytest.mark.asyncio
@@ -268,7 +278,10 @@ async def test_execute_option_entry_keeps_limit_order_for_stable_mode(monkeypatc
     assert captured["right"] == "P"
     assert captured["order_type"] == "limit"
     assert captured["limit_price"] == 5.64
-    assert any(payload["order_type"] == "limit" and payload["limit_price"] == 5.64 for _, payload in published_events)
+    assert any(
+        payload["order_type"] == "limit" and payload["limit_price"] == 5.64
+        for _, payload in published_events
+    )
 
 
 @pytest.mark.asyncio
@@ -431,7 +444,10 @@ async def test_execute_option_entry_records_partial_fill_on_market_timeout(monke
     async def fake_record_trade_entry(**kwargs):
         return 106
 
-    async def fake_publish(*args, **kwargs):
+    published_events: list[tuple[object, dict]] = []
+
+    async def fake_publish(event_type, payload):
+        published_events.append((event_type, payload))
         return None
 
     monkeypatch.setattr(broker, "place_option_order", fake_place_option_order)
@@ -458,6 +474,13 @@ async def test_execute_option_entry_records_partial_fill_on_market_timeout(monke
     assert result.reason == "partial_fill_timeout"
     assert [p["order_type"] for p in placements] == ["market"]
     assert cancellations == ["order-1"]
+    assert any(
+        event_type == EventType.FILL_RECEIVED
+        and payload["trade_id"] == 106
+        and payload["reason"] == "partial_fill_timeout"
+        and payload["is_partial"] is True
+        for event_type, payload in published_events
+    )
 
 
 @pytest.mark.asyncio

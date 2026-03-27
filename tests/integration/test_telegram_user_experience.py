@@ -1,13 +1,11 @@
 from __future__ import annotations
 
-from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
 
 from core.events import EventType, event_bus
-from monitoring.reporting import render_position_heartbeat
 from monitoring.service_health import AccountSnapshot, OperatorSnapshot, PositionSnapshot
 from monitoring.telegram_alerts import TelegramAlerter
 
@@ -41,7 +39,9 @@ def _snapshot(*, positions: bool) -> OperatorSnapshot:
                 unrealized_pl=50.0,
                 unrealized_plpc=0.2326,
             )
-        ] if positions else [],
+        ]
+        if positions
+        else [],
         details={"startup_reconciliation": {"matched_count": 1}},
     )
 
@@ -88,7 +88,9 @@ async def test_mocked_session_emits_operator_visible_telegram_flow(mock_telegram
         with (
             patch(
                 "monitoring.telegram_alerts.monitoring_state.build_operator_snapshot",
-                new=AsyncMock(side_effect=[startup_snapshot, heartbeat_snapshot, shutdown_snapshot]),
+                new=AsyncMock(
+                    side_effect=[startup_snapshot, heartbeat_snapshot, shutdown_snapshot]
+                ),
             ),
             patch.object(
                 alerter,
@@ -135,7 +137,7 @@ async def test_mocked_session_emits_operator_visible_telegram_flow(mock_telegram
                 EventType.ORDER_PLACED,
                 {
                     "ticker": "AAPL240419C200",
-                    "direction": "buy to open",
+                    "side": "buy to open",
                     "contracts": 1,
                     "order_type": "limit",
                     "limit_price": 2.15,

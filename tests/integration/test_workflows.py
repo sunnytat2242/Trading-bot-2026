@@ -26,6 +26,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 
+from core.events import EventType
 from core.models import (
     Direction,
     OptionQuote,
@@ -707,6 +708,9 @@ class TestOptionsExitExecution:
             patch("execution.order_manager.execution_broker", mock_broker),
             patch("execution.order_manager.db") as mock_db,
             patch("execution.order_manager.alpaca_conn") as mock_alpaca,
+            patch(
+                "execution.order_manager.event_bus.publish", new_callable=AsyncMock
+            ) as mock_publish,
             patch.object(
                 om, "_record_partial_exit", new_callable=AsyncMock, return_value=True
             ) as mock_partial,
@@ -720,6 +724,9 @@ class TestOptionsExitExecution:
 
         assert result.success is True
         mock_partial.assert_called_once_with(TRADE_ID, 6.50, 3, "profit_2x_atr")
+        published_types = [call.args[0] for call in mock_publish.await_args_list]
+        assert EventType.ORDER_PLACED in published_types
+        assert EventType.FILL_RECEIVED in published_types
 
 
 # ─────────────────────────────────────────────────────────────────────────────

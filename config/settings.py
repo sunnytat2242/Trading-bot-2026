@@ -475,6 +475,42 @@ class ReversalConfig(BaseModel):
     model_config = {"frozen": False}
 
 
+class FreshnessGateConfig(BaseModel):
+    """Config for live event-freshness entry filtering."""
+
+    max_bars_stock: int = Field(default=4, ge=1, le=10)
+    max_bars_index_etf: int = Field(default=2, ge=1, le=10)
+    first_bar_exception_volume_ratio_min: float = Field(default=3.0, gt=0.0, le=10.0)
+    first_bar_exception_break_distance_min: float = Field(default=0.005, gt=0.0, le=0.05)
+    mega_cap_min_bars_since_event: int = Field(default=1, ge=1, le=5)
+
+    model_config = {"frozen": False}
+
+
+class SizingCascadeConfig(BaseModel):
+    """Cascade multipliers applied on top of regime/drawdown/streak sizing.
+
+    Each multiplier represents an independent risk dimension and stacks
+    multiplicatively with the others.  Final position size =
+        base_size × regime_mult × streak/drawdown_mult × mode_mult
+                  × vix_mult × confirmation_mult × htf_bias_penalty
+    """
+
+    # VIX-based penalty: elevated vol means more expensive premium decay risk.
+    vix_high_threshold: float = Field(default=22.0, gt=0)
+    vix_multiplier_high: float = Field(default=0.7, gt=0, le=1.0)
+
+    # Confirmation timing: penalise entries on the same bar as the event (bse=0)
+    # or the very next bar (bse=1).  bse >= 2 gets full size.
+    confirmation_mult_bar0: float = Field(default=0.5, gt=0, le=1.0)
+    confirmation_mult_bar1: float = Field(default=0.75, gt=0, le=1.0)
+
+    # Higher-timeframe bias: penalise trades against the SMA-50 trend direction.
+    htf_bias_penalty: float = Field(default=0.80, gt=0, le=1.0)
+
+    model_config = {"frozen": False}
+
+
 class SchedulerConfig(BaseModel):
     pre_market_start: str = "07:30"
     trading_start_buffer_min: int = Field(default=5, ge=1)
@@ -548,6 +584,8 @@ class Settings:
         self.stops = StopsConfig(**raw.get("stops", {}))
         self.profit_taking = ProfitTakingConfig(**raw.get("profit_taking", {}))
         self.reversal = ReversalConfig(**raw.get("reversal", {}))
+        self.freshness_gate = FreshnessGateConfig(**raw.get("freshness_gate", {}))
+        self.sizing_cascade = SizingCascadeConfig(**raw.get("sizing_cascade", {}))
 
     @property
     def is_live(self) -> bool:
@@ -581,6 +619,11 @@ class Settings:
             ("ai_verdict", self.ai_verdict),
             ("alpaca", self.alpaca),
             ("scheduler", self.scheduler),
+            ("stops", self.stops),
+            ("profit_taking", self.profit_taking),
+            ("reversal", self.reversal),
+            ("freshness_gate", self.freshness_gate),
+            ("sizing_cascade", self.sizing_cascade),
         ]
         for section_name, config in sections:
             if isinstance(config, BaseModel):

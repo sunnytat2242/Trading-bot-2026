@@ -212,7 +212,11 @@ async def _resolve_daily_bar_coverage(
     if count >= min_bars and has_fresh_db:
         return count, last_bar, "db"
 
-    bars = await _load_bars_for_ticker(ticker)
+    try:
+        bars = await _load_bars_for_ticker(ticker)
+    except Exception as exc:
+        logger.debug("Daily-bar coverage API fallback failed for %s: %s", ticker, exc)
+        bars = []
     if bars:
         return len(bars), bars[-1].bar_time, "api"
 
@@ -243,6 +247,11 @@ async def _load_prev_close_map(tickers: list[str]) -> dict[str, float]:
 def _safe_text(text: str) -> str:
     """Remove Unicode surrogates that break Telegram's HTTP layer."""
     return sanitize_telegram_text(text)
+
+
+def _monotonic() -> float:
+    """Indirection for monotonic time to keep tests from patching the global time module."""
+    return time_module.monotonic()
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -782,12 +791,10 @@ async def _phase_prepare_scan_readiness(
     backfill_targets = _dedupe_tickers(backfill_targets)
     backfill_stats = {"tickers": 0, "bars": 0, "errors": 0}
     backfill_deferred = 0
-    deadline = (
-        time_module.monotonic() + max(0, time_budget_sec) if time_budget_sec is not None else None
-    )
+    deadline = _monotonic() + max(0, time_budget_sec) if time_budget_sec is not None else None
     backfill_batch_size = max(1, settings.scheduler.scan_prep_backfill_batch_size)
     for start in range(0, len(backfill_targets), backfill_batch_size):
-        if deadline is not None and time_module.monotonic() >= deadline:
+        if deadline is not None and _monotonic() >= deadline:
             backfill_deferred = len(backfill_targets) - start
             break
         batch = backfill_targets[start : start + backfill_batch_size]

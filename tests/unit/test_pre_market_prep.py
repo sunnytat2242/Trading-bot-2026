@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
+from itertools import chain, repeat
 from unittest.mock import AsyncMock
 
 import pytest
@@ -10,7 +11,7 @@ import pytest
 async def test_phase_prepare_scan_readiness_enrolls_and_backfills(monkeypatch):
     import scripts.pre_market_prep as pmp
 
-    now_utc = datetime.now(timezone.utc)
+    now_utc = datetime.now(UTC)
     current_ids = {"READY": 1, "NEW": None, "STALE": 3}
     bar_state = {
         1: {"cnt": 260, "last_bar": now_utc},
@@ -39,6 +40,7 @@ async def test_phase_prepare_scan_readiness_enrolls_and_backfills(monkeypatch):
     monkeypatch.setattr(pmp, "_get_instrument_id", fake_get_instrument_id)
     monkeypatch.setattr(pmp, "_ensure_instrument", fake_ensure_instrument)
     monkeypatch.setattr(pmp.db, "fetchrow", AsyncMock(side_effect=fake_fetchrow))
+    monkeypatch.setattr(pmp, "_load_bars_for_ticker", AsyncMock(return_value=[]))
     monkeypatch.setattr(pmp.backfill, "backfill_daily", AsyncMock(side_effect=fake_backfill_daily))
 
     result = await pmp._phase_prepare_scan_readiness(
@@ -60,14 +62,14 @@ async def test_phase_prepare_scan_readiness_enrolls_and_backfills(monkeypatch):
 async def test_phase_prepare_scan_readiness_defers_backfill_when_budget_exhausted(monkeypatch):
     import scripts.pre_market_prep as pmp
 
-    now_utc = datetime.now(timezone.utc)
+    now_utc = datetime.now(UTC)
     current_ids = {"AAPL": 1, "MSFT": 2, "NVDA": 3}
     bar_state = {
         1: {"cnt": 0, "last_bar": None},
         2: {"cnt": 0, "last_bar": None},
         3: {"cnt": 0, "last_bar": None},
     }
-    monotonic_values = iter([0.0, 0.0, 2.0, 2.0, 2.0])
+    monotonic_values = chain([0.0, 0.0, 2.0], repeat(2.0))
 
     async def fake_get_instrument_id(ticker: str):
         return current_ids[ticker]
@@ -83,8 +85,9 @@ async def test_phase_prepare_scan_readiness_defers_backfill_when_budget_exhauste
 
     monkeypatch.setattr(pmp, "_get_instrument_id", fake_get_instrument_id)
     monkeypatch.setattr(pmp.db, "fetchrow", AsyncMock(side_effect=fake_fetchrow))
+    monkeypatch.setattr(pmp, "_load_bars_for_ticker", AsyncMock(return_value=[]))
     monkeypatch.setattr(pmp.backfill, "backfill_daily", AsyncMock(side_effect=fake_backfill_daily))
-    monkeypatch.setattr(pmp.time_module, "monotonic", lambda: next(monotonic_values))
+    monkeypatch.setattr(pmp, "_monotonic", lambda: next(monotonic_values))
     monkeypatch.setattr(pmp.settings.scheduler, "scan_prep_backfill_batch_size", 1)
 
     result = await pmp._phase_prepare_scan_readiness(
