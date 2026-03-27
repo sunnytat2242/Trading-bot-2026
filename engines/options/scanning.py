@@ -78,6 +78,98 @@ def estimate_first_target_move(
     return max(estimated_move, 0.01)
 
 
+def infer_option_setup_type(
+    *,
+    is_reversal: bool = False,
+    bars_since_event: int | None = None,
+    break_distance_pct: float | None = None,
+    setup_reasons: list[str] | None = None,
+) -> str:
+    """Infer a lightweight option setup bucket from existing signal context."""
+    cfg = settings.option_ev
+    if is_reversal:
+        return "reversal"
+
+    if bars_since_event is not None:
+        try:
+            bse = int(bars_since_event)
+        except (TypeError, ValueError):
+            bse = -1
+        break_distance = abs(float(break_distance_pct or 0.0))
+        if (
+            bse >= 0
+            and bse <= cfg.setup_impulse_max_bars_since_event
+            and break_distance >= cfg.setup_impulse_min_break_distance_pct
+        ):
+            return "impulse"
+        if bse >= 0:
+            return "continuation"
+
+    normalized_reasons = [str(reason or "").lower() for reason in (setup_reasons or [])]
+    if any(
+        ("confirmed breakout" in reason) or ("confirmed breakdown" in reason)
+        for reason in normalized_reasons
+    ):
+        return "impulse"
+    return "continuation"
+
+
+def resolve_setup_preferred_dte_window(
+    setup_type: str,
+    *,
+    min_dte: int,
+    max_dte: int,
+    preferred_min: int | None = None,
+    preferred_max: int | None = None,
+) -> tuple[int, int]:
+    """Return the preferred DTE window for a setup without changing hard DTE bounds."""
+    cfg = settings.option_ev
+    min_dte = max(int(min_dte or 0), 0)
+    max_dte = max(int(max_dte or min_dte), min_dte)
+
+    if preferred_min is None or preferred_max is None:
+        midpoint = max(min_dte, round((min_dte + max_dte) / 2))
+        preferred_min = max(min_dte, midpoint - 3)
+        preferred_max = min(max_dte, midpoint + 3)
+    else:
+        preferred_min = max(min_dte, min(int(preferred_min), max_dte))
+        preferred_max = max(preferred_min, min(int(preferred_max), max_dte))
+
+    normalized_setup = str(setup_type or "continuation").lower()
+    if normalized_setup == "reversal":
+        pref_min = max(min_dte, min(cfg.reversal_preferred_dte_min, max_dte))
+        pref_max = max(pref_min, min(cfg.reversal_preferred_dte_max, max_dte))
+        return pref_min, pref_max
+
+    if normalized_setup == "impulse":
+        shift = max(int(cfg.impulse_preferred_dte_shift_days), 0)
+        pref_min = max(min_dte, preferred_min - shift)
+        pref_max = max(pref_min, min(max_dte, preferred_max - shift))
+        return pref_min, pref_max
+
+    shift = max(int(cfg.continuation_preferred_dte_shift_days), 0)
+    pref_min = max(min_dte, min(max_dte, preferred_min + shift))
+    pref_max = max(pref_min, min(max_dte, preferred_max + shift))
+    return pref_min, pref_max
+
+
+def _estimate_dte_preference_penalty(
+    *,
+    dte: int,
+    preferred_min: int,
+    preferred_max: int,
+) -> float:
+    cfg = settings.option_ev
+    dte = max(int(dte or 0), 0)
+    preferred_min = max(int(preferred_min or 0), 0)
+    preferred_max = max(int(preferred_max or preferred_min), preferred_min)
+
+    if preferred_min <= dte <= preferred_max:
+        return 0.0
+    distance = (preferred_min - dte) if dte < preferred_min else (dte - preferred_max)
+    return max(0.0, float(distance) / cfg.dte_preference_bad)
+
+
 def _estimate_term_structure_penalty(
     *,
     current_snapshot: OptionSnapshot,
@@ -121,6 +213,7 @@ def compute_option_economics_metrics(
     atr_14: float | None = None,
     bars: list | None = None,
     term_structure_penalty: float = 0.0,
+    dte_preference_penalty: float = 0.0,
 ) -> dict[str, float]:
     """Compute lightweight option-economics metrics used for ranking and vetoing."""
     cfg = settings.option_ev
@@ -172,6 +265,7 @@ def compute_option_economics_metrics(
         "iv_richness_soft_penalty": iv_richness_soft_penalty,
         "premium_to_move_ratio": premium_to_move_ratio,
         "term_structure_penalty": max(float(term_structure_penalty or 0.0), 0.0),
+        "dte_preference_penalty": max(float(dte_preference_penalty or 0.0), 0.0),
         "expected_option_gain_dollars": expected_gain,
         "spread_cost_dollars": spread_cost,
         "theta_decay_dollars": theta_decay,
@@ -195,6 +289,7 @@ def blend_option_candidate_score(
     term_score = 1.0 - _clamp01(
         metrics.get("term_structure_penalty", 0.0) / cfg.term_structure_penalty_bad
     )
+    dte_score = 1.0 - _clamp01(metrics.get("dte_preference_penalty", 0.0) / cfg.dte_preference_bad)
 
     component_weight_sum = (
         cfg.ranking_theta_weight
@@ -202,6 +297,7 @@ def blend_option_candidate_score(
         + cfg.ranking_iv_weight
         + cfg.ranking_move_weight
         + cfg.ranking_term_structure_weight
+        + cfg.ranking_dte_preference_weight
     )
     economics_score = (
         (cfg.ranking_theta_weight * theta_score)
@@ -209,6 +305,7 @@ def blend_option_candidate_score(
         + (cfg.ranking_iv_weight * iv_score)
         + (cfg.ranking_move_weight * move_score)
         + (cfg.ranking_term_structure_weight * term_score)
+        + (cfg.ranking_dte_preference_weight * dte_score)
     ) / component_weight_sum
 
     base_weight = cfg.ranking_base_score_weight
@@ -308,6 +405,7 @@ class ScanFilterEngine:
                 setup_reasons=setup_reasons,
                 hv_20=hv_20,
                 atr_14=atr_14,
+                is_reversal=direction.is_reversal,
             )
             if not contract_candidates[0]:
                 rejected[ticker].append(
@@ -346,6 +444,7 @@ class ScanFilterEngine:
         setup_reasons: list[str],
         hv_20: float = 0.0,
         atr_14: float = 0.0,
+        is_reversal: bool = False,
     ) -> tuple[list[OptionCandidate], Counter[str]]:
         accepted: list[OptionCandidate] = []
         rejection_counts: Counter[str] = Counter()
@@ -356,6 +455,15 @@ class ScanFilterEngine:
         ]
         has_open_interest_data = any(
             snapshot.open_interest is not None for snapshot in matching_snapshots
+        )
+        setup_type = infer_option_setup_type(
+            is_reversal=is_reversal,
+            setup_reasons=setup_reasons,
+        )
+        preferred_dte_min, preferred_dte_max = resolve_setup_preferred_dte_window(
+            setup_type,
+            min_dte=self._thresholds.min_dte,
+            max_dte=self._thresholds.max_dte,
         )
 
         for snapshot in matching_snapshots:
@@ -440,6 +548,11 @@ class ScanFilterEngine:
                 peer_snapshots=matching_snapshots,
                 underlying_price=underlying_price,
             )
+            dte_preference_penalty = _estimate_dte_preference_penalty(
+                dte=dte,
+                preferred_min=preferred_dte_min,
+                preferred_max=preferred_dte_max,
+            )
             metrics = compute_option_economics_metrics(
                 ask=ask,
                 bid=bid,
@@ -452,6 +565,7 @@ class ScanFilterEngine:
                 underlying_price=underlying_price,
                 atr_14=atr_14,
                 term_structure_penalty=term_structure_penalty,
+                dte_preference_penalty=dte_preference_penalty,
             )
             score = blend_option_candidate_score(base_score=base_score, metrics=metrics)
 
@@ -463,6 +577,9 @@ class ScanFilterEngine:
                 f"theta={metrics['theta_burden']:.2f} "
                 f"spread_tax={metrics['spread_tax']:.1%} "
                 f"premium/move={metrics['premium_to_move_ratio']:.2f}"
+            )
+            reasons.append(
+                f"setup={setup_type} prefers {preferred_dte_min}-{preferred_dte_max} DTE"
             )
             if has_open_interest_data:
                 reasons.append("open interest and volume are healthy")

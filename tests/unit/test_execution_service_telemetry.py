@@ -97,10 +97,16 @@ async def test_insert_attempt_payload_includes_strategy_and_contract_context(mon
         signal = _make_signal()
         signal.fingerprint.update(
             {
+                "setup_type": "impulse",
+                "bars_since_event": 0,
+                "htf_bias_aligned": True,
+                "preferred_dte_min": 7,
+                "preferred_dte_max": 12,
                 "theta_burden": 0.22,
                 "spread_tax": 0.03,
                 "iv_richness_soft_penalty": 0.18,
                 "premium_to_move_ratio": 1.7,
+                "dte_preference_penalty": 0.10,
                 "ev_proxy": 42.0,
                 "ev_proxy_ratio": 0.13,
             }
@@ -140,6 +146,8 @@ async def test_insert_attempt_payload_includes_strategy_and_contract_context(mon
     assert payload["options_mode"] == "aggressive"
     assert payload["regime"] == "high_vol"
     assert payload["ml_confidence"] == 0.72
+    assert payload["signal_context"]["setup_type"] == "impulse"
+    assert payload["signal_context"]["preferred_dte_min"] == 7
     assert payload["quote"]["strike"] == 157.5
     assert payload["quote"]["delta"] == 0.46
     assert payload["quote"]["spread_pct"] == pytest.approx((3.12 - 3.10) / 3.11)
@@ -147,6 +155,7 @@ async def test_insert_attempt_payload_includes_strategy_and_contract_context(mon
     assert payload["candidate_option_exposure"]["gross_premium"] == 624.0
     assert payload["post_trade_portfolio_greek_snapshot"]["net_delta"] == 232.0
     assert payload["option_economics"]["theta_burden"] == 0.22
+    assert payload["option_economics"]["dte_preference_penalty"] == 0.10
     assert payload["option_economics"]["ev_proxy"] == 42.0
 
 

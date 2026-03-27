@@ -24,6 +24,14 @@ class TradeFeedbackService:
         daily_state = await self.queries.get_latest_daily_state()
         service_errors = await self.queries.get_recent_service_errors(days=days)
         open_positions = await self.queries.get_open_positions_snapshot()
+        closed_option_trades_fn = getattr(self.queries, "get_recent_closed_option_trades", None)
+        option_exit_attempts_fn = getattr(self.queries, "get_recent_option_exit_attempts", None)
+        closed_option_trades = (
+            await closed_option_trades_fn(days=days) if callable(closed_option_trades_fn) else []
+        )
+        option_exit_attempts = (
+            await option_exit_attempts_fn(days=days) if callable(option_exit_attempts_fn) else []
+        )
 
         return build_feedback_snapshot(
             trades=trades,
@@ -32,6 +40,8 @@ class TradeFeedbackService:
             daily_state=daily_state,
             service_errors=service_errors,
             open_positions=open_positions,
+            closed_option_trades=closed_option_trades,
+            option_exit_attempts=option_exit_attempts,
         )
 
     async def build_report(self, days: int = 7) -> str:

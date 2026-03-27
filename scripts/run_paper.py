@@ -57,6 +57,10 @@ from engine.scan_cycle import ScanCycleDependencies
 from engine.scan_cycle import run_full_scan_cycle as run_canonical_scan_cycle
 from engines.options import options_orchestrator
 from engines.options.exits import ExitRules, ExitStrategy
+from engines.options.scanning import (
+    infer_option_setup_type,
+    resolve_setup_preferred_dte_window,
+)
 from execution.fill_tracker import fill_tracker
 from execution.order_manager import order_manager
 from execution.reconciliation import (
@@ -1355,7 +1359,8 @@ async def _check_entry_momentum(ticker: str, option_type: OptionType) -> tuple[b
 
 def _resolve_signal_option_window(signal: Signal) -> tuple[float, int, int, int, int]:
     policy = resolve_options_policy(settings_obj=settings)
-    is_reversal = bool(signal.fingerprint and signal.fingerprint.get("is_reversal_trade"))
+    fingerprint = signal.fingerprint or {}
+    is_reversal = bool(fingerprint.get("is_reversal_trade"))
 
     if is_reversal and policy.reversal_enabled:
         min_dte = policy.reversal_min_dte
@@ -1367,6 +1372,27 @@ def _resolve_signal_option_window(signal: Signal) -> tuple[float, int, int, int,
         max_dte = policy.max_dte
         preferred_min = policy.preferred_dte_min
         preferred_max = policy.preferred_dte_max
+
+    setup_type = str(
+        fingerprint.get("setup_type")
+        or infer_option_setup_type(
+            is_reversal=is_reversal,
+            bars_since_event=fingerprint.get("bars_since_event"),
+            break_distance_pct=fingerprint.get("break_distance_pct"),
+        )
+    )
+    preferred_min, preferred_max = resolve_setup_preferred_dte_window(
+        setup_type,
+        min_dte=min_dte,
+        max_dte=max_dte,
+        preferred_min=preferred_min,
+        preferred_max=preferred_max,
+    )
+
+    signal.fingerprint = fingerprint
+    fingerprint["setup_type"] = setup_type
+    fingerprint["preferred_dte_min"] = preferred_min
+    fingerprint["preferred_dte_max"] = preferred_max
 
     target_delta = float(policy.target_delta)
     if preferred_max <= 0:

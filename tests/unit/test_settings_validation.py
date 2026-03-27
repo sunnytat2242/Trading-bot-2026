@@ -151,6 +151,7 @@ class TestOptionEVConfigValidation:
                 ranking_iv_weight=0.0,
                 ranking_move_weight=0.0,
                 ranking_term_structure_weight=0.0,
+                ranking_dte_preference_weight=0.0,
             )
 
 

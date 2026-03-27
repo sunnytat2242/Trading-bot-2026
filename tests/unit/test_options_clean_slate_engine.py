@@ -10,7 +10,11 @@ from engines.options.direction import DirectionEngine
 from engines.options.exits import ExitStrategy
 from engines.options.models import DirectionDecision, FilterThresholds, MarketBias
 from engines.options.monitoring import MonitoringEngine
-from engines.options.scanning import ScanFilterEngine
+from engines.options.scanning import (
+    ScanFilterEngine,
+    infer_option_setup_type,
+    resolve_setup_preferred_dte_window,
+)
 
 
 def _make_bar(symbol: str, close: float, days_ago: int) -> BrokerBar:
@@ -228,6 +232,55 @@ async def test_scan_filter_engine_reranks_accepted_contracts_by_option_economics
         result.candidates[0].metrics["premium_to_move_ratio"]
         < result.candidates[1].metrics["premium_to_move_ratio"]
     )
+
+
+def test_infer_option_setup_type_prefers_reversal_and_fresh_impulse_context():
+    assert infer_option_setup_type(is_reversal=True) == "reversal"
+    assert (
+        infer_option_setup_type(
+            is_reversal=False,
+            bars_since_event=0,
+            break_distance_pct=0.01,
+        )
+        == "impulse"
+    )
+    assert (
+        infer_option_setup_type(
+            is_reversal=False,
+            bars_since_event=3,
+            break_distance_pct=0.002,
+        )
+        == "continuation"
+    )
+
+
+def test_resolve_setup_preferred_dte_window_shifts_by_setup_speed():
+    impulse_min, impulse_max = resolve_setup_preferred_dte_window(
+        "impulse",
+        min_dte=7,
+        max_dte=21,
+        preferred_min=12,
+        preferred_max=18,
+    )
+    continuation_min, continuation_max = resolve_setup_preferred_dte_window(
+        "continuation",
+        min_dte=7,
+        max_dte=21,
+        preferred_min=12,
+        preferred_max=18,
+    )
+    reversal_min, reversal_max = resolve_setup_preferred_dte_window(
+        "reversal",
+        min_dte=7,
+        max_dte=21,
+        preferred_min=12,
+        preferred_max=18,
+    )
+
+    assert impulse_max < continuation_max
+    assert continuation_min > impulse_min
+    assert reversal_min >= 7
+    assert reversal_max <= 21
 
 
 async def test_scan_filter_engine_rejects_calls_when_underlying_setup_is_weak():

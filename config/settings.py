@@ -540,8 +540,18 @@ class OptionEVConfig(BaseModel):
     iv_richness_bad: float = Field(default=0.75, gt=0.0)
     premium_to_move_bad: float = Field(default=4.0, gt=0.0)
     term_structure_penalty_bad: float = Field(default=0.25, gt=0.0)
+    dte_preference_bad: float = Field(default=7.0, gt=0.0)
     term_structure_strike_band_pct: float = Field(default=0.03, gt=0.0, le=0.20)
     term_structure_grace_ratio: float = Field(default=0.05, ge=0.0, le=1.0)
+
+    ranking_dte_preference_weight: float = Field(default=0.10, ge=0.0, le=1.0)
+
+    setup_impulse_max_bars_since_event: int = Field(default=1, ge=0, le=10)
+    setup_impulse_min_break_distance_pct: float = Field(default=0.005, ge=0.0, le=0.10)
+    impulse_preferred_dte_shift_days: int = Field(default=4, ge=0, le=30)
+    continuation_preferred_dte_shift_days: int = Field(default=4, ge=0, le=30)
+    reversal_preferred_dte_min: int = Field(default=7, ge=0, le=60)
+    reversal_preferred_dte_max: int = Field(default=12, ge=0, le=60)
 
     theta_hold_days_short_dte: float = Field(default=2.0, gt=0.0, le=10.0)
     theta_hold_days_long_dte: float = Field(default=3.0, gt=0.0, le=20.0)
@@ -563,9 +573,12 @@ class OptionEVConfig(BaseModel):
             + self.ranking_iv_weight
             + self.ranking_move_weight
             + self.ranking_term_structure_weight
+            + self.ranking_dte_preference_weight
         )
         if component_sum <= 0.0:
             raise ValueError("at least one option EV ranking component weight must be > 0")
+        if self.reversal_preferred_dte_min > self.reversal_preferred_dte_max:
+            raise ValueError("reversal_preferred_dte_min must be <= reversal_preferred_dte_max")
         return self
 
 

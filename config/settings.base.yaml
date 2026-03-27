@@ -313,8 +313,16 @@ option_ev:
   iv_richness_bad: 0.75
   premium_to_move_bad: 4.0
   term_structure_penalty_bad: 0.25
+  dte_preference_bad: 7.0
   term_structure_strike_band_pct: 0.03
   term_structure_grace_ratio: 0.05
+  ranking_dte_preference_weight: 0.10
+  setup_impulse_max_bars_since_event: 1
+  setup_impulse_min_break_distance_pct: 0.005
+  impulse_preferred_dte_shift_days: 4
+  continuation_preferred_dte_shift_days: 4
+  reversal_preferred_dte_min: 7
+  reversal_preferred_dte_max: 12
   theta_hold_days_short_dte: 2.0
   theta_hold_days_long_dte: 3.0
   short_dte_threshold: 10

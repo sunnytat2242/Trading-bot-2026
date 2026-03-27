@@ -3,6 +3,13 @@ from __future__ import annotations
 from collections import Counter
 from typing import Any
 
+from services.trade_feedback.options_analytics import (
+    summarize_hard_block_audit,
+    summarize_option_exit_quality,
+    summarize_option_profitability,
+    summarize_trade_funnel,
+)
+
 
 def normalize_order_reason(reason: str | None) -> str:
     text = (reason or "").strip().lower()
@@ -48,7 +55,10 @@ def summarize_trades(trades: list[dict[str, Any]], daily_state: dict[str, Any]) 
         "win_rate": win_rate,
         "gross_profit": gross_profit,
         "gross_loss": gross_loss,
-        "net_realized_pnl": float(daily_state.get("realized_pnl") or sum(float(t.get("actual_pnl") or 0) for t in closed_trades)),
+        "net_realized_pnl": float(
+            daily_state.get("realized_pnl")
+            or sum(float(t.get("actual_pnl") or 0) for t in closed_trades)
+        ),
         "net_unrealized_pnl": float(daily_state.get("unrealized_pnl") or 0),
         "expectancy": expectancy,
         "by_regime": dict(regime_counter.most_common()),
@@ -120,11 +130,19 @@ def build_feedback_snapshot(
     daily_state: dict[str, Any],
     service_errors: list[dict[str, Any]],
     open_positions: list[dict[str, Any]],
+    closed_option_trades: list[dict[str, Any]] | None = None,
+    option_exit_attempts: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
+    closed_option_trades = closed_option_trades or []
+    option_exit_attempts = option_exit_attempts or []
     return {
         "trade_summary": summarize_trades(trades, daily_state),
         "order_summary": summarize_order_attempts(order_attempts),
         "scan_summary": summarize_scan_cycles(scan_cycles),
+        "option_profitability": summarize_option_profitability(closed_option_trades),
+        "trade_funnel": summarize_trade_funnel(scan_cycles),
+        "exit_quality": summarize_option_exit_quality(option_exit_attempts),
+        "hard_block_audit": summarize_hard_block_audit(scan_cycles),
         "service_error_count": len(service_errors),
         "open_positions": open_positions,
         "raw_counts": {
@@ -132,5 +150,7 @@ def build_feedback_snapshot(
             "order_attempts": len(order_attempts),
             "scan_cycles": len(scan_cycles),
             "service_errors": len(service_errors),
+            "closed_option_trades": len(closed_option_trades),
+            "option_exit_attempts": len(option_exit_attempts),
         },
     }

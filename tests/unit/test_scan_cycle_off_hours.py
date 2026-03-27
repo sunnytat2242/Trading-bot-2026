@@ -335,9 +335,11 @@ async def test_scan_cycle_skips_live_execution_when_allow_execution_is_false():
 
     deps.fetch_live_option_quote.assert_awaited_once()
     gate_kwargs = mock_signal_gate.await_args.kwargs
+    captured_signal = mock_signal_gate.await_args.args[0]
     assert gate_kwargs["asset_class"] == "option"
     assert gate_kwargs["candidate_option_exposure"] is not None
     assert gate_kwargs["candidate_option_exposure"].contracts == 1
+    assert captured_signal.fingerprint["setup_type"] == "continuation"
     mock_execute.assert_not_awaited()
     mock_send_summary.assert_awaited_once()
     assert mock_send_summary.await_args.kwargs["approval_mode"] == "ai"
@@ -347,6 +349,13 @@ async def test_scan_cycle_skips_live_execution_when_allow_execution_is_false():
     )
     mock_finish_cycle.assert_awaited_once()
     assert mock_finish_cycle.await_args.kwargs["trades_executed_count"] == 0
+    metadata = mock_finish_cycle.await_args.kwargs["metadata"]
+    assert metadata["funnel_counts"]["candidates_found"] == 1
+    assert metadata["funnel_counts"]["passed_signal_gate"] == 1
+    assert metadata["funnel_counts"]["passed_macro_filter"] == 1
+    assert metadata["funnel_counts"]["passed_contract_filter"] == 1
+    assert metadata["funnel_counts"]["executed"] == 0
+    assert metadata["hard_block_audit"]["by_category"] == {}
     logger.info.assert_any_call("Step 10: Off-hours test mode — execution disabled")
 
 

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from decimal import Decimal
 
 import pytest
@@ -12,10 +12,10 @@ from services.trade_feedback.metrics import (
     summarize_order_attempts,
     summarize_trades,
 )
+from services.trade_feedback.persistence import _json_default
 from services.trade_feedback.recommendations import build_recommendations
 from services.trade_feedback.reports import format_feedback_report
 from services.trade_feedback.service import TradeFeedbackService
-from services.trade_feedback.persistence import _json_default
 
 
 def test_summarize_trades_computes_expectancy_and_counts():
@@ -60,7 +60,9 @@ def test_summarize_order_attempts_groups_failures():
 
 def test_normalize_order_reason_maps_common_categories():
     assert normalize_order_reason("fill timeout") == "fill_timeout"
-    assert normalize_order_reason("spread 11.1% exceeds illiquidity threshold") == "illiquidity_block"
+    assert (
+        normalize_order_reason("spread 11.1% exceeds illiquidity threshold") == "illiquidity_block"
+    )
     assert normalize_order_reason("execution error: boom") == "execution_error"
     assert normalize_order_reason("broker rejected") == "broker_rejected"
     assert normalize_order_reason("filled") == "filled"
@@ -74,7 +76,14 @@ def test_detect_anomalies_flags_high_cancel_and_errors():
             {"status": "cancelled", "reason": "fill timeout"},
             {"status": "filled", "reason": None},
         ],
-        scan_cycles=[{"trade_mode": "options", "priced_count": 10, "ai_approved_count": 2, "trades_executed_count": 0}],
+        scan_cycles=[
+            {
+                "trade_mode": "options",
+                "priced_count": 10,
+                "ai_approved_count": 2,
+                "trades_executed_count": 0,
+            }
+        ],
         daily_state={"realized_pnl": -25.0, "unrealized_pnl": 0.0},
         service_errors=[{"severity": "ERROR"}],
         open_positions=[],
@@ -91,7 +100,14 @@ def test_format_feedback_report_includes_core_sections():
     snapshot = build_feedback_snapshot(
         trades=[{"status": "closed", "actual_pnl": 20.0}],
         order_attempts=[{"status": "filled", "reason": None}],
-        scan_cycles=[{"trade_mode": "options", "priced_count": 5, "ai_approved_count": 1, "trades_executed_count": 1}],
+        scan_cycles=[
+            {
+                "trade_mode": "options",
+                "priced_count": 5,
+                "ai_approved_count": 1,
+                "trades_executed_count": 1,
+            }
+        ],
         daily_state={"realized_pnl": 20.0, "unrealized_pnl": 5.0},
         service_errors=[],
         open_positions=[{"ticker": "XOM"}],
@@ -106,6 +122,169 @@ def test_format_feedback_report_includes_core_sections():
     assert "Latest Scan:" in report
     assert "Anomalies:" in report
     assert "Recommendations:" in report
+
+
+def test_build_feedback_snapshot_includes_option_analytics_and_block_audit():
+    now = datetime(2026, 3, 27, tzinfo=UTC)
+    snapshot = build_feedback_snapshot(
+        trades=[{"status": "closed", "actual_pnl": 20.0}],
+        order_attempts=[{"status": "filled", "reason": None}],
+        scan_cycles=[
+            {
+                "trade_mode": "options",
+                "priced_count": 12,
+                "ai_approved_count": 2,
+                "trades_executed_count": 1,
+                "metadata": {
+                    "funnel_counts": {
+                        "candidates_found": 12,
+                        "passed_signal_gate": 4,
+                        "passed_macro_filter": 2,
+                        "passed_contract_filter": 2,
+                        "passed_portfolio_risk": 1,
+                        "passed_ev_veto": 1,
+                        "executed": 1,
+                    },
+                    "hard_block_audit": {
+                        "by_category": {"option_economics": 2, "timing_uncertainty": 1},
+                        "by_stage": {"ev_veto": 2, "signal_gate": 1},
+                        "by_reason": {"EV proxy below threshold": 2, "rr_ratio too low": 1},
+                    },
+                },
+            }
+        ],
+        daily_state={"realized_pnl": 20.0, "unrealized_pnl": 5.0},
+        service_errors=[],
+        open_positions=[],
+        closed_option_trades=[
+            {
+                "trade_id": 1,
+                "actual_pnl": 120.0,
+                "entry_time": now,
+                "exit_time": now.replace(hour=18),
+                "is_reversal_trade": False,
+                "fingerprint": {
+                    "setup_type": "impulse",
+                    "bars_since_event": 0,
+                    "htf_bias_aligned": True,
+                },
+                "dte_at_entry": 7,
+                "entry_payload": {
+                    "quote": {"dte": 7, "delta": 0.41, "spread_pct": 0.04},
+                    "option_economics": {"ev_proxy_ratio": 0.18},
+                    "signal_context": {"setup_type": "impulse"},
+                },
+                "exit_payload": {"exit_mode": "profit_harvest_exit"},
+                "stop_type_hit": "take_profit",
+            },
+            {
+                "trade_id": 2,
+                "actual_pnl": -40.0,
+                "entry_time": now,
+                "exit_time": now.replace(hour=16),
+                "is_reversal_trade": True,
+                "fingerprint": {},
+                "dte_at_entry": 14,
+                "entry_payload": {},
+                "exit_payload": {},
+                "stop_type_hit": "stop_loss",
+            },
+        ],
+        option_exit_attempts=[
+            {
+                "trade_id": 1,
+                "fill_price": 5.10,
+                "actual_pnl": 120.0,
+                "payload": {
+                    "exit_mode": "profit_harvest_exit",
+                    "spread_bucket": "tight",
+                    "initial_exit_price_target": 5.00,
+                    "retry_count": 1,
+                    "timeout_count": 0,
+                    "escalated": True,
+                    "slippage": 0.02,
+                },
+            }
+        ],
+    )
+
+    assert snapshot["option_profitability"]["trade_count"] == 2
+    assert snapshot["option_profitability"]["by_setup_type"]["impulse"]["trade_count"] == 1
+    assert snapshot["option_profitability"]["by_setup_type"]["reversal"]["trade_count"] == 1
+    assert snapshot["trade_funnel"]["counts"]["candidates_found"] == 12
+    assert snapshot["trade_funnel"]["counts"]["passed_portfolio_risk"] == 1
+    assert snapshot["exit_quality"]["by_exit_mode"]["profit_harvest_exit"]["attempt_count"] == 1
+    assert snapshot["hard_block_audit"]["by_category"]["option_economics"] == 2
+
+
+def test_format_feedback_report_includes_option_analytics_sections():
+    now = datetime(2026, 3, 27, tzinfo=UTC)
+    snapshot = build_feedback_snapshot(
+        trades=[{"status": "closed", "actual_pnl": 20.0}],
+        order_attempts=[{"status": "filled", "reason": None}],
+        scan_cycles=[
+            {
+                "trade_mode": "options",
+                "priced_count": 5,
+                "ai_approved_count": 1,
+                "trades_executed_count": 1,
+                "metadata": {
+                    "funnel_counts": {
+                        "candidates_found": 5,
+                        "passed_signal_gate": 2,
+                        "passed_macro_filter": 1,
+                        "passed_contract_filter": 1,
+                        "passed_portfolio_risk": 1,
+                        "passed_ev_veto": 1,
+                        "executed": 1,
+                    },
+                    "hard_block_audit": {"by_category": {"liquidity": 1}},
+                },
+            }
+        ],
+        daily_state={"realized_pnl": 20.0, "unrealized_pnl": 5.0},
+        service_errors=[],
+        open_positions=[],
+        closed_option_trades=[
+            {
+                "trade_id": 1,
+                "actual_pnl": 80.0,
+                "entry_time": now,
+                "exit_time": now.replace(hour=17),
+                "fingerprint": {"setup_type": "impulse", "bars_since_event": 0},
+                "entry_payload": {
+                    "quote": {"dte": 7, "delta": 0.40, "spread_pct": 0.03},
+                    "option_economics": {"ev_proxy_ratio": 0.12},
+                },
+                "exit_payload": {"exit_mode": "profit_harvest_exit"},
+                "stop_type_hit": "take_profit",
+            }
+        ],
+        option_exit_attempts=[
+            {
+                "trade_id": 1,
+                "fill_price": 5.05,
+                "actual_pnl": 80.0,
+                "payload": {
+                    "exit_mode": "profit_harvest_exit",
+                    "spread_bucket": "tight",
+                    "initial_exit_price_target": 5.00,
+                    "retry_count": 0,
+                    "timeout_count": 0,
+                    "escalated": False,
+                    "slippage": 0.01,
+                },
+            }
+        ],
+    )
+    snapshot["recommendations"] = ["Keep logging exit telemetry."]
+
+    report = format_feedback_report(snapshot, [])
+
+    assert "Option Attribution:" in report
+    assert "Trade Funnel:" in report
+    assert "Exit Quality:" in report
+    assert "Hard Blocks:" in report
 
 
 def test_build_recommendations_uses_snapshot_patterns():
@@ -137,7 +316,14 @@ class _FakeQueries:
         return [{"status": "filled", "reason": None}]
 
     async def get_recent_scan_cycles(self, days: int = 7):
-        return [{"trade_mode": "options", "priced_count": 4, "ai_approved_count": 1, "trades_executed_count": 1}]
+        return [
+            {
+                "trade_mode": "options",
+                "priced_count": 4,
+                "ai_approved_count": 1,
+                "trades_executed_count": 1,
+            }
+        ]
 
     async def get_latest_daily_state(self):
         return {"realized_pnl": 30.0, "unrealized_pnl": 0.0}
@@ -193,4 +379,4 @@ async def test_trade_feedback_service_save_snapshot_uses_persistence(monkeypatch
 
 def test_feedback_persistence_json_default_handles_decimal_and_datetime():
     assert _json_default(Decimal("2.34")) == 2.34
-    assert _json_default(datetime(2026, 3, 19, tzinfo=timezone.utc)) == "2026-03-19T00:00:00+00:00"
+    assert _json_default(datetime(2026, 3, 19, tzinfo=UTC)) == "2026-03-19T00:00:00+00:00"

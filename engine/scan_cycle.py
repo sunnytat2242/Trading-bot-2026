@@ -36,6 +36,9 @@ from engines.options.scanning import (
     compute_option_economics_metrics as _compute_option_economics_metrics,
 )
 from engines.options.scanning import (
+    infer_option_setup_type as _infer_option_setup_type,
+)
+from engines.options.scanning import (
     veto_reason_for_option_economics as _veto_reason_for_option_economics,
 )
 from execution.models import ExecutionIntent
@@ -70,6 +73,15 @@ _LIVE_SCAN_WARMUP_BUDGET_SEC = 20
 _LIVE_SCAN_WARMUP_CONCURRENCY = 4
 _LIVE_SCAN_ELIGIBLE_TICKER_RE = re.compile(r"^[A-Z]{1,5}(?:\.[A-Z])?$")
 logger = logging.getLogger(__name__)
+_FUNNEL_STAGE_KEYS = (
+    "candidates_found",
+    "passed_signal_gate",
+    "passed_macro_filter",
+    "passed_contract_filter",
+    "passed_portfolio_risk",
+    "passed_ev_veto",
+    "executed",
+)
 
 
 @dataclass
@@ -141,6 +153,128 @@ def _use_mechanical_paper_aggressive_approval(
     # Haiku cost is negligible (~$0.002/call) and the AI gate catches news/earnings
     # risks the mechanical filters miss.
     return False
+
+
+def _ensure_scan_counter_container(
+    scan_summary: dict[str, object],
+    key: str,
+    *,
+    allowed_keys: tuple[str, ...] | None = None,
+) -> dict[str, int]:
+    container = scan_summary.setdefault(key, {})
+    if not isinstance(container, dict):
+        container = {}
+        scan_summary[key] = container
+    if allowed_keys is not None:
+        for item in allowed_keys:
+            container.setdefault(item, 0)
+    return container  # type: ignore[return-value]
+
+
+def _record_pipeline_pass(
+    scan_summary: dict[str, object],
+    stage: str,
+    *,
+    amount: int = 1,
+) -> None:
+    funnel_counts = _ensure_scan_counter_container(
+        scan_summary,
+        "funnel_counts",
+        allowed_keys=_FUNNEL_STAGE_KEYS,
+    )
+    funnel_counts[stage] = int(funnel_counts.get(stage, 0) or 0) + max(int(amount), 0)
+
+
+def _classify_block_category(
+    *,
+    stage: str,
+    reason: str,
+    key_risk: str = "",
+) -> str:
+    normalized_reason = f"{stage} {key_risk} {reason}".lower()
+    if (
+        stage in {"premium_cap", "portfolio_risk"}
+        or "portfolio_risk" in normalized_reason
+        or "premium headroom" in normalized_reason
+        or "net delta" in normalized_reason
+        or "gross vega" in normalized_reason
+        or "gross gamma" in normalized_reason
+    ):
+        return "portfolio_risk"
+    if (
+        stage in {"macro_filter"}
+        or "earnings" in normalized_reason
+        or "fomc" in normalized_reason
+        or "macro" in normalized_reason
+    ):
+        return "event_risk"
+    if (
+        stage in {"contract_filter"}
+        or "spread" in normalized_reason
+        or "quote" in normalized_reason
+        or "open interest" in normalized_reason
+        or "volume" in normalized_reason
+        or "contract" in normalized_reason
+        or "liquid" in normalized_reason
+    ):
+        return "liquidity"
+    if (
+        stage in {"ev_veto"}
+        or "ev proxy" in normalized_reason
+        or "iv too expensive" in normalized_reason
+        or "iv_expensiveness" in normalized_reason
+        or "option economics" in normalized_reason
+    ):
+        return "option_economics"
+    if (
+        stage in {"freshness_gate", "signal_gate", "ai_approval"}
+        or "stage2" in normalized_reason
+        or "stage4" in normalized_reason
+        or "rr_ratio" in normalized_reason
+        or "freshness" in normalized_reason
+        or "same bar" in normalized_reason
+        or "underlying_quality" in normalized_reason
+        or "timeout -> reject" in normalized_reason
+    ):
+        return "timing_uncertainty"
+    return "catastrophic_risk"
+
+
+def _record_hard_block(
+    scan_summary: dict[str, object],
+    *,
+    stage: str,
+    reason: str,
+    category: str | None = None,
+    key_risk: str = "",
+) -> None:
+    audit = scan_summary.setdefault(
+        "hard_block_audit",
+        {
+            "by_category": {},
+            "by_stage": {},
+            "by_reason": {},
+        },
+    )
+    if not isinstance(audit, dict):
+        audit = {"by_category": {}, "by_stage": {}, "by_reason": {}}
+        scan_summary["hard_block_audit"] = audit
+
+    category_counts = audit.setdefault("by_category", {})
+    stage_counts = audit.setdefault("by_stage", {})
+    reason_counts = audit.setdefault("by_reason", {})
+    assert isinstance(category_counts, dict)
+    assert isinstance(stage_counts, dict)
+    assert isinstance(reason_counts, dict)
+
+    resolved_category = category or _classify_block_category(
+        stage=stage,
+        reason=reason,
+        key_risk=key_risk,
+    )
+    category_counts[resolved_category] = int(category_counts.get(resolved_category, 0) or 0) + 1
+    stage_counts[stage] = int(stage_counts.get(stage, 0) or 0) + 1
+    reason_counts[reason] = int(reason_counts.get(reason, 0) or 0) + 1
 
 
 def _average_dollar_volume_lookback(
@@ -805,6 +939,7 @@ def _record_option_economics_metrics(
         "ev_proxy",
         "ev_proxy_ratio",
         "term_structure_penalty",
+        "dte_preference_penalty",
     ):
         if key in metrics:
             fingerprint[key] = float(metrics[key])
@@ -1022,6 +1157,12 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
         "scanner_count": 0,
         "merged_count": 0,
         "source_bucket_counts": {},
+        "funnel_counts": {stage: 0 for stage in _FUNNEL_STAGE_KEYS},
+        "hard_block_audit": {
+            "by_category": {},
+            "by_stage": {},
+            "by_reason": {},
+        },
         "db_backed_count": 0,
         "priced_count": 0,
         "ready_count": 0,
@@ -1082,6 +1223,10 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
             scan_summary,
             skipped_reason=skipped_reason,
             trades_executed_count=int(scan_summary["trades_executed"]),
+            metadata={
+                "funnel_counts": scan_summary.get("funnel_counts", {}),
+                "hard_block_audit": scan_summary.get("hard_block_audit", {}),
+            },
         )
 
     async def send_scan_summary(skipped_reason: str | None = None) -> None:
@@ -1146,6 +1291,12 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
     )
     scanner_tickers = merged
     scan_summary["merged_count"] = len(merged)
+    funnel_counts = _ensure_scan_counter_container(
+        scan_summary,
+        "funnel_counts",
+        allowed_keys=_FUNNEL_STAGE_KEYS,
+    )
+    funnel_counts["candidates_found"] = len(merged)
 
     if not scanner_tickers:
         logger.info("No candidates at all — skipping cycle")
@@ -1449,6 +1600,11 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                     scan_summary["freshness_blocked"] = (
                         int(scan_summary.get("freshness_blocked", 0)) + 1
                     )
+                    _record_hard_block(
+                        scan_summary,
+                        stage="freshness_gate",
+                        reason=str(_fresh_reason),
+                    )
                     continue
                 logger.debug("  %s: freshness gate passed — %s", ticker, _fresh_reason)
 
@@ -1504,6 +1660,12 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
         features = candidate["features"]
         _sig_closes = [b.close for b in candidate["bars"]]
         _sig_hv20 = _compute_hv(_sig_closes)
+        _freshness_meta = candidate.get("freshness_meta", {}) or {}
+        _setup_type = _infer_option_setup_type(
+            is_reversal=bool(candidate.get("is_reversal_trade", False)),
+            bars_since_event=_freshness_meta.get("bars_since_event"),
+            break_distance_pct=_freshness_meta.get("break_distance_pct"),
+        )
 
         sig = Signal(
             instrument_id=candidate.get("instrument_id", 0),
@@ -1553,18 +1715,15 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                 # bars_since_event: bars back to most recent qualifying close (-1 = none).
                 # entry_intraday_chg: live price vs prior daily close at scan time.
                 # entry_volume_ratio: today's snapshot volume vs 20-bar avg bar volume.
-                "prior_level": candidate.get("freshness_meta", {}).get("prior_level"),
-                "bars_since_event": candidate.get("freshness_meta", {}).get("bars_since_event", -1),
-                "entry_intraday_chg": candidate.get("freshness_meta", {}).get("intraday_chg", 0.0),
-                "entry_volume_ratio": candidate.get("freshness_meta", {}).get("volume_ratio", 0.0),
-                "break_distance_pct": candidate.get("freshness_meta", {}).get(
-                    "break_distance_pct", 0.0
-                ),
-                "first_bar_exception_used": candidate.get("freshness_meta", {}).get(
-                    "first_bar_exception_used", False
-                ),
-                "is_index_etf": candidate.get("freshness_meta", {}).get("is_index_etf", False),
-                "is_mega_cap": candidate.get("freshness_meta", {}).get("is_mega_cap", False),
+                "prior_level": _freshness_meta.get("prior_level"),
+                "bars_since_event": _freshness_meta.get("bars_since_event", -1),
+                "entry_intraday_chg": _freshness_meta.get("intraday_chg", 0.0),
+                "entry_volume_ratio": _freshness_meta.get("volume_ratio", 0.0),
+                "break_distance_pct": _freshness_meta.get("break_distance_pct", 0.0),
+                "first_bar_exception_used": _freshness_meta.get("first_bar_exception_used", False),
+                "is_index_etf": _freshness_meta.get("is_index_etf", False),
+                "is_mega_cap": _freshness_meta.get("is_mega_cap", False),
+                "setup_type": _setup_type,
                 # 20-day historical volatility (annualised) at signal time.
                 # Used at contract selection to reject IV-expensive options.
                 "hv_20": _sig_hv20,
@@ -1653,6 +1812,7 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
         if result.passed:
             logger.info(f"  PASS: {sig.ticker} — {result.checks_passed}")
             gate_passed.append((sig, bars, features, result))
+            _record_pipeline_pass(scan_summary, "passed_signal_gate")
             gate_passed_items = scan_summary["gate_passed"]
             assert isinstance(gate_passed_items, list)
             rr_check = next(
@@ -1672,6 +1832,11 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
             logger.info(f"  BLOCK: {sig.ticker} — {result.checks_failed}")
             gate_blocked_items = scan_summary["gate_blocked"]
             assert isinstance(gate_blocked_items, list)
+            _record_hard_block(
+                scan_summary,
+                stage="signal_gate",
+                reason=", ".join(result.checks_failed[:2]),
+            )
             gate_blocked_items.append(
                 {
                     "ticker": sig.ticker,
@@ -1736,6 +1901,12 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                         "key_risk": "underlying_quality",
                     }
                 )
+                _record_hard_block(
+                    scan_summary,
+                    stage="ai_approval",
+                    reason=quality_reason,
+                    key_risk="underlying_quality",
+                )
                 continue
 
             option_quote = gate_preflight_option_quote_lookup.get(sig.ticker)
@@ -1762,6 +1933,12 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                         "key_risk": "contract_unavailable",
                     }
                 )
+                _record_hard_block(
+                    scan_summary,
+                    stage="contract_filter",
+                    reason="no tradable live option contract/quote",
+                    key_risk="contract_unavailable",
+                )
                 continue
             _hv20 = float(sig.fingerprint.get("hv_20") or 0.0)
             _quote_iv = float(getattr(option_quote, "implied_vol", 0.0) or 0.0)
@@ -1785,6 +1962,15 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                         ),
                         "key_risk": "iv_expensiveness",
                     }
+                )
+                _record_hard_block(
+                    scan_summary,
+                    stage="contract_filter",
+                    reason=(
+                        f"IV too expensive: {_quote_iv:.0%} > "
+                        f"{_MAX_IV_OVER_HV}x HV20 ({_hv20:.0%})"
+                    ),
+                    key_risk="iv_expensiveness",
                 )
                 continue
 
@@ -1815,6 +2001,8 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                 "price": snapshot_price,
                 "approval_mode": "mechanical_options",
             }
+            _record_pipeline_pass(scan_summary, "passed_contract_filter")
+            sig.fingerprint["contract_filter_passed"] = True
             ai_approved.append((sig, verdict, enrichment, option_quote))
             ai_approved_items.append(
                 {
@@ -1886,6 +2074,7 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                         else "stock directional trade",
                         # Setup context for richer AI evaluation
                         "hv_20": sig.fingerprint.get("hv_20", 0.0),
+                        "setup_type": sig.fingerprint.get("setup_type", "continuation"),
                         "confirming_indicators": sig.confirming_indicators,
                         "bars_since_event": sig.fingerprint.get("bars_since_event", -1),
                         "entry_intraday_chg": sig.fingerprint.get("entry_intraday_chg", 0.0),
@@ -1932,6 +2121,11 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                         "reason": f"Enrichment error: {str(enrichment_error)[:60]}",
                     }
                 )
+                _record_hard_block(
+                    scan_summary,
+                    stage="ai_approval",
+                    reason=f"Enrichment error: {str(enrichment_error)[:60]}",
+                )
                 continue
 
             _, sig, verdict, enrichment = result
@@ -1964,6 +2158,9 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                 ai_approved.append(
                     (sig, verdict, enrichment, gate_preflight_option_quote_lookup.get(sig.ticker))
                 )
+                if gate_preflight_option_quote_lookup.get(sig.ticker) is not None:
+                    _record_pipeline_pass(scan_summary, "passed_contract_filter")
+                    sig.fingerprint["contract_filter_passed"] = True
                 ai_approved_items = scan_summary["ai_approved"]
                 assert isinstance(ai_approved_items, list)
                 ai_approved_items.append(
@@ -2022,6 +2219,12 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                         "key_risk": verdict.key_risk,
                     }
                 )
+                _record_hard_block(
+                    scan_summary,
+                    stage="ai_approval",
+                    reason=rejection_reason,
+                    key_risk=str(verdict.key_risk or ""),
+                )
 
     approval_label = (
         "mechanically approved"
@@ -2053,11 +2256,17 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
         macro_result = await macro_filter.check(current_regime, vix, sig.ticker)
         if macro_result.allowed:
             logger.info(f"  MACRO OK: {sig.ticker} — size_mult={macro_result.size_multiplier}")
+            _record_pipeline_pass(scan_summary, "passed_macro_filter")
             macro_passed.append(
                 (sig, verdict, enrichment, macro_result.size_multiplier, option_quote)
             )
         else:
             logger.info(f"  MACRO BLOCK: {sig.ticker} — {macro_result.reason}")
+            _record_hard_block(
+                scan_summary,
+                stage="macro_filter",
+                reason=str(macro_result.reason or "macro block"),
+            )
             macro_blocked_items = scan_summary["macro_blocked"]
             assert isinstance(macro_blocked_items, list)
             macro_blocked_items.append(
@@ -2185,7 +2394,15 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                     option_quote = preflight_option_quote_lookup.get(sig.ticker)
                 if not option_quote:
                     logger.warning(f"  SKIP {sig.ticker}: could not get live option quote")
+                    _record_hard_block(
+                        scan_summary,
+                        stage="contract_filter",
+                        reason="could not get live option quote",
+                    )
                     continue
+                if not bool(sig.fingerprint.get("contract_filter_passed")):
+                    _record_pipeline_pass(scan_summary, "passed_contract_filter")
+                    sig.fingerprint["contract_filter_passed"] = True
 
                 _hv20 = float(sig.fingerprint.get("hv_20") or 0.0)
                 _quote_iv = float(getattr(option_quote, "implied_vol", 0.0) or 0.0)
@@ -2197,12 +2414,25 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                         _MAX_IV_OVER_HV,
                         _hv20 * 100,
                     )
+                    _record_hard_block(
+                        scan_summary,
+                        stage="contract_filter",
+                        reason=(
+                            f"IV too expensive: {_quote_iv:.0%} > "
+                            f"{_MAX_IV_OVER_HV}x HV20 ({_hv20:.0%})"
+                        ),
+                    )
                     continue
 
                 if deps.pre_execute_signal is not None:
                     allowed, reason = await deps.pre_execute_signal(sig, option_quote)
                     if not allowed:
                         logger.info("  SKIP %s: %s", sig.ticker, reason)
+                        _record_hard_block(
+                            scan_summary,
+                            stage="pre_execute_hook",
+                            reason=str(reason),
+                        )
                         continue
                     if reason:
                         logger.info("  Pre-execution check for %s: %s", sig.ticker, reason)
@@ -2269,6 +2499,11 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
 
                 if size_result.contracts <= 0:
                     logger.info(f"  SKIP {sig.ticker}: position sizer returned 0 contracts")
+                    _record_hard_block(
+                        scan_summary,
+                        stage="portfolio_risk",
+                        reason="position sizer returned 0 contracts",
+                    )
                     continue
 
                 premium_ok, premium_reason = max_premium_check(
@@ -2278,6 +2513,11 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                 )
                 if not premium_ok:
                     logger.info("  SKIP %s: %s", sig.ticker, premium_reason)
+                    _record_hard_block(
+                        scan_summary,
+                        stage="premium_cap",
+                        reason=str(premium_reason),
+                    )
                     continue
                 max_total_premium = account_value * settings.risk.max_premium_at_risk_pct
                 premium_headroom = (
@@ -2289,6 +2529,15 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                         sig.ticker,
                         current_live_option_premium + cycle_option_premium_reserved,
                         max_total_premium,
+                    )
+                    _record_hard_block(
+                        scan_summary,
+                        stage="premium_cap",
+                        reason=(
+                            f"no premium headroom (used "
+                            f"${current_live_option_premium + cycle_option_premium_reserved:.0f} "
+                            f"of ${max_total_premium:.0f} cap)"
+                        ),
                     )
                     continue
                 contracts_for_execution = size_result.contracts
@@ -2303,6 +2552,14 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                             sig.ticker,
                             premium_headroom,
                             option_quote.ask,
+                        )
+                        _record_hard_block(
+                            scan_summary,
+                            stage="premium_cap",
+                            reason=(
+                                f"headroom ${premium_headroom:.0f} too small for "
+                                f"1 contract at ${option_quote.ask:.2f}"
+                            ),
                         )
                         continue
                     logger.info(
@@ -2337,7 +2594,13 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                 _record_option_economics_metrics(sig, option_economics, veto_reason=ev_veto_reason)
                 if ev_veto_reason is not None:
                     logger.info("  SKIP %s: %s", sig.ticker, ev_veto_reason)
+                    _record_hard_block(
+                        scan_summary,
+                        stage="ev_veto",
+                        reason=str(ev_veto_reason),
+                    )
                     continue
+                _record_pipeline_pass(scan_summary, "passed_ev_veto")
 
                 # Step 10 is the exact-size enforcement pass for option-book risk.
                 # Rebuild exposure from the selected live quote and final planned
@@ -2369,7 +2632,13 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                         sig.ticker,
                         exposure_check.reason,
                     )
+                    _record_hard_block(
+                        scan_summary,
+                        stage="portfolio_risk",
+                        reason=str(exposure_check.reason),
+                    )
                     continue
+                _record_pipeline_pass(scan_summary, "passed_portfolio_risk")
 
                 order_result = await execution_service.execute(
                     ExecutionIntent(
@@ -2392,6 +2661,7 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
 
             if order_result.success:
                 scan_summary["trades_executed"] = int(scan_summary["trades_executed"]) + 1
+                _record_pipeline_pass(scan_summary, "executed")
                 if settings.trade_mode == "options":
                     cycle_option_premium_reserved += max(
                         0.0,

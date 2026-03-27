@@ -100,6 +100,19 @@ class ExecutionService:
             else None,
         }
         if intent.signal.fingerprint:
+            signal_context = {
+                key: intent.signal.fingerprint[key]
+                for key in (
+                    "setup_type",
+                    "bars_since_event",
+                    "htf_bias_aligned",
+                    "preferred_dte_min",
+                    "preferred_dte_max",
+                )
+                if key in intent.signal.fingerprint
+            }
+            if signal_context:
+                payload["signal_context"] = signal_context
             option_economics = {
                 key: intent.signal.fingerprint[key]
                 for key in (
@@ -107,6 +120,7 @@ class ExecutionService:
                     "spread_tax",
                     "iv_richness_soft_penalty",
                     "premium_to_move_ratio",
+                    "dte_preference_penalty",
                     "ev_proxy",
                     "ev_proxy_ratio",
                     "ev_veto_reason",

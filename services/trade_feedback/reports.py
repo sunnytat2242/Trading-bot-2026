@@ -7,10 +7,18 @@ def _pct(value: float) -> str:
     return f"{value * 100:.1f}%"
 
 
+def _top_items(items: dict[str, Any], *, limit: int = 3) -> list[tuple[str, Any]]:
+    return list(items.items())[:limit] if items else []
+
+
 def format_feedback_report(snapshot: dict[str, Any], anomalies: list[str]) -> str:
     trade = snapshot["trade_summary"]
     order = snapshot["order_summary"]
     scan = snapshot["scan_summary"]
+    option_profitability = snapshot.get("option_profitability", {})
+    trade_funnel = snapshot.get("trade_funnel", {})
+    exit_quality = snapshot.get("exit_quality", {})
+    hard_block_audit = snapshot.get("hard_block_audit", {})
     open_positions = snapshot.get("open_positions", [])
     recommendations = snapshot.get("recommendations", [])
 
@@ -65,6 +73,47 @@ def format_feedback_report(snapshot: dict[str, Any], anomalies: list[str]) -> st
         lines.extend(["", "Trade Breakdown By Regime:"])
         for regime, count in trade["by_regime"].items():
             lines.append(f"- {regime}: {count}")
+
+    if option_profitability.get("trade_count"):
+        lines.extend(["", "Option Attribution:"])
+        for bucket, stats in _top_items(option_profitability.get("by_setup_type", {})):
+            lines.append(
+                f"- Setup {bucket}: {stats['trade_count']} trades, "
+                f"win {_pct(stats['win_rate'])}, avg P&L ${stats['average_pnl']:,.2f}"
+            )
+        for bucket, stats in _top_items(option_profitability.get("by_dte_bucket", {})):
+            lines.append(
+                f"- DTE {bucket}: {stats['trade_count']} trades, "
+                f"expectancy ${stats['expectancy']:,.2f}"
+            )
+
+    if trade_funnel.get("counts"):
+        lines.extend(["", "Trade Funnel:"])
+        counts = trade_funnel["counts"]
+        lines.append(f"- Candidates: {counts.get('candidates_found', 0)}")
+        lines.append(f"- Passed signal gate: {counts.get('passed_signal_gate', 0)}")
+        lines.append(f"- Passed macro: {counts.get('passed_macro_filter', 0)}")
+        lines.append(f"- Passed contract filter: {counts.get('passed_contract_filter', 0)}")
+        lines.append(f"- Passed EV veto: {counts.get('passed_ev_veto', 0)}")
+        lines.append(f"- Passed portfolio risk: {counts.get('passed_portfolio_risk', 0)}")
+        lines.append(f"- Executed: {counts.get('executed', 0)}")
+
+    if exit_quality.get("by_exit_mode"):
+        lines.extend(["", "Exit Quality:"])
+        for mode, stats in _top_items(exit_quality["by_exit_mode"]):
+            lines.append(
+                f"- {mode}: {stats['attempt_count']} attempts, "
+                f"retry {_pct(stats['retry_rate'])}, "
+                f"escalated {_pct(stats['escalated_pct'])}, "
+                f"avg slip {stats['average_slippage']:.4f}"
+            )
+
+    if hard_block_audit.get("by_category"):
+        lines.extend(["", "Hard Blocks:"])
+        for category, count in _top_items(hard_block_audit["by_category"]):
+            lines.append(f"- {category}: {count}")
+        for reason, count in _top_items(hard_block_audit.get("top_reasons", {})):
+            lines.append(f"- reason {reason}: {count}")
 
     if anomalies:
         lines.extend(["", "Anomalies:"])
