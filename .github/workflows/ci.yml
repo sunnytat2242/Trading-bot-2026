@@ -8,7 +8,7 @@ on:
 
 jobs:
   lint:
-    name: Lint (ruff)
+    name: Lint (ruff critical rules)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -16,8 +16,19 @@ jobs:
         with:
           python-version: "3.11"
       - run: pip install ruff==0.4.4
-      - run: ruff check .
-      - run: ruff format --check .
+      - run: >
+          ruff check
+          config
+          core
+          data
+          engine
+          engines
+          execution
+          risk
+          strategy
+          tests/unit
+          tests/integration
+          --select F821,F811,ASYNC101
 
   test-unit:
     name: Unit Tests

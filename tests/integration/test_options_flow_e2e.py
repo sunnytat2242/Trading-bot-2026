@@ -14,24 +14,31 @@ Covers every step documented in docs/options_flow.md:
 All external I/O (DB, broker, AI, Telegram) is mocked.
 Gaps are surfaced as assertion failures or missing mock calls.
 """
+
 from __future__ import annotations
 
-import asyncio
 from contextlib import ExitStack
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, Mock, patch, call
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
+from fixtures.synthetic_data import generate_bars
 
 # ── core models ──────────────────────────────────────────────────────────────
 from core.models import (
-    Bar, Direction, OptionQuote, OptionType, Regime, RiskState, Signal, Timeframe,
+    Bar,
+    Direction,
+    OptionQuote,
+    OptionType,
+    Regime,
+    RiskState,
+    Signal,
 )
-from fixtures.synthetic_data import generate_bars, generate_option_quotes
 
 # ── helpers ──────────────────────────────────────────────────────────────────
-ET = timezone.utc
+ET = UTC
+
 
 def _make_signal(
     ticker="AAPL",
@@ -77,13 +84,14 @@ def _make_option_quote(
     open_interest=2000,
     dte=21,
 ) -> OptionQuote:
-    from datetime import datetime, timezone, timedelta
+    from datetime import datetime, timedelta
+
     mid = (bid + ask) / 2
     return OptionQuote(
         instrument_id=1,
         ticker="AAPL",
-        snapshot_time=datetime.now(timezone.utc),
-        expiry=(datetime.now(timezone.utc) + timedelta(days=dte)).date(),
+        snapshot_time=datetime.now(UTC),
+        expiry=(datetime.now(UTC) + timedelta(days=dte)).date(),
         strike=200.0,
         option_type=OptionType.CALL,
         bid=bid,
@@ -131,6 +139,7 @@ def _make_bars_trending_down(n=250) -> list[Bar]:
 # PART 1 — Startup wiring
 # ─────────────────────────────────────────────────────────────────────────────
 
+
 class TestStartupWiring:
     """Verify event bus subscriptions and startup guards."""
 
@@ -159,12 +168,16 @@ class TestStartupWiring:
     def test_options_mode_enforced_at_startup(self):
         """run_paper rejects non-options trade_mode."""
         from config.settings import settings
-        assert settings.trade_mode in ("options", "stocks"), \
-            "trade_mode must be 'options' or 'stocks'"
+
+        assert settings.trade_mode in (
+            "options",
+            "stocks",
+        ), "trade_mode must be 'options' or 'stocks'"
 
     def test_options_policy_resolves_for_both_modes(self):
         """Both 'aggressive' and 'stable' options policies resolve without error."""
         from strategy.options_policy import resolve_options_policy
+
         agg = resolve_options_policy(mode="aggressive")
         stab = resolve_options_policy(mode="stable")
         assert agg.mode_name == "aggressive"
@@ -179,6 +192,7 @@ class TestStartupWiring:
 # PART 2A — Scan cycle: candidate pool + regime
 # ─────────────────────────────────────────────────────────────────────────────
 
+
 class TestCandidatePool:
     """Step 1: scanner + DB watchlist merge."""
 
@@ -188,31 +202,48 @@ class TestCandidatePool:
         import engine.scan_cycle as sc
 
         with ExitStack() as s:
-            s.enter_context(patch.object(
-                sc.market_data_provider, "stage0_scanner_discovery_details",
-                AsyncMock(return_value={"tickers": [], "source_bucket_counts": {}}),
-            ))
-            s.enter_context(patch.object(
-                sc.market_data_provider, "stage1_snapshot_scan",
-                AsyncMock(return_value=[]),
-            ))
-            mock_fetch = s.enter_context(patch.object(sc.db, "fetch", AsyncMock(
-                side_effect=lambda q, *a: (
-                    [{"ticker": "AAPL"}, {"ticker": "MSFT"}]
-                    if "in_watchlist = true" in q
-                    else []
+            s.enter_context(
+                patch.object(
+                    sc.market_data_provider,
+                    "stage0_scanner_discovery_details",
+                    AsyncMock(return_value={"tickers": [], "source_bucket_counts": {}}),
                 )
-            )))
+            )
+            s.enter_context(
+                patch.object(
+                    sc.market_data_provider,
+                    "stage1_snapshot_scan",
+                    AsyncMock(return_value=[]),
+                )
+            )
+            mock_fetch = s.enter_context(
+                patch.object(
+                    sc.db,
+                    "fetch",
+                    AsyncMock(
+                        side_effect=lambda q, *a: (
+                            [{"ticker": "AAPL"}, {"ticker": "MSFT"}]
+                            if "in_watchlist = true" in q
+                            else []
+                        )
+                    ),
+                )
+            )
             s.enter_context(patch.object(sc.db, "fetchrow", AsyncMock(return_value=None)))
-            s.enter_context(patch.object(sc.monitoring_state, "start_scan_cycle", AsyncMock(return_value=1)))
+            s.enter_context(
+                patch.object(sc.monitoring_state, "start_scan_cycle", AsyncMock(return_value=1))
+            )
             s.enter_context(patch.object(sc.monitoring_state, "finish_scan_cycle", AsyncMock()))
             s.enter_context(patch.object(sc.telegram_alerter, "send_scan_summary", AsyncMock()))
 
             from engine.scan_cycle import ScanCycleDependencies, run_full_scan_cycle
+
             deps = ScanCycleDependencies(
                 ensure_db_ready=AsyncMock(return_value=True),
                 enrich_candidate=AsyncMock(),
-                build_risk_state=AsyncMock(return_value=RiskState(account_value=100000.0, account_peak=100000.0)),
+                build_risk_state=AsyncMock(
+                    return_value=RiskState(account_value=100000.0, account_peak=100000.0)
+                ),
                 fetch_live_option_quote=AsyncMock(return_value=None),
                 logger=Mock(),
                 et=ET,
@@ -221,10 +252,7 @@ class TestCandidatePool:
             await run_full_scan_cycle(deps)
 
         # At minimum the watchlist query was called
-        watchlist_calls = [
-            c for c in mock_fetch.call_args_list
-            if "in_watchlist = true" in str(c)
-        ]
+        watchlist_calls = [c for c in mock_fetch.call_args_list if "in_watchlist = true" in str(c)]
         assert len(watchlist_calls) >= 1, "DB watchlist query must be issued"
 
     @pytest.mark.asyncio
@@ -234,38 +262,55 @@ class TestCandidatePool:
 
         merged: list[str] = []
 
-        original_stage1 = sc.market_data_provider.stage1_snapshot_scan
-
         async def capture_stage1(tickers):
             merged.extend(tickers)
             return []
 
         with ExitStack() as s:
-            s.enter_context(patch.object(
-                sc.market_data_provider, "stage0_scanner_discovery_details",
-                AsyncMock(return_value={"tickers": ["AAPL", "NVDA"], "source_bucket_counts": {}}),
-            ))
-            s.enter_context(patch.object(
-                sc.market_data_provider, "stage1_snapshot_scan",
-                AsyncMock(side_effect=capture_stage1),
-            ))
-            s.enter_context(patch.object(sc.db, "fetch", AsyncMock(
-                side_effect=lambda q, *a: (
-                    [{"ticker": "AAPL"}]  # AAPL also in watchlist
-                    if "in_watchlist = true" in q
-                    else []
+            s.enter_context(
+                patch.object(
+                    sc.market_data_provider,
+                    "stage0_scanner_discovery_details",
+                    AsyncMock(
+                        return_value={"tickers": ["AAPL", "NVDA"], "source_bucket_counts": {}}
+                    ),
                 )
-            )))
+            )
+            s.enter_context(
+                patch.object(
+                    sc.market_data_provider,
+                    "stage1_snapshot_scan",
+                    AsyncMock(side_effect=capture_stage1),
+                )
+            )
+            s.enter_context(
+                patch.object(
+                    sc.db,
+                    "fetch",
+                    AsyncMock(
+                        side_effect=lambda q, *a: (
+                            [{"ticker": "AAPL"}]  # AAPL also in watchlist
+                            if "in_watchlist = true" in q
+                            else []
+                        )
+                    ),
+                )
+            )
             s.enter_context(patch.object(sc.db, "fetchrow", AsyncMock(return_value=None)))
-            s.enter_context(patch.object(sc.monitoring_state, "start_scan_cycle", AsyncMock(return_value=1)))
+            s.enter_context(
+                patch.object(sc.monitoring_state, "start_scan_cycle", AsyncMock(return_value=1))
+            )
             s.enter_context(patch.object(sc.monitoring_state, "finish_scan_cycle", AsyncMock()))
             s.enter_context(patch.object(sc.telegram_alerter, "send_scan_summary", AsyncMock()))
 
             from engine.scan_cycle import ScanCycleDependencies, run_full_scan_cycle
+
             deps = ScanCycleDependencies(
                 ensure_db_ready=AsyncMock(return_value=True),
                 enrich_candidate=AsyncMock(),
-                build_risk_state=AsyncMock(return_value=RiskState(account_value=100000.0, account_peak=100000.0)),
+                build_risk_state=AsyncMock(
+                    return_value=RiskState(account_value=100000.0, account_peak=100000.0)
+                ),
                 fetch_live_option_quote=AsyncMock(return_value=None),
                 logger=Mock(),
                 et=ET,
@@ -274,19 +319,22 @@ class TestCandidatePool:
             await run_full_scan_cycle(deps)
 
         # AAPL in both → should appear exactly once
-        assert merged.count("AAPL") == 1, \
-            f"AAPL dedup failed — appeared {merged.count('AAPL')} times in merged list"
+        assert (
+            merged.count("AAPL") == 1
+        ), f"AAPL dedup failed — appeared {merged.count('AAPL')} times in merged list"
 
 
 # ─────────────────────────────────────────────────────────────────────────────
 # PART 2B — Bar readiness classification
 # ─────────────────────────────────────────────────────────────────────────────
 
+
 class TestBarReadiness:
     """_classify_local_readiness filters warming/unavailable tickers."""
 
     def _classify(self, bars_raw: list[dict], now: datetime | None = None):
         from engine.scan_cycle import _classify_local_readiness
+
         return _classify_local_readiness(bars_raw, now_utc=now or datetime.now(ET))
 
     def test_empty_bars_is_warming(self):
@@ -296,7 +344,13 @@ class TestBarReadiness:
     def test_under_252_bars_is_warming(self):
         now = datetime.now(ET)
         rows = [
-            {"bar_time": now - timedelta(days=i), "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0}
+            {
+                "bar_time": now - timedelta(days=i),
+                "open": 100.0,
+                "high": 101.0,
+                "low": 99.0,
+                "close": 100.0,
+            }
             for i in range(50)
         ]
         state, _ = self._classify(rows, now)
@@ -305,7 +359,13 @@ class TestBarReadiness:
     def test_252_plus_fresh_bars_is_ready(self):
         now = datetime.now(ET)
         rows = [
-            {"bar_time": now - timedelta(days=i), "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0}
+            {
+                "bar_time": now - timedelta(days=i),
+                "open": 100.0,
+                "high": 101.0,
+                "low": 99.0,
+                "close": 100.0,
+            }
             for i in range(252)
         ]
         state, _ = self._classify(rows, now)
@@ -316,7 +376,13 @@ class TestBarReadiness:
         now = datetime.now(ET)
         # 252 bars but newest is 15 days old → classified as warming
         rows = [
-            {"bar_time": now - timedelta(days=i + 15), "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0}
+            {
+                "bar_time": now - timedelta(days=i + 15),
+                "open": 100.0,
+                "high": 101.0,
+                "low": 99.0,
+                "close": 100.0,
+            }
             for i in range(252)
         ]
         state, _ = self._classify(rows, now)
@@ -326,6 +392,7 @@ class TestBarReadiness:
 # ─────────────────────────────────────────────────────────────────────────────
 # PART 2C — Direction assignment
 # ─────────────────────────────────────────────────────────────────────────────
+
 
 class TestDirectionAssignment:
     """Option type logic: S2→CALL, S4→PUT, both fail→skipped (no MA20 fallback)."""
@@ -365,29 +432,38 @@ class TestDirectionAssignment:
         """direction is LONG regardless of thesis in options mode."""
         bars = generate_bars(n=250)
         direction, _ = self._run_direction(False, True, bars)  # S4 → bearish thesis
-        assert direction == Direction.LONG, \
-            "Options mode always buys (LONG), even bearish PUT setup"
+        assert (
+            direction == Direction.LONG
+        ), "Options mode always buys (LONG), even bearish PUT setup"
 
 
 # ─────────────────────────────────────────────────────────────────────────────
 # PART 2D — Confirming indicators
 # ─────────────────────────────────────────────────────────────────────────────
 
+
 class TestConfirmingIndicators:
     """_extract_confirming_indicators gathers the right signals per option type."""
 
     def _extract(self, features: dict, option_type: OptionType) -> list[str]:
         from engine.scan_cycle import _extract_confirming_indicators
-        return _extract_confirming_indicators(features, option_type=option_type, trade_mode="options")
+
+        return _extract_confirming_indicators(
+            features, option_type=option_type, trade_mode="options"
+        )
 
     def test_call_picks_bullish_rsi(self):
-        indicators = self._extract({"rsi_14": 60, "macd_histogram": 0.5, "adx_14": 25}, OptionType.CALL)
+        indicators = self._extract(
+            {"rsi_14": 60, "macd_histogram": 0.5, "adx_14": 25}, OptionType.CALL
+        )
         assert "rsi_bullish" in indicators
         assert "macd_bullish" in indicators
         assert "adx_trending" in indicators
 
     def test_put_picks_bearish_rsi(self):
-        indicators = self._extract({"rsi_14": 40, "macd_histogram": -0.3, "adx_14": 22}, OptionType.PUT)
+        indicators = self._extract(
+            {"rsi_14": 40, "macd_histogram": -0.3, "adx_14": 22}, OptionType.PUT
+        )
         assert "rsi_bearish" in indicators
         assert "macd_bearish" in indicators
 
@@ -413,11 +489,13 @@ class TestConfirmingIndicators:
 # PART 2E — Signal Gate (9 checks)
 # ─────────────────────────────────────────────────────────────────────────────
 
+
 class TestSignalGateChecks:
     """Each of the 9 signal gate checks fires independently."""
 
     def _fresh_gate(self):
         from strategy.signal_gate import SignalGate
+
         return SignalGate()
 
     def _risk_state(self, **kwargs) -> RiskState:
@@ -440,28 +518,51 @@ class TestSignalGateChecks:
         defaults.update(kwargs)
         return RiskState(**defaults)
 
-    def _make_gate_patches(self, s: ExitStack, *, stage2_pass=True, stage4_pass=False,
-                           ks_triggered=False, drawdown_ok=True, pdt_caution=False,
-                           portfolio_allowed=True) -> None:
+    def _make_gate_patches(
+        self,
+        s: ExitStack,
+        *,
+        stage2_pass=True,
+        stage4_pass=False,
+        ks_triggered=False,
+        drawdown_ok=True,
+        pdt_caution=False,
+        portfolio_allowed=True,
+    ) -> None:
         """Apply all signal-gate dependency patches. Dependencies are lazy-imported so
         patch at their source modules, not at strategy.signal_gate.*"""
-        s.enter_context(patch("strategy.minervini_filter.check_stage2",
-                               return_value=(stage2_pass, [] if stage2_pass else ["below_150ma"])))
-        s.enter_context(patch("strategy.minervini_filter.check_stage4",
-                               return_value=(stage4_pass, [] if stage4_pass else ["above_150ma"])))
+        s.enter_context(
+            patch(
+                "strategy.minervini_filter.check_stage2",
+                return_value=(stage2_pass, [] if stage2_pass else ["below_150ma"]),
+            )
+        )
+        s.enter_context(
+            patch(
+                "strategy.minervini_filter.check_stage4",
+                return_value=(stage4_pass, [] if stage4_pass else ["above_150ma"]),
+            )
+        )
         mock_ks = s.enter_context(patch("risk.kill_switch.kill_switch"))
         mock_ks.triggered = ks_triggered
         mock_dt = s.enter_context(patch("risk.drawdown_tracker.drawdown_tracker"))
-        mock_dt.can_trade.return_value = (drawdown_ok, "ok" if drawdown_ok else "drawdown_15pct: trading halted")
+        mock_dt.can_trade.return_value = (
+            drawdown_ok,
+            "ok" if drawdown_ok else "drawdown_15pct: trading halted",
+        )
         mock_pdt = s.enter_context(patch("risk.pdt_counter.pdt_counter"))
         mock_pdt.caution_mode = pdt_caution
         mock_pr = s.enter_context(patch("risk.portfolio_risk.portfolio_risk"))
-        mock_pr.check_new_entry.return_value = SimpleNamespace(allowed=portfolio_allowed, reason="ok")
+        mock_pr.check_new_entry.return_value = SimpleNamespace(
+            allowed=portfolio_allowed, reason="ok"
+        )
 
     @pytest.mark.asyncio
     async def test_all_checks_pass_on_clean_signal(self):
         gate = self._fresh_gate()
-        sig = _make_signal(ml_confidence=0.72, confirming=["rsi_bullish", "macd_bullish", "adx_trending"])
+        sig = _make_signal(
+            ml_confidence=0.72, confirming=["rsi_bullish", "macd_bullish", "adx_trending"]
+        )
         bars = generate_bars(n=250, base_price=200.0)
 
         with ExitStack() as s:
@@ -500,6 +601,7 @@ class TestSignalGateChecks:
     async def test_low_ml_confidence_blocks_trade(self):
         gate = self._fresh_gate()
         from config.settings import settings
+
         low_conf = settings.signals.ml_confidence_threshold - 0.05
         sig = _make_signal(ml_confidence=low_conf)
         bars = generate_bars(n=250)
@@ -514,12 +616,12 @@ class TestSignalGateChecks:
     @pytest.mark.asyncio
     async def test_insufficient_indicators_blocks_trade(self):
         """Stable mode requires 3 confirming indicators; 1 should fail."""
-        from strategy.signal_gate import SignalGate
         from strategy.options_policy import resolve_options_policy
+        from strategy.signal_gate import SignalGate
 
         gate = SignalGate()
         policy = resolve_options_policy(mode="stable")  # requires 3
-        sig = _make_signal(confirming=["rsi_bullish"])   # only 1
+        sig = _make_signal(confirming=["rsi_bullish"])  # only 1
         bars = generate_bars(n=250)
 
         with ExitStack() as s:
@@ -532,8 +634,8 @@ class TestSignalGateChecks:
     @pytest.mark.asyncio
     async def test_aggressive_mode_passes_with_1_indicator(self):
         """Aggressive mode requires only 1 confirming indicator."""
-        from strategy.signal_gate import SignalGate
         from strategy.options_policy import resolve_options_policy
+        from strategy.signal_gate import SignalGate
 
         gate = SignalGate()
         policy = resolve_options_policy(mode="aggressive")  # requires 1
@@ -545,13 +647,15 @@ class TestSignalGateChecks:
             result = await gate.evaluate(sig, bars, self._risk_state(), [], options_policy=policy)
 
         # Should not fail on indicators
-        assert not any("confirming_indicators" in f for f in result.checks_failed), \
-            "Aggressive mode should pass with 1 indicator"
+        assert not any(
+            "confirming_indicators" in f for f in result.checks_failed
+        ), "Aggressive mode should pass with 1 indicator"
 
     @pytest.mark.asyncio
     async def test_minervini_stage2_required_for_call(self):
         """CALL signals must pass Stage 2 in the signal gate."""
         from strategy.signal_gate import SignalGate
+
         gate = SignalGate()
         sig = _make_signal(option_type=OptionType.CALL)
         bars = generate_bars(n=250)
@@ -560,14 +664,15 @@ class TestSignalGateChecks:
             self._make_gate_patches(s, stage2_pass=False, stage4_pass=False)
             result = await gate.evaluate(sig, bars, self._risk_state(), [])
 
-        assert any("minervini" in f for f in result.checks_failed), \
-            "CALL signal should fail when Stage 2 not met in signal gate"
+        assert any(
+            "minervini" in f for f in result.checks_failed
+        ), "CALL signal should fail when Stage 2 not met in signal gate"
 
     @pytest.mark.asyncio
     async def test_pdt_caution_blocks_low_conviction(self):
         """With 1 day-trade remaining, low-conviction signals are blocked."""
-        from strategy.signal_gate import SignalGate
         from config.settings import settings
+        from strategy.signal_gate import SignalGate
 
         gate = SignalGate()
         sig = _make_signal(ml_confidence=0.55)  # below high_confidence_override
@@ -578,13 +683,15 @@ class TestSignalGateChecks:
             self._make_gate_patches(s, pdt_caution=True)
             result = await gate.evaluate(sig, bars, rs, [])
 
-        assert any("pdt_caution" in f for f in result.checks_failed), \
-            "Low-conviction trade should be blocked in PDT caution mode"
+        assert any(
+            "pdt_caution" in f for f in result.checks_failed
+        ), "Low-conviction trade should be blocked in PDT caution mode"
 
 
 # ─────────────────────────────────────────────────────────────────────────────
 # PART 2F — Mechanical approval path (aggressive paper)
 # ─────────────────────────────────────────────────────────────────────────────
+
 
 class TestMechanicalApproval:
     """_passes_mechanical_underlying_quality + _build_mechanical_approval_verdict."""
@@ -592,6 +699,7 @@ class TestMechanicalApproval:
     def _quality_check(self, price, bars):
         from engine.scan_cycle import _passes_mechanical_underlying_quality
         from strategy.options_policy import resolve_options_policy
+
         sig = _make_signal()
         policy = resolve_options_policy(mode="aggressive")
         return _passes_mechanical_underlying_quality(
@@ -621,16 +729,19 @@ class TestMechanicalApproval:
 
     def test_mechanical_verdict_conviction_range(self):
         from engine.scan_cycle import _build_mechanical_approval_verdict
+
         sig = _make_signal(confirming=["rsi_bullish", "macd_bullish"])
         # bid=4.90, ask=5.10 → spread_pct=(0.20/5.0)=4% — tight spread
         quote = _make_option_quote(bid=4.90, ask=5.10, volume=100, open_interest=600)
         verdict = _build_mechanical_approval_verdict(sig, quote, avg_dollar_volume_20=200_000_000)
-        assert 55 <= verdict.conviction <= 90, \
-            f"Mechanical conviction should be 55–90, got {verdict.conviction}"
+        assert (
+            55 <= verdict.conviction <= 90
+        ), f"Mechanical conviction should be 55–90, got {verdict.conviction}"
         assert verdict.recommendation == "buy"
 
     def test_mechanical_verdict_high_spread_risk(self):
         from engine.scan_cycle import _build_mechanical_approval_verdict
+
         sig = _make_signal()
         # bid=4.30, ask=5.70 → mid=5.0, spread=(1.40/5.0)=28% > 8% threshold → spread_widening
         quote = _make_option_quote(bid=4.30, ask=5.70)
@@ -639,6 +750,7 @@ class TestMechanicalApproval:
 
     def test_mechanical_verdict_short_dte_risk(self):
         from engine.scan_cycle import _build_mechanical_approval_verdict
+
         sig = _make_signal()
         # tight spread so spread_widening check won't fire; short DTE
         quote = _make_option_quote(bid=4.90, ask=5.10, dte=5)  # spread ~4%, dte=5 <= 7
@@ -650,11 +762,13 @@ class TestMechanicalApproval:
 # PART 3 — Position sizing
 # ─────────────────────────────────────────────────────────────────────────────
 
+
 class TestPositionSizing:
     """calculate_position_size with all multipliers."""
 
     def _size(self, **kwargs):
         from risk.position_sizer import calculate_position_size
+
         defaults = dict(
             account_value=100_000.0,
             entry_price=5.00,
@@ -687,14 +801,16 @@ class TestPositionSizing:
         result_dd = self._size(drawdown_multiplier=0.5, streak_multiplier=2.0)
         result_base = self._size(drawdown_multiplier=0.5, streak_multiplier=1.0)
         # Streak should have no effect when drawdown is active
-        assert result_dd.contracts == result_base.contracts, \
-            "Drawdown active: streak multiplier should be ignored"
+        assert (
+            result_dd.contracts == result_base.contracts
+        ), "Drawdown active: streak multiplier should be ignored"
 
     def test_mode_multiplier_reduces_size(self):
         result_full = self._size(mode_multiplier=1.0)
         result_stable = self._size(mode_multiplier=0.85)
-        assert result_stable.contracts <= result_full.contracts, \
-            "Stable mode 0.85 multiplier should yield equal or fewer contracts"
+        assert (
+            result_stable.contracts <= result_full.contracts
+        ), "Stable mode 0.85 multiplier should yield equal or fewer contracts"
 
     def test_pyramid_leg_allocation(self):
         """entry_1 uses 50% of risk budget; pyramid_2 uses 30%."""
@@ -712,11 +828,13 @@ class TestPositionSizing:
 
     def test_max_premium_check_passes_within_cap(self):
         from risk.position_sizer import max_premium_check
+
         ok, _ = max_premium_check(contracts=2, entry_price=5.00, account_value=100_000)
         assert ok
 
     def test_max_premium_check_fails_over_cap(self):
         from risk.position_sizer import max_premium_check
+
         # 100 contracts × $50 × 100 = $500,000 — far over any reasonable cap
         ok, reason = max_premium_check(contracts=100, entry_price=50.00, account_value=100_000)
         assert not ok
@@ -727,18 +845,18 @@ class TestPositionSizing:
 # PART 3B — Fill tracker (slippage guardrails)
 # ─────────────────────────────────────────────────────────────────────────────
 
+
 class TestFillTracker:
     """Rolling slippage window → ALERT at 1.5x, HALT at 2x."""
 
     def _tracker(self):
         from execution.fill_tracker import FillTracker
+
         return FillTracker()
 
     @pytest.mark.asyncio
     async def test_normal_fills_no_alert(self):
         tracker = self._tracker()
-        from config.settings import settings
-        baseline_bps = settings.risk.max_daily_slippage_pct * 10_000
 
         events = []
         with patch("execution.fill_tracker.event_bus") as mock_bus:
@@ -753,14 +871,15 @@ class TestFillTracker:
                         actual_fill=5.02,  # ~40bps, likely under 1.5x baseline
                     )
 
-        assert tracker.size_multiplier == 1.0 or tracker.size_multiplier == 0.75, \
-            "After small slippage, multiplier should be 1.0 or at most 0.75"
+        assert (
+            tracker.size_multiplier == 1.0 or tracker.size_multiplier == 0.75
+        ), "After small slippage, multiplier should be 1.0 or at most 0.75"
 
     @pytest.mark.asyncio
     async def test_high_slippage_triggers_alert(self):
-        from execution.fill_tracker import FillTracker, _MIN_FILLS
         from config.settings import settings
         from core.events import EventType
+        from execution.fill_tracker import _MIN_FILLS, FillTracker
 
         tracker = FillTracker()
         baseline_bps = settings.risk.max_daily_slippage_pct * 10_000
@@ -781,14 +900,15 @@ class TestFillTracker:
 
         assert tracker._alert_active, "Alert should be active at 1.6x baseline slippage"
         assert tracker.size_multiplier == 0.75
-        assert EventType.SLIPPAGE_ALERT in events_published, \
-            "SLIPPAGE_ALERT event must be published"
+        assert (
+            EventType.SLIPPAGE_ALERT in events_published
+        ), "SLIPPAGE_ALERT event must be published"
 
     @pytest.mark.asyncio
     async def test_extreme_slippage_triggers_halt(self):
-        from execution.fill_tracker import FillTracker, _MIN_FILLS
         from config.settings import settings
         from core.events import EventType
+        from execution.fill_tracker import _MIN_FILLS, FillTracker
 
         tracker = FillTracker()
         baseline_bps = settings.risk.max_daily_slippage_pct * 10_000
@@ -813,8 +933,8 @@ class TestFillTracker:
 
     @pytest.mark.asyncio
     async def test_daily_reset_clears_state(self):
-        from execution.fill_tracker import FillTracker, _MIN_FILLS
         from config.settings import settings
+        from execution.fill_tracker import _MIN_FILLS, FillTracker
 
         tracker = FillTracker()
         baseline_bps = settings.risk.max_daily_slippage_pct * 10_000
@@ -838,63 +958,77 @@ class TestFillTracker:
 # PART 3C — Order manager: spread policy
 # ─────────────────────────────────────────────────────────────────────────────
 
+
 class TestOrderManagerSpreadPolicy:
     """Spread-based execution policy: marketable / passive / cancel."""
 
     def _manager(self):
         from execution.order_manager import OrderManager
+
         return OrderManager()
 
     def test_tight_spread_gives_marketable_limit(self):
         from execution.order_manager import OrderAction
+
         mgr = self._manager()
         action = mgr._determine_action(spread_pct=0.03)
         assert action == OrderAction.MARKETABLE_LIMIT
 
     def test_mid_spread_gives_passive_limit(self):
         from execution.order_manager import OrderAction
+
         mgr = self._manager()
         action = mgr._determine_action(spread_pct=0.07)
         assert action == OrderAction.PASSIVE_LIMIT
 
     def test_wide_spread_cancels(self):
         from execution.order_manager import OrderAction
+
         mgr = self._manager()
         action = mgr._determine_action(spread_pct=0.12)
         assert action == OrderAction.CANCEL
 
     def test_boundary_5pct_is_marketable(self):
         from execution.order_manager import OrderAction
+
         mgr = self._manager()
         assert mgr._determine_action(0.05) == OrderAction.MARKETABLE_LIMIT
 
     def test_boundary_10pct_is_passive(self):
         from execution.order_manager import OrderAction
+
         mgr = self._manager()
         assert mgr._determine_action(0.10) == OrderAction.PASSIVE_LIMIT
 
     def test_wide_spread_returns_cancelled_order_result(self):
         from execution.order_manager import OrderAction
+
         mgr = self._manager()
         action = mgr._determine_action(spread_pct=0.15)
         assert action == OrderAction.CANCEL
 
     def test_marketable_limit_buy_price_is_ask(self):
         from execution.order_manager import OrderAction
+
         mgr = self._manager()
         price = mgr._compute_limit_price(
             action=OrderAction.MARKETABLE_LIMIT,
-            mid=5.00, ask=5.10, bid=4.90,
+            mid=5.00,
+            ask=5.10,
+            bid=4.90,
             direction=Direction.LONG,
         )
         assert price == 5.10
 
     def test_passive_limit_buy_price_is_mid(self):
         from execution.order_manager import OrderAction
+
         mgr = self._manager()
         price = mgr._compute_limit_price(
             action=OrderAction.PASSIVE_LIMIT,
-            mid=5.00, ask=5.10, bid=4.90,
+            mid=5.00,
+            ask=5.10,
+            bid=4.90,
             direction=Direction.LONG,
         )
         assert price == 5.00
@@ -903,6 +1037,7 @@ class TestOrderManagerSpreadPolicy:
 # ─────────────────────────────────────────────────────────────────────────────
 # PART 3D — Fill → stop + pyramid registration
 # ─────────────────────────────────────────────────────────────────────────────
+
 
 class TestPostFillRegistration:
     """After a fill, stop_manager and pyramid_manager must be called."""
@@ -946,7 +1081,7 @@ class TestPostFillRegistration:
     @pytest.mark.asyncio
     async def test_fill_tracker_called_in_order_manager(self):
         """fill_tracker.record_fill must be called by order_manager on successful IBKR fill."""
-        from execution.order_manager import OrderManager, OrderAction, FillWaitResult
+        from execution.order_manager import FillWaitResult, OrderManager
 
         mgr = OrderManager()
         sig = _make_signal()
@@ -963,10 +1098,15 @@ class TestPostFillRegistration:
             mock_ibkr = s.enter_context(patch("execution.order_manager.ibkr"))
             mock_ibkr.ib.placeOrder.return_value = mock_trade
             # Fill succeeds
-            s.enter_context(patch.object(
-                mgr, "_wait_for_fill",
-                AsyncMock(return_value=FillWaitResult(filled=True, fill_price=5.10, filled_qty=1))
-            ))
+            s.enter_context(
+                patch.object(
+                    mgr,
+                    "_wait_for_fill",
+                    AsyncMock(
+                        return_value=FillWaitResult(filled=True, fill_price=5.10, filled_qty=1)
+                    ),
+                )
+            )
             # DB record
             s.enter_context(patch.object(mgr, "_record_trade_entry", AsyncMock(return_value=101)))
             # fill_tracker
@@ -987,12 +1127,14 @@ class TestPostFillRegistration:
 # PART 4A — Exit strategy branches
 # ─────────────────────────────────────────────────────────────────────────────
 
+
 class TestExitStrategy:
     """ExitStrategy.decide covers all exit branches."""
 
     def _snapshot(self, pnl_pct=0.0, dte=21, spread_pct=0.05, trend_reversal=False):
         from engines.options.models import MonitoredPosition
         from engines.options.models import OptionType as OT
+
         return MonitoredPosition(
             trade_id=1,
             ticker="AAPL",
@@ -1011,13 +1153,16 @@ class TestExitStrategy:
         )
 
     def _exit_strategy(self):
-        from engines.options.exits import ExitStrategy, ExitRules
-        return ExitStrategy(ExitRules(
-            take_profit_pct=0.35,
-            stop_loss_pct=0.15,
-            min_dte_exit=3,
-            max_spread_pct=0.18,
-        ))
+        from engines.options.exits import ExitRules, ExitStrategy
+
+        return ExitStrategy(
+            ExitRules(
+                take_profit_pct=0.35,
+                stop_loss_pct=0.15,
+                min_dte_exit=3,
+                max_spread_pct=0.18,
+            )
+        )
 
     def test_hold_within_bounds(self):
         es = self._exit_strategy()
@@ -1075,6 +1220,7 @@ class TestExitStrategy:
 # PART 4B — Trend reversal detection
 # ─────────────────────────────────────────────────────────────────────────────
 
+
 class TestTrendReversalDetection:
     """_detect_underlying_trend_reversal: EMA8/EMA20 on 15-min bars."""
 
@@ -1090,21 +1236,21 @@ class TestTrendReversalDetection:
         return bars
 
     def test_call_reversal_below_ema20(self):
-        from scripts.run_paper import _detect_underlying_trend_reversal
         from core.models import OptionType
+        from scripts.run_paper import _detect_underlying_trend_reversal
 
         # Construct bars: first 20 bars trending up, last 2 bars drop below EMA
         base = [100.0 + i * 0.5 for i in range(25)]  # rising trend
-        base[-1] = 80.0   # sharp drop below EMA
-        base[-2] = 81.0   # also below EMA
+        base[-1] = 80.0  # sharp drop below EMA
+        base[-2] = 81.0  # also below EMA
         bars = self._build_15min_bars(base)
 
         result = _detect_underlying_trend_reversal(option_type=OptionType.CALL, bars=bars)
         assert result is True, "Should detect CALL reversal when price drops below EMA20"
 
     def test_call_no_reversal_above_ema20(self):
-        from scripts.run_paper import _detect_underlying_trend_reversal
         from core.models import OptionType
+        from scripts.run_paper import _detect_underlying_trend_reversal
 
         # Steadily rising bars — no reversal
         base = [100.0 + i * 0.3 for i in range(25)]
@@ -1114,8 +1260,8 @@ class TestTrendReversalDetection:
         assert result is False, "Should not detect reversal in rising trend"
 
     def test_put_reversal_above_ema20(self):
-        from scripts.run_paper import _detect_underlying_trend_reversal
         from core.models import OptionType
+        from scripts.run_paper import _detect_underlying_trend_reversal
 
         # Declining trend, last 2 bars spike back up through EMA
         base = [120.0 - i * 0.5 for i in range(25)]  # falling
@@ -1127,8 +1273,8 @@ class TestTrendReversalDetection:
         assert result is True, "Should detect PUT reversal when price rises above EMA20"
 
     def test_insufficient_bars_returns_false(self):
-        from scripts.run_paper import _detect_underlying_trend_reversal
         from core.models import OptionType
+        from scripts.run_paper import _detect_underlying_trend_reversal
 
         bars = self._build_15min_bars([100.0] * 10)  # only 10 bars, need 20
         result = _detect_underlying_trend_reversal(option_type=OptionType.CALL, bars=bars)
@@ -1139,32 +1285,43 @@ class TestTrendReversalDetection:
 # PART 4C — Monitor exit triggers
 # ─────────────────────────────────────────────────────────────────────────────
 
+
 class TestMonitorExitTriggers:
     """DTE floor, earnings proximity, stale quote exits."""
 
     def test_dte_floor_aggressive(self):
         from scripts.run_paper import _should_force_option_exit_for_remaining_dte
         from strategy.options_policy import resolve_options_policy
+
         policy = resolve_options_policy(mode="aggressive")  # min_remaining_dte_exit=5
 
         assert _should_force_option_exit_for_remaining_dte(remaining_dte=4, options_policy=policy)
-        assert not _should_force_option_exit_for_remaining_dte(remaining_dte=5, options_policy=policy)
-        assert not _should_force_option_exit_for_remaining_dte(remaining_dte=6, options_policy=policy)
+        assert not _should_force_option_exit_for_remaining_dte(
+            remaining_dte=5, options_policy=policy
+        )
+        assert not _should_force_option_exit_for_remaining_dte(
+            remaining_dte=6, options_policy=policy
+        )
 
     def test_dte_floor_stable(self):
         from scripts.run_paper import _should_force_option_exit_for_remaining_dte
         from strategy.options_policy import resolve_options_policy
+
         policy = resolve_options_policy(mode="stable")  # min_remaining_dte_exit=7
 
         assert _should_force_option_exit_for_remaining_dte(remaining_dte=6, options_policy=policy)
-        assert not _should_force_option_exit_for_remaining_dte(remaining_dte=7, options_policy=policy)
+        assert not _should_force_option_exit_for_remaining_dte(
+            remaining_dte=7, options_policy=policy
+        )
 
     def test_dte_floor_none_returns_false(self):
         from scripts.run_paper import _should_force_option_exit_for_remaining_dte
+
         assert not _should_force_option_exit_for_remaining_dte(remaining_dte=None)
 
     def test_stale_quote_exits_at_dte_threshold(self):
         from scripts.run_paper import _should_force_stale_option_quote_exit
+
         trade_row = {"direction": "long", "contracts": 1}
         # 3 misses at low DTE should force exit
         assert _should_force_stale_option_quote_exit(
@@ -1173,6 +1330,7 @@ class TestMonitorExitTriggers:
 
     def test_stale_quote_does_not_exit_early(self):
         from scripts.run_paper import _should_force_stale_option_quote_exit
+
         trade_row = {"direction": "long", "contracts": 1}
         # Only 2 misses — should NOT exit yet
         assert not _should_force_stale_option_quote_exit(
@@ -1181,6 +1339,7 @@ class TestMonitorExitTriggers:
 
     def test_stale_quote_short_direction_higher_dte_threshold(self):
         from scripts.run_paper import _should_force_stale_option_quote_exit
+
         trade_row = {"direction": "short", "contracts": 1}
         # Short direction has threshold = max(base+2, 7)
         # With 3 misses at DTE=6 (below threshold for short)
@@ -1195,70 +1354,98 @@ class TestMonitorExitTriggers:
 # PART 5 — Monitoring engine snapshot
 # ─────────────────────────────────────────────────────────────────────────────
 
+
 class TestMonitoringSnapshot:
     """MonitoringEngine.build_snapshot computes pnl_pct, dte, spread_pct correctly."""
 
     def _engine(self):
         from engines.options.monitoring import MonitoringEngine
+
         return MonitoringEngine()
 
     def test_pnl_pct_gain(self):
         from engines.options.models import OptionType as OT
+
         engine = self._engine()
         snap = engine.build_snapshot(
-            trade_id=1, ticker="AAPL", option_type=OT.CALL,
+            trade_id=1,
+            ticker="AAPL",
+            option_type=OT.CALL,
             expiry=date.today() + timedelta(days=14),
-            strike=200.0, contracts=1,
-            entry_price=5.00, current_price=6.50,
+            strike=200.0,
+            contracts=1,
+            entry_price=5.00,
+            current_price=6.50,
             underlying_price=202.0,
             quote_time=datetime.now(ET),
-            bid=6.40, ask=6.60,
+            bid=6.40,
+            ask=6.60,
         )
-        assert abs(snap.unrealized_pnl_pct - 0.30) < 0.01, \
-            f"Expected +30% PnL, got {snap.unrealized_pnl_pct:.2%}"
+        assert (
+            abs(snap.unrealized_pnl_pct - 0.30) < 0.01
+        ), f"Expected +30% PnL, got {snap.unrealized_pnl_pct:.2%}"
 
     def test_pnl_pct_loss(self):
         from engines.options.models import OptionType as OT
+
         engine = self._engine()
         snap = engine.build_snapshot(
-            trade_id=1, ticker="AAPL", option_type=OT.CALL,
+            trade_id=1,
+            ticker="AAPL",
+            option_type=OT.CALL,
             expiry=date.today() + timedelta(days=14),
-            strike=200.0, contracts=1,
-            entry_price=5.00, current_price=4.00,
+            strike=200.0,
+            contracts=1,
+            entry_price=5.00,
+            current_price=4.00,
             underlying_price=198.0,
             quote_time=datetime.now(ET),
-            bid=3.90, ask=4.10,
+            bid=3.90,
+            ask=4.10,
         )
         assert abs(snap.unrealized_pnl_pct - (-0.20)) < 0.01
 
     def test_dte_computed_correctly(self):
         from engines.options.models import OptionType as OT
+
         engine = self._engine()
         # Use quote_time.date() as the reference to match build_snapshot's DTE formula:
         # dte = (expiry - quote_time.date()).days — avoids timezone mismatch with date.today()
         quote_time = datetime.now(ET)
         expiry = quote_time.date() + timedelta(days=10)
         snap = engine.build_snapshot(
-            trade_id=1, ticker="AAPL", option_type=OT.CALL,
-            expiry=expiry, strike=200.0, contracts=1,
-            entry_price=5.00, current_price=5.00,
+            trade_id=1,
+            ticker="AAPL",
+            option_type=OT.CALL,
+            expiry=expiry,
+            strike=200.0,
+            contracts=1,
+            entry_price=5.00,
+            current_price=5.00,
             underlying_price=200.0,
             quote_time=quote_time,
-            bid=4.90, ask=5.10,
+            bid=4.90,
+            ask=5.10,
         )
         assert snap.dte == 10
 
     def test_spread_pct_computed(self):
         from engines.options.models import OptionType as OT
+
         engine = self._engine()
         snap = engine.build_snapshot(
-            trade_id=1, ticker="AAPL", option_type=OT.CALL,
+            trade_id=1,
+            ticker="AAPL",
+            option_type=OT.CALL,
             expiry=date.today() + timedelta(days=14),
-            strike=200.0, contracts=1,
-            entry_price=5.00, current_price=5.00,
+            strike=200.0,
+            contracts=1,
+            entry_price=5.00,
+            current_price=5.00,
             underlying_price=200.0,
             quote_time=datetime.now(ET),
-            bid=4.80, ask=5.20,
+            bid=4.80,
+            ask=5.20,
         )
         # spread = (5.20 - 4.80) / 5.00 = 0.08
         assert abs(snap.spread_pct - 0.08) < 0.001
@@ -1268,29 +1455,35 @@ class TestMonitoringSnapshot:
 # PART 6 — Options policy: profit ladder and time stop values
 # ─────────────────────────────────────────────────────────────────────────────
 
+
 class TestOptionsPolicy:
     """Validate the policy ladder values are consistent and sensible."""
 
     def test_profit_ladder_fractions_consistent(self):
         """first_trim + second_trim < 1.0 (remainder exits at final)."""
         from strategy.options_policy import resolve_options_policy
+
         for mode in ("aggressive", "stable"):
             p = resolve_options_policy(mode=mode)
             trimmed = p.first_profit_trim_fraction + p.second_profit_trim_fraction
-            assert trimmed < 1.0, \
-                f"[{mode}] trim fractions sum {trimmed} — should leave remainder for final exit"
+            assert (
+                trimmed < 1.0
+            ), f"[{mode}] trim fractions sum {trimmed} — should leave remainder for final exit"
 
     def test_profit_ladder_ascending_gains(self):
         """Second trim target must be higher than first."""
         from strategy.options_policy import resolve_options_policy
+
         for mode in ("aggressive", "stable"):
             p = resolve_options_policy(mode=mode)
-            assert p.second_profit_trim_gain_pct > p.first_profit_trim_gain_pct, \
-                f"[{mode}] profit trim levels must be ascending"
+            assert (
+                p.second_profit_trim_gain_pct > p.first_profit_trim_gain_pct
+            ), f"[{mode}] profit trim levels must be ascending"
             assert p.final_profit_exit_gain_pct > p.second_profit_trim_gain_pct
 
     def test_dte_range_valid(self):
         from strategy.options_policy import resolve_options_policy
+
         for mode in ("aggressive", "stable"):
             p = resolve_options_policy(mode=mode)
             assert p.min_dte < p.max_dte
@@ -1299,6 +1492,7 @@ class TestOptionsPolicy:
 
     def test_delta_range_valid(self):
         from strategy.options_policy import resolve_options_policy
+
         for mode in ("aggressive", "stable"):
             p = resolve_options_policy(mode=mode)
             assert 0 < p.delta_min < p.target_delta < p.delta_max < 1.0
@@ -1306,31 +1500,37 @@ class TestOptionsPolicy:
     def test_min_remaining_dte_below_min_dte(self):
         """Exit DTE floor must be well below entry min DTE."""
         from strategy.options_policy import resolve_options_policy
+
         for mode in ("aggressive", "stable"):
             p = resolve_options_policy(mode=mode)
-            assert p.min_remaining_dte_exit < p.min_dte, \
-                f"[{mode}] min_remaining_dte_exit={p.min_remaining_dte_exit} should be < min_dte={p.min_dte}"
+            assert (
+                p.min_remaining_dte_exit < p.min_dte
+            ), f"[{mode}] min_remaining_dte_exit={p.min_remaining_dte_exit} should be < min_dte={p.min_dte}"
 
     def test_decay_stops_are_positive(self):
         from strategy.options_policy import resolve_options_policy
+
         for mode in ("aggressive", "stable"):
             p = resolve_options_policy(mode=mode)
             assert 0 < p.decay_stop_short_dte_pct < 1.0
             assert 0 < p.decay_stop_mid_dte_pct < 1.0
             # Short DTE stop should be tighter (smaller drawdown allowed)
-            assert p.decay_stop_short_dte_pct <= p.decay_stop_mid_dte_pct, \
-                f"[{mode}] Short DTE should have tighter stop than mid DTE"
+            assert (
+                p.decay_stop_short_dte_pct <= p.decay_stop_mid_dte_pct
+            ), f"[{mode}] Short DTE should have tighter stop than mid DTE"
 
 
 # ─────────────────────────────────────────────────────────────────────────────
 # PART 7 — Regime classifier wiring
 # ─────────────────────────────────────────────────────────────────────────────
 
+
 class TestRegimeClassifier:
     """Regime classification feeds into position size multiplier."""
 
     def test_regime_multiplier_not_above_1(self):
         from strategy.regime_classifier import RegimeClassifier
+
         rc = RegimeClassifier()
         mult = rc.get_position_size_multiplier()
         assert mult <= 1.0, "Regime multiplier should never exceed 1.0"
@@ -1338,6 +1538,7 @@ class TestRegimeClassifier:
     @pytest.mark.asyncio
     async def test_high_vix_reduces_multiplier(self):
         from strategy.regime_classifier import RegimeClassifier
+
         rc = RegimeClassifier()
         await rc.classify(adx=15.0, hurst=0.45, vix=40.0)  # high VIX = volatile
         mult_volatile = rc.get_position_size_multiplier()
@@ -1345,13 +1546,15 @@ class TestRegimeClassifier:
         await rc.classify(adx=35.0, hurst=0.65, vix=14.0)  # low VIX = trending
         mult_trending = rc.get_position_size_multiplier()
 
-        assert mult_trending >= mult_volatile, \
-            f"Trending regime ({mult_trending}) should have >= multiplier than volatile ({mult_volatile})"
+        assert (
+            mult_trending >= mult_volatile
+        ), f"Trending regime ({mult_trending}) should have >= multiplier than volatile ({mult_volatile})"
 
     @pytest.mark.asyncio
     async def test_vix_cached_for_options(self):
         """get_latest_vix returns fallback when no history."""
         from strategy.regime_classifier import RegimeClassifier
+
         rc = RegimeClassifier()
         vix = rc.get_latest_vix(default=20.0)
         assert vix == 20.0 or isinstance(vix, float)
@@ -1360,6 +1563,7 @@ class TestRegimeClassifier:
 # ─────────────────────────────────────────────────────────────────────────────
 # PART 8 — Macro filter
 # ─────────────────────────────────────────────────────────────────────────────
+
 
 class TestMacroFilter:
     """macro_filter.check gates based on regime and VIX."""
@@ -1381,13 +1585,15 @@ class TestMacroFilter:
         result_high = await mf.check(Regime.HIGH_VOL, vix=35.0, ticker="AAPL")
 
         if result_high.allowed:
-            assert result_high.size_multiplier <= result_low.size_multiplier, \
-                "High-VIX/volatile regime should not increase size multiplier"
+            assert (
+                result_high.size_multiplier <= result_low.size_multiplier
+            ), "High-VIX/volatile regime should not increase size multiplier"
 
 
 # ─────────────────────────────────────────────────────────────────────────────
 # PART 9 — Full scan cycle happy path (options aggressive paper)
 # ─────────────────────────────────────────────────────────────────────────────
+
 
 class TestFullScanCycleOptionsPath:
     """
@@ -1399,17 +1605,22 @@ class TestFullScanCycleOptionsPath:
     async def test_aggressive_paper_reaches_allocation(self):
         """
         Given a healthy ticker that passes all gates, aggressive paper
-        mode should reach portfolio construction without touching AI verdict.
+        mode should still reach portfolio construction through the live
+        options pipeline, including AI review.
         """
         import engine.scan_cycle as sc
         from engine.scan_cycle import ScanCycleDependencies, run_full_scan_cycle
+        from engines.options.models import DirectionDecision, MarketBias
 
         bars_raw = [
             {
                 "instrument_id": 1,
                 "bar_time": datetime.now(ET) - timedelta(days=i),
-                "open": 200.0, "high": 205.0, "low": 198.0,
-                "close": 202.0, "volume": 5_000_000,
+                "open": 200.0,
+                "high": 205.0,
+                "low": 198.0,
+                "close": 202.0,
+                "volume": 5_000_000,
             }
             for i in range(252)
         ]
@@ -1420,7 +1631,14 @@ class TestFullScanCycleOptionsPath:
             if "in_watchlist = true" in query:
                 return [{"ticker": "AAPL"}]
             if "instrument_id, ticker, gics_sector" in query:
-                return [{"instrument_id": 1, "ticker": "AAPL", "gics_sector": "Technology", "beta_to_spy": 1.2}]
+                return [
+                    {
+                        "instrument_id": 1,
+                        "ticker": "AAPL",
+                        "gics_sector": "Technology",
+                        "beta_to_spy": 1.2,
+                    }
+                ]
             if "gics_sector FROM instruments" in query:
                 return [{"ticker": "AAPL", "gics_sector": "Technology"}]
             if "FROM bars WHERE instrument_id" in query:
@@ -1435,73 +1653,162 @@ class TestFullScanCycleOptionsPath:
             return None
 
         mock_construct = AsyncMock(return_value=[])  # no actual orders
-        mock_ai = AsyncMock()
+        mock_ai = AsyncMock(
+            return_value=SimpleNamespace(
+                conviction=72,
+                recommendation="buy",
+                reasoning="integration test",
+                key_risk="none",
+                cost_usd=0.001,
+            )
+        )
+        broker_bars = [
+            SimpleNamespace(
+                timestamp=row["bar_time"],
+                open=row["open"],
+                high=row["high"],
+                low=row["low"],
+                close=row["close"],
+                volume=row["volume"],
+            )
+            for row in reversed(bars_raw)
+        ]
 
         from contextlib import ExitStack
 
         original_regime = sc.regime_classifier._current_regime
         try:
             with ExitStack() as stack:
-                stack.enter_context(sc._temporary_trade_settings(
-                    trade_mode="options", options_mode="aggressive"
-                ) if hasattr(sc, "_temporary_trade_settings") else _noop_ctx())
+                stack.enter_context(
+                    sc._temporary_trade_settings(trade_mode="options", options_mode="aggressive")
+                    if hasattr(sc, "_temporary_trade_settings")
+                    else _noop_ctx()
+                )
 
-                stack.enter_context(patch.object(
-                    sc.market_data_provider, "stage0_scanner_discovery_details",
-                    AsyncMock(return_value={"tickers": ["AAPL"], "source_bucket_counts": {}}),
-                ))
-                stack.enter_context(patch.object(
-                    sc.market_data_provider, "stage1_snapshot_scan",
-                    AsyncMock(return_value=[{"ticker": "AAPL", "last": 200.0, "volume": 5_000_000}]),
-                ))
+                stack.enter_context(
+                    patch.object(
+                        sc.market_data_provider,
+                        "stage0_scanner_discovery_details",
+                        AsyncMock(return_value={"tickers": ["AAPL"], "source_bucket_counts": {}}),
+                    )
+                )
+                stack.enter_context(
+                    patch.object(
+                        sc.market_data_provider,
+                        "stage1_snapshot_scan",
+                        AsyncMock(
+                            return_value=[{"ticker": "AAPL", "last": 200.0, "volume": 5_000_000}]
+                        ),
+                    )
+                )
                 stack.enter_context(patch.object(sc.db, "fetch", AsyncMock(side_effect=fetch_side)))
-                stack.enter_context(patch.object(sc.db, "fetchrow", AsyncMock(side_effect=fetchrow_side)))
-                stack.enter_context(patch.object(
-                    sc, "check_stage2", return_value=(True, [])
-                ))
-                stack.enter_context(patch.object(
-                    sc, "check_stage4", return_value=(False, ["not bearish"])
-                ))
-                stack.enter_context(patch.object(
-                    sc, "compute_technical_features",
-                    return_value={"atr_14": 5.0, "rsi_14": 58.0, "adx_14": 28.0, "macd_histogram": 0.3},
-                ))
-                stack.enter_context(patch.object(
-                    sc.signal_gate, "evaluate",
-                    AsyncMock(return_value=SimpleNamespace(
-                        passed=True,
-                        checks_passed=["minervini_stage2", "ml_confidence", "confirming_indicators"],
-                        checks_failed=[],
-                    )),
-                ))
-                stack.enter_context(patch.object(
-                    sc.macro_filter, "check",
-                    AsyncMock(return_value=SimpleNamespace(allowed=True, reason="ok", size_multiplier=1.0)),
-                ))
-                stack.enter_context(patch.object(
-                    sc.portfolio_constructor, "construct",
-                    mock_construct,
-                ))
+                stack.enter_context(
+                    patch.object(sc.db, "fetchrow", AsyncMock(side_effect=fetchrow_side))
+                )
+                stack.enter_context(patch.object(sc, "check_stage2", return_value=(True, [])))
+                stack.enter_context(
+                    patch.object(sc, "check_stage4", return_value=(False, ["not bearish"]))
+                )
+                stack.enter_context(
+                    patch.object(
+                        sc,
+                        "compute_technical_features",
+                        return_value={
+                            "atr_14": 5.0,
+                            "rsi_14": 58.0,
+                            "adx_14": 28.0,
+                            "macd_histogram": 0.3,
+                        },
+                    )
+                )
+                stack.enter_context(
+                    patch(
+                        "engine.scan_cycle._passes_freshness_gate",
+                        return_value=(True, "fresh for test", {}),
+                    )
+                )
+                stack.enter_context(
+                    patch.object(
+                        sc.signal_gate,
+                        "evaluate",
+                        AsyncMock(
+                            return_value=SimpleNamespace(
+                                passed=True,
+                                checks_passed=[
+                                    "minervini_stage2",
+                                    "ml_confidence",
+                                    "confirming_indicators",
+                                ],
+                                checks_failed=[],
+                            )
+                        ),
+                    )
+                )
+                stack.enter_context(
+                    patch.object(
+                        sc.macro_filter,
+                        "check",
+                        AsyncMock(
+                            return_value=SimpleNamespace(
+                                allowed=True, reason="ok", size_multiplier=1.0
+                            )
+                        ),
+                    )
+                )
+                stack.enter_context(
+                    patch.object(
+                        sc.portfolio_constructor,
+                        "construct",
+                        mock_construct,
+                    )
+                )
                 stack.enter_context(patch.object(sc.ai_verdict, "evaluate", mock_ai))
-                stack.enter_context(patch.object(
-                    sc.execution_broker, "get_positions", AsyncMock(return_value=[])
-                ))
-                stack.enter_context(patch.object(
-                    sc.execution_broker, "get_account",
-                    AsyncMock(return_value=SimpleNamespace(equity=100_000.0)),
-                ))
-                stack.enter_context(patch.object(sc.monitoring_state, "start_scan_cycle", AsyncMock(return_value=1)))
-                stack.enter_context(patch.object(sc.monitoring_state, "finish_scan_cycle", AsyncMock()))
-                stack.enter_context(patch.object(sc.telegram_alerter, "send_scan_summary", AsyncMock()))
+                stack.enter_context(
+                    patch.object(sc.execution_broker, "get_positions", AsyncMock(return_value=[]))
+                )
+                stack.enter_context(
+                    patch.object(
+                        sc.execution_broker, "get_bars", AsyncMock(return_value=broker_bars)
+                    )
+                )
+                stack.enter_context(
+                    patch.object(
+                        sc.execution_broker,
+                        "get_account",
+                        AsyncMock(return_value=SimpleNamespace(equity=100_000.0)),
+                    )
+                )
+                stack.enter_context(
+                    patch.object(
+                        sc.DirectionEngine,
+                        "assess",
+                        AsyncMock(
+                            return_value=DirectionDecision(
+                                bias=MarketBias.NEUTRAL,
+                                confidence=0.0,
+                                reasons=["test"],
+                            )
+                        ),
+                    )
+                )
+                stack.enter_context(
+                    patch.object(sc.monitoring_state, "start_scan_cycle", AsyncMock(return_value=1))
+                )
+                stack.enter_context(
+                    patch.object(sc.monitoring_state, "finish_scan_cycle", AsyncMock())
+                )
+                stack.enter_context(
+                    patch.object(sc.telegram_alerter, "send_scan_summary", AsyncMock())
+                )
                 stack.enter_context(patch.object(sc.portfolio_risk, "update_positions", Mock()))
                 stack.enter_context(patch.object(sc.event_bus, "publish", AsyncMock()))
 
                 deps = ScanCycleDependencies(
                     ensure_db_ready=AsyncMock(return_value=True),
                     enrich_candidate=AsyncMock(),
-                    build_risk_state=AsyncMock(return_value=RiskState(
-                        account_value=100_000.0, account_peak=100_000.0
-                    )),
+                    build_risk_state=AsyncMock(
+                        return_value=RiskState(account_value=100_000.0, account_peak=100_000.0)
+                    ),
                     fetch_live_option_quote=AsyncMock(return_value=mock_quote),
                     logger=Mock(),
                     et=ET,
@@ -1512,13 +1819,14 @@ class TestFullScanCycleOptionsPath:
         finally:
             sc.regime_classifier._current_regime = original_regime
 
-        # AI should NOT be called in aggressive paper options mode
-        mock_ai.assert_not_awaited(), "AI verdict must NOT be called in aggressive paper options mode"
+        # AI review still runs in the canonical options path.
+        mock_ai.assert_awaited_once()
         # Portfolio construction SHOULD be called
         mock_construct.assert_awaited_once(), "Portfolio construction must be reached"
 
 
 from contextlib import contextmanager
+
 
 @contextmanager
 def _noop_ctx():
@@ -1529,6 +1837,7 @@ def _noop_ctx():
 # PART 10 — Minervini gate behavior per trade_mode
 # ─────────────────────────────────────────────────────────────────────────────
 
+
 class TestMinerviniGateBehavior:
     """Both modes drop the ticker when neither S2 nor S4 fires.
     Options mode previously let both-fail through (MA20 fallback) — removed 2026-03-23
@@ -1537,13 +1846,21 @@ class TestMinerviniGateBehavior:
     @pytest.mark.asyncio
     async def test_stocks_mode_drops_ticker_on_both_fail(self):
         """Both Minervini fail in stocks mode → signal_gate never called."""
-        import engine.scan_cycle as sc
-        from engine.scan_cycle import ScanCycleDependencies, run_full_scan_cycle
         from unit.test_scan_cycle_dry_run_scenarios import _temporary_trade_settings
 
+        import engine.scan_cycle as sc
+        from engine.scan_cycle import ScanCycleDependencies, run_full_scan_cycle
+
         bars_raw = [
-            {"instrument_id": 1, "bar_time": datetime.now(ET) - timedelta(days=i),
-             "open": 100.0, "high": 102.0, "low": 99.0, "close": 101.0, "volume": 3_000_000}
+            {
+                "instrument_id": 1,
+                "bar_time": datetime.now(ET) - timedelta(days=i),
+                "open": 100.0,
+                "high": 102.0,
+                "low": 99.0,
+                "close": 101.0,
+                "volume": 3_000_000,
+            }
             for i in range(252)
         ]
 
@@ -1551,7 +1868,14 @@ class TestMinerviniGateBehavior:
             if "in_watchlist = true" in query:
                 return [{"ticker": "PFE"}]
             if "instrument_id, ticker, gics_sector" in query:
-                return [{"instrument_id": 1, "ticker": "PFE", "gics_sector": "Health Care", "beta_to_spy": 0.8}]
+                return [
+                    {
+                        "instrument_id": 1,
+                        "ticker": "PFE",
+                        "gics_sector": "Health Care",
+                        "beta_to_spy": 0.8,
+                    }
+                ]
             if "FROM bars WHERE instrument_id" in query:
                 return bars_raw
             return []
@@ -1561,51 +1885,101 @@ class TestMinerviniGateBehavior:
         original_regime = sc.regime_classifier._current_regime
         try:
             with ExitStack() as stack:
-                stack.enter_context(_temporary_trade_settings(trade_mode="stocks", options_mode="stable"))
-                stack.enter_context(patch.object(sc.market_data_provider, "stage0_scanner_discovery_details",
-                    AsyncMock(return_value={"tickers": ["PFE"], "source_bucket_counts": {}})))
-                stack.enter_context(patch.object(sc.market_data_provider, "stage1_snapshot_scan",
-                    AsyncMock(return_value=[{"ticker": "PFE", "last": 100.0, "volume": 2_000_000}])))
+                stack.enter_context(
+                    _temporary_trade_settings(trade_mode="stocks", options_mode="stable")
+                )
+                stack.enter_context(
+                    patch.object(
+                        sc.market_data_provider,
+                        "stage0_scanner_discovery_details",
+                        AsyncMock(return_value={"tickers": ["PFE"], "source_bucket_counts": {}}),
+                    )
+                )
+                stack.enter_context(
+                    patch.object(
+                        sc.market_data_provider,
+                        "stage1_snapshot_scan",
+                        AsyncMock(
+                            return_value=[{"ticker": "PFE", "last": 100.0, "volume": 2_000_000}]
+                        ),
+                    )
+                )
                 stack.enter_context(patch.object(sc.db, "fetch", AsyncMock(side_effect=fetch_side)))
                 stack.enter_context(patch.object(sc.db, "fetchrow", AsyncMock(return_value=None)))
-                stack.enter_context(patch.object(sc, "check_stage2", return_value=(False, ["below_150ma"])))
-                stack.enter_context(patch.object(sc, "check_stage4", return_value=(False, ["above_150ma"])))
-                stack.enter_context(patch.object(sc, "compute_technical_features",
-                    return_value={"atr_14": 3.0, "rsi_14": 50.0}))
+                stack.enter_context(
+                    patch.object(sc, "check_stage2", return_value=(False, ["below_150ma"]))
+                )
+                stack.enter_context(
+                    patch.object(sc, "check_stage4", return_value=(False, ["above_150ma"]))
+                )
+                stack.enter_context(
+                    patch.object(
+                        sc,
+                        "compute_technical_features",
+                        return_value={"atr_14": 3.0, "rsi_14": 50.0},
+                    )
+                )
                 stack.enter_context(patch.object(sc.signal_gate, "evaluate", mock_gate))
-                stack.enter_context(patch.object(sc.execution_broker, "get_positions", AsyncMock(return_value=[])))
-                stack.enter_context(patch.object(sc.execution_broker, "get_account",
-                    AsyncMock(return_value=SimpleNamespace(equity=100_000.0))))
-                stack.enter_context(patch.object(sc.monitoring_state, "start_scan_cycle", AsyncMock(return_value=1)))
-                stack.enter_context(patch.object(sc.monitoring_state, "finish_scan_cycle", AsyncMock()))
-                stack.enter_context(patch.object(sc.telegram_alerter, "send_scan_summary", AsyncMock()))
+                stack.enter_context(
+                    patch.object(sc.execution_broker, "get_positions", AsyncMock(return_value=[]))
+                )
+                stack.enter_context(
+                    patch.object(
+                        sc.execution_broker,
+                        "get_account",
+                        AsyncMock(return_value=SimpleNamespace(equity=100_000.0)),
+                    )
+                )
+                stack.enter_context(
+                    patch.object(sc.monitoring_state, "start_scan_cycle", AsyncMock(return_value=1))
+                )
+                stack.enter_context(
+                    patch.object(sc.monitoring_state, "finish_scan_cycle", AsyncMock())
+                )
+                stack.enter_context(
+                    patch.object(sc.telegram_alerter, "send_scan_summary", AsyncMock())
+                )
                 stack.enter_context(patch.object(sc.portfolio_risk, "update_positions", Mock()))
                 stack.enter_context(patch.object(sc.event_bus, "publish", AsyncMock()))
 
                 deps = ScanCycleDependencies(
                     ensure_db_ready=AsyncMock(return_value=True),
                     enrich_candidate=AsyncMock(),
-                    build_risk_state=AsyncMock(return_value=RiskState(
-                        account_value=100_000.0, account_peak=100_000.0)),
+                    build_risk_state=AsyncMock(
+                        return_value=RiskState(account_value=100_000.0, account_peak=100_000.0)
+                    ),
                     fetch_live_option_quote=AsyncMock(return_value=None),
-                    logger=Mock(), et=ET, allow_execution=False,
+                    logger=Mock(),
+                    et=ET,
+                    allow_execution=False,
                 )
                 await run_full_scan_cycle(deps)
         finally:
             sc.regime_classifier._current_regime = original_regime
 
-        mock_gate.assert_not_awaited(), "Signal gate must not be called when Minervini fails in stocks mode"
+        (
+            mock_gate.assert_not_awaited(),
+            "Signal gate must not be called when Minervini fails in stocks mode",
+        )
 
     @pytest.mark.asyncio
     async def test_options_mode_drops_ticker_on_both_fail(self):
         """Both Minervini fail in options mode → ticker skipped, signal_gate NOT called."""
-        import engine.scan_cycle as sc
-        from engine.scan_cycle import ScanCycleDependencies, run_full_scan_cycle
         from unit.test_scan_cycle_dry_run_scenarios import _temporary_trade_settings
 
+        import engine.scan_cycle as sc
+        from engine.scan_cycle import ScanCycleDependencies, run_full_scan_cycle
+
         bars_raw = [
-            {"instrument_id": 1, "bar_time": datetime.now(ET) - timedelta(days=i),
-             "open": 100.0, "high": 102.0, "low": 99.0, "close": 101.0, "volume": 3_000_000}
+            {
+                "instrument_id": 1,
+                "bar_time": datetime.now(ET) - timedelta(days=i),
+                "open": 100.0,
+                "high": 102.0,
+                "low": 99.0,
+                "close": 101.0,
+                "volume": 3_000_000,
+            }
             for i in range(252)
         ]
 
@@ -1613,50 +1987,100 @@ class TestMinerviniGateBehavior:
             if "in_watchlist = true" in query:
                 return [{"ticker": "PFE"}]
             if "instrument_id, ticker, gics_sector" in query:
-                return [{"instrument_id": 1, "ticker": "PFE", "gics_sector": "Health Care", "beta_to_spy": 0.8}]
+                return [
+                    {
+                        "instrument_id": 1,
+                        "ticker": "PFE",
+                        "gics_sector": "Health Care",
+                        "beta_to_spy": 0.8,
+                    }
+                ]
             if "FROM bars WHERE instrument_id" in query:
                 return bars_raw
             return []
 
-        mock_gate = AsyncMock(return_value=SimpleNamespace(
-            passed=False, checks_passed=[], checks_failed=["test_fail"]
-        ))
+        mock_gate = AsyncMock(
+            return_value=SimpleNamespace(
+                passed=False, checks_passed=[], checks_failed=["test_fail"]
+            )
+        )
 
         original_regime = sc.regime_classifier._current_regime
         try:
             with ExitStack() as stack:
-                stack.enter_context(_temporary_trade_settings(trade_mode="options", options_mode="aggressive"))
-                stack.enter_context(patch.object(sc.market_data_provider, "stage0_scanner_discovery_details",
-                    AsyncMock(return_value={"tickers": ["PFE"], "source_bucket_counts": {}})))
-                stack.enter_context(patch.object(sc.market_data_provider, "stage1_snapshot_scan",
-                    AsyncMock(return_value=[{"ticker": "PFE", "last": 100.0, "volume": 2_000_000}])))
+                stack.enter_context(
+                    _temporary_trade_settings(trade_mode="options", options_mode="aggressive")
+                )
+                stack.enter_context(
+                    patch.object(
+                        sc.market_data_provider,
+                        "stage0_scanner_discovery_details",
+                        AsyncMock(return_value={"tickers": ["PFE"], "source_bucket_counts": {}}),
+                    )
+                )
+                stack.enter_context(
+                    patch.object(
+                        sc.market_data_provider,
+                        "stage1_snapshot_scan",
+                        AsyncMock(
+                            return_value=[{"ticker": "PFE", "last": 100.0, "volume": 2_000_000}]
+                        ),
+                    )
+                )
                 stack.enter_context(patch.object(sc.db, "fetch", AsyncMock(side_effect=fetch_side)))
                 stack.enter_context(patch.object(sc.db, "fetchrow", AsyncMock(return_value=None)))
-                stack.enter_context(patch.object(sc, "check_stage2", return_value=(False, ["below_150ma"])))
-                stack.enter_context(patch.object(sc, "check_stage4", return_value=(False, ["above_150ma"])))
-                stack.enter_context(patch.object(sc, "compute_technical_features",
-                    return_value={"atr_14": 3.0, "rsi_14": 50.0, "adx_14": 22.0}))
+                stack.enter_context(
+                    patch.object(sc, "check_stage2", return_value=(False, ["below_150ma"]))
+                )
+                stack.enter_context(
+                    patch.object(sc, "check_stage4", return_value=(False, ["above_150ma"]))
+                )
+                stack.enter_context(
+                    patch.object(
+                        sc,
+                        "compute_technical_features",
+                        return_value={"atr_14": 3.0, "rsi_14": 50.0, "adx_14": 22.0},
+                    )
+                )
                 stack.enter_context(patch.object(sc.signal_gate, "evaluate", mock_gate))
-                stack.enter_context(patch.object(sc.execution_broker, "get_positions", AsyncMock(return_value=[])))
-                stack.enter_context(patch.object(sc.execution_broker, "get_account",
-                    AsyncMock(return_value=SimpleNamespace(equity=100_000.0))))
-                stack.enter_context(patch.object(sc.monitoring_state, "start_scan_cycle", AsyncMock(return_value=1)))
-                stack.enter_context(patch.object(sc.monitoring_state, "finish_scan_cycle", AsyncMock()))
-                stack.enter_context(patch.object(sc.telegram_alerter, "send_scan_summary", AsyncMock()))
+                stack.enter_context(
+                    patch.object(sc.execution_broker, "get_positions", AsyncMock(return_value=[]))
+                )
+                stack.enter_context(
+                    patch.object(
+                        sc.execution_broker,
+                        "get_account",
+                        AsyncMock(return_value=SimpleNamespace(equity=100_000.0)),
+                    )
+                )
+                stack.enter_context(
+                    patch.object(sc.monitoring_state, "start_scan_cycle", AsyncMock(return_value=1))
+                )
+                stack.enter_context(
+                    patch.object(sc.monitoring_state, "finish_scan_cycle", AsyncMock())
+                )
+                stack.enter_context(
+                    patch.object(sc.telegram_alerter, "send_scan_summary", AsyncMock())
+                )
                 stack.enter_context(patch.object(sc.portfolio_risk, "update_positions", Mock()))
                 stack.enter_context(patch.object(sc.event_bus, "publish", AsyncMock()))
 
                 deps = ScanCycleDependencies(
                     ensure_db_ready=AsyncMock(return_value=True),
                     enrich_candidate=AsyncMock(),
-                    build_risk_state=AsyncMock(return_value=RiskState(
-                        account_value=100_000.0, account_peak=100_000.0)),
+                    build_risk_state=AsyncMock(
+                        return_value=RiskState(account_value=100_000.0, account_peak=100_000.0)
+                    ),
                     fetch_live_option_quote=AsyncMock(return_value=None),
-                    logger=Mock(), et=ET, allow_execution=False,
+                    logger=Mock(),
+                    et=ET,
+                    allow_execution=False,
                 )
                 await run_full_scan_cycle(deps)
         finally:
             sc.regime_classifier._current_regime = original_regime
 
-        mock_gate.assert_not_awaited(), \
-            "Signal gate must NOT be called when both Minervini stages fail in options mode"
+        (
+            mock_gate.assert_not_awaited(),
+            "Signal gate must NOT be called when both Minervini stages fail in options mode",
+        )

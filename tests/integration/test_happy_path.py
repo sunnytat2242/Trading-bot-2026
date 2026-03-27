@@ -13,30 +13,29 @@ Another agent can run this independently to validate correctness.
 
 from __future__ import annotations
 
-import asyncio
 import sys
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
-from datetime import datetime, date, timedelta, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 
-from core.events import EventBus, EventType
-from core.models import Bar, OptionQuote, Timeframe, OptionType, RiskState
-from features.technical import compute_technical_features
 from fixtures.synthetic_data import (
     generate_bars,
-    generate_option_quotes,
     generate_fill_event,
-    TEST_INSTRUMENTS,
+    generate_option_quotes,
 )
 
+from core.events import EventBus, EventType
+from core.models import OptionQuote, OptionType, RiskState
+from features.technical import compute_technical_features
 
 # ================================================================
 # Scenario 1: Database Init & Health Check
 # ================================================================
+
 
 class TestDatabaseInit:
     """Verify schema creation and basic DB operations."""
@@ -52,14 +51,22 @@ class TestDatabaseInit:
         table_names = {t["table_name"] for t in tables}
 
         expected = {
-            "instruments", "corporate_actions",
-            "bars", "option_snapshots", "iv_surface",
-            "features", "feature_vectors",
-            "trades", "trade_legs",
-            "daily_state", "pdt_trades",
+            "instruments",
+            "corporate_actions",
+            "bars",
+            "option_snapshots",
+            "iv_surface",
+            "features",
+            "feature_vectors",
+            "trades",
+            "trade_legs",
+            "daily_state",
+            "pdt_trades",
             "system_log",
-            "attribution_model", "attribution_regime",
-            "attribution_slippage", "attribution_construction",
+            "attribution_model",
+            "attribution_regime",
+            "attribution_slippage",
+            "attribution_construction",
         }
         for t in expected:
             assert t in table_names, f"Missing table: {t}"
@@ -73,9 +80,7 @@ class TestDatabaseInit:
     @pytest.mark.asyncio
     async def test_instrument_data_correct(self, seeded_db):
         """Seeded instruments have correct attributes."""
-        aapl = await seeded_db.fetchrow(
-            "SELECT * FROM instruments WHERE ticker = 'AAPL'"
-        )
+        aapl = await seeded_db.fetchrow("SELECT * FROM instruments WHERE ticker = 'AAPL'")
         assert aapl is not None
         assert aapl["name"] == "Apple Inc."
         assert aapl["gics_sector"] == "Technology"
@@ -100,6 +105,7 @@ class TestDatabaseInit:
 # ================================================================
 # Scenario 2: Event Bus Wiring
 # ================================================================
+
 
 class TestEventBus:
     """Verify event bus pub-sub and error isolation."""
@@ -177,6 +183,7 @@ class TestEventBus:
 # Scenario 3: Feature Computation
 # ================================================================
 
+
 class TestFeatureComputation:
     """Verify technical indicator computation from synthetic bars."""
 
@@ -192,17 +199,27 @@ class TestFeatureComputation:
 
         expected_keys = [
             "rsi_14",
-            "macd_line", "macd_signal", "macd_histogram",
-            "ema_9", "ema_21", "ema_50", "ema_200",
+            "macd_line",
+            "macd_signal",
+            "macd_histogram",
+            "ema_9",
+            "ema_21",
+            "ema_50",
+            "ema_200",
             "ema_alignment",
             "volume_surge_ratio",
-            "price_vs_ema50", "price_vs_ema200",
-            "atr_14", "atr_direction",
-            "bollinger_zscore", "bollinger_width",
-            "rsi_extreme_oversold", "rsi_extreme_overbought",
+            "price_vs_ema50",
+            "price_vs_ema200",
+            "atr_14",
+            "atr_direction",
+            "bollinger_zscore",
+            "bollinger_width",
+            "rsi_extreme_oversold",
+            "rsi_extreme_overbought",
             "vwap_deviation",
             "price_vs_ma20",
-            "stochastic_k", "stochastic_d",
+            "stochastic_k",
+            "stochastic_d",
         ]
         for key in expected_keys:
             assert key in features, f"Missing feature: {key}"
@@ -220,6 +237,7 @@ class TestFeatureComputation:
     def test_no_nan_values(self, sample_bars):
         """No NaN values in computed features."""
         import math
+
         features = compute_technical_features(sample_bars)
         for key, value in features.items():
             assert not math.isnan(value), f"NaN in feature: {key}"
@@ -246,6 +264,7 @@ class TestFeatureComputation:
 # Scenario 4: Data Storage
 # ================================================================
 
+
 class TestDataStorage:
     """Verify bars and options are stored correctly in the database."""
 
@@ -268,9 +287,7 @@ class TestDataStorage:
     @pytest.mark.asyncio
     async def test_bars_volume_positive(self, db_with_bars):
         """All bars have positive volume."""
-        zero_vol = await db_with_bars.fetchval(
-            "SELECT count(*) FROM bars WHERE volume <= 0"
-        )
+        zero_vol = await db_with_bars.fetchval("SELECT count(*) FROM bars WHERE volume <= 0")
         assert zero_vol == 0
 
     @pytest.mark.asyncio
@@ -286,10 +303,23 @@ class TestDataStorage:
                      delta, gamma, theta, vega, iv_rank, underlying_price)
                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
                 """,
-                q.instrument_id, q.snapshot_time, q.expiry, q.strike,
-                q.option_type.value, q.bid, q.ask, q.mid, q.volume,
-                q.open_interest, q.implied_vol, q.delta, q.gamma,
-                q.theta, q.vega, q.iv_rank, q.underlying_price,
+                q.instrument_id,
+                q.snapshot_time,
+                q.expiry,
+                q.strike,
+                q.option_type.value,
+                q.bid,
+                q.ask,
+                q.mid,
+                q.volume,
+                q.open_interest,
+                q.implied_vol,
+                q.delta,
+                q.gamma,
+                q.theta,
+                q.vega,
+                q.iv_rank,
+                q.underlying_price,
             )
 
         count = await seeded_db.fetchval("SELECT count(*) FROM option_snapshots")
@@ -301,14 +331,18 @@ class TestDataStorage:
         bars = generate_bars(instrument_id=1, ticker="AAPL", n=250)
         features = compute_technical_features(bars)
 
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         for name, value in features.items():
             await seeded_db.execute(
                 """
                 INSERT INTO features (instrument_id, feature_time, timeframe, feature_name, feature_value)
                 VALUES ($1, $2, $3, $4, $5)
                 """,
-                1, now, "1d", name, value,
+                1,
+                now,
+                "1d",
+                name,
+                value,
             )
 
         count = await seeded_db.fetchval("SELECT count(*) FROM features")
@@ -319,6 +353,7 @@ class TestDataStorage:
 # Scenario 5: Trade Fill → PDT Tracking
 # ================================================================
 
+
 class TestPDTTracking:
     """Verify PDT counter correctly detects day trades and enforces limits."""
 
@@ -328,7 +363,7 @@ class TestPDTTracking:
         from risk.pdt_counter import PDTCounter
 
         counter = PDTCounter()
-        now = datetime(2026, 3, 16, 14, 0, tzinfo=timezone.utc)
+        now = datetime(2026, 3, 16, 14, 0, tzinfo=UTC)
 
         fill = generate_fill_event(con_id=1001, fill_time=now, action="BUY")
 
@@ -342,18 +377,22 @@ class TestPDTTracking:
     @pytest.mark.asyncio
     async def test_same_day_close_is_day_trade(self, fresh_event_bus):
         """Same-day open+close is detected as a day trade."""
+        from core.clock import market_clock
         from risk.pdt_counter import PDTCounter
 
         counter = PDTCounter()
-        open_time = datetime(2026, 3, 16, 14, 0, tzinfo=timezone.utc)
-        close_time = datetime(2026, 3, 16, 19, 0, tzinfo=timezone.utc)
+        trade_day = market_clock.today_et()
+        open_time = datetime(trade_day.year, trade_day.month, trade_day.day, 14, 0, tzinfo=UTC)
+        close_time = datetime(trade_day.year, trade_day.month, trade_day.day, 19, 0, tzinfo=UTC)
 
         open_fill = generate_fill_event(con_id=2001, fill_time=open_time, action="BUY")
         close_fill = generate_fill_event(con_id=2001, fill_time=close_time, action="SELL")
 
-        with patch.object(counter, "_persist_open_leg", new_callable=AsyncMock), \
-             patch.object(counter, "_persist_day_trade", new_callable=AsyncMock), \
-             patch.object(counter, "_check_limit", new_callable=AsyncMock):
+        with (
+            patch.object(counter, "_persist_open_leg", new_callable=AsyncMock),
+            patch.object(counter, "_persist_day_trade", new_callable=AsyncMock),
+            patch.object(counter, "_check_limit", new_callable=AsyncMock),
+        ):
             await counter.on_fill(open_fill)
             await counter.on_fill(close_fill)
 
@@ -366,14 +405,16 @@ class TestPDTTracking:
         from risk.pdt_counter import PDTCounter
 
         counter = PDTCounter()
-        open_time = datetime(2026, 3, 16, 14, 0, tzinfo=timezone.utc)
-        close_time = datetime(2026, 3, 17, 14, 0, tzinfo=timezone.utc)
+        open_time = datetime(2026, 3, 16, 14, 0, tzinfo=UTC)
+        close_time = datetime(2026, 3, 17, 14, 0, tzinfo=UTC)
 
         open_fill = generate_fill_event(con_id=3001, fill_time=open_time)
         close_fill = generate_fill_event(con_id=3001, fill_time=close_time)
 
-        with patch.object(counter, "_persist_open_leg", new_callable=AsyncMock), \
-             patch.object(counter, "_persist_close_leg", new_callable=AsyncMock):
+        with (
+            patch.object(counter, "_persist_open_leg", new_callable=AsyncMock),
+            patch.object(counter, "_persist_close_leg", new_callable=AsyncMock),
+        ):
             await counter.on_fill(open_fill)
             await counter.on_fill(close_fill)
 
@@ -383,6 +424,7 @@ class TestPDTTracking:
     @pytest.mark.asyncio
     async def test_pdt_limit_triggers_swing_only(self):
         """3 day trades activate swing-only mode and publish PDT_LIMIT_REACHED."""
+        from core.clock import market_clock
         from risk.pdt_counter import PDTCounter
 
         counter = PDTCounter()
@@ -396,14 +438,16 @@ class TestPDTTracking:
         bus.subscribe(EventType.PDT_LIMIT_REACHED, capture_event)
 
         # Simulate 3 day trades
+        trade_day = market_clock.today_et()
         for i in range(3):
-            dt = datetime(2026, 3, 16, tzinfo=timezone.utc)
-            counter._open_legs[4000 + i] = dt.date()
-            counter._day_trade_dates.append(dt.date())
+            counter._open_legs[4000 + i] = trade_day
+            counter._day_trade_dates.append(trade_day)
 
         # Patch the event bus and settings for _check_limit
-        with patch("risk.pdt_counter.event_bus", bus), \
-             patch("risk.pdt_counter.settings") as mock_settings:
+        with (
+            patch("risk.pdt_counter.event_bus", bus),
+            patch("risk.pdt_counter.settings") as mock_settings,
+        ):
             mock_settings.risk.pdt_limit = 3
             await counter._check_limit()
 
@@ -425,6 +469,7 @@ class TestPDTTracking:
 # ================================================================
 # Scenario 6: Kill Switch Trigger
 # ================================================================
+
 
 class TestKillSwitch:
     """Verify kill switch P&L logic and trigger behavior."""
@@ -479,9 +524,11 @@ class TestKillSwitch:
         mock_broker = MagicMock()
         mock_broker.get_account = AsyncMock(return_value=MagicMock(equity=40_000.0))
 
-        with patch("risk.kill_switch.event_bus", bus), \
-             patch("risk.kill_switch.settings") as mock_settings, \
-             patch("data.execution.execution_broker", mock_broker):
+        with (
+            patch("risk.kill_switch.event_bus", bus),
+            patch("risk.kill_switch.settings") as mock_settings,
+            patch("data.execution.execution_broker", mock_broker),
+        ):
             mock_settings.risk.daily_loss_cap_pct = 0.015
             mock_settings.is_paper = False  # disable paper-mode override so kill switch fires
             await ks._check_and_fire()
@@ -531,6 +578,7 @@ class TestKillSwitch:
 # ================================================================
 # Scenario 7: Telegram Alerts (Mocked)
 # ================================================================
+
 
 class TestTelegramAlerts:
     """Verify alert formatting and rate limiting with mocked Telegram bot."""
@@ -608,6 +656,7 @@ class TestTelegramAlerts:
 # Scenario 8: Risk State Models
 # ================================================================
 
+
 class TestRiskStateModels:
     """Verify risk state calculations (streak scaling, drawdown ladder)."""
 
@@ -649,38 +698,51 @@ class TestRiskStateModels:
 
     def test_option_quote_liquidity(self):
         """Liquidity filter validates spread, OI, and volume."""
-        from core.models import OptionQuote
-
         # Passes all filters
         good = OptionQuote(
-            instrument_id=1, ticker="AAPL",
-            snapshot_time=datetime.now(timezone.utc),
-            expiry=date(2026, 4, 17), strike=200.0,
+            instrument_id=1,
+            ticker="AAPL",
+            snapshot_time=datetime.now(UTC),
+            expiry=date(2026, 4, 17),
+            strike=200.0,
             option_type=OptionType.CALL,
-            bid=2.00, ask=2.10, mid=2.05,
-            volume=500, open_interest=1000,
+            bid=2.00,
+            ask=2.10,
+            mid=2.05,
+            volume=500,
+            open_interest=1000,
         )
         assert good.passes_liquidity_filter() is True
 
         # Fails: wide spread
         wide = OptionQuote(
-            instrument_id=1, ticker="AAPL",
-            snapshot_time=datetime.now(timezone.utc),
-            expiry=date(2026, 4, 17), strike=200.0,
+            instrument_id=1,
+            ticker="AAPL",
+            snapshot_time=datetime.now(UTC),
+            expiry=date(2026, 4, 17),
+            strike=200.0,
             option_type=OptionType.CALL,
-            bid=1.50, ask=2.50, mid=2.00,
-            volume=500, open_interest=1000,
+            bid=1.50,
+            ask=2.50,
+            mid=2.00,
+            volume=500,
+            open_interest=1000,
         )
         assert wide.passes_liquidity_filter() is False
 
         # Fails: low OI
         low_oi = OptionQuote(
-            instrument_id=1, ticker="AAPL",
-            snapshot_time=datetime.now(timezone.utc),
-            expiry=date(2026, 4, 17), strike=200.0,
+            instrument_id=1,
+            ticker="AAPL",
+            snapshot_time=datetime.now(UTC),
+            expiry=date(2026, 4, 17),
+            strike=200.0,
             option_type=OptionType.CALL,
-            bid=2.00, ask=2.10, mid=2.05,
-            volume=500, open_interest=100,
+            bid=2.00,
+            ask=2.10,
+            mid=2.05,
+            volume=500,
+            open_interest=100,
         )
         assert low_oi.passes_liquidity_filter() is False
 
@@ -688,6 +750,7 @@ class TestRiskStateModels:
 # ================================================================
 # Scenario 9: Full Day Simulation (DB + Events)
 # ================================================================
+
 
 class TestFullDaySimulation:
     """Simulate a complete trading day: startup → scan → fills → EOD."""
@@ -707,8 +770,15 @@ class TestFullDaySimulation:
                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
                 ON CONFLICT DO NOTHING
                 """,
-                bar.instrument_id, bar.timeframe.value, bar.bar_time,
-                bar.open, bar.high, bar.low, bar.close, bar.volume, bar.vwap,
+                bar.instrument_id,
+                bar.timeframe.value,
+                bar.bar_time,
+                bar.open,
+                bar.high,
+                bar.low,
+                bar.close,
+                bar.volume,
+                bar.vwap,
             )
 
         # 2. Verify bars stored
@@ -720,14 +790,18 @@ class TestFullDaySimulation:
         assert len(features) > 15  # Should have ~22 features
 
         # 4. Store features
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         for name, value in features.items():
             await seeded_db.execute(
                 """
                 INSERT INTO features (instrument_id, feature_time, timeframe, feature_name, feature_value)
                 VALUES ($1, $2, $3, $4, $5)
                 """,
-                1, now, "1d", name, value,
+                1,
+                now,
+                "1d",
+                name,
+                value,
             )
 
         # 5. Store option snapshots
@@ -741,10 +815,23 @@ class TestFullDaySimulation:
                      delta, gamma, theta, vega, iv_rank, underlying_price)
                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
                 """,
-                q.instrument_id, q.snapshot_time, q.expiry, q.strike,
-                q.option_type.value, q.bid, q.ask, q.mid, q.volume,
-                q.open_interest, q.implied_vol, q.delta, q.gamma,
-                q.theta, q.vega, q.iv_rank, q.underlying_price,
+                q.instrument_id,
+                q.snapshot_time,
+                q.expiry,
+                q.strike,
+                q.option_type.value,
+                q.bid,
+                q.ask,
+                q.mid,
+                q.volume,
+                q.open_interest,
+                q.implied_vol,
+                q.delta,
+                q.gamma,
+                q.theta,
+                q.vega,
+                q.iv_rank,
+                q.underlying_price,
             )
 
         snap_count = await seeded_db.fetchval("SELECT count(*) FROM option_snapshots")
@@ -759,9 +846,19 @@ class TestFullDaySimulation:
                  regime, ml_confidence)
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
             """,
-            1, "AAPL 200C 2026-04-17", "long", "call", 200.0,
-            date(2026, 4, 17), 21, now, 4.50, 2, "open",
-            "trending", 0.72,
+            1,
+            "AAPL 200C 2026-04-17",
+            "long",
+            "call",
+            200.0,
+            date(2026, 4, 17),
+            21,
+            now,
+            4.50,
+            2,
+            "open",
+            "trending",
+            0.72,
         )
 
         trade = await seeded_db.fetchrow("SELECT * FROM trades WHERE status = 'open'")
@@ -775,7 +872,10 @@ class TestFullDaySimulation:
                 actual_pnl = $3, status = 'closed'
             WHERE trade_id = $4
             """,
-            now + timedelta(hours=2), 5.80, 260.0, trade["trade_id"],
+            now + timedelta(hours=2),
+            5.80,
+            260.0,
+            trade["trade_id"],
         )
 
         closed = await seeded_db.fetchrow(
@@ -792,7 +892,11 @@ class TestFullDaySimulation:
                  day_trade_count, swing_only_mode)
             VALUES (CURRENT_DATE, $1, $2, $3, $4, $5)
             """,
-            260.0, 0.0, 260.0, 0, False,
+            260.0,
+            0.0,
+            260.0,
+            0,
+            False,
         )
 
         state = await seeded_db.fetchrow(
@@ -807,7 +911,10 @@ class TestFullDaySimulation:
             INSERT INTO system_log (level, module, event_type, message, data)
             VALUES ($1, $2, $3, $4, $5)
             """,
-            "INFO", "test", "MARKET_CLOSE", "End of day simulation complete",
+            "INFO",
+            "test",
+            "MARKET_CLOSE",
+            "End of day simulation complete",
             '{"bars": 250, "features": 22, "trades": 1}',
         )
 

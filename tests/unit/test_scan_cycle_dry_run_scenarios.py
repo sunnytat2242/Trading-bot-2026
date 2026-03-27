@@ -372,7 +372,13 @@ async def test_off_hours_dry_run_scenario_matrix(scenario):
         sc.regime_classifier._current_regime = original_regime
 
     mock_execute.assert_not_awaited()
-    deps.fetch_live_option_quote.assert_not_awaited()
+    if scenario["trade_mode"] == "options" and stage not in {"no_candidates", "no_qualified"}:
+        # Off-hours scans still build a normalized 1-contract option exposure for the
+        # Greek-aware precheck, which requires a preflight quote even though Step 10
+        # execution remains disabled.
+        deps.fetch_live_option_quote.assert_awaited_once()
+    else:
+        deps.fetch_live_option_quote.assert_not_awaited()
     if scenario["expect_telegram_summary"]:
         mock_send_summary.assert_awaited_once()
         assert mock_send_summary.await_args.kwargs["skipped_reason"] == scenario["expected_reason"]
