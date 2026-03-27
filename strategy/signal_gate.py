@@ -19,13 +19,13 @@ from __future__ import annotations
 import json
 import logging
 from dataclasses import dataclass
-from datetime import datetime, timezone
-from typing import Optional, TYPE_CHECKING
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING
 
 from config.settings import settings
 from core.clock import market_clock
-from core.events import event_bus, EventType
-from core.models import Bar, Direction, OptionType, Regime, RiskState, Signal
+from core.events import EventType, event_bus
+from core.models import Bar, OptionExposure, OptionType, Regime, RiskState, Signal
 
 if TYPE_CHECKING:
     from strategy.options_policy import OptionsModePolicy
@@ -36,6 +36,7 @@ logger = logging.getLogger(__name__)
 @dataclass
 class GateResult:
     """Result of signal gate evaluation."""
+
     passed: bool
     reason: str
     checks_passed: list[str]
@@ -56,8 +57,13 @@ class SignalGate:
         bars: list[Bar],
         risk_state: RiskState,
         open_positions: list[dict],
-        daily_returns: Optional[list[float]] = None,
-        options_policy: Optional["OptionsModePolicy"] = None,
+        daily_returns: list[float] | None = None,
+        options_policy: OptionsModePolicy | None = None,
+        *,
+        asset_class: str = "stock",
+        candidate_option_exposure: OptionExposure | None = None,
+        account_value: float | None = None,
+        fail_closed_on_missing_option_greeks: bool = False,
     ) -> GateResult:
         """
         Run the full pre-trade checklist against a signal.
@@ -96,7 +102,16 @@ class SignalGate:
         self._check_edge_threshold(signal, passed, failed)
 
         # 6. Portfolio risk
-        self._check_portfolio_risk(signal, daily_returns, passed, failed)
+        self._check_portfolio_risk(
+            signal,
+            daily_returns,
+            passed,
+            failed,
+            asset_class=asset_class,
+            candidate_option_exposure=candidate_option_exposure,
+            account_value=account_value,
+            fail_closed_on_missing_option_greeks=fail_closed_on_missing_option_greeks,
+        )
 
         # 7. Kill switch
         self._check_kill_switch(risk_state, passed, failed)
@@ -125,22 +140,29 @@ class SignalGate:
                 f"Signal BLOCKED: {signal.ticker} {signal.resolved_thesis_direction.value} — {reason}"
             )
             # Structured rejection log — one entry per failed check for analysis
-            ts = datetime.now(timezone.utc).isoformat()
+            ts = datetime.now(UTC).isoformat()
             for fail in failed:
                 gate_name = fail.split(":")[0].strip()
-                logger.info(json.dumps({
-                    "event": "trade_rejected",
+                logger.info(
+                    json.dumps(
+                        {
+                            "event": "trade_rejected",
+                            "ticker": signal.ticker,
+                            "gate": gate_name,
+                            "failing_value": fail,
+                            "timestamp": ts,
+                        }
+                    )
+                )
+            await event_bus.publish(
+                EventType.SIGNAL_BLOCKED,
+                {
                     "ticker": signal.ticker,
-                    "gate": gate_name,
-                    "failing_value": fail,
-                    "timestamp": ts,
-                }))
-            await event_bus.publish(EventType.SIGNAL_BLOCKED, {
-                "ticker": signal.ticker,
-                "direction": signal.resolved_thesis_direction.value,
-                "reason": reason,
-                "all_failures": failed,
-            })
+                    "direction": signal.resolved_thesis_direction.value,
+                    "reason": reason,
+                    "all_failures": failed,
+                },
+            )
 
         return GateResult(
             passed=all_passed,
@@ -154,8 +176,11 @@ class SignalGate:
     # ================================================================
 
     def _check_minervini(
-        self, signal: Signal, bars: list[Bar],
-        passed: list[str], failed: list[str],
+        self,
+        signal: Signal,
+        bars: list[Bar],
+        passed: list[str],
+        failed: list[str],
     ) -> None:
         """Check Minervini trend template (Stage 2 for calls, Stage 4 for puts)."""
         from strategy.minervini_filter import check_stage2, check_stage4
@@ -173,8 +198,10 @@ class SignalGate:
             failed.append(f"{check_name}: {reasons[0]}" if reasons else check_name)
 
     def _check_ml_confidence(
-        self, signal: Signal,
-        passed: list[str], failed: list[str],
+        self,
+        signal: Signal,
+        passed: list[str],
+        failed: list[str],
     ) -> None:
         """Check ML model confidence meets threshold."""
         threshold = settings.signals.ml_confidence_threshold
@@ -187,14 +214,14 @@ class SignalGate:
         if signal.ml_confidence >= threshold:
             passed.append(f"ml_confidence ({signal.ml_confidence:.0%})")
         else:
-            failed.append(
-                f"ml_confidence {signal.ml_confidence:.0%} < {threshold:.0%}"
-            )
+            failed.append(f"ml_confidence {signal.ml_confidence:.0%} < {threshold:.0%}")
 
     def _check_confirming_indicators(
-        self, signal: Signal,
-        passed: list[str], failed: list[str],
-        options_policy: Optional["OptionsModePolicy"] = None,
+        self,
+        signal: Signal,
+        passed: list[str],
+        failed: list[str],
+        options_policy: OptionsModePolicy | None = None,
     ) -> None:
         """Check minimum confirming indicators."""
         min_required = (
@@ -213,8 +240,11 @@ class SignalGate:
             )
 
     def _check_rr_ratio(
-        self, signal: Signal, risk_state: RiskState,
-        passed: list[str], failed: list[str],
+        self,
+        signal: Signal,
+        risk_state: RiskState,
+        passed: list[str],
+        failed: list[str],
     ) -> None:
         """Check risk/reward ratio."""
         # Use swing R/R if in swing-only mode (PDT close to limit)
@@ -235,8 +265,10 @@ class SignalGate:
             failed.append(f"rr_ratio {rr:.1f}:1 < {min_rr:.1f}:1 required")
 
     def _check_edge_threshold(
-        self, signal: Signal,
-        passed: list[str], failed: list[str],
+        self,
+        signal: Signal,
+        passed: list[str],
+        failed: list[str],
     ) -> None:
         """Check expected return ≥ 2x execution cost (Rule 4)."""
         if signal.passes_edge_threshold:
@@ -248,9 +280,16 @@ class SignalGate:
             )
 
     def _check_portfolio_risk(
-        self, signal: Signal,
-        daily_returns: Optional[list[float]],
-        passed: list[str], failed: list[str],
+        self,
+        signal: Signal,
+        daily_returns: list[float] | None,
+        passed: list[str],
+        failed: list[str],
+        *,
+        asset_class: str = "stock",
+        candidate_option_exposure: OptionExposure | None = None,
+        account_value: float | None = None,
+        fail_closed_on_missing_option_greeks: bool = False,
     ) -> None:
         """Check portfolio-level risk constraints."""
         from risk.portfolio_risk import portfolio_risk
@@ -264,16 +303,81 @@ class SignalGate:
             gics_sector=gics_sector,
             beta=beta,
             daily_returns=daily_returns,
+            asset_class=asset_class,
+            candidate_option_exposure=candidate_option_exposure,
+            account_value=account_value,
+            fail_closed_on_missing_option_greeks=fail_closed_on_missing_option_greeks,
         )
+
+        if asset_class == "option":
+            current_snapshot = result.portfolio_greek_snapshot
+            post_snapshot = result.post_trade_portfolio_greek_snapshot or current_snapshot
+            fingerprint = signal.fingerprint or {}
+            signal.fingerprint = fingerprint
+            fingerprint["portfolio_greek_precheck"] = {
+                "normalized_contracts": (
+                    int(candidate_option_exposure.contracts)
+                    if candidate_option_exposure is not None
+                    else 0
+                ),
+                "candidate_gross_premium": (
+                    float(candidate_option_exposure.gross_premium)
+                    if candidate_option_exposure is not None
+                    else 0.0
+                ),
+                "current_net_delta": (
+                    float(current_snapshot.net_delta) if current_snapshot is not None else 0.0
+                ),
+                "current_gross_vega": (
+                    float(current_snapshot.gross_vega) if current_snapshot is not None else 0.0
+                ),
+                "current_gross_gamma_1pct": (
+                    float(current_snapshot.gross_gamma_1pct)
+                    if current_snapshot is not None
+                    else 0.0
+                ),
+                "current_gross_premium": (
+                    float(current_snapshot.gross_premium) if current_snapshot is not None else 0.0
+                ),
+                "post_net_delta": (
+                    float(post_snapshot.net_delta) if post_snapshot is not None else 0.0
+                ),
+                "post_gross_vega": (
+                    float(post_snapshot.gross_vega) if post_snapshot is not None else 0.0
+                ),
+                "post_gross_gamma_1pct": (
+                    float(post_snapshot.gross_gamma_1pct) if post_snapshot is not None else 0.0
+                ),
+                "post_gross_premium": (
+                    float(post_snapshot.gross_premium) if post_snapshot is not None else 0.0
+                ),
+            }
+            logger.info(
+                "Option portfolio precheck %s: net_delta %.0f -> %.0f, gross_vega %.0f -> %.0f, "
+                "gross_gamma_1pct $%.0f -> $%.0f, gross_premium $%.0f -> $%.0f",
+                signal.ticker,
+                current_snapshot.net_delta if current_snapshot is not None else 0.0,
+                post_snapshot.net_delta if post_snapshot is not None else 0.0,
+                current_snapshot.gross_vega if current_snapshot is not None else 0.0,
+                post_snapshot.gross_vega if post_snapshot is not None else 0.0,
+                current_snapshot.gross_gamma_1pct if current_snapshot is not None else 0.0,
+                post_snapshot.gross_gamma_1pct if post_snapshot is not None else 0.0,
+                current_snapshot.gross_premium if current_snapshot is not None else 0.0,
+                post_snapshot.gross_premium if post_snapshot is not None else 0.0,
+            )
 
         if result.allowed:
             passed.append("portfolio_risk")
         else:
+            if asset_class == "option" and signal.fingerprint is not None:
+                signal.fingerprint["portfolio_greek_block_reason"] = result.reason
             failed.append(f"portfolio_risk: {result.reason}")
 
     def _check_kill_switch(
-        self, risk_state: RiskState,
-        passed: list[str], failed: list[str],
+        self,
+        risk_state: RiskState,
+        passed: list[str],
+        failed: list[str],
     ) -> None:
         """Check that kill switch hasn't been triggered."""
         from risk.kill_switch import kill_switch
@@ -284,7 +388,9 @@ class SignalGate:
             passed.append("kill_switch_clear")
 
     def _check_drawdown(
-        self, passed: list[str], failed: list[str],
+        self,
+        passed: list[str],
+        failed: list[str],
     ) -> None:
         """Check drawdown tracker allows trading."""
         from risk.drawdown_tracker import drawdown_tracker
@@ -299,7 +405,7 @@ class SignalGate:
         self,
         signal: Signal,
         open_positions: list[dict],
-        options_policy: Optional["OptionsModePolicy"],
+        options_policy: OptionsModePolicy | None,
         passed: list[str],
         failed: list[str],
     ) -> None:
@@ -315,8 +421,8 @@ class SignalGate:
         # IV crush and widening spreads dominate after 15:00 ET.
         now_et = market_clock.now_et()
         time_minutes = now_et.hour * 60 + now_et.minute
-        first_hour_start = 9 * 60 + 30   # 9:30 ET
-        first_hour_end   = 10 * 60 + 30  # 10:30 ET
+        first_hour_start = 9 * 60 + 30  # 9:30 ET
+        first_hour_end = 10 * 60 + 30  # 10:30 ET
         in_window = first_hour_start <= time_minutes <= first_hour_end
         if not in_window:
             failed.append(
@@ -328,7 +434,7 @@ class SignalGate:
         # Guard: regime check — disable in mean-reversion / choppy regime (ADX < 20).
         # In a choppy market, intraday "reversals" whipsaw repeatedly with no follow-through.
         from strategy.regime_classifier import regime_classifier
-        from core.models import Regime
+
         current_regime = regime_classifier.current_regime
         if current_regime == Regime.MEAN_REVERSION:
             failed.append(
@@ -340,9 +446,9 @@ class SignalGate:
         # Guard: max 1 concurrent reversal trade.
         max_reversal = options_policy.reversal_max_concurrent if options_policy else 1
         open_reversal_count = sum(
-            1 for pos in open_positions
-            if pos.get("fingerprint", {}).get("is_reversal_trade")
-            or pos.get("is_reversal_trade")
+            1
+            for pos in open_positions
+            if pos.get("fingerprint", {}).get("is_reversal_trade") or pos.get("is_reversal_trade")
         )
         if open_reversal_count >= max_reversal:
             failed.append(
@@ -355,8 +461,11 @@ class SignalGate:
         passed.append(f"reversal_ok (strength={strength:.2f})")
 
     def _check_pdt(
-        self, signal: Signal, risk_state: RiskState,
-        passed: list[str], failed: list[str],
+        self,
+        signal: Signal,
+        risk_state: RiskState,
+        passed: list[str],
+        failed: list[str],
     ) -> None:
         """Check PDT counter allows the trade."""
         from risk.pdt_counter import pdt_counter

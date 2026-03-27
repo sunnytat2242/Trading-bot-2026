@@ -824,8 +824,8 @@ async def _build_option_exposure_portfolio_positions(
     """
     Enrich the base portfolio state with option-book exposures for live option positions.
 
-    This is execution-path only. We keep the early signal-gate path lightweight and
-    add the contract-aware Greek check once a real option contract has been selected.
+    Used in both the live signal-gate preflight and the final execution path so
+    option-book concentration checks see the current broker book in Greek terms.
     """
     additional_option_positions = additional_option_positions or []
     option_positions: list[tuple[object, object]] = []
@@ -1560,7 +1560,14 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
         _estimate_live_option_premium(position) for position in live_broker_positions
     )
     portfolio_constructor.update_held_tickers(held_tickers)
-    portfolio_risk.update_positions(normalized_portfolio_positions)
+    if settings.trade_mode == "options" and deps.allow_execution:
+        gate_portfolio_positions = await _build_option_exposure_portfolio_positions(
+            base_positions=normalized_portfolio_positions,
+            live_broker_positions=live_broker_positions,
+        )
+    else:
+        gate_portfolio_positions = normalized_portfolio_positions
+    portfolio_risk.update_positions(gate_portfolio_positions)
     risk_state.open_positions = len(held_tickers)
     risk_state.sector_exposure = sector_counts
     risk_state.portfolio_beta = portfolio_beta
@@ -1571,13 +1578,41 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
     )
 
     gate_passed = []
+    gate_preflight_option_quote_lookup: dict[str, OptionQuote] = {}
     for sig, bars, features in signals_with_data:
+        gate_asset_class = "stock"
+        candidate_option_exposure: OptionExposure | None = None
+        fail_closed_on_missing_option_greeks = False
+        account_value_for_gate: float | None = None
+        if settings.trade_mode == "options" and deps.allow_execution:
+            gate_asset_class = "option"
+            fail_closed_on_missing_option_greeks = True
+            account_value_for_gate = float(risk_state.account_value or 0.0)
+            snapshot_price = float(
+                sig.fingerprint.get("snapshot_price", 0.0) or (bars[-1].close if bars else 0.0)
+            )
+            gate_option_quote = await deps.fetch_live_option_quote(sig, snapshot_price)
+            if gate_option_quote is not None:
+                gate_preflight_option_quote_lookup[sig.ticker] = gate_option_quote
+                # Signal-gate portfolio risk runs before final sizing/allocation, so use
+                # a normalized 1-contract exposure here. Step 10 repeats the same check
+                # using the exact planned contract count before execution.
+                candidate_option_exposure = _build_candidate_option_exposure(
+                    signal=sig,
+                    option_quote=gate_option_quote,
+                    contracts=1,
+                )
+
         result = await signal_gate.evaluate(
             sig,
             bars,
             risk_state,
             open_positions,
             options_policy=options_policy,
+            asset_class=gate_asset_class,
+            candidate_option_exposure=candidate_option_exposure,
+            account_value=account_value_for_gate,
+            fail_closed_on_missing_option_greeks=fail_closed_on_missing_option_greeks,
         )
         if result.passed:
             logger.info(f"  PASS: {sig.ticker} — {result.checks_passed}")
@@ -1667,50 +1702,55 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                 )
                 continue
 
-            if deps.allow_execution:
+            option_quote = gate_preflight_option_quote_lookup.get(sig.ticker)
+            if option_quote is None and deps.allow_execution:
                 option_quote = await deps.fetch_live_option_quote(sig, snapshot_price)
-                if not option_quote:
+            if option_quote is None:
+                if deps.allow_execution:
                     logger.info(
                         "  MECH REJECT: %s — no tradable live option contract/quote",
                         sig.ticker,
                     )
-                    ai_rejected_items.append(
-                        {
-                            "ticker": sig.ticker,
-                            "direction": sig.resolved_thesis_direction.name,
-                            "conviction": 0,
-                            "recommendation": "avoid",
-                            "reason": "no tradable live option contract/quote",
-                            "key_risk": "contract_unavailable",
-                        }
-                    )
-                    continue
-                _hv20 = float(sig.fingerprint.get("hv_20") or 0.0)
-                _quote_iv = float(getattr(option_quote, "implied_vol", 0.0) or 0.0)
-                if _hv20 > 0 and _quote_iv > _hv20 * _MAX_IV_OVER_HV:
+                else:
                     logger.info(
-                        "  MECH REJECT: %s — IV too expensive (IV=%.0f%% > %.1fx HV20=%.0f%%)",
+                        "  MECH REJECT: %s — no option quote available for preflight review",
                         sig.ticker,
-                        _quote_iv * 100,
-                        _MAX_IV_OVER_HV,
-                        _hv20 * 100,
                     )
-                    ai_rejected_items.append(
-                        {
-                            "ticker": sig.ticker,
-                            "direction": sig.resolved_thesis_direction.name,
-                            "conviction": 0,
-                            "recommendation": "avoid",
-                            "reason": (
-                                f"IV too expensive: {_quote_iv:.0%} > "
-                                f"{_MAX_IV_OVER_HV}x HV20 ({_hv20:.0%})"
-                            ),
-                            "key_risk": "iv_expensiveness",
-                        }
-                    )
-                    continue
-            else:
-                option_quote = None
+                ai_rejected_items.append(
+                    {
+                        "ticker": sig.ticker,
+                        "direction": sig.resolved_thesis_direction.name,
+                        "conviction": 0,
+                        "recommendation": "avoid",
+                        "reason": "no tradable live option contract/quote",
+                        "key_risk": "contract_unavailable",
+                    }
+                )
+                continue
+            _hv20 = float(sig.fingerprint.get("hv_20") or 0.0)
+            _quote_iv = float(getattr(option_quote, "implied_vol", 0.0) or 0.0)
+            if _hv20 > 0 and _quote_iv > _hv20 * _MAX_IV_OVER_HV:
+                logger.info(
+                    "  MECH REJECT: %s — IV too expensive (IV=%.0f%% > %.1fx HV20=%.0f%%)",
+                    sig.ticker,
+                    _quote_iv * 100,
+                    _MAX_IV_OVER_HV,
+                    _hv20 * 100,
+                )
+                ai_rejected_items.append(
+                    {
+                        "ticker": sig.ticker,
+                        "direction": sig.resolved_thesis_direction.name,
+                        "conviction": 0,
+                        "recommendation": "avoid",
+                        "reason": (
+                            f"IV too expensive: {_quote_iv:.0%} > "
+                            f"{_MAX_IV_OVER_HV}x HV20 ({_hv20:.0%})"
+                        ),
+                        "key_risk": "iv_expensiveness",
+                    }
+                )
+                continue
 
             verdict = _build_mechanical_approval_verdict(
                 sig,
@@ -1885,7 +1925,9 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                         "recommendation": verdict.recommendation,
                     },
                 )
-                ai_approved.append((sig, verdict, enrichment, None))
+                ai_approved.append(
+                    (sig, verdict, enrichment, gate_preflight_option_quote_lookup.get(sig.ticker))
+                )
                 ai_approved_items = scan_summary["ai_approved"]
                 assert isinstance(ai_approved_items, list)
                 ai_approved_items.append(

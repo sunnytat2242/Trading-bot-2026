@@ -80,6 +80,27 @@ def _make_signal(ticker: str) -> Signal:
     )
 
 
+def _make_option_quote(**overrides) -> SimpleNamespace:
+    defaults = dict(
+        ask=5.00,
+        bid=4.90,
+        volume=200,
+        open_interest=1000,
+        spread_pct=0.02,
+        dte=21,
+        implied_vol=0.30,
+        expiry=datetime.now(UTC).date() + timedelta(days=21),
+        delta=0.60,
+        gamma=0.02,
+        theta=-0.05,
+        vega=0.10,
+        underlying_price=120.0,
+        available_greeks=("delta", "gamma", "theta", "vega"),
+    )
+    defaults.update(overrides)
+    return SimpleNamespace(**defaults)
+
+
 def _scan_fetchrow_mock(*, cnt: int = 252, last_bar: datetime | None = None):
     coverage_last_bar = last_bar or datetime.now(UTC)
 
@@ -369,17 +390,7 @@ async def test_scan_cycle_pre_execute_hook_blocks_option_execution():
         build_risk_state=AsyncMock(
             return_value=RiskState(account_value=100000.0, account_peak=100000.0)
         ),
-        fetch_live_option_quote=AsyncMock(
-            return_value=SimpleNamespace(
-                ask=5.00,
-                bid=4.90,
-                volume=200,
-                open_interest=1000,
-                spread_pct=0.02,
-                dte=21,
-                implied_vol=0.0,
-            )
-        ),
+        fetch_live_option_quote=AsyncMock(return_value=_make_option_quote(implied_vol=0.0)),
         logger=logger,
         et=UTC,
         allow_execution=True,
@@ -443,7 +454,7 @@ async def test_scan_cycle_pre_execute_hook_blocks_option_execution():
                     AsyncMock(return_value=SimpleNamespace(equity=100000.0)),
                 )
             )
-            stack.enter_context(
+            mock_signal_gate = stack.enter_context(
                 patch.object(
                     sc.signal_gate,
                     "evaluate",
@@ -494,6 +505,13 @@ async def test_scan_cycle_pre_execute_hook_blocks_option_execution():
     finally:
         sc.regime_classifier._current_regime = original_regime
 
+    assert mock_signal_gate.await_args.kwargs["asset_class"] == "option"
+    assert mock_signal_gate.await_args.kwargs["account_value"] == 100000.0
+    assert mock_signal_gate.await_args.kwargs["fail_closed_on_missing_option_greeks"] is True
+    candidate_exposure = mock_signal_gate.await_args.kwargs["candidate_option_exposure"]
+    assert candidate_exposure is not None
+    assert candidate_exposure.contracts == 1
+    assert candidate_exposure.gross_premium == pytest.approx(500.0)
     deps.pre_execute_signal.assert_awaited_once()
     mock_size.assert_not_called()
     mock_execute.assert_not_awaited()
@@ -1094,17 +1112,7 @@ async def test_scan_cycle_skips_option_execution_when_total_premium_cap_would_be
         build_risk_state=AsyncMock(
             return_value=RiskState(account_value=100000.0, account_peak=100000.0)
         ),
-        fetch_live_option_quote=AsyncMock(
-            return_value=SimpleNamespace(
-                ask=5.00,
-                bid=4.90,
-                volume=200,
-                open_interest=1000,
-                spread_pct=0.02,
-                dte=21,
-                implied_vol=0.0,
-            )
-        ),
+        fetch_live_option_quote=AsyncMock(return_value=_make_option_quote(implied_vol=0.0)),
         logger=logger,
         et=UTC,
         allow_execution=True,
@@ -1176,6 +1184,13 @@ async def test_scan_cycle_skips_option_execution_when_total_premium_cap_would_be
             stack.enter_context(
                 patch.object(
                     sc.execution_broker, "get_positions", AsyncMock(return_value=live_positions)
+                )
+            )
+            stack.enter_context(
+                patch.object(
+                    sc,
+                    "_build_option_exposure_portfolio_positions",
+                    AsyncMock(side_effect=lambda **kwargs: kwargs["base_positions"]),
                 )
             )
             stack.enter_context(
@@ -1458,17 +1473,7 @@ async def test_scan_cycle_carries_freshness_and_htf_bias_into_size_penalties():
         build_risk_state=AsyncMock(
             return_value=RiskState(account_value=100000.0, account_peak=100000.0)
         ),
-        fetch_live_option_quote=AsyncMock(
-            return_value=SimpleNamespace(
-                ask=5.00,
-                bid=4.90,
-                volume=200,
-                open_interest=1000,
-                spread_pct=0.02,
-                dte=21,
-                implied_vol=0.0,
-            )
-        ),
+        fetch_live_option_quote=AsyncMock(return_value=_make_option_quote(implied_vol=0.0)),
         logger=logger,
         et=UTC,
         allow_execution=True,

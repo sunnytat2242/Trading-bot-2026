@@ -1,11 +1,19 @@
 """Tests for strategy/signal_gate.py — pre-trade checklist."""
 
-import pytest
-from datetime import datetime, date, timezone
+from datetime import UTC, date, datetime
 from unittest.mock import patch
 
+import pytest
+
+from config.settings import settings
 from core.models import (
-    Bar, Direction, OptionType, Regime, RiskState, Signal, Timeframe,
+    Bar,
+    Direction,
+    OptionType,
+    Regime,
+    RiskState,
+    Signal,
+    Timeframe,
 )
 from strategy.options_policy import resolve_options_policy
 from strategy.signal_gate import SignalGate
@@ -15,8 +23,10 @@ def _make_uptrend_bars(n=300):
     """Create bars that pass Stage 2 Minervini filter."""
     return [
         Bar(
-            instrument_id=1, ticker="TEST", timeframe=Timeframe.D1,
-            bar_time=datetime(2025, 1, 1, tzinfo=timezone.utc),
+            instrument_id=1,
+            ticker="TEST",
+            timeframe=Timeframe.D1,
+            bar_time=datetime(2025, 1, 1, tzinfo=UTC),
             open=50 + (i * 80 / (n - 1)),
             high=50 + (i * 80 / (n - 1)) * 1.01,
             low=50 + (i * 80 / (n - 1)) * 0.99,
@@ -45,7 +55,7 @@ def _make_signal(**overrides) -> Signal:
         alpha_score=0.8,
         regime=Regime.TRENDING,
         fingerprint={"gics_sector": "Technology", "beta": 1.0},
-        signal_time=datetime.now(timezone.utc),
+        signal_time=datetime.now(UTC),
     )
     defaults.update(overrides)
     return Signal(**defaults)
@@ -98,11 +108,15 @@ class TestMinerviniBlock:
         """Call signal in a downtrend should fail Minervini Stage 2."""
         downtrend_bars = [
             Bar(
-                instrument_id=1, ticker="TEST", timeframe=Timeframe.D1,
-                bar_time=datetime(2025, 1, 1, tzinfo=timezone.utc),
-                open=130 - (i * 80 / 299), high=130 - (i * 80 / 299) * 0.99,
+                instrument_id=1,
+                ticker="TEST",
+                timeframe=Timeframe.D1,
+                bar_time=datetime(2025, 1, 1, tzinfo=UTC),
+                open=130 - (i * 80 / 299),
+                high=130 - (i * 80 / 299) * 0.99,
                 low=130 - (i * 80 / 299) * 1.01,
-                close=130 - (i * 80 / 299), volume=1000,
+                close=130 - (i * 80 / 299),
+                volume=1000,
             )
             for i in range(300)
         ]
@@ -130,7 +144,9 @@ class TestMLConfidence:
 
 class TestConfirmingIndicators:
     @pytest.mark.asyncio
-    async def test_default_gate_still_allows_two_confirmations_without_options_policy(self, gate, bars):
+    async def test_default_gate_still_allows_two_confirmations_without_options_policy(
+        self, gate, bars
+    ):
         signal = _make_signal(confirming_indicators=["rsi_bullish", "macd_cross"])
 
         result = await gate.evaluate(signal, bars, _make_risk_state(), [])
@@ -253,15 +269,107 @@ class TestGateResultStructure:
         assert isinstance(result.reason, str)
 
 
+class TestOptionPortfolioRiskIntegration:
+    @pytest.mark.asyncio
+    async def test_option_signal_blocks_when_exposure_is_missing_fail_closed(self, gate, bars):
+        signal = _make_signal()
+
+        result = await gate.evaluate(
+            signal,
+            bars,
+            _make_risk_state(),
+            [],
+            asset_class="option",
+            account_value=100_000.0,
+            fail_closed_on_missing_option_greeks=True,
+        )
+
+        assert not result.passed
+        assert any("portfolio_risk: missing option exposure" in f for f in result.checks_failed)
+
+    @pytest.mark.asyncio
+    async def test_option_signal_blocks_on_portfolio_delta_cap(self, gate, bars):
+        from risk.portfolio_risk import OpenPosition, build_option_exposure, portfolio_risk
+
+        original_positions = list(portfolio_risk.open_positions)
+        original_cap = settings.risk.max_abs_portfolio_net_delta_shares
+        try:
+            settings.risk.max_abs_portfolio_net_delta_shares = 500.0
+            portfolio_risk.update_positions(
+                [
+                    OpenPosition(
+                        ticker="SPY",
+                        gics_sector="ETF",
+                        beta=1.0,
+                        contracts=5,
+                        asset_class="option",
+                        option_exposures=[
+                            build_option_exposure(
+                                ticker="SPY",
+                                expiry=date(2026, 4, 17),
+                                contracts=5,
+                                entry_price=6.0,
+                                underlying_price=520.0,
+                                delta=0.80,
+                                gamma=0.03,
+                                theta=-0.08,
+                                vega=0.12,
+                            )
+                        ],
+                    )
+                ]
+            )
+            candidate_exposure = build_option_exposure(
+                ticker="QQQ",
+                expiry=date(2026, 4, 17),
+                contracts=2,
+                entry_price=5.0,
+                underlying_price=430.0,
+                delta=0.60,
+                gamma=0.02,
+                theta=-0.05,
+                vega=0.10,
+            )
+
+            signal = _make_signal(
+                ticker="QQQ",
+                fingerprint={"gics_sector": "ETF", "beta": 1.0},
+            )
+            result = await gate.evaluate(
+                signal,
+                bars,
+                _make_risk_state(),
+                [],
+                asset_class="option",
+                candidate_option_exposure=candidate_exposure,
+                account_value=100_000.0,
+                fail_closed_on_missing_option_greeks=True,
+            )
+        finally:
+            settings.risk.max_abs_portfolio_net_delta_shares = original_cap
+            portfolio_risk.update_positions(original_positions)
+
+        assert not result.passed
+        assert any(
+            "portfolio_risk: option exposure: portfolio option net delta" in f
+            for f in result.checks_failed
+        )
+        assert signal.fingerprint["portfolio_greek_block_reason"].startswith("option exposure:")
+
+
 @pytest.mark.asyncio
 async def test_signal_block_event_uses_bearish_thesis_for_long_put(gate):
     downtrend_bars = [
         Bar(
-            instrument_id=1, ticker="TEST", timeframe=Timeframe.D1,
-            bar_time=datetime(2025, 1, 1, tzinfo=timezone.utc),
-            open=130 - (i * 80 / 299), high=130 - (i * 80 / 299) * 0.99,
+            instrument_id=1,
+            ticker="TEST",
+            timeframe=Timeframe.D1,
+            bar_time=datetime(2025, 1, 1, tzinfo=UTC),
+            open=130 - (i * 80 / 299),
+            high=130 - (i * 80 / 299) * 0.99,
             low=130 - (i * 80 / 299) * 1.01,
-            close=130 - (i * 80 / 299), volume=1000,
+            close=130 - (i * 80 / 299),
+            volume=1000,
         )
         for i in range(300)
     ]

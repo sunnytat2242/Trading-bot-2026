@@ -402,6 +402,7 @@ class PortfolioRisk:
         sector_count = self.get_sector_count(gics_sector)
         current_beta = self.get_portfolio_beta()
         current_greek_snapshot = self.get_portfolio_greek_snapshot()
+        option_post_snapshot: PortfolioGreekSnapshot | None = None
 
         # 0. Duplicate ticker — never open a second position in the same name
         if any(p.ticker == ticker for p in self.open_positions):
@@ -472,6 +473,7 @@ class PortfolioRisk:
                     missing_positions=list(current_greek_snapshot.missing_positions),
                     required_fields=required_fields,
                 )
+                option_post_snapshot = post_snapshot
                 exposure_block = self._check_option_exposure_caps(
                     account_value=float(account_value),
                     candidate_exposure=candidate_option_exposure,
@@ -498,6 +500,7 @@ class PortfolioRisk:
                 sector_count=sector_count,
                 portfolio_beta=current_beta,
                 portfolio_greek_snapshot=current_greek_snapshot,
+                post_trade_portfolio_greek_snapshot=option_post_snapshot,
                 candidate_option_exposure=candidate_option_exposure,
             )
 
@@ -563,6 +566,7 @@ class PortfolioRisk:
             max_correlation=max_corr,
             portfolio_beta=current_beta,
             portfolio_greek_snapshot=current_greek_snapshot,
+            post_trade_portfolio_greek_snapshot=option_post_snapshot,
             candidate_option_exposure=candidate_option_exposure,
         )
 
