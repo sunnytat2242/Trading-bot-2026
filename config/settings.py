@@ -569,6 +569,37 @@ class OptionEVConfig(BaseModel):
         return self
 
 
+class OptionExitExecutionConfig(BaseModel):
+    """Execution policy for option exits.
+
+    Entries already use spread-aware routing. This config gives exits a smaller
+    three-mode execution framework:
+      - urgent_risk_exit: immediate/aggressive risk reduction
+      - normal_exit: spread-aware exit with a small escalation ladder
+      - profit_harvest_exit: passive-first exit to preserve winner edge
+    """
+
+    tight_spread_pct: float = Field(default=0.05, gt=0.0, le=1.0)
+    medium_spread_pct: float = Field(default=0.12, gt=0.0, le=1.0)
+    marketable_timeout_sec: int = Field(default=10, ge=1, le=120)
+    passive_timeout_sec: int = Field(default=20, ge=1, le=300)
+    passive_retry_timeout_sec: int = Field(default=10, ge=1, le=120)
+    max_exit_retries: int = Field(default=2, ge=0, le=5)
+    allow_profit_harvest_passive: bool = True
+    stale_quote_max_age_sec: float = Field(default=5.0, ge=0.0, le=60.0)
+
+    model_config = {"frozen": False}
+
+    @model_validator(mode="after")
+    def validate_spread_buckets(self):
+        if self.tight_spread_pct >= self.medium_spread_pct:
+            raise ValueError(
+                "tight_spread_pct must be less than medium_spread_pct "
+                f"({self.tight_spread_pct} >= {self.medium_spread_pct})"
+            )
+        return self
+
+
 class SchedulerConfig(BaseModel):
     pre_market_start: str = "07:30"
     trading_start_buffer_min: int = Field(default=5, ge=1)
@@ -645,6 +676,9 @@ class Settings:
         self.freshness_gate = FreshnessGateConfig(**raw.get("freshness_gate", {}))
         self.sizing_cascade = SizingCascadeConfig(**raw.get("sizing_cascade", {}))
         self.option_ev = OptionEVConfig(**raw.get("option_ev", {}))
+        self.option_exit_execution = OptionExitExecutionConfig(
+            **raw.get("option_exit_execution", {})
+        )
 
     @property
     def is_live(self) -> bool:
@@ -684,6 +718,7 @@ class Settings:
             ("freshness_gate", self.freshness_gate),
             ("sizing_cascade", self.sizing_cascade),
             ("option_ev", self.option_ev),
+            ("option_exit_execution", self.option_exit_execution),
         ]
         for section_name, config in sections:
             if isinstance(config, BaseModel):

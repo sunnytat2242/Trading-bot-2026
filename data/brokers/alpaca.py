@@ -24,23 +24,43 @@ from __future__ import annotations
 
 import logging
 import re
-from datetime import date, datetime, timezone, timedelta
-from typing import Optional
+from datetime import UTC, date, datetime
 
 from config.settings import settings
 from data.brokers.base import (
-    BrokerBase, BrokerCapabilityError,
-    BrokerOrder, BrokerPosition, BrokerAccount, BrokerExecution,
-    BrokerBar, BrokerQuote, BrokerTradeTick, BrokerSnapshot,
-    ScannerResult, OptionContract, OptionSnapshot, PnLResult,
+    BrokerAccount,
+    BrokerBar,
+    BrokerBase,
+    BrokerCapabilityError,
+    BrokerExecution,
+    BrokerOrder,
+    BrokerPosition,
+    BrokerQuote,
+    BrokerSnapshot,
+    BrokerTradeTick,
+    OptionContract,
+    OptionSnapshot,
+    PnLResult,
+    ScannerResult,
 )
 
 logger = logging.getLogger(__name__)
 
-_OCC_OPTION_SYMBOL_RE = re.compile(r"^(?P<underlying>[A-Z]+)(?P<expiry>\d{6})(?P<right>[CP])(?P<strike>\d{8})$")
+_OCC_OPTION_SYMBOL_RE = re.compile(
+    r"^(?P<underlying>[A-Z]+)(?P<expiry>\d{6})(?P<right>[CP])(?P<strike>\d{8})$"
+)
 
 
-def _parse_occ_option_symbol(contract_id: str) -> Optional[OptionContract]:
+def _parse_optional_alpaca_timestamp(raw_ts: str | None) -> datetime | None:
+    if not raw_ts:
+        return None
+    try:
+        return datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def _parse_occ_option_symbol(contract_id: str) -> OptionContract | None:
     """
     Parse OCC option symbols like AAPL240119C00150000 into OptionContract.
 
@@ -81,6 +101,7 @@ class AlpacaBroker(BrokerBase):
 
     def __init__(self):
         from data.alpaca_connector import alpaca as _alpaca
+
         self._alpaca = _alpaca
 
     # ── Lifecycle ─────────────────────────────────────────────────────────────
@@ -103,7 +124,7 @@ class AlpacaBroker(BrokerBase):
         qty: int,
         side: str,
         order_type: str = "market",
-        limit_price: Optional[float] = None,
+        limit_price: float | None = None,
         time_in_force: str = "day",
         **kwargs,
     ) -> BrokerOrder:
@@ -121,9 +142,7 @@ class AlpacaBroker(BrokerBase):
     async def get_orders(self, status: str = "open") -> list[BrokerOrder]:
         """GET /v2/orders?status={status} → list[BrokerOrder]."""
         client = await self._alpaca.api_client()
-        resp = await client.get(
-            "/orders", params={"status": status, "limit": 500}
-        )
+        resp = await client.get("/orders", params={"status": status, "limit": 500})
         resp.raise_for_status()
         return [_order_from_alpaca(o) for o in resp.json()]
 
@@ -159,14 +178,14 @@ class AlpacaBroker(BrokerBase):
             cash=float(raw.get("cash", 0)),
             buying_power=float(raw.get("buying_power", 0)),
             gross_position_value=float(raw.get("long_market_value", 0))
-                                 + abs(float(raw.get("short_market_value", 0))),
+            + abs(float(raw.get("short_market_value", 0))),
             maintenance_margin=float(raw.get("maintenance_margin", 0)),
             raw=raw,
         )
 
     async def get_executions(
         self,
-        since: Optional[datetime] = None,
+        since: datetime | None = None,
     ) -> list[BrokerExecution]:
         """
         GET /v2/account/activities?activity_type=FILL → list[BrokerExecution].
@@ -185,19 +204,21 @@ class AlpacaBroker(BrokerBase):
                 try:
                     ts = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
                 except Exception:
-                    ts = datetime.now(timezone.utc)
+                    ts = datetime.now(UTC)
 
-                executions.append(BrokerExecution(
-                    execution_id=item.get("id", ""),
-                    order_id=item.get("order_id", ""),
-                    symbol=item.get("symbol", ""),
-                    side=item.get("side", "").lower(),
-                    qty=int(float(item.get("qty", 0))),
-                    price=float(item.get("price", 0)),
-                    timestamp=ts,
-                    realized_pnl=0.0,   # Alpaca FILL activities don't include realized PnL
-                    raw=item,
-                ))
+                executions.append(
+                    BrokerExecution(
+                        execution_id=item.get("id", ""),
+                        order_id=item.get("order_id", ""),
+                        symbol=item.get("symbol", ""),
+                        side=item.get("side", "").lower(),
+                        qty=int(float(item.get("qty", 0))),
+                        price=float(item.get("price", 0)),
+                        timestamp=ts,
+                        realized_pnl=0.0,  # Alpaca FILL activities don't include realized PnL
+                        raw=item,
+                    )
+                )
             return executions
         except Exception as e:
             logger.error(f"get_executions Alpaca error: {e}")
@@ -229,27 +250,27 @@ class AlpacaBroker(BrokerBase):
         }
         try:
             data_client = await self._alpaca.data_client()
-            resp = await data_client.get(
-                f"/v2/stocks/{symbol}/bars", params=params
-            )
+            resp = await data_client.get(f"/v2/stocks/{symbol}/bars", params=params)
             resp.raise_for_status()
             bars = []
-            for b in (resp.json().get("bars") or []):
+            for b in resp.json().get("bars") or []:
                 ts_str = b.get("t", "")
                 try:
                     ts = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
                 except Exception:
-                    ts = datetime.now(timezone.utc)
-                bars.append(BrokerBar(
-                    symbol=symbol,
-                    timestamp=ts,
-                    open=float(b.get("o", 0)),
-                    high=float(b.get("h", 0)),
-                    low=float(b.get("l", 0)),
-                    close=float(b.get("c", 0)),
-                    volume=int(b.get("v", 0)),
-                    vwap=float(b.get("vw")) if b.get("vw") else None,
-                ))
+                    ts = datetime.now(UTC)
+                bars.append(
+                    BrokerBar(
+                        symbol=symbol,
+                        timestamp=ts,
+                        open=float(b.get("o", 0)),
+                        high=float(b.get("h", 0)),
+                        low=float(b.get("l", 0)),
+                        close=float(b.get("c", 0)),
+                        volume=int(b.get("v", 0)),
+                        vwap=float(b.get("vw")) if b.get("vw") else None,
+                    )
+                )
             return bars
         except Exception as e:
             logger.error(f"get_bars Alpaca error for {symbol}: {e}")
@@ -309,14 +330,16 @@ class AlpacaBroker(BrokerBase):
                 try:
                     ts = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
                 except Exception:
-                    ts = datetime.now(timezone.utc)
-                ticks.append(BrokerTradeTick(
-                    symbol=symbol,
-                    price=float(t.get("p", 0)),
-                    size=int(t.get("s", 0)),
-                    timestamp=ts,
-                    conditions=t.get("c", []),
-                ))
+                    ts = datetime.now(UTC)
+                ticks.append(
+                    BrokerTradeTick(
+                        symbol=symbol,
+                        price=float(t.get("p", 0)),
+                        size=int(t.get("s", 0)),
+                        timestamp=ts,
+                        conditions=t.get("c", []),
+                    )
+                )
             return ticks
         except Exception as e:
             logger.error(f"get_trades Alpaca error for {symbol}: {e}")
@@ -351,8 +374,8 @@ class AlpacaBroker(BrokerBase):
     #   TOP_PERC_GAIN / top_pct_gain  → /v1beta1/screener/stocks/movers (gainers)
     #   HOT_BY_VOLUME / hot_by_volume → /v1beta1/screener/stocks/most-actives
     #   HIGH_VS_13W_HL               → no equivalent, raises BrokerCapabilityError
-    _SCAN_GAINERS  = {"TOP_PERC_GAIN", "top_pct_gain"}
-    _SCAN_ACTIVES  = {"HOT_BY_VOLUME", "hot_by_volume", "most_actives", "top_volume"}
+    _SCAN_GAINERS = {"TOP_PERC_GAIN", "top_pct_gain"}
+    _SCAN_ACTIVES = {"HOT_BY_VOLUME", "hot_by_volume", "most_actives", "top_volume"}
     _SCAN_NO_EQUIV = {"HIGH_VS_13W_HL", "high_52w"}
 
     async def scan(
@@ -420,9 +443,7 @@ class AlpacaBroker(BrokerBase):
             logger.error(f"Alpaca movers scan error: {e}")
             return []
 
-    async def _scan_most_actives(
-        self, scan_type: str, top: int
-    ) -> list[ScannerResult]:
+    async def _scan_most_actives(self, scan_type: str, top: int) -> list[ScannerResult]:
         """GET /v1beta1/screener/stocks/most-actives → by volume."""
         try:
             data_client = await self._alpaca.data_client()
@@ -455,9 +476,9 @@ class AlpacaBroker(BrokerBase):
     async def get_option_contracts(
         self,
         symbol: str,
-        expiry: Optional[date] = None,
-        right: Optional[str] = None,
-        strike_range: Optional[tuple[float, float]] = None,
+        expiry: date | None = None,
+        right: str | None = None,
+        strike_range: tuple[float, float] | None = None,
     ) -> list[OptionContract]:
         """
         GET /v2/options/contracts → list[OptionContract].   [Alpaca beta]
@@ -481,14 +502,16 @@ class AlpacaBroker(BrokerBase):
                     exp_date = date.fromisoformat(c["expiration_date"])
                 except Exception:
                     continue
-                contracts.append(OptionContract(
-                    underlying=symbol,
-                    contract_id=c.get("symbol", ""),
-                    expiry=exp_date,
-                    strike=float(c.get("strike_price", 0)),
-                    right="C" if c.get("type", "").lower() == "call" else "P",
-                    exchange=c.get("primary_exchange", ""),
-                ))
+                contracts.append(
+                    OptionContract(
+                        underlying=symbol,
+                        contract_id=c.get("symbol", ""),
+                        expiry=exp_date,
+                        strike=float(c.get("strike_price", 0)),
+                        right="C" if c.get("type", "").lower() == "call" else "P",
+                        exchange=c.get("primary_exchange", ""),
+                    )
+                )
             return contracts
         except Exception as e:
             logger.error(f"get_option_contracts Alpaca error for {symbol}: {e}")
@@ -504,7 +527,7 @@ class AlpacaBroker(BrokerBase):
         try:
             data_client = await self._alpaca.data_client()
             snapshots = []
-            page_token: Optional[str] = None
+            page_token: str | None = None
 
             while True:
                 params = {"feed": "indicative", "limit": 1000}
@@ -526,25 +549,33 @@ class AlpacaBroker(BrokerBase):
                     latest_quote = snap.get("latestQuote", {})
                     latest_trade = snap.get("latestTrade", {})
                     greeks = snap.get("greeks", {})
-                    snapshots.append(OptionSnapshot(
-                        contract=opt_contract,
-                        last=float(latest_trade.get("p")) if latest_trade.get("p") else None,
-                        bid=float(latest_quote.get("bp")) if latest_quote.get("bp") else None,
-                        ask=float(latest_quote.get("ap")) if latest_quote.get("ap") else None,
-                        volume=int(snap.get("dailyBar", {}).get("v", 0)),
-                        open_interest=(
-                            int(snap.get("openInterest"))
-                            if snap.get("openInterest") is not None
-                            else int(snap.get("open_interest"))
-                            if snap.get("open_interest") is not None
-                            else None
-                        ),
-                        iv=float(snap.get("impliedVolatility")) if snap.get("impliedVolatility") else None,
-                        delta=float(greeks.get("delta")) if greeks.get("delta") else None,
-                        gamma=float(greeks.get("gamma")) if greeks.get("gamma") else None,
-                        theta=float(greeks.get("theta")) if greeks.get("theta") else None,
-                        vega=float(greeks.get("vega")) if greeks.get("vega") else None,
-                    ))
+                    snapshot_ts = _parse_optional_alpaca_timestamp(
+                        latest_quote.get("t") or latest_trade.get("t")
+                    )
+                    snapshots.append(
+                        OptionSnapshot(
+                            contract=opt_contract,
+                            timestamp=snapshot_ts,
+                            last=float(latest_trade.get("p")) if latest_trade.get("p") else None,
+                            bid=float(latest_quote.get("bp")) if latest_quote.get("bp") else None,
+                            ask=float(latest_quote.get("ap")) if latest_quote.get("ap") else None,
+                            volume=int(snap.get("dailyBar", {}).get("v", 0)),
+                            open_interest=(
+                                int(snap.get("openInterest"))
+                                if snap.get("openInterest") is not None
+                                else int(snap.get("open_interest"))
+                                if snap.get("open_interest") is not None
+                                else None
+                            ),
+                            iv=float(snap.get("impliedVolatility"))
+                            if snap.get("impliedVolatility")
+                            else None,
+                            delta=float(greeks.get("delta")) if greeks.get("delta") else None,
+                            gamma=float(greeks.get("gamma")) if greeks.get("gamma") else None,
+                            theta=float(greeks.get("theta")) if greeks.get("theta") else None,
+                            vega=float(greeks.get("vega")) if greeks.get("vega") else None,
+                        )
+                    )
 
                 page_token = body.get("next_page_token")
                 if not page_token:
@@ -564,7 +595,7 @@ class AlpacaBroker(BrokerBase):
         qty: int,
         side: str,
         order_type: str = "limit",
-        limit_price: Optional[float] = None,
+        limit_price: float | None = None,
     ) -> BrokerOrder:
         """
         POST /v2/orders with option fields.   [Alpaca beta]
@@ -610,7 +641,7 @@ class AlpacaBroker(BrokerBase):
         Alpaca does not expose a documented "PNL" account activity type, so we
         derive realized P&L from the total day P&L minus current unrealized P&L.
         """
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         daily_total = 0.0
 
         # Total day P&L: use the latest portfolio history sample.
@@ -652,6 +683,7 @@ class AlpacaBroker(BrokerBase):
 
 
 # ── Translation helpers ───────────────────────────────────────────────────────
+
 
 def _order_from_alpaca(raw: dict) -> BrokerOrder:
     ts_str = raw.get("created_at", "")

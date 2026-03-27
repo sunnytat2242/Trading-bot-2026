@@ -321,3 +321,16 @@ option_ev:
   iv_richness_penalty_weight: 0.20
   min_ev_proxy_dollars: 5.0
   min_ev_proxy_premium_ratio: 0.02
+
+# ---- Option Exit Execution ----
+# Entry logic is already spread-aware; this adds the same discipline to
+# exits while preserving immediate market-outs for urgent risk reduction.
+option_exit_execution:
+  tight_spread_pct: 0.05
+  medium_spread_pct: 0.12
+  marketable_timeout_sec: 10
+  passive_timeout_sec: 20
+  passive_retry_timeout_sec: 10
+  max_exit_retries: 2
+  allow_profit_harvest_passive: true
+  stale_quote_max_age_sec: 5.0

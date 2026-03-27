@@ -37,10 +37,9 @@ from __future__ import annotations
 import abc
 from dataclasses import dataclass, field
 from datetime import date, datetime
-from typing import Optional
-
 
 # ── Capability error ──────────────────────────────────────────────────────────
+
 
 class BrokerCapabilityError(NotImplementedError):
     """
@@ -53,32 +52,35 @@ class BrokerCapabilityError(NotImplementedError):
 
 # ── Unified dataclasses ───────────────────────────────────────────────────────
 
+
 @dataclass
 class BrokerOrder:
     """Unified order — covers IBKR Trade (permId) and Alpaca order (UUID)."""
-    order_id: str               # IBKR: str(permId); Alpaca: UUID string
+
+    order_id: str  # IBKR: str(permId); Alpaca: UUID string
     symbol: str
-    side: str                   # "buy" | "sell"
+    side: str  # "buy" | "sell"
     qty: int
-    order_type: str             # "market" | "limit" | "stop"
-    status: str                 # "pending" | "filled" | "cancelled" | "rejected"
+    order_type: str  # "market" | "limit" | "stop"
+    status: str  # "pending" | "filled" | "cancelled" | "rejected"
     filled_qty: int = 0
     filled_avg_price: float = 0.0
-    limit_price: Optional[float] = None
-    asset_class: str = "us_equity"      # "us_equity" | "option"
-    created_at: Optional[datetime] = None
+    limit_price: float | None = None
+    asset_class: str = "us_equity"  # "us_equity" | "option"
+    created_at: datetime | None = None
     raw: dict = field(default_factory=dict)
 
 
 @dataclass
 class BrokerPosition:
     """Unified position — covers IBKR Position and Alpaca position dict."""
+
     symbol: str
-    qty: int                    # positive = long, negative = short
+    qty: int  # positive = long, negative = short
     avg_entry_price: float
     market_value: float
     unrealized_pl: float
-    unrealized_plpc: float      # fraction, e.g. 0.05 = +5%
+    unrealized_plpc: float  # fraction, e.g. 0.05 = +5%
     asset_class: str = "us_equity"
     raw: dict = field(default_factory=dict)
 
@@ -86,8 +88,9 @@ class BrokerPosition:
 @dataclass
 class BrokerAccount:
     """Unified account summary."""
+
     account_id: str
-    equity: float               # net liquidation value
+    equity: float  # net liquidation value
     cash: float
     buying_power: float
     gross_position_value: float
@@ -98,10 +101,11 @@ class BrokerAccount:
 @dataclass
 class BrokerExecution:
     """A single fill/execution record."""
+
     execution_id: str
     order_id: str
     symbol: str
-    side: str                   # "buy" | "sell"
+    side: str  # "buy" | "sell"
     qty: int
     price: float
     timestamp: datetime
@@ -112,6 +116,7 @@ class BrokerExecution:
 @dataclass
 class BrokerBar:
     """OHLCV bar — timeframe is caller-specified."""
+
     symbol: str
     timestamp: datetime
     open: float
@@ -119,23 +124,25 @@ class BrokerBar:
     low: float
     close: float
     volume: int
-    vwap: Optional[float] = None
+    vwap: float | None = None
 
 
 @dataclass
 class BrokerQuote:
     """Best bid/ask at a point in time."""
+
     symbol: str
-    bid: Optional[float]
-    ask: Optional[float]
-    bid_size: Optional[int] = None
-    ask_size: Optional[int] = None
-    timestamp: Optional[datetime] = None
+    bid: float | None
+    ask: float | None
+    bid_size: int | None = None
+    ask_size: int | None = None
+    timestamp: datetime | None = None
 
 
 @dataclass
 class BrokerTradeTick:
     """Individual trade tick (time & sales)."""
+
     symbol: str
     price: float
     size: int
@@ -146,22 +153,24 @@ class BrokerTradeTick:
 @dataclass
 class BrokerSnapshot:
     """Full market snapshot — last price + quote + daily volume."""
+
     symbol: str
     last: float
-    bid: Optional[float]
-    ask: Optional[float]
+    bid: float | None
+    ask: float | None
     volume: int
-    spread: Optional[float] = None
-    day_open: Optional[float] = None
-    day_high: Optional[float] = None
-    day_low: Optional[float] = None
-    prev_close: Optional[float] = None
-    source: str = ""            # "alpaca" | "ibkr"
+    spread: float | None = None
+    day_open: float | None = None
+    day_high: float | None = None
+    day_low: float | None = None
+    prev_close: float | None = None
+    source: str = ""  # "alpaca" | "ibkr"
 
 
 @dataclass
 class ScannerResult:
     """Single scanner hit."""
+
     symbol: str
     rank: int = 0
     scan_type: str = ""
@@ -171,11 +180,12 @@ class ScannerResult:
 @dataclass
 class OptionContract:
     """Option contract descriptor."""
+
     underlying: str
-    contract_id: str            # IBKR: str(conId); Alpaca: contract symbol
+    contract_id: str  # IBKR: str(conId); Alpaca: contract symbol
     expiry: date
     strike: float
-    right: str                  # "C" | "P"
+    right: str  # "C" | "P"
     exchange: str = ""
     multiplier: int = 100
 
@@ -183,22 +193,25 @@ class OptionContract:
 @dataclass
 class OptionSnapshot:
     """Option quote + Greeks."""
+
     contract: OptionContract
-    last: Optional[float] = None
-    bid: Optional[float] = None
-    ask: Optional[float] = None
-    volume: Optional[int] = None
-    open_interest: Optional[int] = None
-    iv: Optional[float] = None
-    delta: Optional[float] = None
-    gamma: Optional[float] = None
-    theta: Optional[float] = None
-    vega: Optional[float] = None
+    timestamp: datetime | None = None
+    last: float | None = None
+    bid: float | None = None
+    ask: float | None = None
+    volume: int | None = None
+    open_interest: int | None = None
+    iv: float | None = None
+    delta: float | None = None
+    gamma: float | None = None
+    theta: float | None = None
+    vega: float | None = None
 
 
 @dataclass
 class PnLResult:
     """Daily P&L snapshot used by kill switch."""
+
     daily_realized_pnl: float
     daily_unrealized_pnl: float
     total_unrealized_pnl: float
@@ -206,6 +219,7 @@ class PnLResult:
 
 
 # ── Abstract base ─────────────────────────────────────────────────────────────
+
 
 class BrokerBase(abc.ABC):
     """
@@ -241,7 +255,7 @@ class BrokerBase(abc.ABC):
         qty: int,
         side: str,
         order_type: str = "market",
-        limit_price: Optional[float] = None,
+        limit_price: float | None = None,
         time_in_force: str = "day",
         **kwargs,
     ) -> BrokerOrder:
@@ -302,7 +316,7 @@ class BrokerBase(abc.ABC):
     @abc.abstractmethod
     async def get_executions(
         self,
-        since: Optional[datetime] = None,
+        since: datetime | None = None,
     ) -> list[BrokerExecution]:
         """
         Fill history.
@@ -388,9 +402,9 @@ class BrokerBase(abc.ABC):
     async def get_option_contracts(
         self,
         symbol: str,
-        expiry: Optional[date] = None,
-        right: Optional[str] = None,
-        strike_range: Optional[tuple[float, float]] = None,
+        expiry: date | None = None,
+        right: str | None = None,
+        strike_range: tuple[float, float] | None = None,
     ) -> list[OptionContract]:
         """
         Option contract definitions.
@@ -429,7 +443,7 @@ class BrokerBase(abc.ABC):
         qty: int,
         side: str,
         order_type: str = "limit",
-        limit_price: Optional[float] = None,
+        limit_price: float | None = None,
     ) -> BrokerOrder:
         """
         Place an option order.

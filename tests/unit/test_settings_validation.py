@@ -17,6 +17,7 @@ from config.settings import (
     FreshnessGateConfig,
     IBKRConfig,
     OptionEVConfig,
+    OptionExitExecutionConfig,
     OptionsConfig,
     RegimeConfig,
     RiskConfig,
@@ -153,6 +154,21 @@ class TestOptionEVConfigValidation:
             )
 
 
+class TestOptionExitExecutionConfigValidation:
+    def test_valid_defaults(self):
+        config = OptionExitExecutionConfig()
+        assert config.tight_spread_pct == 0.05
+        assert config.medium_spread_pct > config.tight_spread_pct
+        assert config.max_exit_retries >= 0
+
+    def test_invalid_spread_bucket_order_rejected(self):
+        with pytest.raises(ValidationError):
+            OptionExitExecutionConfig(
+                tight_spread_pct=0.12,
+                medium_spread_pct=0.10,
+            )
+
+
 class TestIBKRConfigValidation:
     def test_valid_defaults(self):
         config = IBKRConfig()
@@ -178,6 +194,10 @@ class TestSettingsSingleton:
         assert settings.freshness_gate.max_bars_stock >= settings.freshness_gate.max_bars_index_etf
         assert settings.sizing_cascade.confirmation_mult_bar0 <= 1.0
         assert settings.option_ev.min_ev_proxy_dollars >= 0.0
+        assert (
+            settings.option_exit_execution.medium_spread_pct
+            > settings.option_exit_execution.tight_spread_pct
+        )
 
     def test_dsn_property(self):
         config = DatabaseConfig(host="localhost", port=5432, name="test", user="u", password="p")
@@ -204,6 +224,8 @@ sizing_cascade:
   confirmation_mult_bar0: 0.6
 option_ev:
   min_ev_proxy_dollars: 7.5
+option_exit_execution:
+  passive_timeout_sec: 15
             """.strip()
         )
         (tmp_path / "settings.paper.yaml").write_text("mode: paper\n")
@@ -232,6 +254,7 @@ profiles:
         assert settings.freshness_gate.max_bars_stock == 5
         assert settings.sizing_cascade.confirmation_mult_bar0 == 0.6
         assert settings.option_ev.min_ev_proxy_dollars == 7.5
+        assert settings.option_exit_execution.passive_timeout_sec == 15
 
     def test_extra_profile_load(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         (tmp_path / "settings.base.yaml").write_text("risk:\n  max_risk_per_trade_pct: 0.01\n")

@@ -101,6 +101,27 @@ def _make_broker_order(order_id="test-order-123"):
     return mo
 
 
+def _make_option_snapshot(bid=5.00, ask=5.40, right="C"):
+    return SimpleNamespace(
+        contract=SimpleNamespace(
+            right=right,
+            strike=210.0,
+            expiry=EXPIRY_DATE,
+            exchange="alpaca",
+        ),
+        last=(bid + ask) / 2,
+        bid=bid,
+        ask=ask,
+        volume=5000,
+        open_interest=12000,
+        iv=0.30,
+        delta=0.45,
+        gamma=0.02,
+        theta=-0.08,
+        vega=0.15,
+    )
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # OptionQuote type contract
 # ─────────────────────────────────────────────────────────────────────────────
@@ -646,7 +667,9 @@ class TestOptionsExitExecution:
 
         om = OrderManager()
         mock_broker = AsyncMock(spec=AlpacaBroker)
-        mock_broker.get_option_chain = AsyncMock(return_value=[])
+        mock_broker.get_option_chain = AsyncMock(
+            return_value=[_make_option_snapshot(bid=6.40, ask=6.60)]
+        )
         mock_broker.place_option_order = AsyncMock(return_value=_make_broker_order())
 
         with (
@@ -658,6 +681,8 @@ class TestOptionsExitExecution:
             ) as mock_record,
         ):
             mock_db.fetchrow = AsyncMock(return_value=self._trade_row())
+            mock_db.fetchval = AsyncMock(return_value=91)
+            mock_db.execute = AsyncMock(return_value="UPDATE 1")
             mock_alpaca.wait_for_fill = AsyncMock(return_value=(True, 6.50))
 
             result = await om.execute_option_exit(
@@ -674,7 +699,9 @@ class TestOptionsExitExecution:
 
         om = OrderManager()
         mock_broker = AsyncMock(spec=AlpacaBroker)
-        mock_broker.get_option_chain = AsyncMock(return_value=[])
+        mock_broker.get_option_chain = AsyncMock(
+            return_value=[_make_option_snapshot(bid=6.40, ask=6.60)]
+        )
         mock_broker.place_option_order = AsyncMock(return_value=_make_broker_order())
 
         with (
@@ -684,6 +711,8 @@ class TestOptionsExitExecution:
             patch.object(om, "_record_trade_exit", new_callable=AsyncMock, return_value=False),
         ):
             mock_db.fetchrow = AsyncMock(return_value=self._trade_row())
+            mock_db.fetchval = AsyncMock(return_value=92)
+            mock_db.execute = AsyncMock(return_value="UPDATE 1")
             mock_alpaca.wait_for_fill = AsyncMock(return_value=(True, 6.50))
 
             result = await om.execute_option_exit(
@@ -701,7 +730,9 @@ class TestOptionsExitExecution:
 
         om = OrderManager()
         mock_broker = AsyncMock(spec=AlpacaBroker)
-        mock_broker.get_option_chain = AsyncMock(return_value=[])
+        mock_broker.get_option_chain = AsyncMock(
+            return_value=[_make_option_snapshot(bid=6.40, ask=6.60)]
+        )
         mock_broker.place_option_order = AsyncMock(return_value=_make_broker_order())
 
         with (
@@ -716,6 +747,8 @@ class TestOptionsExitExecution:
             ) as mock_partial,
         ):
             mock_db.fetchrow = AsyncMock(return_value=self._trade_row())
+            mock_db.fetchval = AsyncMock(return_value=93)
+            mock_db.execute = AsyncMock(return_value="UPDATE 1")
             mock_alpaca.wait_for_fill = AsyncMock(return_value=(True, 6.50))
 
             result = await om.execute_option_exit(

@@ -1,11 +1,8 @@
 """
-Order manager — places orders via IBKR with execution policy.
+Order manager — places orders via broker adapters with execution policy.
 
-Execution policy (Rule 6):
-- Spread <= 5%: marketable limit crossing the inside market
-- Spread 5-10%: passive limit at mid, 30s timeout
-- Spread > 10%: don't trade (too illiquid)
-- Partial fill + edge decays: do not complete
+Options entries already use spread-aware routing. Options exits now do too,
+while preserving immediate risk-reduction behavior for urgent exits.
 
 Usage:
     from execution.order_manager import order_manager
@@ -214,6 +211,26 @@ class FillWaitResult:
     filled_qty: int = 0
 
 
+@dataclass(frozen=True)
+class OptionExitQuoteContext:
+    """Current quote context used to plan a spread-aware option exit."""
+
+    quote: OptionQuote | None
+    freshness: str
+    age_sec: float | None
+    refresh_count: int = 0
+
+
+@dataclass(frozen=True)
+class OptionExitAttemptPlan:
+    """One step in the option exit escalation ladder."""
+
+    order_type: str  # "market" | "limit"
+    price_style: str | None  # "marketable_touch" | "passive_mid" | None
+    timeout_sec: int
+    path_label: str
+
+
 class OrderManager:
     """
     Manages order placement, fill tracking, and DB recording.
@@ -224,6 +241,277 @@ class OrderManager:
 
     def __init__(self) -> None:
         self._pending_orders: dict[int, dict] = {}  # permId -> order info
+
+    def _classify_option_exit_mode(self, *, reason: str, is_partial: bool) -> str:
+        """Map existing exit reasons into execution modes.
+
+        This intentionally reuses the current monitor/stop reasons rather than
+        introducing a new strategy layer.
+        """
+
+        normalized = str(reason or "").strip().lower()
+        urgent_markers = (
+            "stop_loss",
+            "kill_switch",
+            "stale_option_quote",
+            "remaining_dte_floor",
+            "earnings_proximity",
+            "forced_risk",
+            "risk_reduction",
+        )
+        profit_markers = (
+            "take_profit",
+            "profit_trim",
+            "post_trim_giveback",
+            "premium_profit",
+            "scale_out",
+            "trim",
+        )
+        if any(marker in normalized for marker in urgent_markers):
+            return "urgent_risk_exit"
+        if is_partial or any(marker in normalized for marker in profit_markers):
+            return "profit_harvest_exit"
+        return "normal_exit"
+
+    def _bucket_option_exit_spread(self, spread_pct: float | None) -> str:
+        cfg = settings.option_exit_execution
+        spread = float(spread_pct or 0.0)
+        if spread <= cfg.tight_spread_pct:
+            return "tight"
+        if spread <= cfg.medium_spread_pct:
+            return "medium"
+        return "wide"
+
+    def _compute_option_exit_limit_price(
+        self,
+        *,
+        price_style: str,
+        quote: OptionQuote,
+        exit_direction: Direction,
+    ) -> float:
+        if price_style == "passive_mid":
+            return round(quote.mid, 2)
+        if price_style == "marketable_touch":
+            return self._compute_limit_price(
+                action=OrderAction.MARKETABLE_LIMIT,
+                mid=quote.mid,
+                ask=quote.ask,
+                bid=quote.bid,
+                direction=exit_direction,
+            )
+        raise ValueError(f"Unsupported option exit price_style={price_style}")
+
+    def _build_option_exit_attempts(
+        self,
+        *,
+        exit_mode: str,
+        spread_bucket: str,
+    ) -> list[OptionExitAttemptPlan]:
+        cfg = settings.option_exit_execution
+        max_retries = cfg.max_exit_retries
+
+        if exit_mode == "urgent_risk_exit":
+            return [
+                OptionExitAttemptPlan(
+                    order_type="market",
+                    price_style=None,
+                    timeout_sec=cfg.marketable_timeout_sec,
+                    path_label="market",
+                )
+            ]
+
+        if exit_mode == "profit_harvest_exit":
+            attempts: list[OptionExitAttemptPlan] = []
+            if cfg.allow_profit_harvest_passive:
+                attempts.append(
+                    OptionExitAttemptPlan(
+                        order_type="limit",
+                        price_style="passive_mid",
+                        timeout_sec=cfg.passive_timeout_sec,
+                        path_label="passive_limit",
+                    )
+                )
+            else:
+                attempts.append(
+                    OptionExitAttemptPlan(
+                        order_type="limit",
+                        price_style="marketable_touch",
+                        timeout_sec=cfg.marketable_timeout_sec,
+                        path_label="marketable_limit",
+                    )
+                )
+            if max_retries >= 1:
+                attempts.append(
+                    OptionExitAttemptPlan(
+                        order_type="limit",
+                        price_style="marketable_touch",
+                        timeout_sec=cfg.passive_retry_timeout_sec,
+                        path_label="marketable_limit",
+                    )
+                )
+            return attempts
+
+        # normal_exit: preserve some price discipline, but guarantee eventual
+        # liquidation with a final market fallback when retries are exhausted.
+        attempts: list[OptionExitAttemptPlan]
+        if spread_bucket == "tight":
+            attempts = [
+                OptionExitAttemptPlan(
+                    order_type="limit",
+                    price_style="marketable_touch",
+                    timeout_sec=cfg.marketable_timeout_sec,
+                    path_label="marketable_limit",
+                )
+            ]
+        else:
+            attempts = [
+                OptionExitAttemptPlan(
+                    order_type="limit",
+                    price_style="passive_mid",
+                    timeout_sec=cfg.passive_timeout_sec,
+                    path_label="passive_limit",
+                )
+            ]
+            if max_retries >= 1:
+                attempts.append(
+                    OptionExitAttemptPlan(
+                        order_type="limit",
+                        price_style="marketable_touch",
+                        timeout_sec=cfg.passive_retry_timeout_sec,
+                        path_label="marketable_limit",
+                    )
+                )
+        if max_retries >= 1:
+            attempts.append(
+                OptionExitAttemptPlan(
+                    order_type="market",
+                    price_style=None,
+                    timeout_sec=cfg.passive_retry_timeout_sec,
+                    path_label="market",
+                )
+            )
+        return attempts
+
+    def _build_option_exit_quote(
+        self,
+        *,
+        ticker: str,
+        option_type: str,
+        strike: float,
+        expiry: date,
+        snapshot,
+        fetched_at: datetime,
+    ) -> OptionQuote | None:
+        bid = float(snapshot.bid or 0.0)
+        ask = float(snapshot.ask or 0.0)
+        if bid <= 0 or ask <= 0 or ask < bid:
+            return None
+
+        available_greeks = tuple(
+            greek
+            for greek, value in (
+                ("delta", snapshot.delta),
+                ("gamma", snapshot.gamma),
+                ("theta", snapshot.theta),
+                ("vega", snapshot.vega),
+            )
+            if value is not None
+        )
+        snapshot_time = getattr(snapshot, "timestamp", None) or fetched_at
+        return OptionQuote(
+            instrument_id=0,
+            ticker=ticker,
+            snapshot_time=snapshot_time,
+            expiry=expiry,
+            strike=strike,
+            option_type=OptionType.CALL if option_type in ("call", "c") else OptionType.PUT,
+            bid=bid,
+            ask=ask,
+            mid=round((bid + ask) / 2, 4),
+            last=float(snapshot.last) if snapshot.last is not None else None,
+            volume=int(snapshot.volume or 0),
+            open_interest=int(snapshot.open_interest or 0),
+            implied_vol=float(snapshot.iv or 0.0),
+            delta=float(snapshot.delta or 0.0),
+            gamma=float(snapshot.gamma or 0.0),
+            theta=float(snapshot.theta or 0.0),
+            vega=float(snapshot.vega or 0.0),
+            underlying_price=0.0,
+            available_greeks=available_greeks,
+            source=getattr(snapshot.contract, "exchange", "") or "broker",
+        )
+
+    async def _load_option_exit_quote_context(
+        self,
+        *,
+        ticker: str,
+        option_type: str,
+        strike: float,
+        expiry: date,
+        allow_refresh: bool,
+    ) -> OptionExitQuoteContext:
+        attempts = 2 if allow_refresh else 1
+        cfg = settings.option_exit_execution
+        last_age: float | None = None
+
+        for refresh_count in range(attempts):
+            fetched_at = datetime.now(UTC)
+            try:
+                snapshots = await execution_broker.get_option_chain(ticker)
+            except Exception as exc:
+                logger.warning(
+                    "Failed to fetch option chain for exit quote %s exp=%s strike=%s: %s",
+                    ticker,
+                    expiry,
+                    strike,
+                    exc,
+                )
+                snapshots = []
+
+            matching_snapshot = None
+            right = "C" if option_type in ("call", "c") else "P"
+            for snap in snapshots or []:
+                contract = snap.contract
+                if (
+                    contract.right.upper() == right
+                    and contract.expiry == expiry
+                    and abs(float(contract.strike) - strike) < 0.01
+                ):
+                    matching_snapshot = snap
+                    break
+
+            if matching_snapshot is None:
+                continue
+
+            quote = self._build_option_exit_quote(
+                ticker=ticker,
+                option_type=option_type,
+                strike=strike,
+                expiry=expiry,
+                snapshot=matching_snapshot,
+                fetched_at=fetched_at,
+            )
+            if quote is None:
+                continue
+
+            age_sec = max(0.0, (datetime.now(UTC) - quote.snapshot_time).total_seconds())
+            last_age = age_sec
+            if age_sec <= cfg.stale_quote_max_age_sec:
+                freshness = "refreshed" if refresh_count > 0 else "fresh"
+                return OptionExitQuoteContext(
+                    quote=quote,
+                    freshness=freshness,
+                    age_sec=age_sec,
+                    refresh_count=refresh_count,
+                )
+
+        freshness = "stale" if last_age is not None else "missing"
+        return OptionExitQuoteContext(
+            quote=None,
+            freshness=freshness,
+            age_sec=last_age,
+            refresh_count=max(0, attempts - 1),
+        )
 
     def _determine_action(self, spread_pct: float) -> OrderAction:
         """Determine execution action based on bid-ask spread percentage."""
@@ -1260,6 +1548,8 @@ class OrderManager:
 
             right = "C" if option_type in ("call", "C") else "P"
             side = "sell" if direction == "long" else "buy"
+            exit_direction = Direction.SHORT if side == "sell" else Direction.LONG
+            exit_mode = self._classify_option_exit_mode(reason=reason, is_partial=is_partial)
 
             from datetime import date as date_t
 
@@ -1268,65 +1558,241 @@ class OrderManager:
             else:
                 expiry_date = expiry  # already a date
 
-            # Get current mid price for slippage calc
-            snapshots = await execution_broker.get_option_chain(ticker)
-            current_mid = float(row["entry_price"])  # fallback
-            for snap in snapshots or []:
-                c = snap.contract
-                if (
-                    c.right.upper() == right
-                    and abs(c.strike - strike) < 0.01
-                    and c.expiry == expiry_date
-                ):
-                    if snap.bid and snap.ask:
-                        current_mid = (snap.bid + snap.ask) / 2
-                    break
-
-            broker_order = await execution_broker.place_option_order(
-                symbol=ticker,
-                right=right,
-                expiry=expiry_date,
+            quote_context = await self._load_option_exit_quote_context(
+                ticker=ticker,
+                option_type=option_type,
                 strike=strike,
-                qty=contracts,
-                side=side,
-                order_type="market",
-                limit_price=None,
+                expiry=expiry_date,
+                allow_refresh=exit_mode != "urgent_risk_exit",
             )
-            order_id = broker_order.order_id
+            current_quote = quote_context.quote
+            current_mid = (
+                float(current_quote.mid)
+                if current_quote is not None
+                else float(row["entry_price"] or 0.0)
+            )
+            spread_bucket = (
+                self._bucket_option_exit_spread(current_quote.spread_pct)
+                if current_quote is not None
+                else "unknown"
+            )
+            attempt_plans = self._build_option_exit_attempts(
+                exit_mode=exit_mode,
+                spread_bucket=spread_bucket,
+            )
+            initial_target = None
+            if (
+                current_quote is not None
+                and attempt_plans
+                and attempt_plans[0].price_style is not None
+            ):
+                initial_target = self._compute_option_exit_limit_price(
+                    price_style=attempt_plans[0].price_style,
+                    quote=current_quote,
+                    exit_direction=exit_direction,
+                )
+            exit_attempt_payload = {
+                "reason": reason,
+                "exit_mode": exit_mode,
+                "spread_bucket": spread_bucket,
+                "quote_freshness": quote_context.freshness,
+                "quote_age_sec": quote_context.age_sec,
+                "quote_refresh_count": quote_context.refresh_count,
+                "initial_exit_price_target": initial_target,
+                "planned_exit_path": [plan.path_label for plan in attempt_plans],
+                "requested_qty": contracts,
+            }
             attempt_id = await self._create_exit_attempt(
                 trade_id=trade_id,
                 ticker=ticker,
                 asset_class="option",
                 requested_qty=contracts,
-                broker_order_id=order_id,
+                broker_order_id=None,
                 reference_price=current_mid,
                 reason=reason,
+                payload_extra=exit_attempt_payload,
             )
-            await self._publish_order_placed_event(
-                ticker=ticker,
-                side=side,
-                quantity=contracts,
-                order_type="market",
-                order_id=order_id,
-                limit_price=None,
-                action="market",
-                leg="partial_exit" if is_partial else "full_exit",
-                asset_class="option",
-                reason=reason,
-            )
-
             logger.info(
-                f"Placing option exit: {side} {contracts}x {ticker} {right} ${strike} "
-                f"(reason={reason}, trade_id={trade_id}, partial={is_partial})"
+                "Preparing option exit: %s %sx %s %s $%s "
+                "(reason=%s, trade_id=%s, partial=%s, mode=%s, spread_bucket=%s, quote=%s)",
+                side,
+                contracts,
+                ticker,
+                right,
+                strike,
+                reason,
+                trade_id,
+                is_partial,
+                exit_mode,
+                spread_bucket,
+                quote_context.freshness,
             )
 
-            if isinstance(execution_broker, AlpacaBroker):
-                filled, fill_price = await alpaca_conn.wait_for_fill(order_id, timeout_sec=60)
+            if current_quote is None and exit_mode != "urgent_risk_exit":
+                final_reason = f"no fresh option quote for {exit_mode} ({reason})"
+                await self._finalize_exit_attempt(
+                    attempt_id,
+                    trade_id=trade_id,
+                    broker_order_id=None,
+                    status="cancelled",
+                    requested_qty=contracts,
+                    filled_qty=0,
+                    fill_price=0.0,
+                    slippage=0.0,
+                    reason=final_reason,
+                    payload_extra={
+                        "escalated": False,
+                        "retry_count": 0,
+                        "timeout_count": 0,
+                        "final_execution_path": "quote_refresh_failed",
+                    },
+                )
+                return OrderResult(
+                    success=False,
+                    trade_id=trade_id,
+                    fill_price=0.0,
+                    contracts=contracts,
+                    slippage=0.0,
+                    action_taken="cancelled",
+                    reason=final_reason,
+                    requested_qty=contracts,
+                )
+
+            order_ids: list[str] = []
+            path_steps: list[str] = []
+            timeout_count = 0
+            current_spread_bucket = spread_bucket
+            current_quote_freshness = quote_context.freshness
+            retries_used = 0
+            final_fill_price = 0.0
+            final_reference_price = current_mid
+
+            index = 0
+            while index < len(attempt_plans):
+                plan = attempt_plans[index]
+
+                if plan.order_type == "limit" and current_quote is None:
+                    market_fallback_idx = next(
+                        (
+                            candidate_idx
+                            for candidate_idx in range(index, len(attempt_plans))
+                            if attempt_plans[candidate_idx].order_type == "market"
+                        ),
+                        None,
+                    )
+                    if market_fallback_idx is None:
+                        break
+                    index = market_fallback_idx
+                    plan = attempt_plans[index]
+
+                limit_price = None
+                if plan.order_type == "limit":
+                    assert current_quote is not None
+                    limit_price = self._compute_option_exit_limit_price(
+                        price_style=plan.price_style or "passive_mid",
+                        quote=current_quote,
+                        exit_direction=exit_direction,
+                    )
+                    final_reference_price = float(current_quote.mid)
+
+                broker_order = await execution_broker.place_option_order(
+                    symbol=ticker,
+                    right=right,
+                    expiry=expiry_date,
+                    strike=strike,
+                    qty=contracts,
+                    side=side,
+                    order_type=plan.order_type,
+                    limit_price=limit_price,
+                )
+                order_id = broker_order.order_id
+                order_ids.append(order_id)
+                path_steps.append(plan.path_label)
+
+                await self._publish_order_placed_event(
+                    ticker=ticker,
+                    side=side,
+                    quantity=contracts,
+                    order_type=plan.order_type,
+                    order_id=order_id,
+                    limit_price=limit_price,
+                    action=plan.path_label,
+                    leg="partial_exit" if is_partial else "full_exit",
+                    asset_class="option",
+                    reason=reason,
+                )
+
+                logger.info(
+                    "Placing option exit step %s/%s: %s %sx %s %s $%s "
+                    "@ %s%s (mode=%s reason=%s trade_id=%s)",
+                    index + 1,
+                    len(attempt_plans),
+                    side,
+                    contracts,
+                    ticker,
+                    right,
+                    strike,
+                    plan.order_type,
+                    f" limit={limit_price:.2f}" if limit_price is not None else "",
+                    exit_mode,
+                    reason,
+                    trade_id,
+                )
+
+                if isinstance(execution_broker, AlpacaBroker):
+                    filled, fill_price = await alpaca_conn.wait_for_fill(
+                        order_id,
+                        timeout_sec=plan.timeout_sec,
+                    )
+                else:
+                    filled, fill_price = True, final_reference_price
+
+                if filled:
+                    final_fill_price = fill_price
+                    break
+
+                timeout_count += 1
+                retries_used = timeout_count
+                await execution_broker.cancel_order(order_id)
+                logger.warning(
+                    "Option exit step timed out: trade_id=%s ticker=%s step=%s mode=%s",
+                    trade_id,
+                    ticker,
+                    plan.path_label,
+                    exit_mode,
+                )
+
+                if (
+                    index + 1 < len(attempt_plans)
+                    and attempt_plans[index + 1].order_type != "market"
+                ):
+                    refreshed_context = await self._load_option_exit_quote_context(
+                        ticker=ticker,
+                        option_type=option_type,
+                        strike=strike,
+                        expiry=expiry_date,
+                        allow_refresh=True,
+                    )
+                    if refreshed_context.quote is not None:
+                        current_quote = refreshed_context.quote
+                        current_spread_bucket = self._bucket_option_exit_spread(
+                            current_quote.spread_pct
+                        )
+                    else:
+                        current_quote = None
+                    current_quote_freshness = refreshed_context.freshness
+                index += 1
+
+            if final_fill_price > 0:
+                slippage = round(final_fill_price - final_reference_price, 4)
+                fill_price = final_fill_price
+                filled = True
             else:
-                filled, fill_price = True, current_mid  # IBKR path — simplified
+                fill_price = 0.0
+                slippage = 0.0
+                filled = False
 
             if filled:
-                slippage = round(fill_price - current_mid, 4)
                 realized_pnl = _realized_leg_pnl(
                     entry_price=float(row["entry_price"] or 0.0),
                     exit_price=fill_price,
@@ -1346,7 +1812,7 @@ class OrderManager:
                 # Track execution quality on exits too
                 await fill_tracker.record_fill(
                     trade_id=trade_id,
-                    expected_fill=current_mid,
+                    expected_fill=final_reference_price,
                     actual_fill=fill_price,
                 )
 
@@ -1361,6 +1827,16 @@ class OrderManager:
                         fill_price=fill_price,
                         slippage=slippage,
                         reason=f"filled but DB sync failed ({reason})",
+                        payload_extra={
+                            "exit_mode": exit_mode,
+                            "spread_bucket": current_spread_bucket,
+                            "quote_freshness": current_quote_freshness,
+                            "escalated": len(path_steps) > 1,
+                            "retry_count": retries_used,
+                            "timeout_count": timeout_count,
+                            "final_execution_path": "->".join(path_steps) or "market",
+                            "order_ids": order_ids,
+                        },
                     )
                     logger.error(
                         "Option exit filled but trade persistence failed: trade_id=%s order_id=%s reason=%s",
@@ -1374,7 +1850,7 @@ class OrderManager:
                         fill_price=fill_price,
                         contracts=contracts,
                         slippage=slippage,
-                        action_taken="market",
+                        action_taken="->".join(path_steps) or "market",
                         reason=f"exit filled but DB sync failed ({reason})",
                         broker_order_id=order_id,
                         requested_qty=contracts,
@@ -1391,6 +1867,17 @@ class OrderManager:
                     fill_price=fill_price,
                     slippage=slippage,
                     reason=f"filled ({reason})",
+                    payload_extra={
+                        "exit_mode": exit_mode,
+                        "spread_bucket": current_spread_bucket,
+                        "quote_freshness": current_quote_freshness,
+                        "quote_age_sec": quote_context.age_sec,
+                        "escalated": len(path_steps) > 1,
+                        "retry_count": retries_used,
+                        "timeout_count": timeout_count,
+                        "final_execution_path": "->".join(path_steps) or "market",
+                        "order_ids": order_ids,
+                    },
                 )
                 if isinstance(execution_broker, AlpacaBroker):
                     await self._publish_fill_received_event(
@@ -1418,7 +1905,7 @@ class OrderManager:
                     fill_price=fill_price,
                     contracts=contracts,
                     slippage=slippage,
-                    action_taken="market",
+                    action_taken="->".join(path_steps) or "market",
                     reason=f"exit filled ({reason})",
                     broker_order_id=order_id,
                     requested_qty=contracts,
@@ -1436,6 +1923,17 @@ class OrderManager:
                     fill_price=0.0,
                     slippage=0.0,
                     reason=f"exit timeout ({reason})",
+                    payload_extra={
+                        "exit_mode": exit_mode,
+                        "spread_bucket": current_spread_bucket,
+                        "quote_freshness": current_quote_freshness,
+                        "quote_age_sec": quote_context.age_sec,
+                        "escalated": len(path_steps) > 1,
+                        "retry_count": retries_used,
+                        "timeout_count": timeout_count,
+                        "final_execution_path": "->".join(path_steps) or "unfilled",
+                        "order_ids": order_ids,
+                    },
                 )
                 logger.warning(f"Option exit timeout for {ticker} trade_id={trade_id}")
                 return OrderResult(
@@ -1461,6 +1959,12 @@ class OrderManager:
                 fill_price=0.0,
                 slippage=0.0,
                 reason=f"exit error: {e}",
+                payload_extra={
+                    "exit_mode": self._classify_option_exit_mode(
+                        reason=reason, is_partial=is_partial
+                    ),
+                    "final_execution_path": "error",
+                },
             )
             logger.error(f"Option exit failed for trade_id={trade_id}: {e}", exc_info=True)
             return OrderResult(
@@ -1549,12 +2053,20 @@ class OrderManager:
         ticker: str,
         asset_class: str,
         requested_qty: int,
-        broker_order_id: str,
+        broker_order_id: str | None,
         reference_price: float | None,
         reason: str,
+        payload_extra: dict | None = None,
     ) -> int | None:
         """Best-effort order_attempts insert for broker exits."""
         try:
+            payload = {
+                "reason": reason,
+                "requested_qty": requested_qty,
+                "broker_order_id": broker_order_id,
+            }
+            if payload_extra:
+                payload.update(payload_extra)
             return await db.fetchval(
                 """
                 INSERT INTO order_attempts (
@@ -1574,13 +2086,7 @@ class OrderManager:
                 requested_qty,
                 reference_price,
                 reason,
-                json.dumps(
-                    {
-                        "reason": reason,
-                        "requested_qty": requested_qty,
-                        "broker_order_id": broker_order_id,
-                    }
-                ),
+                json.dumps(payload),
             )
         except Exception as exc:
             logger.warning(
@@ -1603,11 +2109,21 @@ class OrderManager:
         fill_price: float,
         slippage: float,
         reason: str,
+        payload_extra: dict | None = None,
     ) -> None:
         """Best-effort order_attempts update for broker exits."""
         if attempt_id is None:
             return
         try:
+            payload = {
+                "requested_qty": requested_qty,
+                "filled_qty": filled_qty,
+                "fill_price": fill_price if fill_price > 0 else None,
+                "slippage": slippage,
+                "result_reason": reason,
+            }
+            if payload_extra:
+                payload.update(payload_extra)
             await db.execute(
                 """
                 UPDATE order_attempts
@@ -1627,15 +2143,7 @@ class OrderManager:
                 filled_qty,
                 fill_price if fill_price > 0 else None,
                 reason,
-                json.dumps(
-                    {
-                        "requested_qty": requested_qty,
-                        "filled_qty": filled_qty,
-                        "fill_price": fill_price if fill_price > 0 else None,
-                        "slippage": slippage,
-                        "result_reason": reason,
-                    }
-                ),
+                json.dumps(payload),
                 datetime.now(UTC),
                 attempt_id,
             )
