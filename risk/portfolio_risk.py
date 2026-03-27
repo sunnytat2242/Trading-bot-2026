@@ -5,6 +5,9 @@ Portfolio-level risk controls (Rule 7).
 - Max 3 correlated positions (EWMA > 0.75)
 - Portfolio beta to SPY ≤ configured cap
 - Option-book concentration caps for delta / premium / vega / gamma
+- Supports two-stage option enforcement:
+  - normalized candidate precheck during signal approval
+  - exact-size recheck immediately before execution
 
 Usage:
     from risk.portfolio_risk import portfolio_risk
@@ -212,7 +215,9 @@ class PortfolioRisk:
     Portfolio-level risk manager.
 
     Enforces sector limits, correlation limits, beta cap, and option-book Greek
-    concentration caps before allowing new position entries.
+    concentration caps before allowing new position entries. For options, the
+    caller may supply either a normalized candidate exposure or the exact
+    execution-sized exposure; the same caps apply in both stages.
     """
 
     def __init__(self):
@@ -416,7 +421,8 @@ class PortfolioRisk:
             )
 
         # 0b. Option-book exposure caps — always enforce for option entries, even
-        # when aggressive paper mode relaxes sector/correlation/beta gates.
+        # when aggressive paper mode relaxes the generic sector/correlation/beta
+        # gates that are still used for both stocks and options.
         if asset_class == "option":
             if candidate_option_exposure is None:
                 if fail_closed_on_missing_option_greeks:
@@ -490,9 +496,9 @@ class PortfolioRisk:
                         candidate_option_exposure=candidate_option_exposure,
                     )
 
-        # Aggressive paper options intentionally keeps the gate broad on sector /
-        # beta / correlation / max-open constraints, but still honors duplicate
-        # ticker and option-book concentration caps above.
+        # Aggressive paper options intentionally keeps the gate broad on the
+        # generic sector / beta / correlation / max-open constraints, but still
+        # honors duplicate ticker and option-book concentration caps above.
         if is_aggressive_paper_options_mode(settings_obj=settings):
             return PortfolioCheckResult(
                 allowed=True,

@@ -172,14 +172,7 @@ async def test_scan_cycle_skips_live_execution_when_allow_execution_is_false():
             return_value=RiskState(account_value=100000.0, account_peak=100000.0)
         ),
         fetch_live_option_quote=AsyncMock(
-            return_value=SimpleNamespace(
-                ask=2.10,
-                bid=2.00,
-                volume=200,
-                open_interest=1000,
-                spread_pct=0.0476,
-                dte=21,
-            )
+            return_value=_make_option_quote(ask=2.10, bid=2.00, spread_pct=0.0476)
         ),
         logger=logger,
         et=UTC,
@@ -245,7 +238,7 @@ async def test_scan_cycle_skips_live_execution_when_allow_execution_is_false():
                     AsyncMock(return_value=SimpleNamespace(equity=100000.0)),
                 )
             )
-            stack.enter_context(
+            mock_signal_gate = stack.enter_context(
                 patch.object(
                     sc.signal_gate,
                     "evaluate",
@@ -328,7 +321,11 @@ async def test_scan_cycle_skips_live_execution_when_allow_execution_is_false():
     finally:
         sc.regime_classifier._current_regime = original_regime
 
-    deps.fetch_live_option_quote.assert_not_awaited()
+    deps.fetch_live_option_quote.assert_awaited_once()
+    gate_kwargs = mock_signal_gate.await_args.kwargs
+    assert gate_kwargs["asset_class"] == "option"
+    assert gate_kwargs["candidate_option_exposure"] is not None
+    assert gate_kwargs["candidate_option_exposure"].contracts == 1
     mock_execute.assert_not_awaited()
     mock_send_summary.assert_awaited_once()
     assert mock_send_summary.await_args.kwargs["approval_mode"] == "ai"
@@ -473,6 +470,21 @@ async def test_scan_cycle_pre_execute_hook_blocks_option_execution():
                     "check",
                     AsyncMock(
                         return_value=SimpleNamespace(allowed=True, reason="", size_multiplier=1.0)
+                    ),
+                )
+            )
+            stack.enter_context(
+                patch.object(
+                    sc.ai_verdict,
+                    "evaluate",
+                    AsyncMock(
+                        return_value=SimpleNamespace(
+                            conviction=72,
+                            recommendation="buy",
+                            cost_usd=0.001,
+                            reasoning="trend confirmed",
+                            key_risk="none",
+                        )
                     ),
                 )
             )
@@ -672,14 +684,7 @@ async def test_scan_cycle_paper_aggressive_uses_ai_verdict_in_all_modes():
             return_value=RiskState(account_value=100000.0, account_peak=100000.0)
         ),
         fetch_live_option_quote=AsyncMock(
-            return_value=SimpleNamespace(
-                ask=2.10,
-                bid=2.00,
-                volume=200,
-                open_interest=1000,
-                spread_pct=0.0476,
-                dte=21,
-            )
+            return_value=_make_option_quote(ask=2.10, bid=2.00, spread_pct=0.0476)
         ),
         logger=logger,
         et=UTC,
@@ -836,7 +841,11 @@ async def test_scan_cycle_paper_aggressive_uses_ai_verdict_in_all_modes():
     assert mock_signal_gate.await_count == len(tickers)
     deps.enrich_candidate.assert_awaited()
     mock_ai_evaluate.assert_awaited()
-    deps.fetch_live_option_quote.assert_not_awaited()  # skipped: allow_execution=False
+    assert deps.fetch_live_option_quote.await_count == len(tickers)
+    for call in mock_signal_gate.await_args_list:
+        assert call.kwargs["asset_class"] == "option"
+        assert call.kwargs["candidate_option_exposure"] is not None
+        assert call.kwargs["candidate_option_exposure"].contracts == 1
     assert mock_send_summary.await_args.kwargs["source_bucket_counts"] == {
         "top_perc_gain": len(tickers),
         "db_watchlist": 0,
@@ -901,7 +910,7 @@ async def test_scan_cycle_normalizes_option_holdings_to_underlying_slots():
         build_risk_state=AsyncMock(
             return_value=RiskState(account_value=100000.0, account_peak=100000.0, open_positions=3)
         ),
-        fetch_live_option_quote=AsyncMock(),
+        fetch_live_option_quote=AsyncMock(return_value=_make_option_quote(implied_vol=0.0)),
         logger=logger,
         et=UTC,
         allow_execution=False,
@@ -978,6 +987,13 @@ async def test_scan_cycle_normalizes_option_holdings_to_underlying_slots():
             stack.enter_context(
                 patch.object(
                     sc.execution_broker, "get_positions", AsyncMock(return_value=live_positions)
+                )
+            )
+            stack.enter_context(
+                patch.object(
+                    sc,
+                    "_build_option_exposure_portfolio_positions",
+                    AsyncMock(side_effect=lambda **kwargs: kwargs["base_positions"]),
                 )
             )
             stack.enter_context(
@@ -1224,6 +1240,21 @@ async def test_scan_cycle_skips_option_execution_when_total_premium_cap_would_be
             )
             stack.enter_context(
                 patch.object(
+                    sc.ai_verdict,
+                    "evaluate",
+                    AsyncMock(
+                        return_value=SimpleNamespace(
+                            conviction=72,
+                            recommendation="buy",
+                            cost_usd=0.001,
+                            reasoning="trend confirmed",
+                            key_risk="none",
+                        )
+                    ),
+                )
+            )
+            stack.enter_context(
+                patch.object(
                     sc.portfolio_constructor,
                     "construct",
                     AsyncMock(return_value=[allocation]),
@@ -1372,6 +1403,9 @@ async def test_scan_cycle_skips_option_execution_when_option_delta_cap_is_exceed
                 patch.object(sc, "check_stage4", return_value=(False, ["not bearish"]))
             )
             stack.enter_context(
+                patch("engine.scan_cycle._passes_freshness_gate", return_value=(True, "mocked", {}))
+            )
+            stack.enter_context(
                 patch.object(sc.execution_broker, "get_positions", AsyncMock(return_value=[]))
             )
             stack.enter_context(
@@ -1431,6 +1465,210 @@ async def test_scan_cycle_skips_option_execution_when_option_delta_cap_is_exceed
     finally:
         sc.regime_classifier._current_regime = original_regime
 
+    mock_execute.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_scan_cycle_normalized_option_precheck_passes_before_exact_size_recheck_blocks():
+    import engine.scan_cycle as sc
+
+    original_regime = sc.regime_classifier._current_regime
+
+    async def classify_side_effect(*args, **kwargs):
+        sc.regime_classifier._current_regime = Regime.TRENDING
+        return Regime.TRENDING
+
+    async def fetch_side_effect(query: str, *args):
+        if query == "SELECT ticker FROM instruments WHERE in_watchlist = true":
+            return [{"ticker": "PFE"}]
+        if query == "SELECT instrument_id, ticker, gics_sector, beta_to_spy FROM instruments":
+            return [
+                {
+                    "instrument_id": 1,
+                    "ticker": "PFE",
+                    "gics_sector": "Health Care",
+                    "beta_to_spy": 0.8,
+                }
+            ]
+        if query == "SELECT ticker, gics_sector FROM instruments":
+            return [{"ticker": "PFE", "gics_sector": "Health Care"}]
+        if "SELECT * FROM bars WHERE instrument_id = $1 AND timeframe = '1d'" in query:
+            return _make_bar_rows(args[0], 252)
+        raise AssertionError(f"Unexpected query: {query}")
+
+    logger = Mock()
+    logger.info = Mock()
+    logger.warning = Mock()
+    logger.error = Mock()
+
+    deps = ScanCycleDependencies(
+        ensure_db_ready=AsyncMock(return_value=True),
+        enrich_candidate=AsyncMock(return_value={"price": 120.0}),
+        build_risk_state=AsyncMock(
+            return_value=RiskState(account_value=100000.0, account_peak=100000.0)
+        ),
+        fetch_live_option_quote=AsyncMock(return_value=_make_option_quote(implied_vol=0.30)),
+        logger=logger,
+        et=UTC,
+        allow_execution=True,
+    )
+
+    captured_gate_kwargs: dict[str, object] = {}
+    seen_option_contracts: list[int] = []
+    captured_signal: Signal | None = None
+
+    async def construct_side_effect(approved_for_constructor, *_args, **_kwargs):
+        nonlocal captured_signal
+        captured_signal = approved_for_constructor[0][0]
+        return [
+            SimpleNamespace(
+                ticker=captured_signal.ticker,
+                signal=captured_signal,
+                ai_conviction=72,
+                allocated_risk_budget=1000.0,
+                rank_score=1.0,
+                size_multiplier=1.0,
+                reason="test allocation",
+            )
+        ]
+
+    original_evaluate = sc.signal_gate.evaluate
+
+    async def evaluate_side_effect(*args, **kwargs):
+        captured_gate_kwargs.update(kwargs)
+        return await original_evaluate(*args, **kwargs)
+
+    original_check_new_entry = sc.portfolio_risk.check_new_entry
+
+    def check_new_entry_side_effect(*args, **kwargs):
+        exposure = kwargs.get("candidate_option_exposure")
+        if kwargs.get("asset_class") == "option" and exposure is not None:
+            seen_option_contracts.append(int(exposure.contracts))
+        return original_check_new_entry(*args, **kwargs)
+
+    try:
+        with ExitStack() as stack:
+            stack.enter_context(
+                _temporary_trade_settings(trade_mode="options", options_mode="aggressive")
+            )
+            stack.enter_context(_temporary_risk_overrides(max_abs_ticker_net_delta_shares=100))
+            stack.enter_context(
+                patch.object(
+                    sc.market_data_provider,
+                    "stage0_scanner_discovery_details",
+                    AsyncMock(
+                        return_value={
+                            "tickers": ["PFE"],
+                            "source_bucket_counts": {"top_perc_gain": 1},
+                        }
+                    ),
+                )
+            )
+            stack.enter_context(
+                patch.object(
+                    sc.market_data_provider,
+                    "stage1_snapshot_scan",
+                    AsyncMock(return_value=[{"ticker": "PFE", "last": 120.0, "volume": 2_000_000}]),
+                )
+            )
+            stack.enter_context(
+                patch.object(sc.db, "fetch", AsyncMock(side_effect=fetch_side_effect))
+            )
+            stack.enter_context(patch.object(sc.db, "fetchrow", _scan_fetchrow_mock()))
+            stack.enter_context(
+                patch.object(
+                    sc.regime_classifier, "classify", AsyncMock(side_effect=classify_side_effect)
+                )
+            )
+            stack.enter_context(
+                patch.object(
+                    sc,
+                    "compute_technical_features",
+                    return_value={"atr_14": 5.0, "rsi_14": 60.0, "adx_14": 31.0},
+                )
+            )
+            stack.enter_context(patch.object(sc, "check_stage2", return_value=(True, [])))
+            stack.enter_context(
+                patch.object(sc, "check_stage4", return_value=(False, ["not bearish"]))
+            )
+            stack.enter_context(
+                patch("engine.scan_cycle._passes_freshness_gate", return_value=(True, "mocked", {}))
+            )
+            stack.enter_context(
+                patch.object(sc.execution_broker, "get_positions", AsyncMock(return_value=[]))
+            )
+            stack.enter_context(
+                patch.object(
+                    sc.execution_broker,
+                    "get_account",
+                    AsyncMock(return_value=SimpleNamespace(equity=100000.0)),
+                )
+            )
+            mock_signal_gate = stack.enter_context(
+                patch.object(
+                    sc.signal_gate,
+                    "evaluate",
+                    AsyncMock(side_effect=evaluate_side_effect),
+                )
+            )
+            stack.enter_context(
+                patch.object(
+                    sc.portfolio_risk,
+                    "check_new_entry",
+                    Mock(side_effect=check_new_entry_side_effect),
+                )
+            )
+            stack.enter_context(
+                patch.object(
+                    sc.macro_filter,
+                    "check",
+                    AsyncMock(
+                        return_value=SimpleNamespace(allowed=True, reason="", size_multiplier=1.0)
+                    ),
+                )
+            )
+            stack.enter_context(
+                patch.object(
+                    sc.portfolio_constructor,
+                    "construct",
+                    AsyncMock(side_effect=construct_side_effect),
+                )
+            )
+            stack.enter_context(
+                patch.object(
+                    sc,
+                    "calculate_position_size",
+                    return_value=SimpleNamespace(contracts=3, risk_budget=1000.0),
+                )
+            )
+            stack.enter_context(
+                patch.object(sc.monitoring_state, "start_scan_cycle", AsyncMock(return_value=123))
+            )
+            stack.enter_context(patch.object(sc.monitoring_state, "finish_scan_cycle", AsyncMock()))
+            stack.enter_context(patch.object(sc.telegram_alerter, "send_scan_summary", AsyncMock()))
+            stack.enter_context(patch.object(sc.event_bus, "publish", AsyncMock()))
+            mock_execute = stack.enter_context(
+                patch.object(sc.execution_service, "execute", AsyncMock())
+            )
+
+            await run_full_scan_cycle(deps)
+    finally:
+        sc.regime_classifier._current_regime = original_regime
+
+    mock_signal_gate.assert_awaited_once()
+    assert captured_gate_kwargs["asset_class"] == "option"
+    normalized_exposure = captured_gate_kwargs["candidate_option_exposure"]
+    assert normalized_exposure is not None
+    assert normalized_exposure.contracts == 1
+    assert normalized_exposure.signed_delta == pytest.approx(60.0)
+    assert seen_option_contracts == [1, 3]
+    assert captured_signal is not None
+    assert captured_signal.fingerprint["portfolio_greek_precheck"]["normalized_contracts"] == 1
+    assert captured_signal.fingerprint["portfolio_greek_precheck"][
+        "post_net_delta"
+    ] == pytest.approx(60.0)
+    assert "portfolio_greek_block_reason" not in captured_signal.fingerprint
+    assert deps.fetch_live_option_quote.await_count == 2
     mock_execute.assert_not_awaited()
 
 
@@ -1750,7 +1988,7 @@ async def test_scan_cycle_enrolls_missing_instrument_into_same_cycle():
         build_risk_state=AsyncMock(
             return_value=RiskState(account_value=100000.0, account_peak=100000.0)
         ),
-        fetch_live_option_quote=AsyncMock(),
+        fetch_live_option_quote=AsyncMock(return_value=_make_option_quote(implied_vol=0.0)),
         logger=logger,
         et=UTC,
         allow_execution=False,
@@ -2279,7 +2517,7 @@ async def test_scan_cycle_reports_readiness_partition_invariant():
         build_risk_state=AsyncMock(
             return_value=RiskState(account_value=100000.0, account_peak=100000.0)
         ),
-        fetch_live_option_quote=AsyncMock(),
+        fetch_live_option_quote=AsyncMock(return_value=_make_option_quote(implied_vol=0.0)),
         logger=logger,
         et=UTC,
         allow_execution=False,

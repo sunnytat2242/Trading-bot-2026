@@ -1560,7 +1560,7 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
         _estimate_live_option_premium(position) for position in live_broker_positions
     )
     portfolio_constructor.update_held_tickers(held_tickers)
-    if settings.trade_mode == "options" and deps.allow_execution:
+    if settings.trade_mode == "options":
         gate_portfolio_positions = await _build_option_exposure_portfolio_positions(
             base_positions=normalized_portfolio_positions,
             live_broker_positions=live_broker_positions,
@@ -1584,7 +1584,7 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
         candidate_option_exposure: OptionExposure | None = None
         fail_closed_on_missing_option_greeks = False
         account_value_for_gate: float | None = None
-        if settings.trade_mode == "options" and deps.allow_execution:
+        if settings.trade_mode == "options":
             gate_asset_class = "option"
             fail_closed_on_missing_option_greeks = True
             account_value_for_gate = float(risk_state.account_value or 0.0)
@@ -1594,9 +1594,11 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
             gate_option_quote = await deps.fetch_live_option_quote(sig, snapshot_price)
             if gate_option_quote is not None:
                 gate_preflight_option_quote_lookup[sig.ticker] = gate_option_quote
-                # Signal-gate portfolio risk runs before final sizing/allocation, so use
-                # a normalized 1-contract exposure here. Step 10 repeats the same check
-                # using the exact planned contract count before execution.
+                # Signal-gate portfolio risk runs before final sizing/allocation, so
+                # Step 4 uses a normalized 1-contract exposure as a cheap option-book
+                # screen even in off-hours / dry-run mode. Step 10 repeats the same
+                # portfolio-risk check with the exact planned contract count before
+                # any real execution is allowed.
                 candidate_option_exposure = _build_candidate_option_exposure(
                     signal=sig,
                     option_quote=gate_option_quote,
@@ -2278,6 +2280,10 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                     )
                     proposed_premium = contracts_for_execution * option_quote.ask * 100.0
 
+                # Step 10 is the exact-size enforcement pass for option-book risk.
+                # Rebuild exposure from the selected live quote and final planned
+                # contract count so the execution path can block concentrated trades
+                # that were intentionally allowed through the normalized Step 4 screen.
                 candidate_exposure = _build_candidate_option_exposure(
                     signal=sig,
                     option_quote=option_quote,

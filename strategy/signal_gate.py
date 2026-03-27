@@ -7,7 +7,9 @@ Every trade must pass ALL:
 - 2+ confirming indicators
 - 3:1 R/R minimum
 - Edge threshold (expected return ≥ 2x execution cost)
-- Portfolio risk checks (sector, correlation, beta)
+- Portfolio risk checks
+  - Stocks: sector / correlation / beta
+  - Options: same plus Greek-aware option-book precheck using a candidate OptionExposure
 - Risk state checks (kill switch, drawdown, PDT)
 
 Usage:
@@ -74,6 +76,10 @@ class SignalGate:
             risk_state: Current risk state snapshot.
             open_positions: List of open position dicts (for portfolio risk).
             daily_returns: Recent daily returns for correlation check.
+            asset_class: "stock" or "option" for portfolio-risk routing.
+            candidate_option_exposure: Normalized option-book precheck exposure for options.
+            account_value: Current account equity for premium/Greek concentration checks.
+            fail_closed_on_missing_option_greeks: Whether missing option Greeks block the trade.
 
         Returns:
             GateResult with pass/fail and detailed check results.
@@ -291,10 +297,10 @@ class SignalGate:
         account_value: float | None = None,
         fail_closed_on_missing_option_greeks: bool = False,
     ) -> None:
-        """Check portfolio-level risk constraints."""
+        """Check portfolio-level risk constraints for stocks and option-book exposure."""
         from risk.portfolio_risk import portfolio_risk
 
-        # Extract GICS sector from signal fingerprint or use empty
+        # Extract portfolio context from the signal fingerprint.
         gics_sector = signal.fingerprint.get("gics_sector", "") if signal.fingerprint else ""
         beta = signal.fingerprint.get("beta", 1.0) if signal.fingerprint else 1.0
 
@@ -310,6 +316,8 @@ class SignalGate:
         )
 
         if asset_class == "option":
+            # Persist a compact audit snapshot on the signal so later stages can
+            # explain what the normalized precheck saw before final sizing.
             current_snapshot = result.portfolio_greek_snapshot
             post_snapshot = result.post_trade_portfolio_greek_snapshot or current_snapshot
             fingerprint = signal.fingerprint or {}
