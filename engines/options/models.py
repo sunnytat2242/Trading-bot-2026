@@ -119,6 +119,7 @@ class OptionCandidate:
     underlying_price: float
     score: float
     reasons: list[str] = field(default_factory=list)
+    metrics: dict[str, float] = field(default_factory=dict)
 
     @property
     def spread_pct(self) -> float:
@@ -210,6 +211,7 @@ def build_signal_from_candidate(
             "option_volume": candidate.snapshot.volume or 0,
             "delta": candidate.snapshot.delta,
             "iv": candidate.snapshot.iv,
+            **candidate.metrics,
         },
         signal_time=datetime.now(UTC),
         thesis_direction=thesis_direction,

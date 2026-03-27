@@ -520,6 +520,55 @@ class SizingCascadeConfig(BaseModel):
     model_config = {"frozen": False}
 
 
+class OptionEVConfig(BaseModel):
+    """Soft expected-value heuristics for contract ranking and final vetoing."""
+
+    first_target_atr_multiple: float = Field(default=1.0, gt=0.0, le=5.0)
+    min_expected_move_pct: float = Field(default=0.01, gt=0.0, le=0.10)
+    atr_lookback: int = Field(default=14, ge=2, le=50)
+    min_delta_for_move_value: float = Field(default=0.25, gt=0.0, le=1.0)
+
+    ranking_base_score_weight: float = Field(default=0.55, ge=0.0, le=1.0)
+    ranking_theta_weight: float = Field(default=0.15, ge=0.0, le=1.0)
+    ranking_spread_weight: float = Field(default=0.30, ge=0.0, le=1.0)
+    ranking_iv_weight: float = Field(default=0.20, ge=0.0, le=1.0)
+    ranking_move_weight: float = Field(default=0.25, ge=0.0, le=1.0)
+    ranking_term_structure_weight: float = Field(default=0.10, ge=0.0, le=1.0)
+
+    theta_burden_bad: float = Field(default=0.35, gt=0.0)
+    spread_tax_bad: float = Field(default=0.12, gt=0.0, le=1.0)
+    iv_richness_bad: float = Field(default=0.75, gt=0.0)
+    premium_to_move_bad: float = Field(default=4.0, gt=0.0)
+    term_structure_penalty_bad: float = Field(default=0.25, gt=0.0)
+    term_structure_strike_band_pct: float = Field(default=0.03, gt=0.0, le=0.20)
+    term_structure_grace_ratio: float = Field(default=0.05, ge=0.0, le=1.0)
+
+    theta_hold_days_short_dte: float = Field(default=2.0, gt=0.0, le=10.0)
+    theta_hold_days_long_dte: float = Field(default=3.0, gt=0.0, le=20.0)
+    short_dte_threshold: int = Field(default=10, ge=1, le=60)
+    iv_richness_penalty_weight: float = Field(default=0.20, ge=0.0, le=2.0)
+    min_ev_proxy_dollars: float = Field(default=5.0, ge=0.0)
+    min_ev_proxy_premium_ratio: float = Field(default=0.02, ge=0.0, le=5.0)
+
+    model_config = {"frozen": False}
+
+    @model_validator(mode="after")
+    def validate_weights(self):
+        base = self.ranking_base_score_weight
+        if base > 1.0:
+            raise ValueError("ranking_base_score_weight must be <= 1.0")
+        component_sum = (
+            self.ranking_theta_weight
+            + self.ranking_spread_weight
+            + self.ranking_iv_weight
+            + self.ranking_move_weight
+            + self.ranking_term_structure_weight
+        )
+        if component_sum <= 0.0:
+            raise ValueError("at least one option EV ranking component weight must be > 0")
+        return self
+
+
 class SchedulerConfig(BaseModel):
     pre_market_start: str = "07:30"
     trading_start_buffer_min: int = Field(default=5, ge=1)
@@ -595,6 +644,7 @@ class Settings:
         self.reversal = ReversalConfig(**raw.get("reversal", {}))
         self.freshness_gate = FreshnessGateConfig(**raw.get("freshness_gate", {}))
         self.sizing_cascade = SizingCascadeConfig(**raw.get("sizing_cascade", {}))
+        self.option_ev = OptionEVConfig(**raw.get("option_ev", {}))
 
     @property
     def is_live(self) -> bool:
@@ -633,6 +683,7 @@ class Settings:
             ("reversal", self.reversal),
             ("freshness_gate", self.freshness_gate),
             ("sizing_cascade", self.sizing_cascade),
+            ("option_ev", self.option_ev),
         ]
         for section_name, config in sections:
             if isinstance(config, BaseModel):

@@ -16,6 +16,7 @@ from config.settings import (
     DatabaseConfig,
     FreshnessGateConfig,
     IBKRConfig,
+    OptionEVConfig,
     OptionsConfig,
     RegimeConfig,
     RiskConfig,
@@ -134,6 +135,24 @@ class TestSizingCascadeConfigValidation:
             SizingCascadeConfig(confirmation_mult_bar0=1.2)
 
 
+class TestOptionEVConfigValidation:
+    def test_valid_defaults(self):
+        config = OptionEVConfig()
+        assert config.first_target_atr_multiple == 1.0
+        assert config.min_ev_proxy_dollars >= 0.0
+        assert config.ranking_base_score_weight <= 1.0
+
+    def test_invalid_component_weights_rejected(self):
+        with pytest.raises(ValidationError):
+            OptionEVConfig(
+                ranking_theta_weight=0.0,
+                ranking_spread_weight=0.0,
+                ranking_iv_weight=0.0,
+                ranking_move_weight=0.0,
+                ranking_term_structure_weight=0.0,
+            )
+
+
 class TestIBKRConfigValidation:
     def test_valid_defaults(self):
         config = IBKRConfig()
@@ -158,6 +177,7 @@ class TestSettingsSingleton:
         assert settings.active_profiles == ["paper", "alpaca-options"]
         assert settings.freshness_gate.max_bars_stock >= settings.freshness_gate.max_bars_index_etf
         assert settings.sizing_cascade.confirmation_mult_bar0 <= 1.0
+        assert settings.option_ev.min_ev_proxy_dollars >= 0.0
 
     def test_dsn_property(self):
         config = DatabaseConfig(host="localhost", port=5432, name="test", user="u", password="p")
@@ -182,6 +202,8 @@ freshness_gate:
   max_bars_index_etf: 3
 sizing_cascade:
   confirmation_mult_bar0: 0.6
+option_ev:
+  min_ev_proxy_dollars: 7.5
             """.strip()
         )
         (tmp_path / "settings.paper.yaml").write_text("mode: paper\n")
@@ -209,6 +231,7 @@ profiles:
         assert settings.options.options_mode == "aggressive"
         assert settings.freshness_gate.max_bars_stock == 5
         assert settings.sizing_cascade.confirmation_mult_bar0 == 0.6
+        assert settings.option_ev.min_ev_proxy_dollars == 7.5
 
     def test_extra_profile_load(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         (tmp_path / "settings.base.yaml").write_text("risk:\n  max_risk_per_trade_pct: 0.01\n")

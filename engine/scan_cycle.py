@@ -29,7 +29,15 @@ from data.market import market_data_provider
 from db.connection import db
 from engines.options.direction import DirectionEngine
 from engines.options.models import INDEX_ETF_TICKERS, MEGA_CAP_TICKERS, FilterThresholds, MarketBias
-from engines.options.scanning import compute_hv as _compute_hv
+from engines.options.scanning import (
+    compute_hv as _compute_hv,
+)
+from engines.options.scanning import (
+    compute_option_economics_metrics as _compute_option_economics_metrics,
+)
+from engines.options.scanning import (
+    veto_reason_for_option_economics as _veto_reason_for_option_economics,
+)
 from execution.models import ExecutionIntent
 from execution.pyramid_manager import pyramid_manager
 from execution.reconciliation import broker_identity
@@ -776,6 +784,32 @@ def _build_candidate_option_exposure(
         position_sign=(1 if signal.direction == Direction.LONG else -1),
         missing_fields=tuple(missing_fields),
     )
+
+
+def _record_option_economics_metrics(
+    signal: Signal, metrics: dict[str, float], *, veto_reason: str | None = None
+) -> None:
+    """Persist option-economics telemetry onto the signal fingerprint."""
+    fingerprint = signal.fingerprint or {}
+    signal.fingerprint = fingerprint
+    for key in (
+        "theta_burden",
+        "spread_tax",
+        "iv_richness_soft_penalty",
+        "premium_to_move_ratio",
+        "expected_underlying_move",
+        "expected_option_gain_dollars",
+        "spread_cost_dollars",
+        "theta_decay_dollars",
+        "iv_richness_penalty_dollars",
+        "ev_proxy",
+        "ev_proxy_ratio",
+        "term_structure_penalty",
+    ):
+        if key in metrics:
+            fingerprint[key] = float(metrics[key])
+    if veto_reason is not None:
+        fingerprint["ev_veto_reason"] = veto_reason
 
 
 def _open_position_from_option_exposure(
@@ -2279,6 +2313,31 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                         premium_headroom,
                     )
                     proposed_premium = contracts_for_execution * option_quote.ask * 100.0
+
+                _sig_features_now = _features_lookup.get(sig.ticker, {}) or {}
+                option_economics = _compute_option_economics_metrics(
+                    ask=float(option_quote.ask or 0.0),
+                    bid=float(option_quote.bid or 0.0),
+                    dte=int(option_quote.dte),
+                    implied_vol=float(getattr(option_quote, "implied_vol", 0.0) or 0.0),
+                    hv_20=float(sig.fingerprint.get("hv_20", 0.0) or 0.0),
+                    delta=float(getattr(option_quote, "delta", 0.0) or 0.0),
+                    gamma=float(getattr(option_quote, "gamma", 0.0) or 0.0),
+                    theta=float(getattr(option_quote, "theta", 0.0) or 0.0),
+                    underlying_price=float(
+                        getattr(option_quote, "underlying_price", current_price) or current_price
+                    ),
+                    atr_14=(
+                        float(_sig_features_now.get("atr_14", 0.0) or 0.0)
+                        if _sig_features_now
+                        else 0.0
+                    ),
+                )
+                ev_veto_reason = _veto_reason_for_option_economics(option_economics)
+                _record_option_economics_metrics(sig, option_economics, veto_reason=ev_veto_reason)
+                if ev_veto_reason is not None:
+                    logger.info("  SKIP %s: %s", sig.ticker, ev_veto_reason)
+                    continue
 
                 # Step 10 is the exact-size enforcement pass for option-book risk.
                 # Rebuild exposure from the selected live quote and final planned

@@ -99,6 +99,22 @@ class ExecutionService:
             if intent.signal.ml_confidence is not None
             else None,
         }
+        if intent.signal.fingerprint:
+            option_economics = {
+                key: intent.signal.fingerprint[key]
+                for key in (
+                    "theta_burden",
+                    "spread_tax",
+                    "iv_richness_soft_penalty",
+                    "premium_to_move_ratio",
+                    "ev_proxy",
+                    "ev_proxy_ratio",
+                    "ev_veto_reason",
+                )
+                if key in intent.signal.fingerprint
+            }
+            if option_economics:
+                payload["option_economics"] = option_economics
         if intent.option_quote is not None:
             payload["quote"] = {
                 "expiry": intent.option_quote.expiry.isoformat()

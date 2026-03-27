@@ -94,9 +94,20 @@ async def test_insert_attempt_payload_includes_strategy_and_contract_context(mon
     settings.trade_mode = "options"
     settings.options.options_mode = "aggressive"
     try:
+        signal = _make_signal()
+        signal.fingerprint.update(
+            {
+                "theta_burden": 0.22,
+                "spread_tax": 0.03,
+                "iv_richness_soft_penalty": 0.18,
+                "premium_to_move_ratio": 1.7,
+                "ev_proxy": 42.0,
+                "ev_proxy_ratio": 0.13,
+            }
+        )
         attempt_id = await svc._insert_attempt(
             ExecutionIntent(
-                signal=_make_signal(),
+                signal=signal,
                 asset_class="option",
                 quantity=2,
                 current_price=157.04,
@@ -135,6 +146,42 @@ async def test_insert_attempt_payload_includes_strategy_and_contract_context(mon
     assert payload["portfolio_greek_snapshot"]["gross_premium"] == 2200.0
     assert payload["candidate_option_exposure"]["gross_premium"] == 624.0
     assert payload["post_trade_portfolio_greek_snapshot"]["net_delta"] == 232.0
+    assert payload["option_economics"]["theta_burden"] == 0.22
+    assert payload["option_economics"]["ev_proxy"] == 42.0
+
+
+@pytest.mark.asyncio
+async def test_insert_attempt_payload_keeps_stock_path_unchanged(monkeypatch):
+    svc = ExecutionService()
+    captured = {}
+
+    async def fake_fetchval(query, *args):
+        captured["query"] = query
+        captured["args"] = args
+        return 21
+
+    monkeypatch.setattr("execution.service.db.fetchval", fake_fetchval)
+
+    signal = _make_signal()
+    attempt_id = await svc._insert_attempt(
+        ExecutionIntent(
+            signal=signal,
+            asset_class="stock",
+            quantity=25,
+            current_price=157.04,
+            risk_budget=1000.0,
+            ai_conviction=70,
+            allocation_reason="stock-check",
+            leg="stock_entry",
+        )
+    )
+
+    assert attempt_id == 21
+    payload = json.loads(captured["args"][6])
+    assert payload["option_type"] == "call"
+    assert payload["allocation_reason"] == "stock-check"
+    assert "quote" not in payload
+    assert "option_economics" not in payload
 
 
 @pytest.mark.asyncio

@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import UTC, date, datetime, timedelta
 from unittest.mock import AsyncMock
 
+from config.settings import settings
 from core.models import OptionType
 from data.brokers.base import BrokerBar, BrokerSnapshot, OptionContract, OptionSnapshot
 from engines.options.direction import DirectionEngine
@@ -143,13 +144,90 @@ async def test_scan_filter_engine_keeps_only_liquid_put_contracts():
             ),
         ]
     )
-    engine = ScanFilterEngine(broker)
+    engine = ScanFilterEngine(broker, thresholds=FilterThresholds(max_iv_over_hv=0.0))
     direction = DirectionDecision(bias=MarketBias.BEARISH, confidence=0.9, reasons=["market weak"])
 
     result = await engine.scan(["NVDA"], direction)
 
     assert len(result.candidates) == 1
     assert result.candidates[0].contract.contract_id == "NVDA260417P00115000"
+
+
+async def test_scan_filter_engine_reranks_accepted_contracts_by_option_economics():
+    broker = AsyncMock()
+    broker.get_snapshots = AsyncMock(
+        return_value={
+            "NVDA": BrokerSnapshot(
+                symbol="NVDA",
+                last=120.0,
+                bid=119.9,
+                ask=120.1,
+                volume=2_000_000,
+                prev_close=118.0,
+            ),
+        }
+    )
+    broker.get_bars = AsyncMock(
+        return_value=[_make_bar("NVDA", 100 + i * 0.6, 60 - i) for i in range(60)]
+    )
+    broker.get_option_chain = AsyncMock(
+        return_value=[
+            OptionSnapshot(
+                contract=OptionContract(
+                    underlying="NVDA",
+                    contract_id="NVDA260417C00120000",
+                    expiry=date.today() + timedelta(days=14),
+                    strike=120.0,
+                    right="C",
+                ),
+                bid=5.50,
+                ask=6.00,
+                volume=500,
+                open_interest=3_500,
+                iv=0.40,
+                delta=0.40,
+                theta=-0.18,
+            ),
+            OptionSnapshot(
+                contract=OptionContract(
+                    underlying="NVDA",
+                    contract_id="NVDA260417C00125000",
+                    expiry=date.today() + timedelta(days=14),
+                    strike=125.0,
+                    right="C",
+                ),
+                bid=2.90,
+                ask=3.00,
+                volume=180,
+                open_interest=800,
+                iv=0.25,
+                delta=0.46,
+                theta=-0.05,
+            ),
+        ]
+    )
+    engine = ScanFilterEngine(broker, thresholds=FilterThresholds(max_iv_over_hv=0.0))
+    direction = DirectionDecision(
+        bias=MarketBias.BULLISH, confidence=0.9, reasons=["market strong"]
+    )
+
+    original_min_ev = settings.option_ev.min_ev_proxy_dollars
+    original_min_ratio = settings.option_ev.min_ev_proxy_premium_ratio
+    settings.option_ev.min_ev_proxy_dollars = 0.0
+    settings.option_ev.min_ev_proxy_premium_ratio = 0.0
+    try:
+        result = await engine.scan(["NVDA"], direction)
+    finally:
+        settings.option_ev.min_ev_proxy_dollars = original_min_ev
+        settings.option_ev.min_ev_proxy_premium_ratio = original_min_ratio
+
+    assert len(result.candidates) == 2
+    assert result.candidates[0].contract.contract_id == "NVDA260417C00125000"
+    assert result.candidates[0].score > result.candidates[1].score
+    assert (
+        result.candidates[0].metrics["premium_to_move_ratio"]
+        < result.candidates[1].metrics["premium_to_move_ratio"]
+    )
 
 
 async def test_scan_filter_engine_rejects_calls_when_underlying_setup_is_weak():

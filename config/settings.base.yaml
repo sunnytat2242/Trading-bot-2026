@@ -294,3 +294,30 @@ sizing_cascade:
   confirmation_mult_bar0: 0.5    # 50% size on same-bar entry (bars_since_event == 0)
   confirmation_mult_bar1: 0.75   # 25% reduction on next-bar entry (bars_since_event == 1)
   htf_bias_penalty: 0.80         # 20% penalty when price is on wrong side of SMA-50
+
+# ---- Option EV Heuristics ----
+# Soft economics layer for ranking acceptable contracts and vetoing poor premium buys.
+option_ev:
+  first_target_atr_multiple: 1.0
+  min_expected_move_pct: 0.01
+  atr_lookback: 14
+  min_delta_for_move_value: 0.25
+  ranking_base_score_weight: 0.55
+  ranking_theta_weight: 0.15
+  ranking_spread_weight: 0.30
+  ranking_iv_weight: 0.20
+  ranking_move_weight: 0.25
+  ranking_term_structure_weight: 0.10
+  theta_burden_bad: 0.35
+  spread_tax_bad: 0.12
+  iv_richness_bad: 0.75
+  premium_to_move_bad: 4.0
+  term_structure_penalty_bad: 0.25
+  term_structure_strike_band_pct: 0.03
+  term_structure_grace_ratio: 0.05
+  theta_hold_days_short_dte: 2.0
+  theta_hold_days_long_dte: 3.0
+  short_dte_threshold: 10
+  iv_richness_penalty_weight: 0.20
+  min_ev_proxy_dollars: 5.0
+  min_ev_proxy_premium_ratio: 0.02
