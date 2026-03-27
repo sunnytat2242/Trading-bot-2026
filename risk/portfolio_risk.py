@@ -3,8 +3,8 @@ Portfolio-level risk controls (Rule 7).
 
 - Max 2 positions per GICS sector
 - Max 3 correlated positions (EWMA > 0.75)
-- Portfolio beta to SPY ≤ 2.0 net equivalent
-- 10-day EWMA correlation matrix
+- Portfolio beta to SPY ≤ configured cap
+- Option-book concentration caps for delta / premium / vega / gamma
 
 Usage:
     from risk.portfolio_risk import portfolio_risk
@@ -14,12 +14,14 @@ from __future__ import annotations
 
 import logging
 import math
+from collections import defaultdict
 from dataclasses import dataclass, field
-from typing import Optional
+from datetime import UTC, date, datetime, timedelta
 
 import numpy as np
 
 from config.settings import settings
+from core.models import OptionExposure, PortfolioGreekSnapshot
 from strategy.options_policy import is_aggressive_paper_options_mode, resolve_options_policy
 
 logger = logging.getLogger(__name__)
@@ -40,24 +42,135 @@ def resolve_active_portfolio_limits() -> tuple[int, int, float]:
     return max_open, max_sector, beta_cap
 
 
+def required_option_greek_fields() -> tuple[str, ...]:
+    """Return the Greek fields required for the currently enabled option caps."""
+    fields = ["delta"]
+    if (
+        settings.risk.max_gross_vega_dollars_per_iv_point > 0
+        or settings.risk.max_ticker_gross_vega_dollars_per_iv_point > 0
+    ):
+        fields.append("vega")
+    if settings.risk.max_gross_gamma_1pct_dollars > 0:
+        fields.append("gamma")
+    return tuple(fields)
+
+
+def build_option_exposure(
+    *,
+    ticker: str,
+    expiry: date,
+    contracts: int,
+    entry_price: float,
+    underlying_price: float,
+    delta: float | None,
+    gamma: float | None,
+    theta: float | None,
+    vega: float | None,
+    position_sign: int = 1,
+    missing_fields: tuple[str, ...] = (),
+) -> OptionExposure:
+    """Build a normalized per-position option exposure record."""
+    signed_contracts = abs(int(contracts)) * (1 if position_sign >= 0 else -1)
+    delta_value = float(delta or 0.0)
+    gamma_value = float(gamma or 0.0)
+    theta_value = float(theta or 0.0)
+    vega_value = float(vega or 0.0)
+    gross_premium = abs(int(contracts)) * 100.0 * max(float(entry_price or 0.0), 0.0)
+    signed_delta = signed_contracts * 100.0 * delta_value
+    signed_gamma = signed_contracts * 100.0 * gamma_value
+    signed_theta = signed_contracts * 100.0 * theta_value
+    signed_vega = signed_contracts * 100.0 * vega_value
+    dollar_gamma_1pct = signed_gamma * max(float(underlying_price or 0.0), 0.0) * 0.01
+    return OptionExposure(
+        ticker=ticker,
+        expiry=expiry,
+        contracts=signed_contracts,
+        entry_price=float(entry_price or 0.0),
+        underlying_price=float(underlying_price or 0.0),
+        signed_delta=signed_delta,
+        signed_gamma=signed_gamma,
+        signed_theta=signed_theta,
+        signed_vega=signed_vega,
+        gross_premium=gross_premium,
+        dollar_gamma_1pct=dollar_gamma_1pct,
+        missing_fields=tuple(sorted(set(missing_fields))),
+    )
+
+
+def build_portfolio_greek_snapshot(
+    exposures: list[OptionExposure],
+    *,
+    as_of: date | None = None,
+    missing_positions: list[str] | None = None,
+    required_fields: tuple[str, ...] | None = None,
+) -> PortfolioGreekSnapshot:
+    """Aggregate an option-book Greek snapshot from position-level exposures."""
+    as_of = as_of or datetime.now(UTC).date()
+    missing_positions = missing_positions or []
+    required_fields = required_fields or required_option_greek_fields()
+
+    ticker_net_delta: dict[str, float] = defaultdict(float)
+    ticker_gross_vega: dict[str, float] = defaultdict(float)
+    ticker_gross_premium: dict[str, float] = defaultdict(float)
+    expiry_gross_premium: dict[str, float] = defaultdict(float)
+
+    snapshot = PortfolioGreekSnapshot(
+        required_greek_fields=required_fields,
+        missing_positions=list(missing_positions),
+    )
+
+    front_week_cutoff = as_of + timedelta(days=7)
+    for exposure in exposures:
+        snapshot.net_delta += exposure.signed_delta
+        snapshot.gross_delta += abs(exposure.signed_delta)
+        snapshot.gross_vega += abs(exposure.signed_vega)
+        snapshot.gross_gamma_1pct += abs(exposure.dollar_gamma_1pct)
+        snapshot.gross_theta += abs(exposure.signed_theta)
+        snapshot.gross_premium += exposure.gross_premium
+
+        ticker_net_delta[exposure.ticker] += exposure.signed_delta
+        ticker_gross_vega[exposure.ticker] += abs(exposure.signed_vega)
+        ticker_gross_premium[exposure.ticker] += exposure.gross_premium
+
+        expiry_key = exposure.expiry.isoformat()
+        expiry_gross_premium[expiry_key] += exposure.gross_premium
+        if exposure.expiry <= front_week_cutoff:
+            snapshot.front_week_gross_premium += exposure.gross_premium
+
+    snapshot.ticker_net_delta = dict(ticker_net_delta)
+    snapshot.ticker_gross_vega = dict(ticker_gross_vega)
+    snapshot.ticker_gross_premium = dict(ticker_gross_premium)
+    snapshot.expiry_gross_premium = dict(expiry_gross_premium)
+    return snapshot
+
+
 @dataclass
 class OpenPosition:
     """Minimal position info needed for portfolio risk checks."""
+
     ticker: str
     gics_sector: str
     beta: float
     contracts: int
-    daily_returns: Optional[list[float]] = None  # recent daily returns for correlation
+    daily_returns: list[float] | None = None  # recent daily returns for correlation
+    asset_class: str = "us_equity"
+    option_exposures: list[OptionExposure] = field(default_factory=list)
+    option_greeks_complete: bool = True
+    option_greeks_missing_symbols: list[str] = field(default_factory=list)
 
 
 @dataclass
 class PortfolioCheckResult:
     """Result of portfolio risk check for a new entry."""
+
     allowed: bool
     reason: str
     sector_count: int = 0
     max_correlation: float = 0.0
     portfolio_beta: float = 0.0
+    portfolio_greek_snapshot: PortfolioGreekSnapshot | None = None
+    post_trade_portfolio_greek_snapshot: PortfolioGreekSnapshot | None = None
+    candidate_option_exposure: OptionExposure | None = None
 
 
 def _ewma_correlation(returns_a: list[float], returns_b: list[float], span: int = 10) -> float:
@@ -98,8 +211,8 @@ class PortfolioRisk:
     """
     Portfolio-level risk manager.
 
-    Enforces sector limits, correlation limits, and portfolio beta cap
-    before allowing new position entries.
+    Enforces sector limits, correlation limits, beta cap, and option-book Greek
+    concentration caps before allowing new position entries.
     """
 
     def __init__(self):
@@ -108,7 +221,7 @@ class PortfolioRisk:
     def update_positions(self, positions: list[OpenPosition]) -> None:
         """Replace the current position list (called on fill events)."""
         self.open_positions = positions
-        logger.debug(f"Portfolio risk updated: {len(positions)} open positions")
+        logger.debug("Portfolio risk updated: %s open positions", len(positions))
 
     def add_position(self, position: OpenPosition) -> None:
         """Add a single position after a fill."""
@@ -133,9 +246,26 @@ class PortfolioRisk:
         """
         return sum(abs(p.beta) for p in self.open_positions)
 
+    def get_portfolio_greek_snapshot(self, *, as_of: date | None = None) -> PortfolioGreekSnapshot:
+        """Aggregate the current option-book Greek snapshot from tracked open positions."""
+        exposures: list[OptionExposure] = []
+        missing_positions: list[str] = []
+        for position in self.open_positions:
+            exposures.extend(position.option_exposures)
+            if not position.option_greeks_complete:
+                missing_positions.extend(
+                    position.option_greeks_missing_symbols or [position.ticker]
+                )
+        return build_portfolio_greek_snapshot(
+            exposures,
+            as_of=as_of,
+            missing_positions=missing_positions,
+            required_fields=required_option_greek_fields(),
+        )
+
     def get_max_correlation(
         self, new_returns: list[float], span: int = None
-    ) -> tuple[float, Optional[str]]:
+    ) -> tuple[float, str | None]:
         """
         Find the maximum EWMA correlation between a new candidate and all
         open positions.
@@ -169,45 +299,206 @@ class PortfolioRisk:
                 b = self.open_positions[j]
                 if a.daily_returns and b.daily_returns:
                     corr = _ewma_correlation(
-                        a.daily_returns, b.daily_returns,
-                        settings.risk.correlation_lookback_days,
+                        a.daily_returns, b.daily_returns, settings.risk.correlation_lookback_days
                     )
                     if abs(corr) > threshold:
                         count += 1
 
         return count
 
+    def _check_option_exposure_caps(
+        self,
+        *,
+        account_value: float,
+        candidate_exposure: OptionExposure,
+        post_snapshot: PortfolioGreekSnapshot,
+    ) -> str | None:
+        """Return a blocking reason when the option-book caps are exceeded."""
+        risk_cfg = settings.risk
+        ticker = candidate_exposure.ticker
+        expiry_key = candidate_exposure.expiry.isoformat()
+
+        if abs(post_snapshot.net_delta) > risk_cfg.max_abs_portfolio_net_delta_shares:
+            return (
+                f"portfolio option net delta {post_snapshot.net_delta:.0f} exceeds cap "
+                f"{risk_cfg.max_abs_portfolio_net_delta_shares:.0f}"
+            )
+        ticker_net_delta = abs(post_snapshot.ticker_net_delta.get(ticker, 0.0))
+        if ticker_net_delta > risk_cfg.max_abs_ticker_net_delta_shares:
+            return (
+                f"{ticker} option net delta {ticker_net_delta:.0f} exceeds per-ticker cap "
+                f"{risk_cfg.max_abs_ticker_net_delta_shares:.0f}"
+            )
+
+        gross_premium_cap = account_value * risk_cfg.max_gross_premium_pct_equity
+        if post_snapshot.gross_premium > gross_premium_cap:
+            return (
+                f"gross premium ${post_snapshot.gross_premium:.0f} exceeds cap "
+                f"${gross_premium_cap:.0f}"
+            )
+
+        ticker_gross_premium_cap = account_value * risk_cfg.max_ticker_gross_premium_pct_equity
+        ticker_gross_premium = post_snapshot.ticker_gross_premium.get(ticker, 0.0)
+        if ticker_gross_premium > ticker_gross_premium_cap:
+            return (
+                f"{ticker} gross premium ${ticker_gross_premium:.0f} exceeds per-ticker cap "
+                f"${ticker_gross_premium_cap:.0f}"
+            )
+
+        single_expiry_cap = account_value * risk_cfg.max_single_expiry_premium_pct_equity
+        expiry_gross_premium = post_snapshot.expiry_gross_premium.get(expiry_key, 0.0)
+        if expiry_gross_premium > single_expiry_cap:
+            return (
+                f"expiry {expiry_key} gross premium ${expiry_gross_premium:.0f} exceeds cap "
+                f"${single_expiry_cap:.0f}"
+            )
+
+        front_week_cap = account_value * risk_cfg.max_front_week_premium_pct_equity
+        if post_snapshot.front_week_gross_premium > front_week_cap:
+            return (
+                f"front-week gross premium ${post_snapshot.front_week_gross_premium:.0f} exceeds cap "
+                f"${front_week_cap:.0f}"
+            )
+
+        if risk_cfg.max_gross_vega_dollars_per_iv_point > 0:
+            if post_snapshot.gross_vega > risk_cfg.max_gross_vega_dollars_per_iv_point:
+                return (
+                    f"gross vega {post_snapshot.gross_vega:.0f} exceeds cap "
+                    f"{risk_cfg.max_gross_vega_dollars_per_iv_point:.0f}"
+                )
+        if risk_cfg.max_ticker_gross_vega_dollars_per_iv_point > 0:
+            ticker_gross_vega = post_snapshot.ticker_gross_vega.get(ticker, 0.0)
+            if ticker_gross_vega > risk_cfg.max_ticker_gross_vega_dollars_per_iv_point:
+                return (
+                    f"{ticker} gross vega {ticker_gross_vega:.0f} exceeds per-ticker cap "
+                    f"{risk_cfg.max_ticker_gross_vega_dollars_per_iv_point:.0f}"
+                )
+        if risk_cfg.max_gross_gamma_1pct_dollars > 0:
+            if post_snapshot.gross_gamma_1pct > risk_cfg.max_gross_gamma_1pct_dollars:
+                return (
+                    f"gross gamma 1pct ${post_snapshot.gross_gamma_1pct:.0f} exceeds cap "
+                    f"${risk_cfg.max_gross_gamma_1pct_dollars:.0f}"
+                )
+
+        return None
+
     def check_new_entry(
         self,
         ticker: str,
         gics_sector: str,
         beta: float,
-        daily_returns: Optional[list[float]] = None,
+        daily_returns: list[float] | None = None,
+        *,
+        asset_class: str = "us_equity",
+        candidate_option_exposure: OptionExposure | None = None,
+        account_value: float | None = None,
+        fail_closed_on_missing_option_greeks: bool = False,
     ) -> PortfolioCheckResult:
         """
         Check if a new position entry is allowed by portfolio constraints.
 
         Returns PortfolioCheckResult with allowed=True/False and reason.
         """
+        sector_count = self.get_sector_count(gics_sector)
+        current_beta = self.get_portfolio_beta()
+        current_greek_snapshot = self.get_portfolio_greek_snapshot()
+
         # 0. Duplicate ticker — never open a second position in the same name
         if any(p.ticker == ticker for p in self.open_positions):
             return PortfolioCheckResult(
                 allowed=False,
                 reason=f"duplicate ticker: {ticker} already open",
-                sector_count=self.get_sector_count(gics_sector),
-                portfolio_beta=self.get_portfolio_beta(),
+                sector_count=sector_count,
+                portfolio_beta=current_beta,
+                portfolio_greek_snapshot=current_greek_snapshot,
+                candidate_option_exposure=candidate_option_exposure,
             )
 
-        # Aggressive paper options intentionally keeps the gate broad.
-        # We still let later allocation / premium checks shape the book,
-        # but we do not want beta/correlation/sector to suppress fresh ideas
-        # before they can even reach selection.
+        # 0b. Option-book exposure caps — always enforce for option entries, even
+        # when aggressive paper mode relaxes sector/correlation/beta gates.
+        if asset_class == "option":
+            if candidate_option_exposure is None:
+                if fail_closed_on_missing_option_greeks:
+                    return PortfolioCheckResult(
+                        allowed=False,
+                        reason=f"missing option exposure for {ticker} candidate",
+                        sector_count=sector_count,
+                        portfolio_beta=current_beta,
+                        portfolio_greek_snapshot=current_greek_snapshot,
+                    )
+            else:
+                required_fields = current_greek_snapshot.required_greek_fields
+                missing_candidate_fields = [
+                    field
+                    for field in required_fields
+                    if field in candidate_option_exposure.missing_fields
+                ]
+                if fail_closed_on_missing_option_greeks and (
+                    current_greek_snapshot.missing_positions or missing_candidate_fields
+                ):
+                    missing_parts = []
+                    if current_greek_snapshot.missing_positions:
+                        missing_parts.append(
+                            "open book missing Greeks for "
+                            + ", ".join(sorted(current_greek_snapshot.missing_positions))
+                        )
+                    if missing_candidate_fields:
+                        missing_parts.append(
+                            f"candidate missing Greeks ({', '.join(sorted(missing_candidate_fields))})"
+                        )
+                    return PortfolioCheckResult(
+                        allowed=False,
+                        reason="; ".join(missing_parts),
+                        sector_count=sector_count,
+                        portfolio_beta=current_beta,
+                        portfolio_greek_snapshot=current_greek_snapshot,
+                        candidate_option_exposure=candidate_option_exposure,
+                    )
+                if account_value is None or account_value <= 0:
+                    return PortfolioCheckResult(
+                        allowed=False,
+                        reason="missing account value for option portfolio exposure check",
+                        sector_count=sector_count,
+                        portfolio_beta=current_beta,
+                        portfolio_greek_snapshot=current_greek_snapshot,
+                        candidate_option_exposure=candidate_option_exposure,
+                    )
+
+                current_exposures: list[OptionExposure] = []
+                for position in self.open_positions:
+                    current_exposures.extend(position.option_exposures)
+                post_snapshot = build_portfolio_greek_snapshot(
+                    current_exposures + [candidate_option_exposure],
+                    missing_positions=list(current_greek_snapshot.missing_positions),
+                    required_fields=required_fields,
+                )
+                exposure_block = self._check_option_exposure_caps(
+                    account_value=float(account_value),
+                    candidate_exposure=candidate_option_exposure,
+                    post_snapshot=post_snapshot,
+                )
+                if exposure_block is not None:
+                    return PortfolioCheckResult(
+                        allowed=False,
+                        reason=f"option exposure: {exposure_block}",
+                        sector_count=sector_count,
+                        portfolio_beta=current_beta,
+                        portfolio_greek_snapshot=current_greek_snapshot,
+                        post_trade_portfolio_greek_snapshot=post_snapshot,
+                        candidate_option_exposure=candidate_option_exposure,
+                    )
+
+        # Aggressive paper options intentionally keeps the gate broad on sector /
+        # beta / correlation / max-open constraints, but still honors duplicate
+        # ticker and option-book concentration caps above.
         if is_aggressive_paper_options_mode(settings_obj=settings):
             return PortfolioCheckResult(
                 allowed=True,
                 reason="ok_aggressive_paper_options",
-                sector_count=self.get_sector_count(gics_sector),
-                portfolio_beta=self.get_portfolio_beta(),
+                sector_count=sector_count,
+                portfolio_beta=current_beta,
+                portfolio_greek_snapshot=current_greek_snapshot,
+                candidate_option_exposure=candidate_option_exposure,
             )
 
         # 1. Max open positions
@@ -216,18 +507,21 @@ class PortfolioRisk:
             return PortfolioCheckResult(
                 allowed=False,
                 reason=f"max open positions ({max_pos}) reached",
-                sector_count=self.get_sector_count(gics_sector),
-                portfolio_beta=self.get_portfolio_beta(),
+                sector_count=sector_count,
+                portfolio_beta=current_beta,
+                portfolio_greek_snapshot=current_greek_snapshot,
+                candidate_option_exposure=candidate_option_exposure,
             )
 
         # 2. Sector limit
-        sector_count = self.get_sector_count(gics_sector)
         if sector_count >= max_sector:
             return PortfolioCheckResult(
                 allowed=False,
                 reason=f"sector '{gics_sector}' at limit ({sector_count}/{max_sector})",
                 sector_count=sector_count,
-                portfolio_beta=self.get_portfolio_beta(),
+                portfolio_beta=current_beta,
+                portfolio_greek_snapshot=current_greek_snapshot,
+                candidate_option_exposure=candidate_option_exposure,
             )
 
         # 3. Correlation check
@@ -239,26 +533,27 @@ class PortfolioRisk:
                 return PortfolioCheckResult(
                     allowed=False,
                     reason=(
-                        f"correlation {max_corr:.2f} with {corr_ticker} "
-                        f"exceeds threshold {threshold}"
+                        f"correlation {max_corr:.2f} with {corr_ticker} exceeds threshold {threshold}"
                     ),
                     sector_count=sector_count,
                     max_correlation=max_corr,
-                    portfolio_beta=self.get_portfolio_beta(),
+                    portfolio_beta=current_beta,
+                    portfolio_greek_snapshot=current_greek_snapshot,
+                    candidate_option_exposure=candidate_option_exposure,
                 )
 
         # 4. Portfolio beta cap
-        current_beta = self.get_portfolio_beta()
         if current_beta + abs(beta) > beta_cap:
             return PortfolioCheckResult(
                 allowed=False,
                 reason=(
-                    f"portfolio beta {current_beta:.2f} + {abs(beta):.2f} "
-                    f"would exceed cap {beta_cap}"
+                    f"portfolio beta {current_beta:.2f} + {abs(beta):.2f} would exceed cap {beta_cap}"
                 ),
                 sector_count=sector_count,
                 max_correlation=max_corr,
                 portfolio_beta=current_beta,
+                portfolio_greek_snapshot=current_greek_snapshot,
+                candidate_option_exposure=candidate_option_exposure,
             )
 
         return PortfolioCheckResult(
@@ -267,6 +562,8 @@ class PortfolioRisk:
             sector_count=sector_count,
             max_correlation=max_corr,
             portfolio_beta=current_beta,
+            portfolio_greek_snapshot=current_greek_snapshot,
+            candidate_option_exposure=candidate_option_exposure,
         )
 
 

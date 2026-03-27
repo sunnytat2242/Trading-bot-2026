@@ -54,6 +54,15 @@ risk:
   correlation_lookback_days: 10
   portfolio_beta_cap: 5.0
   max_premium_at_risk_pct: 0.15
+  max_abs_portfolio_net_delta_shares: 1000
+  max_abs_ticker_net_delta_shares: 500
+  max_gross_premium_pct_equity: 0.15
+  max_ticker_gross_premium_pct_equity: 0.06
+  max_single_expiry_premium_pct_equity: 0.10
+  max_front_week_premium_pct_equity: 0.08
+  max_gross_vega_dollars_per_iv_point: 3000
+  max_ticker_gross_vega_dollars_per_iv_point: 1500
+  max_gross_gamma_1pct_dollars: 2000
   max_daily_slippage_pct: 0.005
   pdt_limit: 3
   account_min_for_no_pdt: 25000

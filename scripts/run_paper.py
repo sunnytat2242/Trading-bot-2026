@@ -1391,6 +1391,16 @@ def _build_option_quote_from_snapshot(
 
     option_type = OptionType.CALL if right == "C" else OptionType.PUT
     mid = (bid + ask) / 2.0
+    available_greeks = tuple(
+        greek
+        for greek, raw in (
+            ("delta", snapshot.delta),
+            ("gamma", snapshot.gamma),
+            ("theta", snapshot.theta),
+            ("vega", snapshot.vega),
+        )
+        if raw is not None
+    )
     return OptionQuote(
         instrument_id=signal.instrument_id,
         ticker=signal.ticker,
@@ -1410,6 +1420,7 @@ def _build_option_quote_from_snapshot(
         theta=float(snapshot.theta or 0.0),
         vega=float(snapshot.vega or 0.0),
         underlying_price=current_price,
+        available_greeks=available_greeks,
         source=f"{_BROKER_NAME}_option_chain",
     )
 

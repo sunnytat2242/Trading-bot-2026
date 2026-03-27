@@ -26,6 +26,18 @@ def _temporary_trade_settings(*, trade_mode: str, options_mode: str):
         settings.options.options_mode = original_options_mode
 
 
+@contextmanager
+def _temporary_risk_overrides(**overrides):
+    originals = {key: getattr(settings.risk, key) for key in overrides}
+    for key, value in overrides.items():
+        setattr(settings.risk, key, value)
+    try:
+        yield
+    finally:
+        for key, value in originals.items():
+            setattr(settings.risk, key, value)
+
+
 def _make_bar_rows(instrument_id: int, count: int) -> list[dict]:
     start = datetime.now(UTC) - timedelta(days=count)
     rows: list[dict] = []
@@ -1216,6 +1228,186 @@ async def test_scan_cycle_skips_option_execution_when_total_premium_cap_would_be
             stack.enter_context(patch.object(sc.telegram_alerter, "send_scan_summary", AsyncMock()))
             stack.enter_context(patch.object(sc.event_bus, "publish", AsyncMock()))
             stack.enter_context(patch.object(sc.portfolio_risk, "update_positions", Mock()))
+            mock_execute = stack.enter_context(
+                patch.object(sc.execution_service, "execute", AsyncMock())
+            )
+
+            await run_full_scan_cycle(deps)
+    finally:
+        sc.regime_classifier._current_regime = original_regime
+
+    mock_execute.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_scan_cycle_skips_option_execution_when_option_delta_cap_is_exceeded():
+    import engine.scan_cycle as sc
+
+    original_regime = sc.regime_classifier._current_regime
+
+    async def classify_side_effect(*args, **kwargs):
+        sc.regime_classifier._current_regime = Regime.TRENDING
+        return Regime.TRENDING
+
+    async def fetch_side_effect(query: str, *args):
+        if query == "SELECT ticker FROM instruments WHERE in_watchlist = true":
+            return [{"ticker": "PFE"}]
+        if query == "SELECT instrument_id, ticker, gics_sector, beta_to_spy FROM instruments":
+            return [
+                {
+                    "instrument_id": 1,
+                    "ticker": "PFE",
+                    "gics_sector": "Health Care",
+                    "beta_to_spy": 0.8,
+                }
+            ]
+        if query == "SELECT ticker, gics_sector FROM instruments":
+            return [{"ticker": "PFE", "gics_sector": "Health Care"}]
+        if "SELECT * FROM bars WHERE instrument_id = $1 AND timeframe = '1d'" in query:
+            return _make_bar_rows(args[0], 252)
+        raise AssertionError(f"Unexpected query: {query}")
+
+    logger = Mock()
+    logger.info = Mock()
+    logger.warning = Mock()
+    logger.error = Mock()
+
+    deps = ScanCycleDependencies(
+        ensure_db_ready=AsyncMock(return_value=True),
+        enrich_candidate=AsyncMock(return_value={"price": 120.0}),
+        build_risk_state=AsyncMock(
+            return_value=RiskState(account_value=100000.0, account_peak=100000.0)
+        ),
+        fetch_live_option_quote=AsyncMock(
+            return_value=SimpleNamespace(
+                ask=5.00,
+                bid=4.90,
+                volume=200,
+                open_interest=1000,
+                spread_pct=0.02,
+                dte=21,
+                implied_vol=0.30,
+                expiry=datetime.now(UTC).date() + timedelta(days=21),
+                delta=0.60,
+                gamma=0.02,
+                theta=-0.05,
+                vega=0.10,
+                underlying_price=120.0,
+                available_greeks=("delta", "gamma", "theta", "vega"),
+            )
+        ),
+        logger=logger,
+        et=UTC,
+        allow_execution=True,
+    )
+
+    allocation = SimpleNamespace(
+        ticker="PFE",
+        signal=_make_signal("PFE"),
+        ai_conviction=72,
+        allocated_risk_budget=1000.0,
+        rank_score=1.0,
+        size_multiplier=1.0,
+        reason="test allocation",
+    )
+
+    try:
+        with ExitStack() as stack:
+            stack.enter_context(
+                _temporary_trade_settings(trade_mode="options", options_mode="aggressive")
+            )
+            stack.enter_context(_temporary_risk_overrides(max_abs_ticker_net_delta_shares=50))
+            stack.enter_context(
+                patch.object(
+                    sc.market_data_provider,
+                    "stage0_scanner_discovery_details",
+                    AsyncMock(
+                        return_value={
+                            "tickers": ["PFE"],
+                            "source_bucket_counts": {"top_perc_gain": 1},
+                        }
+                    ),
+                )
+            )
+            stack.enter_context(
+                patch.object(
+                    sc.market_data_provider,
+                    "stage1_snapshot_scan",
+                    AsyncMock(return_value=[{"ticker": "PFE", "last": 120.0, "volume": 2_000_000}]),
+                )
+            )
+            stack.enter_context(
+                patch.object(sc.db, "fetch", AsyncMock(side_effect=fetch_side_effect))
+            )
+            stack.enter_context(patch.object(sc.db, "fetchrow", _scan_fetchrow_mock()))
+            stack.enter_context(
+                patch.object(
+                    sc.regime_classifier, "classify", AsyncMock(side_effect=classify_side_effect)
+                )
+            )
+            stack.enter_context(
+                patch.object(
+                    sc,
+                    "compute_technical_features",
+                    return_value={"atr_14": 5.0, "rsi_14": 60.0, "adx_14": 31.0},
+                )
+            )
+            stack.enter_context(patch.object(sc, "check_stage2", return_value=(True, [])))
+            stack.enter_context(
+                patch.object(sc, "check_stage4", return_value=(False, ["not bearish"]))
+            )
+            stack.enter_context(
+                patch.object(sc.execution_broker, "get_positions", AsyncMock(return_value=[]))
+            )
+            stack.enter_context(
+                patch.object(
+                    sc.execution_broker,
+                    "get_account",
+                    AsyncMock(return_value=SimpleNamespace(equity=100000.0)),
+                )
+            )
+            stack.enter_context(
+                patch.object(
+                    sc.signal_gate,
+                    "evaluate",
+                    AsyncMock(
+                        return_value=SimpleNamespace(
+                            passed=True,
+                            checks_passed=["minervini_stage2", "rr_ratio (2.0:1)"],
+                            checks_failed=[],
+                        )
+                    ),
+                )
+            )
+            stack.enter_context(
+                patch.object(
+                    sc.macro_filter,
+                    "check",
+                    AsyncMock(
+                        return_value=SimpleNamespace(allowed=True, reason="", size_multiplier=1.0)
+                    ),
+                )
+            )
+            stack.enter_context(
+                patch.object(
+                    sc.portfolio_constructor,
+                    "construct",
+                    AsyncMock(return_value=[allocation]),
+                )
+            )
+            stack.enter_context(
+                patch.object(
+                    sc,
+                    "calculate_position_size",
+                    return_value=SimpleNamespace(contracts=1, risk_budget=1000.0),
+                )
+            )
+            stack.enter_context(
+                patch.object(sc.monitoring_state, "start_scan_cycle", AsyncMock(return_value=123))
+            )
+            stack.enter_context(patch.object(sc.monitoring_state, "finish_scan_cycle", AsyncMock()))
+            stack.enter_context(patch.object(sc.telegram_alerter, "send_scan_summary", AsyncMock()))
+            stack.enter_context(patch.object(sc.event_bus, "publish", AsyncMock()))
             mock_execute = stack.enter_context(
                 patch.object(sc.execution_service, "execute", AsyncMock())
             )

@@ -124,6 +124,7 @@ class OptionQuote:
     vega: float = 0.0
     iv_rank: float = 0.0  # 0–100 percentile
     underlying_price: float = 0.0
+    available_greeks: tuple[str, ...] = ("delta", "gamma", "theta", "vega")
     source: str = "ibkr"
 
     @property
@@ -226,6 +227,43 @@ class Signal:
     def resolved_thesis_direction(self) -> Direction:
         """Underlying thesis direction; falls back to position side for legacy callers."""
         return self.thesis_direction or self.direction
+
+
+@dataclass
+class OptionExposure:
+    """Per-position options exposure used for portfolio-level concentration checks."""
+
+    ticker: str
+    expiry: date
+    contracts: int
+    entry_price: float
+    underlying_price: float
+    signed_delta: float
+    signed_gamma: float
+    signed_theta: float
+    signed_vega: float
+    gross_premium: float
+    dollar_gamma_1pct: float
+    missing_fields: tuple[str, ...] = ()
+
+
+@dataclass
+class PortfolioGreekSnapshot:
+    """Aggregate option-book exposure at one point in time."""
+
+    net_delta: float = 0.0
+    gross_delta: float = 0.0
+    gross_vega: float = 0.0
+    gross_gamma_1pct: float = 0.0
+    gross_theta: float = 0.0
+    gross_premium: float = 0.0
+    front_week_gross_premium: float = 0.0
+    ticker_net_delta: dict[str, float] = field(default_factory=dict)
+    ticker_gross_vega: dict[str, float] = field(default_factory=dict)
+    ticker_gross_premium: dict[str, float] = field(default_factory=dict)
+    expiry_gross_premium: dict[str, float] = field(default_factory=dict)
+    missing_positions: list[str] = field(default_factory=list)
+    required_greek_fields: tuple[str, ...] = ()
 
 
 @dataclass

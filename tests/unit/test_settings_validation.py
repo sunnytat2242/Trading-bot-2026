@@ -29,6 +29,8 @@ class TestRiskConfigValidation:
         config = RiskConfig()
         assert config.max_risk_per_trade_pct == 0.10
         assert config.daily_loss_cap_pct == 0.015
+        assert config.max_abs_portfolio_net_delta_shares > 0
+        assert config.max_gross_premium_pct_equity > 0
 
     def test_negative_loss_cap_rejected(self):
         with pytest.raises(ValidationError):

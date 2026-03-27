@@ -1,13 +1,20 @@
 from __future__ import annotations
 
 import json
-from datetime import date, datetime, timezone
-from decimal import Decimal
+from datetime import UTC, date, datetime
 
 import pytest
 
 from config.settings import settings
-from core.models import Direction, OptionQuote, OptionType, Regime, Signal
+from core.models import (
+    Direction,
+    OptionExposure,
+    OptionQuote,
+    OptionType,
+    PortfolioGreekSnapshot,
+    Regime,
+    Signal,
+)
 from execution.models import ExecutionIntent
 from execution.order_manager import OrderResult
 from execution.service import ExecutionService
@@ -30,7 +37,7 @@ def _make_signal() -> Signal:
         alpha_score=0.7,
         regime=Regime.HIGH_VOL,
         fingerprint={"setup": "unit-test"},
-        signal_time=datetime.now(timezone.utc),
+        signal_time=datetime.now(UTC),
     )
 
 
@@ -38,7 +45,7 @@ def _make_option_quote() -> OptionQuote:
     return OptionQuote(
         instrument_id=1,
         ticker="XOM",
-        snapshot_time=datetime.now(timezone.utc),
+        snapshot_time=datetime.now(UTC),
         expiry=date(2026, 3, 27),
         strike=157.5,
         option_type=OptionType.CALL,
@@ -49,6 +56,22 @@ def _make_option_quote() -> OptionQuote:
         open_interest=1200,
         delta=0.46,
         underlying_price=157.04,
+    )
+
+
+def _make_candidate_exposure() -> OptionExposure:
+    return OptionExposure(
+        ticker="XOM",
+        expiry=date(2026, 3, 27),
+        contracts=2,
+        entry_price=3.12,
+        underlying_price=157.04,
+        signed_delta=92.0,
+        signed_gamma=4.0,
+        signed_theta=-16.0,
+        signed_vega=24.0,
+        gross_premium=624.0,
+        dollar_gamma_1pct=6.2816,
     )
 
 
@@ -82,6 +105,17 @@ async def test_insert_attempt_payload_includes_strategy_and_contract_context(mon
                 ai_conviction=72,
                 allocation_reason="ranked",
                 leg="entry_1",
+                portfolio_greek_snapshot=PortfolioGreekSnapshot(
+                    net_delta=140.0,
+                    gross_delta=180.0,
+                    gross_premium=2200.0,
+                ),
+                candidate_option_exposure=_make_candidate_exposure(),
+                post_trade_portfolio_greek_snapshot=PortfolioGreekSnapshot(
+                    net_delta=232.0,
+                    gross_delta=272.0,
+                    gross_premium=2824.0,
+                ),
             )
         )
     finally:
@@ -98,6 +132,9 @@ async def test_insert_attempt_payload_includes_strategy_and_contract_context(mon
     assert payload["quote"]["strike"] == 157.5
     assert payload["quote"]["delta"] == 0.46
     assert payload["quote"]["spread_pct"] == pytest.approx((3.12 - 3.10) / 3.11)
+    assert payload["portfolio_greek_snapshot"]["gross_premium"] == 2200.0
+    assert payload["candidate_option_exposure"]["gross_premium"] == 624.0
+    assert payload["post_trade_portfolio_greek_snapshot"]["net_delta"] == 232.0
 
 
 @pytest.mark.asyncio

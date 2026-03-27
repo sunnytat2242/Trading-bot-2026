@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import json
 import logging
-from datetime import datetime, timezone
+from dataclasses import asdict, is_dataclass
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import Any
 
@@ -89,14 +90,20 @@ class ExecutionService:
             "strike": intent.signal.strike,
             "expiry": intent.signal.expiry.isoformat() if intent.signal.expiry else None,
             "trade_mode": settings.trade_mode,
-            "options_mode": settings.options.options_mode if settings.trade_mode == "options" else None,
+            "options_mode": settings.options.options_mode
+            if settings.trade_mode == "options"
+            else None,
             "runtime_mode": settings.mode,
             "regime": intent.signal.regime.value if intent.signal.regime else None,
-            "ml_confidence": float(intent.signal.ml_confidence) if intent.signal.ml_confidence is not None else None,
+            "ml_confidence": float(intent.signal.ml_confidence)
+            if intent.signal.ml_confidence is not None
+            else None,
         }
         if intent.option_quote is not None:
             payload["quote"] = {
-                "expiry": intent.option_quote.expiry.isoformat() if intent.option_quote.expiry else None,
+                "expiry": intent.option_quote.expiry.isoformat()
+                if intent.option_quote.expiry
+                else None,
                 "strike": intent.option_quote.strike,
                 "bid": intent.option_quote.bid,
                 "ask": intent.option_quote.ask,
@@ -107,6 +114,18 @@ class ExecutionService:
                 "dte": intent.option_quote.dte,
                 "spread_pct": intent.option_quote.spread_pct,
             }
+        if intent.portfolio_greek_snapshot is not None:
+            payload["portfolio_greek_snapshot"] = _serialize_dataclass(
+                intent.portfolio_greek_snapshot
+            )
+        if intent.candidate_option_exposure is not None:
+            payload["candidate_option_exposure"] = _serialize_dataclass(
+                intent.candidate_option_exposure
+            )
+        if intent.post_trade_portfolio_greek_snapshot is not None:
+            payload["post_trade_portfolio_greek_snapshot"] = _serialize_dataclass(
+                intent.post_trade_portfolio_greek_snapshot
+            )
         return payload
 
     async def _finalize_attempt(
@@ -114,8 +133,10 @@ class ExecutionService:
         attempt_id: int,
         result: OrderResult,
     ) -> None:
-        status = "filled" if result.success else (
-            "cancelled" if result.action_taken == "cancelled" else "failed"
+        status = (
+            "filled"
+            if result.success
+            else ("cancelled" if result.action_taken == "cancelled" else "failed")
         )
         await db.execute(
             """
@@ -136,17 +157,20 @@ class ExecutionService:
             result.filled_qty,
             result.fill_price if result.fill_price > 0 else None,
             result.reason,
-            json.dumps({
-                "success": result.success,
-                "action_taken": result.action_taken,
-                "result_reason": result.reason,
-                "requested_qty": result.requested_qty,
-                "filled_qty": result.filled_qty,
-                "fill_price": result.fill_price if result.fill_price > 0 else None,
-                "slippage": result.slippage,
-                "broker_order_id": result.broker_order_id,
-            }, default=_json_default),
-            datetime.now(timezone.utc),
+            json.dumps(
+                {
+                    "success": result.success,
+                    "action_taken": result.action_taken,
+                    "result_reason": result.reason,
+                    "requested_qty": result.requested_qty,
+                    "filled_qty": result.filled_qty,
+                    "fill_price": result.fill_price if result.fill_price > 0 else None,
+                    "slippage": result.slippage,
+                    "broker_order_id": result.broker_order_id,
+                },
+                default=_json_default,
+            ),
+            datetime.now(UTC),
             attempt_id,
         )
 
@@ -196,6 +220,21 @@ execution_service = ExecutionService()
 def _json_default(value: Any) -> Any:
     if isinstance(value, Decimal):
         return float(value)
+    if isinstance(value, date):
+        return value.isoformat()
     if isinstance(value, datetime):
         return value.isoformat()
     return value
+
+
+def _serialize_dataclass(value: Any) -> Any:
+    if not is_dataclass(value):
+        return value
+    payload = asdict(value)
+    for key, raw in list(payload.items()):
+        if isinstance(raw, date):
+            payload[key] = raw.isoformat()
+            continue
+        if isinstance(raw, datetime):
+            payload[key] = raw.isoformat()
+    return payload

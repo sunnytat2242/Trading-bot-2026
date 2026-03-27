@@ -5,7 +5,7 @@ import logging
 import math
 import re
 import time
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -13,7 +13,16 @@ from datetime import UTC, datetime, timedelta
 from config.settings import settings
 from core.clock import market_clock
 from core.events import EventType, event_bus
-from core.models import Bar, Direction, OptionQuote, OptionType, Regime, Signal, Timeframe
+from core.models import (
+    Bar,
+    Direction,
+    OptionExposure,
+    OptionQuote,
+    OptionType,
+    Regime,
+    Signal,
+    Timeframe,
+)
 from data.execution import execution_broker
 from data.historical import backfill
 from data.market import market_data_provider
@@ -29,7 +38,12 @@ from execution.stop_manager import stop_manager
 from features.technical import compute_technical_features
 from monitoring.service_health import monitoring_state
 from monitoring.telegram_alerts import telegram_alerter
-from risk.portfolio_risk import OpenPosition, portfolio_risk
+from risk.portfolio_risk import (
+    OpenPosition,
+    build_option_exposure,
+    portfolio_risk,
+    required_option_greek_fields,
+)
 from risk.position_sizer import calculate_position_size, max_premium_check
 from strategy.ai_verdict import AIVerdictResult, ai_verdict, is_ai_trade_approved
 from strategy.macro_filter import macro_filter
@@ -727,6 +741,197 @@ def _build_live_portfolio_state(
         dict(sector_counts),
         portfolio_beta,
     )
+
+
+def _build_candidate_option_exposure(
+    *,
+    signal: Signal,
+    option_quote: OptionQuote,
+    contracts: int,
+) -> OptionExposure:
+    """Build the candidate option exposure used by the portfolio Greek gate."""
+    available_greeks = set(getattr(option_quote, "available_greeks", ()) or ())
+    if not available_greeks:
+        available_greeks = {
+            greek
+            for greek in ("delta", "gamma", "theta", "vega")
+            if hasattr(option_quote, greek) and getattr(option_quote, greek) is not None
+        }
+    required_fields = required_option_greek_fields()
+    missing_fields = [field for field in required_fields if field not in available_greeks]
+    underlying_price = float(getattr(option_quote, "underlying_price", 0.0) or 0.0)
+    if "gamma" in required_fields and underlying_price <= 0:
+        missing_fields.append("underlying_price")
+
+    return build_option_exposure(
+        ticker=signal.ticker,
+        expiry=option_quote.expiry,
+        contracts=contracts,
+        entry_price=option_quote.ask,
+        underlying_price=underlying_price,
+        delta=getattr(option_quote, "delta", None),
+        gamma=getattr(option_quote, "gamma", None),
+        theta=getattr(option_quote, "theta", None),
+        vega=getattr(option_quote, "vega", None),
+        position_sign=(1 if signal.direction == Direction.LONG else -1),
+        missing_fields=tuple(missing_fields),
+    )
+
+
+def _open_position_from_option_exposure(
+    *,
+    signal: Signal,
+    contracts: int,
+    exposure: OptionExposure,
+) -> OpenPosition:
+    """Normalize a newly opened option trade into portfolio-risk state."""
+    fingerprint = signal.fingerprint or {}
+    return OpenPosition(
+        ticker=signal.ticker,
+        gics_sector=str(fingerprint.get("gics_sector", "") or "Unknown"),
+        beta=float(fingerprint.get("beta", 1.0) or 1.0),
+        contracts=int(contracts),
+        asset_class="option",
+        option_exposures=[exposure],
+        option_greeks_complete=not exposure.missing_fields,
+        option_greeks_missing_symbols=(
+            [f"{signal.ticker}: {', '.join(exposure.missing_fields)}"]
+            if exposure.missing_fields
+            else []
+        ),
+    )
+
+
+def _find_matching_option_snapshot(chain: list, identity) -> object | None:
+    """Return the matching option-chain snapshot for a parsed broker position identity."""
+    for snapshot in chain or []:
+        contract = snapshot.contract
+        if (
+            str(contract.right or "").upper() == str(identity.option_side or "").upper()
+            and contract.expiry == identity.expiry
+            and abs(float(contract.strike) - float(identity.strike or 0.0)) < 0.01
+        ):
+            return snapshot
+    return None
+
+
+async def _build_option_exposure_portfolio_positions(
+    *,
+    base_positions: list[OpenPosition],
+    live_broker_positions: list,
+    additional_option_positions: list[OpenPosition] | None = None,
+) -> list[OpenPosition]:
+    """
+    Enrich the base portfolio state with option-book exposures for live option positions.
+
+    This is execution-path only. We keep the early signal-gate path lightweight and
+    add the contract-aware Greek check once a real option contract has been selected.
+    """
+    additional_option_positions = additional_option_positions or []
+    option_positions: list[tuple[object, object]] = []
+    for position in live_broker_positions:
+        identity = broker_identity(position)
+        if identity is None or identity.asset_class != "option":
+            continue
+        if identity.expiry is None or identity.strike is None or identity.option_side is None:
+            continue
+        option_positions.append((position, identity))
+
+    if not option_positions and not additional_option_positions:
+        return list(base_positions)
+
+    underlyings = sorted({identity.ticker for _, identity in option_positions})
+    snapshot_map: dict[str, object] = {}
+    chain_cache: dict[str, list] = {}
+    if underlyings:
+        try:
+            snapshot_map = await execution_broker.get_snapshots(underlyings)
+        except Exception as exc:
+            logger.warning(
+                "Option Greek portfolio check: underlying snapshot fetch failed: %s", exc
+            )
+        for ticker in underlyings:
+            try:
+                chain_cache[ticker] = await execution_broker.get_option_chain(ticker)
+            except Exception as exc:
+                logger.warning(
+                    "Option Greek portfolio check: option chain fetch failed for %s: %s",
+                    ticker,
+                    exc,
+                )
+                chain_cache[ticker] = []
+
+    exposures_by_ticker: dict[str, list[OptionExposure]] = defaultdict(list)
+    missing_by_ticker: dict[str, list[str]] = defaultdict(list)
+    required_fields = required_option_greek_fields()
+
+    for position, identity in option_positions:
+        match = _find_matching_option_snapshot(chain_cache.get(identity.ticker, []), identity)
+        if match is None:
+            missing_by_ticker[identity.ticker].append(f"{position.symbol}: contract_not_found")
+            continue
+
+        underlying_snapshot = snapshot_map.get(identity.ticker)
+        underlying_price = float(getattr(underlying_snapshot, "last", 0.0) or 0.0)
+        missing_fields = [field for field in required_fields if getattr(match, field, None) is None]
+        if "gamma" in required_fields and underlying_price <= 0:
+            missing_fields.append("underlying_price")
+
+        try:
+            qty = int(getattr(position, "qty", 0) or 0)
+        except (TypeError, ValueError):
+            qty = 0
+        try:
+            entry_price = float(getattr(position, "avg_entry_price", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            entry_price = 0.0
+        exposure = build_option_exposure(
+            ticker=identity.ticker,
+            expiry=identity.expiry,
+            contracts=abs(qty),
+            entry_price=entry_price,
+            underlying_price=underlying_price,
+            delta=getattr(match, "delta", None),
+            gamma=getattr(match, "gamma", None),
+            theta=getattr(match, "theta", None),
+            vega=getattr(match, "vega", None),
+            position_sign=(1 if qty >= 0 else -1),
+            missing_fields=tuple(missing_fields),
+        )
+        exposures_by_ticker[identity.ticker].append(exposure)
+        if missing_fields:
+            missing_by_ticker[identity.ticker].append(
+                f"{position.symbol}: {', '.join(sorted(set(missing_fields)))}"
+            )
+
+    merged_positions: dict[str, OpenPosition] = {
+        position.ticker: OpenPosition(
+            ticker=position.ticker,
+            gics_sector=position.gics_sector,
+            beta=position.beta,
+            contracts=position.contracts,
+            daily_returns=position.daily_returns,
+            asset_class=position.asset_class,
+            option_exposures=list(position.option_exposures),
+            option_greeks_complete=position.option_greeks_complete,
+            option_greeks_missing_symbols=list(position.option_greeks_missing_symbols),
+        )
+        for position in base_positions
+    }
+
+    for ticker, exposures in exposures_by_ticker.items():
+        base = merged_positions.get(ticker)
+        if base is None:
+            continue
+        base.asset_class = "option"
+        base.option_exposures = exposures
+        base.option_greeks_complete = len(missing_by_ticker.get(ticker, [])) == 0
+        base.option_greeks_missing_symbols = list(missing_by_ticker.get(ticker, []))
+
+    for position in additional_option_positions:
+        merged_positions[position.ticker] = position
+
+    return list(merged_positions.values())
 
 
 def _estimate_live_option_premium(position: object) -> float:
@@ -1828,6 +2033,7 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
         if option_quote is not None
     }
     cycle_option_premium_reserved = 0.0
+    same_cycle_option_positions: list[OpenPosition] = []
 
     for alloc in allocations:
         sig = alloc.signal
@@ -2030,6 +2236,34 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                     )
                     proposed_premium = contracts_for_execution * option_quote.ask * 100.0
 
+                candidate_exposure = _build_candidate_option_exposure(
+                    signal=sig,
+                    option_quote=option_quote,
+                    contracts=contracts_for_execution,
+                )
+                option_check_positions = await _build_option_exposure_portfolio_positions(
+                    base_positions=normalized_portfolio_positions,
+                    live_broker_positions=live_broker_positions,
+                    additional_option_positions=same_cycle_option_positions,
+                )
+                portfolio_risk.update_positions(option_check_positions)
+                exposure_check = portfolio_risk.check_new_entry(
+                    ticker=sig.ticker,
+                    gics_sector=str(sig.fingerprint.get("gics_sector", "") or "Unknown"),
+                    beta=float(sig.fingerprint.get("beta", 1.0) or 1.0),
+                    asset_class="option",
+                    candidate_option_exposure=candidate_exposure,
+                    account_value=float(account_value),
+                    fail_closed_on_missing_option_greeks=True,
+                )
+                if not exposure_check.allowed:
+                    logger.info(
+                        "  SKIP %s: %s",
+                        sig.ticker,
+                        exposure_check.reason,
+                    )
+                    continue
+
                 order_result = await execution_service.execute(
                     ExecutionIntent(
                         signal=sig,
@@ -2041,6 +2275,11 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                         ai_conviction=alloc.ai_conviction,
                         allocation_reason=alloc.reason,
                         leg="options_entry",
+                        portfolio_greek_snapshot=exposure_check.portfolio_greek_snapshot,
+                        candidate_option_exposure=candidate_exposure,
+                        post_trade_portfolio_greek_snapshot=(
+                            exposure_check.post_trade_portfolio_greek_snapshot
+                        ),
                     )
                 )
 
@@ -2053,6 +2292,30 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                         * float(order_result.fill_price or 0.0)
                         * 100.0,
                     )
+                    if order_result.contracts > 0:
+                        filled_exposure = build_option_exposure(
+                            ticker=sig.ticker,
+                            expiry=option_quote.expiry,
+                            contracts=int(order_result.contracts),
+                            entry_price=float(order_result.fill_price or option_quote.ask or 0.0),
+                            underlying_price=float(
+                                getattr(option_quote, "underlying_price", current_price)
+                                or current_price
+                            ),
+                            delta=getattr(option_quote, "delta", None),
+                            gamma=getattr(option_quote, "gamma", None),
+                            theta=getattr(option_quote, "theta", None),
+                            vega=getattr(option_quote, "vega", None),
+                            position_sign=(1 if sig.direction == Direction.LONG else -1),
+                            missing_fields=candidate_exposure.missing_fields,
+                        )
+                        same_cycle_option_positions.append(
+                            _open_position_from_option_exposure(
+                                signal=sig,
+                                contracts=int(order_result.contracts),
+                                exposure=filled_exposure,
+                            )
+                        )
                 logger.info(
                     f"  FILLED: {sig.ticker} x{order_result.contracts} @ ${order_result.fill_price:.2f} "
                     f"({order_result.action_taken}) — trade_id={order_result.trade_id}"
