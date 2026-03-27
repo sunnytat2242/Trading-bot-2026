@@ -15,15 +15,17 @@ from strategy.ai_verdict import (
 
 
 def test_format_trade_expression_includes_bearish_long_put_context():
-    text = _format_trade_expression({
-        "trade_mode": "options",
-        "options_mode": "aggressive",
-        "thesis_direction": "short",
-        "position_side": "long",
-        "option_type": "put",
-        "setup": "stage4",
-        "rationale": "bearish long premium put swing",
-    })
+    text = _format_trade_expression(
+        {
+            "trade_mode": "options",
+            "options_mode": "aggressive",
+            "thesis_direction": "short",
+            "position_side": "long",
+            "option_type": "put",
+            "setup": "stage4",
+            "rationale": "bearish long premium put swing",
+        }
+    )
 
     assert "Trade Mode: options" in text
     assert "Underlying Thesis: short" in text
@@ -33,15 +35,17 @@ def test_format_trade_expression_includes_bearish_long_put_context():
 
 
 def test_format_options_semantics_makes_long_put_bearish_unambiguous():
-    text = _format_options_semantics({
-        "trade_mode": "options",
-        "options_mode": "aggressive",
-        "thesis_direction": "short",
-        "position_side": "long",
-        "option_type": "put",
-        "setup": "stage4",
-        "rationale": "bearish long premium put swing",
-    })
+    text = _format_options_semantics(
+        {
+            "trade_mode": "options",
+            "options_mode": "aggressive",
+            "thesis_direction": "short",
+            "position_side": "long",
+            "option_type": "put",
+            "setup": "stage4",
+            "rationale": "bearish long premium put swing",
+        }
+    )
 
     assert "BUY PUT = bearish long-premium expression." in text
     assert "Actual Trade: BUY PUT" in text
@@ -60,7 +64,11 @@ async def test_ai_verdict_prompt_includes_trade_expression_for_puts():
         captured["user_prompt"] = user_prompt
         return SimpleNamespace(
             usage=SimpleNamespace(input_tokens=10, output_tokens=5),
-            content=[SimpleNamespace(text='{"conviction": 62, "recommendation": "buy", "reasoning": "ok", "key_risk": "theta"}')],
+            content=[
+                SimpleNamespace(
+                    text='{"conviction": 62, "recommendation": "buy", "reasoning": "ok", "key_risk": "theta"}'
+                )
+            ],
         )
 
     with (
@@ -100,7 +108,7 @@ async def test_ai_verdict_prompt_includes_trade_expression_for_puts():
     assert "Strategy Intent: bearish long premium put swing" in prompt
     assert "BUY PUT = bearish long-premium expression." in prompt
     assert "Actual Trade: BUY PUT" in prompt
-    assert "For BUY PUT, 'buy' means buy the put" in prompt
+    assert "For BUY PUT, 'approve' means approve buying the put" in prompt
 
 
 @pytest.mark.asyncio
@@ -276,19 +284,31 @@ def test_is_approving_recommendation_only_accepts_buy_labels():
 
 
 def test_is_ai_trade_approved_requires_conviction_and_buy_label():
-    assert is_ai_trade_approved(
-        SimpleNamespace(conviction=72, recommendation="buy"),
-        35,
-    ) is True
-    assert is_ai_trade_approved(
-        SimpleNamespace(conviction=72, recommendation="strong_buy"),
-        35,
-    ) is True
-    assert is_ai_trade_approved(
-        SimpleNamespace(conviction=72, recommendation="avoid"),
-        35,
-    ) is False
-    assert is_ai_trade_approved(
-        SimpleNamespace(conviction=34, recommendation="buy"),
-        35,
-    ) is False
+    assert (
+        is_ai_trade_approved(
+            SimpleNamespace(conviction=72, recommendation="buy"),
+            35,
+        )
+        is True
+    )
+    assert (
+        is_ai_trade_approved(
+            SimpleNamespace(conviction=72, recommendation="strong_buy"),
+            35,
+        )
+        is True
+    )
+    assert (
+        is_ai_trade_approved(
+            SimpleNamespace(conviction=72, recommendation="avoid"),
+            35,
+        )
+        is False
+    )
+    assert (
+        is_ai_trade_approved(
+            SimpleNamespace(conviction=34, recommendation="buy"),
+            35,
+        )
+        is False
+    )

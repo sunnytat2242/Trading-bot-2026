@@ -45,8 +45,9 @@ _billing_alert_sent: bool = False
 class AIVerdictResult:
     """Structured result from the AI verdict evaluation."""
 
-    conviction: int = 0  # 0-100
+    conviction: int = 0  # 0-100 (kept for backward compat and logging)
     recommendation: str = "neutral"  # strong_buy | buy | neutral | avoid
+    verdict: str = ""  # approve | reduce_size | reject (categorical — primary gate)
     reasoning: str = ""  # 2-3 sentence explanation
     key_risk: str = ""  # single biggest risk
     input_tokens: int = 0
@@ -59,27 +60,35 @@ class AIVerdictResult:
 # ---------------------------------------------------------------------------
 
 _SYSTEM_PROMPT = (
-    "You are a senior options trader with 20 years of experience. "
-    "Analyze this pre-trade signal and decide if it's worth executing. "
-    "Consider the actual trade expression, technicals, fundamentals, sentiment, "
-    "market regime, and risk. For options trades, judge the specific expression "
-    "(for example buy call vs buy put) rather than generic stock attractiveness. "
-    "Options semantics are authoritative: BUY CALL expresses a bullish view, "
-    "BUY PUT expresses a bearish view, and 'long' refers to owning premium, "
-    "not bullishness by itself. A bearish thesis paired with a long put is "
-    "coherent, not contradictory. A bullish thesis paired with a long call is "
-    "coherent, not contradictory. Analyst consensus and long-term fundamentals "
-    "are context, not automatic vetoes, for short-horizon technical options "
-    "swings. Recommendation labels refer to the proposed trade expression, not "
-    "to bullishness or bearishness of the underlying. For BUY PUT, a 'buy' or "
-    "'strong_buy' recommendation means approve buying the put, not bullishness "
-    "on the stock. Use 'buy' or 'strong_buy' only when you would execute the "
-    "exact described option trade. Use 'neutral' or 'avoid' when you would not "
-    "execute the exact described trade. Prioritize near-term technical setup and "
-    "option tradeability over long-term fundamental disagreement for short-horizon "
-    "options swings. "
-    "Return ONLY valid JSON with no markdown formatting, no code fences, "
-    "and no extra text."
+    "You are a risk manager at a prop trading desk. "
+    "The system has already run mechanical filters: Minervini stage analysis, "
+    "ATR-based sizing, a 9-check signal gate, and a macro regime check. "
+    "Your job is a final sanity check — VETO trades with a clear flaw, not "
+    "find reasons to approve marginally valid ones. "
+    "\n\n"
+    "APPROVE when: the technical setup is clean, no obvious news risk, no "
+    "macro regime mismatch, and the trade expression matches the thesis. "
+    "Set verdict='approve'.\n"
+    "REDUCE_SIZE when: setup is marginal but tradeable — elevated VIX (22–28), "
+    "high beta (>1.5), or only 1–2 confirming signals. Set verdict='reduce_size'.\n"
+    "REJECT when: earnings in <3 days, news directly contradicts the thesis, "
+    "VIX >30 for directional trades, VIX <12 on a put thesis (no fear), "
+    "or a setup flaw the mechanical gate would miss. Set verdict='reject'.\n"
+    "\n"
+    "Options semantics are authoritative:\n"
+    "  BUY CALL = bullish long-premium expression.\n"
+    "  BUY PUT = bearish long-premium expression.\n"
+    "  'Long' means owning premium, not directional bias.\n"
+    "  Bearish thesis + BUY PUT is coherent. Bullish thesis + BUY CALL is coherent.\n"
+    "\n"
+    "Analyst consensus and long-term fundamentals are context, not vetoes, "
+    "for short-horizon technical swings. Conviction score:\n"
+    "  80–100: approve confidently → strong_buy\n"
+    "  60–79: approve with caution → buy\n"
+    "  40–59: marginal, do not approve → neutral\n"
+    "  0–39: reject → avoid\n"
+    "\n"
+    "Return ONLY valid JSON with no markdown, no code fences, no extra text."
 )
 
 _USER_PROMPT_TEMPLATE = """\
@@ -91,6 +100,9 @@ CURRENT PRICE: ${price:.2f}
 
 === OPTIONS SEMANTICS ===
 {options_semantics_text}
+
+=== SETUP CONTEXT ===
+{setup_context_text}
 
 === TECHNICAL ANALYSIS ===
 {technicals_text}
@@ -115,11 +127,10 @@ Current Regime: {regime}
 === SIGNAL GATE CHECKS PASSED ===
 {gate_checks_text}
 
-Based on ALL the above data, evaluate this trade signal.
-Recommendation labels approve or reject the proposed trade expression.
-For BUY PUT, 'buy' means buy the put, not bullish on the underlying.
+Evaluate this trade. verdict must be one of: approve, reduce_size, reject.
+For BUY PUT, 'approve' means approve buying the put (bearish trade), not bullish.
 Return JSON exactly like this (no other text):
-{{"conviction": <0-100>, "recommendation": "<strong_buy|buy|neutral|avoid>", "reasoning": "<2-3 sentences>", "key_risk": "<single biggest risk>"}}
+{{"verdict": "<approve|reduce_size|reject>", "conviction": <0-100>, "recommendation": "<strong_buy|buy|neutral|avoid>", "reasoning": "<2-3 sentences>", "key_risk": "<single biggest risk>"}}
 """
 
 
@@ -247,6 +258,50 @@ def _format_options_semantics(trade_context: dict[str, Any] | None) -> str:
     return "\n".join(lines)
 
 
+def _format_setup_context(trade_context: dict[str, Any] | None) -> str:
+    """Format mechanical setup context: confirming signals, HV20, VIX, freshness."""
+    if not trade_context:
+        return "  No setup context available"
+
+    lines = []
+
+    setup = trade_context.get("setup", "")
+    if setup:
+        lines.append(
+            f"  Setup Type: {'Minervini Stage 2 (bullish)' if setup == 'stage2' else 'Minervini Stage 4 (bearish)'}"
+        )
+
+    confirming = trade_context.get("confirming_indicators", [])
+    if confirming:
+        lines.append(
+            f"  Confirming Signals ({len(confirming)}): {', '.join(str(c) for c in confirming)}"
+        )
+    else:
+        lines.append("  Confirming Signals: none recorded")
+
+    hv_20 = trade_context.get("hv_20")
+    if hv_20:
+        lines.append(f"  HV20 (annualised): {float(hv_20):.0%}")
+
+    vix = trade_context.get("vix")
+    if vix:
+        lines.append(f"  VIX at scan: {float(vix):.1f}")
+
+    beta = trade_context.get("beta")
+    if beta:
+        lines.append(f"  Beta to SPY: {float(beta):.2f}")
+
+    bars_since = trade_context.get("bars_since_event")
+    if bars_since is not None and int(bars_since) >= 0:
+        lines.append(f"  Bars since breakout/breakdown: {int(bars_since)}")
+
+    intraday = trade_context.get("entry_intraday_chg")
+    if intraday is not None:
+        lines.append(f"  Intraday move at scan: {float(intraday):+.2%}")
+
+    return "\n".join(lines) if lines else "  No setup context available"
+
+
 def _needs_semantic_retry(
     trade_context: dict[str, Any] | None,
     result: AIVerdictResult,
@@ -335,7 +390,21 @@ def _parse_verdict_json(text: str) -> dict[str, Any]:
         except json.JSONDecodeError:
             pass
 
-    # Attempt 3: extract conviction number from text
+    # Attempt 3: extract verdict or conviction number from text
+    verdict_match = re.search(r"verdict[\"':\s]+([a-z_]+)", text, re.IGNORECASE)
+    if verdict_match:
+        raw_v = verdict_match.group(1).lower()
+        if raw_v in ("approve", "reduce_size", "reject"):
+            logger.warning("Fell back to regex verdict extraction: %s", raw_v)
+            return {
+                "verdict": raw_v,
+                "conviction": 70 if raw_v == "approve" else (55 if raw_v == "reduce_size" else 20),
+                "recommendation": "buy"
+                if raw_v == "approve"
+                else ("neutral" if raw_v == "reduce_size" else "avoid"),
+                "reasoning": "JSON parse failed; verdict extracted from text.",
+                "key_risk": "Unparseable AI response — treat with caution.",
+            }
     conviction_match = re.search(r"conviction[\"':\s]+(\d{1,3})", text, re.IGNORECASE)
     if conviction_match:
         conv = int(conviction_match.group(1))
@@ -357,7 +426,17 @@ def is_approving_recommendation(recommendation: str | None) -> bool:
 
 
 def is_ai_trade_approved(result: AIVerdictResult, min_conviction: int) -> bool:
-    """Return True when conviction and recommendation both approve the trade."""
+    """Return True when the AI approves the trade.
+
+    Uses categorical verdict when the model returned one (approve/reduce_size),
+    otherwise falls back to conviction threshold + recommendation label.
+    """
+    _verdict = getattr(result, "verdict", "")
+    if _verdict in ("approve", "reduce_size"):
+        return True
+    if _verdict == "reject":
+        return False
+    # Fallback: model did not return verdict field (old-style response)
     return result.conviction >= min_conviction and is_approving_recommendation(
         result.recommendation
     )
@@ -460,6 +539,7 @@ class AIVerdict:
             price=price,
             trade_expression_text=_format_trade_expression(trade_context),
             options_semantics_text=_format_options_semantics(trade_context),
+            setup_context_text=_format_setup_context(trade_context),
             technicals_text=_format_dict(technicals),
             fundamentals_text=_format_dict(fundamentals),
             sentiment_score=sentiment_score,
@@ -538,10 +618,13 @@ class AIVerdict:
         recommendation = parsed.get("recommendation", "neutral")
         if recommendation not in ("strong_buy", "buy", "neutral", "avoid"):
             recommendation = "neutral"
+        raw_verdict = str(parsed.get("verdict", "")).lower()
+        verdict_field = raw_verdict if raw_verdict in ("approve", "reduce_size", "reject") else ""
 
         result = AIVerdictResult(
             conviction=conviction,
             recommendation=recommendation,
+            verdict=verdict_field,
             reasoning=str(parsed.get("reasoning", "")),
             key_risk=str(parsed.get("key_risk", "")),
             input_tokens=input_tokens,
@@ -575,9 +658,16 @@ class AIVerdict:
                 retry_recommendation = retry_parsed.get("recommendation", "neutral")
                 if retry_recommendation not in ("strong_buy", "buy", "neutral", "avoid"):
                     retry_recommendation = "neutral"
+                retry_raw_verdict = str(retry_parsed.get("verdict", "")).lower()
+                retry_verdict_field = (
+                    retry_raw_verdict
+                    if retry_raw_verdict in ("approve", "reduce_size", "reject")
+                    else ""
+                )
                 result = AIVerdictResult(
                     conviction=retry_conviction,
                     recommendation=retry_recommendation,
+                    verdict=retry_verdict_field,
                     reasoning=str(retry_parsed.get("reasoning", "")),
                     key_risk=str(retry_parsed.get("key_risk", "")),
                     input_tokens=input_tokens + retry_input_tokens,

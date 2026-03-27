@@ -1449,6 +1449,13 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                         )
                         if settings.trade_mode == "options"
                         else "stock directional trade",
+                        # Setup context for richer AI evaluation
+                        "hv_20": sig.fingerprint.get("hv_20", 0.0),
+                        "confirming_indicators": sig.confirming_indicators,
+                        "bars_since_event": sig.fingerprint.get("bars_since_event", -1),
+                        "entry_intraday_chg": sig.fingerprint.get("entry_intraday_chg", 0.0),
+                        "beta": sig.fingerprint.get("beta", 1.0),
+                        "vix": features.get("vix", 0.0),
                     },
                 )
                 return ("ok", sig, verdict, enrichment)
@@ -1493,15 +1500,24 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
             scan_summary["ai_evaluated"] = int(scan_summary["ai_evaluated"]) + 1
 
             if is_ai_trade_approved(verdict, min_ai_conviction):
-                sig.ml_confidence = verdict.conviction / 100.0
+                _vv = getattr(verdict, "verdict", "") or ""
+                sig.ml_confidence = (
+                    verdict.conviction / 100.0
+                    if verdict.conviction
+                    else (0.85 if _vv == "approve" else 0.65)
+                )
+                _v = getattr(verdict, "verdict", "") or ""
+                _vfmt = f"verdict={_v}, " if _v else ""
                 logger.info(
-                    f"  AI APPROVE: {sig.ticker} — conviction {verdict.conviction}%, "
+                    f"  AI APPROVE: {sig.ticker} — {_vfmt}"
+                    f"conviction {verdict.conviction}%, "
                     f"rec={verdict.recommendation}, cost=${verdict.cost_usd:.4f}"
                 )
                 await event_bus.publish(
                     EventType.AI_VERDICT_APPROVED,
                     {
                         "ticker": sig.ticker,
+                        "verdict": _v or "approve",
                         "conviction": verdict.conviction,
                         "recommendation": verdict.recommendation,
                     },
@@ -1513,44 +1529,52 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                     {
                         "ticker": sig.ticker,
                         "direction": sig.resolved_thesis_direction.name,
+                        "verdict": _v,
                         "conviction": verdict.conviction,
                         "recommendation": verdict.recommendation,
                         "key_risk": verdict.key_risk,
                     }
                 )
             else:
+                _v = getattr(verdict, "verdict", "") or ""
+                _vfmt = f"verdict={_v}, " if _v else ""
                 logger.info(
-                    f"  AI REJECT: {sig.ticker} — conviction {verdict.conviction}% "
-                    f"(min={min_ai_conviction}%, rec={verdict.recommendation}), reason: {verdict.reasoning[:100]}"
+                    f"  AI REJECT: {sig.ticker} — {_vfmt}"
+                    f"conviction {verdict.conviction}% "
+                    f"(min={min_ai_conviction}%, rec={verdict.recommendation}), "
+                    f"reason: {verdict.reasoning[:100]}"
                 )
                 await event_bus.publish(
                     EventType.AI_VERDICT_REJECTED,
                     {
                         "ticker": sig.ticker,
+                        "verdict": _v or "reject",
                         "conviction": verdict.conviction,
                         "reason": verdict.reasoning,
                     },
                 )
                 ai_rejected_items = scan_summary["ai_rejected"]
                 assert isinstance(ai_rejected_items, list)
-                rejection_reason = (verdict.reasoning or "AI rejected")[:80]
                 if verdict.key_risk == "ai_timeout":
                     scan_summary["ai_timeouts"] = int(scan_summary["ai_timeouts"]) + 1
-                    rejection_reason = f"timeout -> reject (threshold {min_ai_conviction}%)"
+                    rejection_reason: str = f"timeout -> reject (threshold {min_ai_conviction}%)"
+                elif _v == "reject":
+                    rejection_reason = verdict.reasoning[:80] or "AI vetoed"
                 elif verdict.conviction >= min_ai_conviction and not is_ai_trade_approved(
                     verdict, min_ai_conviction
                 ):
                     rejection_reason = (
                         f"recommendation '{verdict.recommendation}' is not an approval label"
                     )
-                elif verdict.conviction >= 0:
+                else:
                     rejection_reason = (
-                        f"{verdict.conviction}% conviction < " f"{min_ai_conviction}% threshold"
+                        f"{verdict.conviction}% conviction < {min_ai_conviction}% threshold"
                     )
                 ai_rejected_items.append(
                     {
                         "ticker": sig.ticker,
                         "direction": sig.resolved_thesis_direction.name,
+                        "verdict": _v,
                         "conviction": verdict.conviction,
                         "recommendation": verdict.recommendation,
                         "reason": rejection_reason,
