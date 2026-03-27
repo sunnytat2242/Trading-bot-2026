@@ -22,7 +22,6 @@ import sys
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
@@ -66,7 +65,7 @@ class LogTail:
         return [line.rstrip("\n") for line in lines]
 
 
-def parse_log_event(line: str) -> Optional[LogEvent]:
+def parse_log_event(line: str) -> LogEvent | None:
     """Extract simple monitoring events from existing log lines."""
     stripped = line.strip()
     if not stripped:
@@ -125,7 +124,9 @@ def parse_log_event(line: str) -> Optional[LogEvent]:
     if "Signal BLOCKED:" in stripped:
         after = stripped.split("Signal BLOCKED:", 1)[1].strip()
         ticker = after.split()[0] if after else ""
-        return LogEvent(kind="blocked_summary", ticker=ticker, reason="signal_blocked", raw=stripped)
+        return LogEvent(
+            kind="blocked_summary", ticker=ticker, reason="signal_blocked", raw=stripped
+        )
 
     if "ERROR" in stripped or "CRITICAL" in stripped:
         return LogEvent(kind="warning", reason="error_or_critical", raw=stripped)
@@ -179,15 +180,15 @@ class MonitorAgent:
         health = await self.queries.get_system_health()
         latest_cycle = await self.queries.get_latest_scan_cycle()
 
-        skipped_top = ", ".join(
-            f"{gate}={count}" for gate, count in self.skipped.most_common(3)
-        ) or "none"
-        traded_top = ", ".join(
-            f"{ticker}={count}" for ticker, count in self.traded.most_common(3)
-        ) or "none"
-        exited_top = ", ".join(
-            f"{reason}={count}" for reason, count in self.exited.most_common(3)
-        ) or "none"
+        skipped_top = (
+            ", ".join(f"{gate}={count}" for gate, count in self.skipped.most_common(3)) or "none"
+        )
+        traded_top = (
+            ", ".join(f"{ticker}={count}" for ticker, count in self.traded.most_common(3)) or "none"
+        )
+        exited_top = (
+            ", ".join(f"{reason}={count}" for reason, count in self.exited.most_common(3)) or "none"
+        )
 
         latest_cycle_summary = "none"
         if latest_cycle:
@@ -243,7 +244,7 @@ async def main() -> None:
     parser.add_argument("--telegram", action="store_true", help="Send summaries to Telegram")
     parser.add_argument("--once", action="store_true", help="Run one scan and emit one summary")
     parser.add_argument("--poll-sec", type=int, default=30, help="Log polling interval in seconds")
-    parser.add_argument("--summary-sec", type=int, default=300, help="Summary interval in seconds")
+    parser.add_argument("--summary-sec", type=int, default=3600, help="Summary interval in seconds")
     args = parser.parse_args()
 
     setup_logging()

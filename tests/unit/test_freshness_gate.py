@@ -20,9 +20,12 @@ Key implementation detail the tests must account for:
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from zoneinfo import ZoneInfo
 
 from core.models import Bar, OptionType, Timeframe
 from engine.scan_cycle import _passes_freshness_gate
+
+ET = ZoneInfo("US/Eastern")
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -70,11 +73,39 @@ def test_same_bar_put_breakdown_blocked_without_exceptional_confirmation():
     bars[-1] = _make_bar(98.0)  # breakdown: 98.0 <= prior_low20=99.0
     passed, reason, meta = _passes_freshness_gate("ROKU", OptionType.PUT, bars, _snap(last=97.5))
     assert not passed, f"Expected blocked but got: {reason}"
-    assert "first-bar block" in reason
+    assert "low_relative_volume_for_time_of_day" in reason
     assert meta["bars_since_event"] == 0
     assert meta["first_bar_exception_used"] is False
     assert meta["break_distance_pct"] > 0.0
     assert meta["is_mega_cap"] is False
+
+
+def test_same_bar_put_breakdown_records_near_miss(monkeypatch):
+    captured: dict = {}
+
+    def _capture(**kwargs):
+        captured.update(kwargs)
+        return None
+
+    monkeypatch.setattr("engine.scan_cycle.persist_same_bar_bearish_near_miss", _capture)
+
+    bars = _flat_bars(60, close=100.0)
+    bars[-1] = _make_bar(98.0)
+    passed, reason, meta = _passes_freshness_gate(
+        "ROKU",
+        OptionType.PUT,
+        bars,
+        _snap(last=97.5),
+        now_et=datetime(2026, 3, 27, 10, 0, tzinfo=ET),
+    )
+
+    assert not passed
+    assert "low_relative_volume_for_time_of_day" in reason
+    assert captured["symbol"] == "ROKU"
+    assert captured["reject_stage"] == "freshness_gate"
+    assert captured["reject_reason"] == reason
+    assert captured["rv_actual"] == meta["volume_ratio"]
+    assert captured["break_distance_actual"] == meta["live_break_distance_pct"]
 
 
 def test_same_bar_put_breakdown_passes_with_exceptional_confirmation():
@@ -92,6 +123,38 @@ def test_same_bar_put_breakdown_passes_with_exceptional_confirmation():
     assert meta["volume_ratio"] == 4.0
 
 
+def test_same_bar_put_breakdown_uses_time_adjusted_relative_volume():
+    bars = _flat_bars(60, close=100.0)
+    bars[-1] = _make_bar(98.0)
+    passed, reason, meta = _passes_freshness_gate(
+        "ROKU",
+        OptionType.PUT,
+        bars,
+        _snap(last=97.0, volume=400_000),
+        now_et=datetime(2026, 3, 27, 10, 0, tzinfo=ET),
+    )
+    assert passed, reason
+    assert meta["expected_volume_now"] < meta["avg_vol_20"]
+    assert meta["volume_ratio"] > 1.5
+    assert meta["first_bar_exception_used"] is True
+
+
+def test_same_bar_put_breakdown_blocked_when_time_adjusted_volume_is_still_weak():
+    bars = _flat_bars(60, close=100.0)
+    bars[-1] = _make_bar(98.0)
+    passed, reason, meta = _passes_freshness_gate(
+        "ROKU",
+        OptionType.PUT,
+        bars,
+        _snap(last=97.6, volume=150_000),
+        now_et=datetime(2026, 3, 27, 10, 0, tzinfo=ET),
+    )
+    assert not passed
+    assert "low_relative_volume_for_time_of_day" in reason
+    assert meta["volume_ratio"] < 1.5
+    assert meta["first_bar_exception_used"] is False
+
+
 def test_stale_put_blocked_when_no_recent_breakdown():
     """
     No bar in the last 4 has a close at/below prior_low20 — stale Stage 4 drift.
@@ -100,7 +163,7 @@ def test_stale_put_blocked_when_no_recent_breakdown():
     bars = _flat_bars(60, close=100.0)
     passed, reason, _ = _passes_freshness_gate("ROKU", OptionType.PUT, bars, _snap(last=100.0))
     assert not passed, f"Expected blocked but got: {reason}"
-    assert "stale PUT" in reason
+    assert "late_after_breakdown" in reason
 
 
 def test_fresh_put_breakdown_3_bars_ago_passes():
@@ -130,7 +193,7 @@ def test_put_breakdown_5_bars_ago_blocked():
     # closes[-4:] = [200, 200, 200, 200]; none <= 198 → blocked ✓
     passed, reason, _ = _passes_freshness_gate("ROKU", OptionType.PUT, bars, _snap(last=200.0))
     assert not passed, f"Expected blocked but got: {reason}"
-    assert "stale PUT" in reason
+    assert "late_after_breakdown" in reason
 
 
 def test_put_blocked_when_stock_up_intraday():
@@ -248,7 +311,7 @@ def test_etf_put_same_bar_blocked_without_exceptional_confirmation():
     bars[-1] = _make_bar(498.0)  # 498.0 <= prior_low20=499.0
     passed, reason, meta = _passes_freshness_gate("SPY", OptionType.PUT, bars, _snap(last=497.5))
     assert not passed
-    assert "first-bar block" in reason
+    assert "first_bar_breakdown_lacks_confirmation" in reason
     assert meta["is_index_etf"] is True
 
 
@@ -270,7 +333,7 @@ def test_etf_put_breakdown_3_bars_ago_blocked():
     # closes[-2:] = [500, 500]; none <= 498 → blocked
     passed, reason, _ = _passes_freshness_gate("SPY", OptionType.PUT, bars, _snap(last=500.0))
     assert not passed, f"Expected blocked but got: {reason}"
-    assert "stale PUT" in reason
+    assert "late_after_breakdown" in reason
     assert "index ETF" in reason
 
 

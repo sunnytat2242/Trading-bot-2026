@@ -27,6 +27,7 @@ from data.execution import execution_broker
 from data.historical import backfill
 from data.market import market_data_provider
 from db.connection import db
+from engine.near_miss import persist_same_bar_bearish_near_miss
 from engines.options.direction import DirectionEngine
 from engines.options.models import INDEX_ETF_TICKERS, MEGA_CAP_TICKERS, FilterThresholds, MarketBias
 from engines.options.scanning import (
@@ -616,6 +617,57 @@ async def _prepare_priced_tickers_for_scan(
 _MAX_IV_OVER_HV: float = FilterThresholds().max_iv_over_hv
 # Higher-timeframe SMA period for bias alignment check.
 _HTF_SMA_PERIOD = 50
+_INTRADAY_VOLUME_CURVE = (
+    (0, 0.06),
+    (5, 0.10),
+    (15, 0.16),
+    (30, 0.24),
+    (60, 0.38),
+    (90, 0.49),
+    (120, 0.58),
+    (180, 0.74),
+    (240, 0.84),
+    (300, 0.93),
+    (390, 1.00),
+)
+
+
+def _intraday_curve_fraction(now_et: datetime | None) -> float:
+    """
+    Approximate cumulative regular-session volume fraction by time of day.
+
+    This is intentionally lightweight: a fixed front-loaded curve is enough to
+    avoid comparing 10:30 ET partial-day volume with a full-day average.
+    """
+    if now_et is None:
+        return 1.0
+    if market_clock.is_pre_market(now_et):
+        return 0.03
+    minutes_since_open = market_clock.minutes_since_open(now_et)
+    if minutes_since_open < 0:
+        return 1.0
+    minutes = max(0, min(minutes_since_open, 390))
+    for idx, (minute_mark, fraction) in enumerate(_INTRADAY_VOLUME_CURVE):
+        if minutes == minute_mark:
+            return fraction
+        if minutes < minute_mark:
+            prev_minute, prev_fraction = _INTRADAY_VOLUME_CURVE[idx - 1]
+            span = max(minute_mark - prev_minute, 1)
+            weight = (minutes - prev_minute) / span
+            return prev_fraction + ((fraction - prev_fraction) * weight)
+    return 1.0
+
+
+def _time_adjusted_relative_volume(
+    *,
+    avg_daily_volume: float,
+    intraday_volume: float,
+    now_et: datetime | None,
+) -> tuple[float, float, float]:
+    curve_fraction = _intraday_curve_fraction(now_et)
+    expected_volume_now = max(avg_daily_volume * curve_fraction, 1.0)
+    volume_ratio = intraday_volume / expected_volume_now if avg_daily_volume > 0 else 0.0
+    return volume_ratio, expected_volume_now, curve_fraction
 
 
 def _passes_freshness_gate(
@@ -623,6 +675,8 @@ def _passes_freshness_gate(
     option_type: OptionType,
     bars: list[Bar],
     snap: dict,
+    *,
+    now_et: datetime | None = None,
 ) -> tuple[bool, str, dict[str, float | int | bool | None]]:
     """
     Lightweight event-based freshness check for Minervini-derived candidates.
@@ -649,6 +703,8 @@ def _passes_freshness_gate(
     - Reversal trades must NOT call this gate — they are deliberately counter-
       trend and will always fail a freshness check in the wrong direction.
     - Index ETFs (INDEX_ETF_TICKERS) use a 2-bar threshold; stocks use 4.
+    - Time-of-day-adjusted relative volume is used for same-bar exceptions so
+      early-session selloffs are not compared against a full-day volume baseline.
     """
     if len(bars) < 22:
         # Not enough history — fail open rather than blocking a valid trade.
@@ -677,10 +733,15 @@ def _passes_freshness_gate(
         (snap_last / prev_close_proxy) - 1.0 if snap_last > 0 and prev_close_proxy > 0 else 0.0
     )
 
-    # Volume ratio: today's snapshot volume vs 20-bar average bar volume.
+    # Volume ratio: intraday snapshot volume vs time-of-day-adjusted expected
+    # volume derived from the 20-bar average full-day volume.
     avg_vol_20 = sum(volumes[-21:-1]) / 20.0 if len(volumes) >= 21 else 0.0
     snap_volume = float(snap.get("volume") or 0.0)
-    volume_ratio = snap_volume / avg_vol_20 if avg_vol_20 > 0 else 0.0
+    volume_ratio, expected_volume_now, volume_curve_fraction = _time_adjusted_relative_volume(
+        avg_daily_volume=avg_vol_20,
+        intraday_volume=snap_volume,
+        now_et=now_et,
+    )
 
     etf_label = "index ETF" if is_index_etf else "stock"
 
@@ -688,13 +749,21 @@ def _passes_freshness_gate(
         # bars_since_event: bars back to most recent close at/below prior_low20.
         bse = next((i for i, c in enumerate(reversed(closes)) if c <= prior_low20), -1)
         break_distance = (prior_low20 - closes[-1]) / prior_low20 if prior_low20 > 0 else 0.0
+        live_break_reference = min(snap_last, closes[-1]) if snap_last > 0 else closes[-1]
+        live_break_distance = (
+            (prior_low20 - live_break_reference) / prior_low20 if prior_low20 > 0 else 0.0
+        )
         first_bar_exception_used = False
         meta = {
             "prior_level": prior_low20,
             "bars_since_event": bse,
             "intraday_chg": intraday_chg,
             "volume_ratio": volume_ratio,
+            "avg_vol_20": avg_vol_20,
+            "expected_volume_now": expected_volume_now,
+            "volume_curve_fraction": volume_curve_fraction,
             "break_distance_pct": break_distance,
+            "live_break_distance_pct": live_break_distance,
             "first_bar_exception_used": first_bar_exception_used,
             "is_index_etf": is_index_etf,
             "is_mega_cap": is_mega_cap,
@@ -705,13 +774,32 @@ def _passes_freshness_gate(
         if not any(c <= prior_low20 for c in recent_closes):
             return (
                 False,
-                (f"stale PUT: no close at/below 20-day low within {max_bars} bars ({etf_label})"),
+                (
+                    f"late_after_breakdown: no close at/below 20-day low within "
+                    f"{max_bars} bars ({etf_label})"
+                ),
                 meta,
             )
         # Mega-cap hard block: no same-bar entries for high-fakeout names.
         # No exceptions — institutional participation on these names means the
         # first breakdown bar is frequently faded before continuation.
         if bse == 0 and is_mega_cap:
+            persist_same_bar_bearish_near_miss(
+                timestamp=now_et,
+                symbol=ticker,
+                reject_stage="freshness_gate",
+                reject_reason=(
+                    f"mega-cap follow-through required: {ticker} bars_since_event=0 "
+                    f"(need >= {cfg.mega_cap_min_bars_since_event})"
+                ),
+                rv_actual=volume_ratio,
+                rv_threshold=cfg.first_bar_put_relative_volume_ratio_min,
+                intraday_chg_actual=intraday_chg,
+                intraday_chg_threshold=-cfg.first_bar_put_intraday_follow_through_min,
+                break_distance_actual=live_break_distance,
+                break_distance_threshold=cfg.first_bar_exception_break_distance_min,
+                spot_price_actual=snap_last if snap_last > 0 else None,
+            )
             return (
                 False,
                 (
@@ -720,23 +808,60 @@ def _passes_freshness_gate(
                 ),
                 meta,
             )
-        # General first-bar fakeout guard: bse == 0 requires both exceptional
-        # volume (> 3x avg) AND a meaningful break below the level (> 0.5%).
-        # Either criterion alone is insufficient — both must hold.
+        # Same-bar bearish entries are allowed only when downside momentum is
+        # genuinely strong once volume is normalized for time of day. This keeps
+        # us from rejecting valid fast selloffs just because we are comparing
+        # partial-day volume to a full-day average.
         if bse == 0:
-            exceptional = (
-                volume_ratio > cfg.first_bar_exception_volume_ratio_min
-                and break_distance > cfg.first_bar_exception_break_distance_min
+            has_min_break = live_break_distance >= cfg.first_bar_exception_break_distance_min
+            has_rel_vol = volume_ratio >= cfg.first_bar_put_relative_volume_ratio_min
+            has_intraday_follow_through = (
+                intraday_chg <= -cfg.first_bar_put_intraday_follow_through_min
             )
-            if not exceptional:
+            has_strong_break = live_break_distance >= cfg.first_bar_put_strong_break_distance_min
+
+            confirmed = has_min_break and (
+                (has_rel_vol and has_intraday_follow_through)
+                or (has_strong_break and (has_rel_vol or has_intraday_follow_through))
+            )
+
+            if not confirmed:
+                if not has_min_break:
+                    reason = (
+                        "first_bar_breakdown_lacks_confirmation: "
+                        f"{ticker} below trigger by only {live_break_distance:.2%} "
+                        f"(need >{cfg.first_bar_exception_break_distance_min:.1%})"
+                    )
+                elif not has_rel_vol and not has_intraday_follow_through:
+                    reason = (
+                        "low_relative_volume_for_time_of_day: "
+                        f"{ticker} PUT breakdown on bar[-1] "
+                        f"(rv={volume_ratio:.1f}x, expected_now={expected_volume_now:,.0f}, "
+                        f"intraday={intraday_chg:.2%})"
+                    )
+                else:
+                    reason = (
+                        "first_bar_breakdown_lacks_confirmation: "
+                        f"{ticker} PUT breakdown on bar[-1] "
+                        f"(rv={volume_ratio:.1f}x, intraday={intraday_chg:.2%}, "
+                        f"break={live_break_distance:.2%})"
+                    )
+                persist_same_bar_bearish_near_miss(
+                    timestamp=now_et,
+                    symbol=ticker,
+                    reject_stage="freshness_gate",
+                    reject_reason=reason,
+                    rv_actual=volume_ratio,
+                    rv_threshold=cfg.first_bar_put_relative_volume_ratio_min,
+                    intraday_chg_actual=intraday_chg,
+                    intraday_chg_threshold=-cfg.first_bar_put_intraday_follow_through_min,
+                    break_distance_actual=live_break_distance,
+                    break_distance_threshold=cfg.first_bar_exception_break_distance_min,
+                    spot_price_actual=snap_last if snap_last > 0 else None,
+                )
                 return (
                     False,
-                    (
-                        f"first-bar block: {ticker} PUT breakdown on bar[-1] "
-                        f"(vol={volume_ratio:.1f}x, break={break_distance:.2%}) — "
-                        f"needs vol>{cfg.first_bar_exception_volume_ratio_min}x "
-                        f"AND break>{cfg.first_bar_exception_break_distance_min:.1%}"
-                    ),
+                    reason,
                     meta,
                 )
             meta["first_bar_exception_used"] = True
@@ -755,6 +880,9 @@ def _passes_freshness_gate(
             "bars_since_event": bse,
             "intraday_chg": intraday_chg,
             "volume_ratio": volume_ratio,
+            "avg_vol_20": avg_vol_20,
+            "expected_volume_now": expected_volume_now,
+            "volume_curve_fraction": volume_curve_fraction,
             "break_distance_pct": break_distance,
             "first_bar_exception_used": first_bar_exception_used,
             "is_index_etf": is_index_etf,
@@ -1592,7 +1720,11 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
         _fresh_meta: dict = {}
         if settings.trade_mode == "options":
             _fresh, _fresh_reason, _fresh_meta = _passes_freshness_gate(
-                ticker, option_type, bar_list, snap
+                ticker,
+                option_type,
+                bar_list,
+                snap,
+                now_et=market_clock.now_et(),
             )
             if not _is_reversal_trade:
                 if not _fresh:

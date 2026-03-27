@@ -283,6 +283,9 @@ freshness_gate:
   max_bars_index_etf: 2                     # broad index ETFs: stricter 2-bar freshness
   first_bar_exception_volume_ratio_min: 3.0 # allow same-bar entry only with >3x avg volume
   first_bar_exception_break_distance_min: 0.005 # and >0.5% break beyond the 20-day level
+  first_bar_put_relative_volume_ratio_min: 1.5 # time-adjusted RV needed for bearish first-bar setups
+  first_bar_put_intraday_follow_through_min: 0.0075 # require at least -0.75% live follow-through, unless break is very strong
+  first_bar_put_strong_break_distance_min: 0.015 # strong same-day downside dislocation can offset only-moderate RV
   mega_cap_min_bars_since_event: 1          # mega-caps require at least one full follow-through bar
 
 # ---- Sizing Cascade Multipliers ----

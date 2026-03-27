@@ -114,6 +114,8 @@ class TestFreshnessGateConfigValidation:
         assert config.max_bars_stock == 4
         assert config.max_bars_index_etf == 2
         assert config.first_bar_exception_volume_ratio_min == 3.0
+        assert config.first_bar_put_relative_volume_ratio_min > 0.0
+        assert config.first_bar_put_intraday_follow_through_min > 0.0
 
     def test_invalid_bar_window_rejected(self):
         with pytest.raises(ValidationError):
@@ -122,6 +124,10 @@ class TestFreshnessGateConfigValidation:
     def test_invalid_break_distance_rejected(self):
         with pytest.raises(ValidationError):
             FreshnessGateConfig(first_bar_exception_break_distance_min=0.0)
+
+    def test_invalid_first_bar_put_relative_volume_rejected(self):
+        with pytest.raises(ValidationError):
+            FreshnessGateConfig(first_bar_put_relative_volume_ratio_min=0.0)
 
 
 class TestSizingCascadeConfigValidation:

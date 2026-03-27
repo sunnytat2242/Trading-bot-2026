@@ -491,6 +491,9 @@ class FreshnessGateConfig(BaseModel):
     max_bars_index_etf: int = Field(default=2, ge=1, le=10)
     first_bar_exception_volume_ratio_min: float = Field(default=3.0, gt=0.0, le=10.0)
     first_bar_exception_break_distance_min: float = Field(default=0.005, gt=0.0, le=0.05)
+    first_bar_put_relative_volume_ratio_min: float = Field(default=1.5, gt=0.0, le=10.0)
+    first_bar_put_intraday_follow_through_min: float = Field(default=0.0075, gt=0.0, le=0.10)
+    first_bar_put_strong_break_distance_min: float = Field(default=0.015, gt=0.0, le=0.20)
     mega_cap_min_bars_since_event: int = Field(default=1, ge=1, le=5)
 
     model_config = {"frozen": False}
