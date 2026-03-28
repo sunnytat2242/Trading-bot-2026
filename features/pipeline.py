@@ -21,8 +21,6 @@ from core.models import FeatureVector, Timeframe
 from data.normalizer import normalizer
 from db.connection import db
 from features.technical import compute_technical_features
-from features.options_features import compute_options_features
-from features.regime_features import compute_regime_features
 
 logger = logging.getLogger(__name__)
 
@@ -90,7 +88,7 @@ class FeaturePipeline:
 
         count = 0
         for i in range(MIN_WARMUP, len(bars)):
-            window = bars[max(0, i - MIN_WARMUP):i + 1]
+            window = bars[max(0, i - MIN_WARMUP) : i + 1]
             features = compute_technical_features(window)
             if features:
                 vector = FeatureVector(
@@ -109,6 +107,7 @@ class FeaturePipeline:
     async def _store_vector(self, vector: FeatureVector) -> None:
         """Store JSONB feature vector."""
         import json
+
         await db.execute(
             """
             INSERT INTO feature_vectors (instrument_id, feature_time, timeframe, features, adj_version)
@@ -126,8 +125,14 @@ class FeaturePipeline:
     async def _store_normalized(self, vector: FeatureVector) -> None:
         """Store individual features in normalized table (for IC monitoring)."""
         rows = [
-            (vector.instrument_id, vector.feature_time, vector.timeframe.value,
-             name, value, vector.adj_version)
+            (
+                vector.instrument_id,
+                vector.feature_time,
+                vector.timeframe.value,
+                name,
+                value,
+                vector.adj_version,
+            )
             for name, value in vector.features.items()
         ]
         await db.executemany(

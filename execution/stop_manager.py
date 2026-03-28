@@ -13,8 +13,7 @@ Usage:
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass, field
-from typing import Optional
+from dataclasses import dataclass
 
 from config.settings import settings
 from core.models import Direction, StopType
@@ -28,16 +27,17 @@ DEFAULT_ATR_MULTIPLIER = 2.0
 @dataclass
 class ActiveStop:
     """Active stop for a single trade — tracks both stop types."""
+
     trade_id: int
     direction: Direction
     # ATR-based stop on underlying
-    atr_stop_price: float         # underlying price level that triggers
-    atr_value: float              # raw ATR used to compute stop
+    atr_stop_price: float  # underlying price level that triggers
+    atr_value: float  # raw ATR used to compute stop
     atr_multiplier: float = DEFAULT_ATR_MULTIPLIER
-    trailing_high: Optional[float] = None  # for trailing adjustment (longs)
-    trailing_low: Optional[float] = None   # for trailing adjustment (shorts)
+    trailing_high: float | None = None  # for trailing adjustment (longs)
+    trailing_low: float | None = None  # for trailing adjustment (shorts)
     # Premium decay stop
-    entry_premium: float = 0.0    # option premium at entry
+    entry_premium: float = 0.0  # option premium at entry
     decay_threshold: float = 0.40  # from settings.options.premium_decay_stop_pct
     # Original underlying price at entry — used for profit target calculations
     # (trailing_high gets modified by trailing logic, so it can't be used)
@@ -131,7 +131,7 @@ class StopManager:
         trade_id: int,
         current_underlying: float,
         current_premium: float,
-    ) -> Optional[StopType]:
+    ) -> StopType | None:
         """
         Check if either stop has triggered for a trade.
 
@@ -154,7 +154,9 @@ class StopManager:
         # Check premium decay stop
         premium_triggered = self._check_premium_stop(stop, current_premium)
         if premium_triggered:
-            decay_pct = 1.0 - (current_premium / stop.entry_premium) if stop.entry_premium > 0 else 0
+            decay_pct = (
+                1.0 - (current_premium / stop.entry_premium) if stop.entry_premium > 0 else 0
+            )
             logger.warning(
                 f"PREMIUM DECAY STOP triggered: trade={trade_id} | "
                 f"premium=${current_premium:.2f} ({decay_pct:.0%} loss from ${stop.entry_premium:.2f})"
@@ -225,7 +227,7 @@ class StopManager:
             del self._stops[trade_id]
             logger.debug(f"Stops removed: trade={trade_id}")
 
-    def get_stop(self, trade_id: int) -> Optional[ActiveStop]:
+    def get_stop(self, trade_id: int) -> ActiveStop | None:
         """Get the active stop for a trade."""
         return self._stops.get(trade_id)
 

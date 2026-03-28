@@ -3,6 +3,7 @@
 Intraday US options trading bot with a live paper-trading runtime, profile-based configuration, portfolio risk controls, spread-aware execution, and lightweight post-trade analytics.
 
 This README is for the current operator workflow in this repo, not the older phased design notes.
+For a current-vs-historical docs map, see [docs/README.md](/Users/sirichaparala/Desktop/Trading-bot-2026/docs/README.md).
 
 ## What Runs Today
 

@@ -1,9 +1,8 @@
 from __future__ import annotations
 
-from collections import deque
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Optional
+from typing import Any
 
 from monitoring.service_health import OperatorSnapshot
 
@@ -36,7 +35,7 @@ class ScanSummaryView:
     ai_timeouts: int = 0
     scan_duration_ms: int = 0
     skipped_reason: str | None = None
-    last_ai_approval_at: Optional[datetime] = None
+    last_ai_approval_at: datetime | None = None
     ai_cycle_history: tuple[dict[str, int], ...] = ()
     positions_summary: str = ""
 
@@ -52,9 +51,8 @@ def render_startup_message(snapshot: OperatorSnapshot, now_et: datetime) -> str:
     )
     if snapshot.next_open_label:
         msg += f"Next open: {snapshot.next_open_label}\n"
-    msg += (
-        f"Service: {snapshot.service_status}"
-        + (f" (pid {snapshot.service_pid})\n" if snapshot.service_pid else "\n")
+    msg += f"Service: {snapshot.service_status}" + (
+        f" (pid {snapshot.service_pid})\n" if snapshot.service_pid else "\n"
     )
     msg += "\nAll systems initialized."
     return msg
@@ -73,9 +71,7 @@ def render_shutdown_message(snapshot: OperatorSnapshot, now_et: datetime) -> str
 
 def render_scan_summary(summary: ScanSummaryView, now_et: datetime) -> str:
     approval_label = (
-        "Mechanical Preflight"
-        if summary.approval_mode == "mechanical_options"
-        else "AI"
+        "Mechanical Preflight" if summary.approval_mode == "mechanical_options" else "AI"
     )
     ai_health = _ai_health_label(summary.ai_evaluated, summary.ai_timeouts)
     total_eval = sum(item["evaluated"] for item in summary.ai_cycle_history)
@@ -88,10 +84,7 @@ def render_scan_summary(summary: ScanSummaryView, now_et: datetime) -> str:
         last_ai_approval = summary.last_ai_approval_at.strftime("%Y-%m-%d %H:%M ET")
 
     source_counts = summary.source_bucket_counts or {}
-    source_parts = [
-        f"{label}={count}"
-        for label, count in source_counts.items()
-    ]
+    source_parts = [f"{label}={count}" for label, count in source_counts.items()]
     source_line = ", ".join(source_parts) if source_parts else "n/a"
 
     msg = (
@@ -115,10 +108,7 @@ def render_scan_summary(summary: ScanSummaryView, now_et: datetime) -> str:
         f"Post-template: {summary.minervini_passed} passed, "
         f"{summary.ai_queue_count}/{summary.ai_queue_cap} queued for "
         f"{'AI' if summary.approval_mode == 'ai' else 'mechanical preflight'}"
-        + (
-            f", {summary.ai_deferred_count} deferred"
-            if summary.ai_deferred_count > 0 else ""
-        )
+        + (f", {summary.ai_deferred_count} deferred" if summary.ai_deferred_count > 0 else "")
         + ", "
         f"{summary.enriched_count} enriched, "
         f"{summary.signals_built_count} signals built\n"
@@ -218,11 +208,7 @@ def render_open_positions_block(positions: list[dict[str, Any]]) -> str:
 
 def render_position_heartbeat(snapshot: OperatorSnapshot, now_et: datetime) -> str:
     summary = format_operator_snapshot(snapshot)
-    return (
-        f"<b>Position Heartbeat</b>\n"
-        f"{now_et.strftime('%Y-%m-%d %H:%M ET')}\n\n"
-        f"{summary}"
-    )
+    return f"<b>Position Heartbeat</b>\n" f"{now_et.strftime('%Y-%m-%d %H:%M ET')}\n\n" f"{summary}"
 
 
 def _ai_health_label(ai_evaluated: int, ai_timeouts: int) -> str:
@@ -237,13 +223,9 @@ def _ai_health_label(ai_evaluated: int, ai_timeouts: int) -> str:
 
 def _awaiting_ai_review(summary: ScanSummaryView) -> list[dict[str, Any]]:
     reviewed = {
-        str(item.get("ticker", ""))
-        for item in (*summary.ai_approved, *summary.ai_rejected)
+        str(item.get("ticker", "")) for item in (*summary.ai_approved, *summary.ai_rejected)
     }
-    return [
-        item for item in summary.gate_passed
-        if str(item.get("ticker", "")) not in reviewed
-    ]
+    return [item for item in summary.gate_passed if str(item.get("ticker", "")) not in reviewed]
 
 
 def _format_candidate_line(item: dict[str, Any]) -> str:

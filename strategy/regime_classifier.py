@@ -27,12 +27,11 @@ import logging
 from collections import deque
 from datetime import datetime
 from pathlib import Path
-from typing import Optional
 
 import numpy as np
 
 from config.settings import settings
-from core.events import event_bus, EventType
+from core.events import EventType, event_bus
 from core.models import Regime
 
 logger = logging.getLogger(__name__)
@@ -44,23 +43,23 @@ _DEFAULT_VIX_FALLBACK = 20.0
 # Which ML models are active for each regime (Phase 2b will use these)
 
 _REGIME_MODELS: dict[Regime, list[str]] = {
-    Regime.TRENDING:        ["model_a_momentum", "model_c_options_flow"],
-    Regime.MEAN_REVERSION:  ["model_d_mean_reversion", "model_c_options_flow"],
-    Regime.HIGH_VOL:        ["model_c_options_flow"],  # reduced activity
-    Regime.LOW_VOL:         ["model_a_momentum", "model_d_mean_reversion"],
-    Regime.CRISIS:          [],  # no trading
-    Regime.UNKNOWN:         [],  # no trading until classified
+    Regime.TRENDING: ["model_a_momentum", "model_c_options_flow"],
+    Regime.MEAN_REVERSION: ["model_d_mean_reversion", "model_c_options_flow"],
+    Regime.HIGH_VOL: ["model_c_options_flow"],  # reduced activity
+    Regime.LOW_VOL: ["model_a_momentum", "model_d_mean_reversion"],
+    Regime.CRISIS: [],  # no trading
+    Regime.UNKNOWN: [],  # no trading until classified
 }
 
 # ---- Regime → position size multiplier ----
 
 _REGIME_SIZE_MULTIPLIER: dict[Regime, float] = {
-    Regime.TRENDING:        1.0,
-    Regime.MEAN_REVERSION:  0.80,
-    Regime.HIGH_VOL:        0.50,
-    Regime.LOW_VOL:         1.0,
-    Regime.CRISIS:          0.0,   # full stop
-    Regime.UNKNOWN:         0.0,
+    Regime.TRENDING: 1.0,
+    Regime.MEAN_REVERSION: 0.80,
+    Regime.HIGH_VOL: 0.50,
+    Regime.LOW_VOL: 1.0,
+    Regime.CRISIS: 0.0,  # full stop
+    Regime.UNKNOWN: 0.0,
 }
 
 
@@ -78,10 +77,10 @@ class RegimeClassifier:
 
         # Rolling VIX history for percentile computation (252 trading days = 1 year)
         self._vix_history: deque[float] = deque(maxlen=252)
-        self._latest_vix: Optional[float] = None
+        self._latest_vix: float | None = None
 
         # Last classification timestamp
-        self._last_classified: Optional[datetime] = None
+        self._last_classified: datetime | None = None
 
     @property
     def current_regime(self) -> Regime:
@@ -108,7 +107,7 @@ class RegimeClassifier:
         adx: float,
         hurst: float,
         vix: float,
-        spy_daily_returns: Optional[list[float]] = None,
+        spy_daily_returns: list[float] | None = None,
     ) -> Regime:
         """
         Classify current market regime.
@@ -137,15 +136,11 @@ class RegimeClassifier:
 
         # Need at least 20 days of VIX data for meaningful percentiles
         if len(self._vix_history) < 20:
-            logger.info(
-                f"Regime: UNKNOWN (only {len(self._vix_history)} VIX samples, need 20)"
-            )
+            logger.info(f"Regime: UNKNOWN (only {len(self._vix_history)} VIX samples, need 20)")
             return await self._set_regime(Regime.UNKNOWN)
 
-        # Compute VIX percentile
+        # Compute where the current VIX sits within recent history.
         vix_array = np.array(self._vix_history)
-        vix_percentile = float(np.percentile(vix_array, 0))  # placeholder
-        # Actually: what percentile is the CURRENT vix in the history?
         vix_rank = float(np.sum(vix_array <= vix) / len(vix_array) * 100)
 
         cfg = settings.regime
@@ -158,9 +153,7 @@ class RegimeClassifier:
         if spy_daily_returns:
             for ret in spy_daily_returns:
                 if ret < -0.03:  # SPY down > 3% in a single day
-                    logger.warning(
-                        f"Regime: CRISIS (SPY single-day drop {ret:.2%})"
-                    )
+                    logger.warning(f"Regime: CRISIS (SPY single-day drop {ret:.2%})")
                     return await self._set_regime(Regime.CRISIS)
 
         # ---- 2. HIGH_VOL check ----
@@ -207,13 +200,16 @@ class RegimeClassifier:
                 f"Size multiplier: {self.get_position_size_multiplier()}"
             )
 
-            await event_bus.publish(EventType.REGIME_CHANGED, {
-                "old": old_regime,
-                "new": new_regime,
-                "timestamp": self._last_classified,
-                "active_models": self.get_active_models(),
-                "size_multiplier": self.get_position_size_multiplier(),
-            })
+            await event_bus.publish(
+                EventType.REGIME_CHANGED,
+                {
+                    "old": old_regime,
+                    "new": new_regime,
+                    "timestamp": self._last_classified,
+                    "active_models": self.get_active_models(),
+                    "size_multiplier": self.get_position_size_multiplier(),
+                },
+            )
 
         return self._current_regime
 

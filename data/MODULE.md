@@ -1,186 +1,63 @@
-# data/ — Data Pipeline Module
+# data/ — Data Module
 
-**Status:** Partially implemented (Phase 1 in progress)
-**Phase:** 1 (Foundation) — core files implemented; some TODOs remain
-**Last updated:** 2026-03-17
+**Status:** Active runtime package
 
 ## Purpose
 
-Handles all data acquisition, normalization, and storage. Data flows from Alpaca/IBKR/Polygon/yfinance through this module, gets normalized to canonical `Bar`/`OptionQuote` format, and persists to PostgreSQL. No downstream module ever touches raw data.
+Provides market-data access, broker adapters, normalization, historical utilities, corporate-action handling, and external data clients used by the trading runtime.
 
-**Active broker:** Alpaca (paper trading). IBKR connector is present for options/Greeks when needed. Switch via `settings.yaml → broker: alpaca|ibkr`.
+This package also contains local research artifacts and generated data files. When you care about runtime behavior, focus on the Python modules rather than the stored parquet or review outputs.
 
-## Files
+## Main Files And Packages
 
-### `brokers/` — Broker Adapter Package (Implemented)
+### `brokers/`
 
-**Import:** `from data.brokers import active_broker`
+Unified broker abstraction layer. The runtime routes order, position, quote, account, and scanner requests through broker adapters instead of coding directly against one provider.
 
-Unified broker abstraction layer. All order, position, account, and market data calls go through the `active_broker` singleton — never directly to a connector.
+### `execution/`
 
-```
-data/brokers/
-    __init__.py   ← re-exports active_broker + all public types
-    base.py       ← BrokerBase ABC, 16 method interface, all dataclasses
-    factory.py    ← singleton creation (reads settings.yaml broker: key)
-    alpaca.py     ← AlpacaBroker adapter (Alpaca REST APIs)
-    ibkr.py       ← IBKRBroker adapter (ib_insync)
-```
+Factory and interface layer for the active execution broker used by the runtime.
 
-**Unified types:** `BrokerOrder`, `BrokerPosition`, `BrokerAccount`, `BrokerExecution`, `BrokerBar`, `BrokerQuote`, `BrokerSnapshot`, `ScannerResult`, `OptionContract`, `OptionSnapshot`, `PnLResult`
+### `alpaca_connector.py`
 
-**Capability gaps** are explicit: methods not supported by a broker raise `BrokerCapabilityError` so callers can fall back gracefully (e.g. `HIGH_VS_13W_HL` scanner on Alpaca).
+Low-level Alpaca connectivity and request helpers used by broker and execution flows.
 
-**Alpaca scanner coverage:**
-- `TOP_PERC_GAIN` → `GET /v1beta1/screener/stocks/movers` (gainers)
-- `HOT_BY_VOLUME` → `GET /v1beta1/screener/stocks/most-actives`
-- `HIGH_VS_13W_HL` → `BrokerCapabilityError` (no Alpaca equivalent)
+### `ibkr_connector.py`
 
----
+Low-level IBKR connectivity, reconnect handling, and market-data / order callbacks.
 
-### `alpaca_connector.py` — Alpaca REST Client (Implemented)
+### `market_data.py` and `market/`
 
-**Import:** `from data.alpaca_connector import alpaca`
+Market-data pipeline and provider abstractions used for scans, snapshots, Greeks, and quote retrieval.
 
-Low-level async httpx client for Alpaca paper trading REST API. Used internally by `AlpacaBroker` — callers should go through `data.brokers.active_broker`.
+### `corporate_actions.py`
 
-**Key methods:** `connect()`, `get_account()`, `get_snapshots(symbols)`, `get_positions()`, `place_order()`, `cancel_order()`, `wait_for_fill()`
+Corporate-action detection and bar-adjustment pipeline to keep stored data usable after splits or dividends.
 
----
+### `historical.py`
 
-### `ibkr_connector.py` — IBKR Connection Manager (Implemented)
+Historical data and backfill helpers used by setup and research flows.
 
-**Import:** `from data.ibkr_connector import ibkr`
+### `normalizer.py`
 
-Foundation for everything. Manages connection lifecycle, async watchdog, reconnect with state recovery, and data line tracking (100-line IBKR limit).
+Canonical bar normalization and persistence helpers.
 
-**IBKRConnector key design:**
-- `order_map` keyed by `permId` (NOT `orderId`) — survives reconnects
-- `position_map` keyed by `conId` — quick lookup by contract
-- Watchdog uses `await asyncio.sleep()`, NOT `time.sleep()` (deadlocks ib_insync)
-- 4-step reconnect: `reqOpenOrders → reqAllOpenOrders → reqPositions → reqExecutions`
+### `options_chain.py`
 
-**Methods:**
+Options-chain support surface. Some paths here are still narrower or more incremental than the rest of the package.
 
-| Method | Purpose |
-|---|---|
-| `connect()` | Connect to TWS, register callbacks, rebuild state, start watchdog |
-| `disconnect()` | Cancel watchdog, disconnect cleanly |
-| `get_account_value()` | Net liquidation value (USD) |
-| `get_account_summary()` | Key metrics (NLV, cash, buying power, margin) |
-| `register_data_line(req_id, desc)` | Track data line usage (returns False at limit) |
-| `release_data_line(req_id)` | Release when stream cancelled |
-| `data_lines_used` / `data_lines_available` | Properties (reserves 10 for TWS GUI) |
+### `finnhub_client.py`
 
-**Event callbacks:** `_on_fill` publishes `FILL_RECEIVED`, `_on_position` publishes `POSITION_UPDATED`, `_on_disconnected` triggers reconnect via watchdog.
+External event and research data helpers used by pre-market and enrichment workflows.
 
-**Offline fill reconciliation:** Compares positions before/after reconnect, publishes `OFFLINE_FILL_RECONCILED` for any deltas.
+## Primary Consumers
 
----
+- `scripts/run_paper.py`
+- `scripts/pre_market_prep.py`
+- `engine/scan_cycle.py`
+- execution, monitoring, and research scripts across the repo
 
-### `market_data.py` — 3-Stage Market Data Pipeline (Implemented)
+## Notes
 
-**Import:** `from data.market_data import market_data_pipeline`
-
-Routes through `active_broker` — no direct connector calls. Broker-agnostic 3-stage architecture:
-
-| Stage | Method | Alpaca impl | IBKR impl |
-|---|---|---|---|
-| 0 — Scanner | `stage0_scanner_discovery()` | Screener REST API (movers + most-actives) | `reqScannerSubscription` |
-| 1 — Snapshot | `stage1_snapshot_scan(tickers)` | Batch `GET /v2/stocks/snapshots` | `reqMktData(snapshot=True)` per ticker |
-| 2 — Greeks | `stage2_greeks_stream(candidates)` | Beta options API | Brief streaming subscription |
-| 3 — Persistent | `stage3_persistent_stream(quotes)` | Polling | Held-open stream |
-
-**Stage 0 scanner:** Runs 3 scan configs in sequence. `BrokerCapabilityError` on unsupported types (e.g. `HIGH_VS_13W_HL` on Alpaca) is caught and skipped — remaining scans continue.
-
-**Stage 1 routing:** `isinstance(active_broker, AlpacaBroker)` → `_stage1_alpaca()` (batch REST) vs `_stage1_ibkr()` (per-ticker snapshot stream).
-
-**Full scan cycle:** `run_scan_cycle(watchlist)` runs Stage 0 → Stage 1 → rank → Stage 2 → store snapshots to DB.
-
-**TODOs:**
-- `_select_promising_strikes()` — Strike selection logic (Task 5b.3)
-- `_rank_candidates()` — Basic volume sort; enhanced with ML features in Phase 2
-- `_BarAggregator` — Tick-to-bar aggregation (stub)
-
----
-
-### `options_chain.py` — Options Chain Retrieval (Stub)
-
-**Import:** `from data.options_chain import get_chain, select_strikes`
-
-TODO: Implement in Task 5b.3. Will use `reqSecDefOptParams()` for chain discovery, filter by DTE/delta, return qualified Contract objects.
-
----
-
-### `corporate_actions.py` — Corporate Action Pipeline (Implemented)
-
-**Import:** `from data.corporate_actions import corp_action_pipeline`
-
-Detects and retroactively adjusts stored bars for splits/dividends. Without this, one 2:1 split silently poisons every EMA, RSI, and Minervini filter.
-
-**Adjustment types:**
-- **Split:** prices / factor, volume * factor
-- **Reverse split:** prices * factor, volume / factor
-- **Dividend:** Logged only (no auto-adjustment)
-- **Spinoff:** Logged for manual review
-
-**Key methods:**
-- `start()` — Register for events, check for missed actions on startup
-- `on_corporate_action(event_data)` — Store action → adjust bars → bump feature versions → mark applied
-- `_bump_feature_versions(instrument_id)` — Increments `adj_version` to trigger feature regeneration
-- `_check_missed_actions()` — On startup, finds and applies unapplied actions
-
----
-
-### `polygon_client.py` — Polygon.io API Client (Implemented)
-
-**Import:** `from data.polygon_client import polygon`
-
-Rate-limited async HTTP client for Polygon.io (free tier: 5 calls/min).
-
-**Methods:**
-- `get_news(ticker, limit)` — Recent news articles
-- `get_sentiment_score(ticker)` — Sentiment from -1.0 to 1.0 (uses Polygon insights or keyword fallback)
-- `get_historical_bars(ticker, timeframe, start, end)` — Historical OHLCV bars
-- `close()` — Close HTTP session
-
----
-
-### `historical.py` — Historical Data Backfill (Partially Implemented)
-
-**Import:** `from data.historical import backfill`
-
-Seeds the database with past data. Idempotent — can be re-run.
-
-**Implemented:**
-- `backfill_daily(tickers)` — 2 years daily OHLCV via yfinance
-
-**TODO:**
-- `backfill_intraday(tickers)` — 6mo 1h + 30d 5m bars
-- `backfill_iv_surface(tickers)` — 1 year weekly IV surface
-- `run_data_quality_checks(tickers)` — Gap/negative/zero-volume checks
-
----
-
-### `normalizer.py` — Data Normalizer (Implemented)
-
-**Import:** `from data.normalizer import normalizer`
-
-Single source of truth for bar data. Every bar from any source gets normalized to canonical `Bar` format with corporate action adjustments applied. Source priority: IBKR > Polygon > yfinance.
-
-**Methods:**
-- `get_bars(ticker, timeframe, start, end)` — Fetch adjusted bars
-- `get_latest_bars(ticker, timeframe, n)` — Latest N bars (for feature calculation)
-- `store_bars(bars)` — Upsert with deduplication
-
-## Dependencies
-
-- `httpx` — Async HTTP (Alpaca REST)
-- `ib_insync` — IBKR API (options/Greeks path)
-- `aiohttp` — Async HTTP (Polygon, Finnhub)
-- `yfinance` — Historical data backfill
-- `core/models`, `core/events`, `config/settings`, `db/connection`
-
-## Consumed By
-
-`features/` (bar data for feature computation), `strategy/` (scan results), `risk/` (account values), `scripts/` (backfill/paper trading).
+- Older phase language in this file was partially stale.
+- If this overview diverges from code, trust the active broker/execution factories, runtime scripts, and tests.

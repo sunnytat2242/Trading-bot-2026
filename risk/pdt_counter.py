@@ -23,12 +23,11 @@ Usage:
 from __future__ import annotations
 
 import logging
-from datetime import date, datetime, timezone
-from typing import Optional
+from datetime import date, datetime
 
 from config.settings import settings
-from core.events import event_bus, EventType
 from core.clock import market_clock
+from core.events import EventType, event_bus
 from db.connection import db
 
 logger = logging.getLogger(__name__)
@@ -152,10 +151,13 @@ class PDTCounter:
                 f"PDT LIMIT REACHED ({self.day_trade_count} day trades). "
                 f"Swing-only mode activated."
             )
-            await event_bus.publish(EventType.PDT_LIMIT_REACHED, {
-                "day_trade_count": self.day_trade_count,
-                "window_dates": list(self._day_trade_dates),
-            })
+            await event_bus.publish(
+                EventType.PDT_LIMIT_REACHED,
+                {
+                    "day_trade_count": self.day_trade_count,
+                    "window_dates": list(self._day_trade_dates),
+                },
+            )
 
     def is_exit_allowed(self, con_id: int, dte: int, stop_triggered: bool) -> bool:
         """
@@ -221,6 +223,7 @@ class PDTCounter:
                 self.swing_only_mode = False
                 logger.info("PDT: Swing-only mode deactivated — day trades rolled out")
                 import asyncio
+
                 try:
                     loop = asyncio.get_running_loop()
                     loop.create_task(event_bus.publish(EventType.PDT_LIMIT_CLEARED))
@@ -269,7 +272,8 @@ class PDTCounter:
     async def _persist_open_leg(self, con_id: int, open_date: date) -> None:
         await db.execute(
             "INSERT INTO pdt_trades (con_id, open_date) VALUES ($1, $2)",
-            con_id, open_date,
+            con_id,
+            open_date,
         )
 
     async def _persist_day_trade(self, con_id: int, close_date: date) -> None:
@@ -279,7 +283,8 @@ class PDTCounter:
             SET close_date = $1, is_day_trade = true
             WHERE con_id = $2 AND close_date IS NULL
             """,
-            close_date, con_id,
+            close_date,
+            con_id,
         )
 
     async def _persist_close_leg(self, con_id: int, close_date: date) -> None:
@@ -289,7 +294,8 @@ class PDTCounter:
             SET close_date = $1, is_day_trade = false
             WHERE con_id = $2 AND close_date IS NULL
             """,
-            close_date, con_id,
+            close_date,
+            con_id,
         )
 
     async def _persist_state(self) -> None:
@@ -302,7 +308,9 @@ class PDTCounter:
             ON CONFLICT (state_date) DO UPDATE
             SET day_trade_count = $2, swing_only_mode = $3, updated_at = NOW()
             """,
-            today, self.day_trade_count, self.swing_only_mode,
+            today,
+            self.day_trade_count,
+            self.swing_only_mode,
         )
 
 

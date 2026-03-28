@@ -15,20 +15,19 @@ Usage:
 
 import asyncio
 import sys
-from pathlib import Path
 from datetime import datetime
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import nest_asyncio
+
 nest_asyncio.apply()
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from config.settings import settings
-from db.connection import db
-from core.clock import market_clock
-from monitoring.db_queries import monitoring_queries
-from monitoring.telegram_alerts import telegram_alerter
+from db.connection import db  # noqa: E402
+from monitoring.db_queries import monitoring_queries  # noqa: E402
+from monitoring.telegram_alerts import telegram_alerter  # noqa: E402
 
 ET = ZoneInfo("US/Eastern")
 
@@ -88,9 +87,7 @@ async def send_weekly_report():
     metric("Connection drops", str(drops), color)
     metric("Successful reconnects", str(restores), "green" if restores >= drops else "yellow")
 
-    uptime_pct = (
-        ((5 - drops) / 5 * 100) if drops <= 5 else 0
-    )
+    uptime_pct = ((5 - drops) / 5 * 100) if drops <= 5 else 0
     metric("Estimated uptime", f"{uptime_pct:.0f}%", "green" if uptime_pct >= 95 else "yellow")
 
     section("ERRORS")
@@ -133,11 +130,11 @@ async def send_weekly_report():
         actions.append(f"Only {stats['days_with_data']} days with data — check bot uptime")
 
     if actions:
-        tg_msg += f"\n<b>Action needed:</b>\n"
+        tg_msg += "\n<b>Action needed:</b>\n"
         for a in actions:
             tg_msg += f"  - {a}\n"
     else:
-        tg_msg += f"\nNo issues this week."
+        tg_msg += "\nNo issues this week."
 
     # Send via Telegram
     started = await telegram_alerter.start()

@@ -14,11 +14,9 @@ Usage:
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timedelta, timezone
-from typing import Optional
+from datetime import UTC, datetime, timedelta
 
-from config.settings import settings
-from core.events import event_bus, EventType
+from core.events import EventType, event_bus
 
 logger = logging.getLogger(__name__)
 
@@ -34,7 +32,7 @@ class DrawdownTracker:
     def __init__(self):
         self.account_peak: float = 0.0
         self.current_drawdown_pct: float = 0.0
-        self.pause_until: Optional[datetime] = None
+        self.pause_until: datetime | None = None
         self._last_ladder_level: str = "none"
 
     def update(self, account_value: float) -> float:
@@ -53,9 +51,7 @@ class DrawdownTracker:
             return 0.0
 
         # Compute drawdown as percentage
-        self.current_drawdown_pct = (
-            (self.account_peak - account_value) / self.account_peak * 100
-        )
+        self.current_drawdown_pct = (self.account_peak - account_value) / self.account_peak * 100
 
         return self.current_drawdown_pct
 
@@ -92,23 +88,24 @@ class DrawdownTracker:
 
                 # Set pause window for 10% threshold
                 if level == "pause" and self.pause_until is None:
-                    self.pause_until = datetime.now(timezone.utc) + timedelta(days=3)
+                    self.pause_until = datetime.now(UTC) + timedelta(days=3)
                     logger.critical(
                         f"Trading PAUSED for 3 days until {self.pause_until.isoformat()}"
                     )
 
                 if level == "stop":
-                    logger.critical(
-                        f"Trading STOPPED — 15% drawdown. Manual review required."
-                    )
+                    logger.critical("Trading STOPPED — 15% drawdown. Manual review required.")
 
-                await event_bus.publish(EventType.DRAWDOWN_THRESHOLD_HIT, {
-                    "level": level,
-                    "drawdown_pct": round(dd, 2),
-                    "account_peak": self.account_peak,
-                    "account_value": account_value,
-                    "pause_until": self.pause_until.isoformat() if self.pause_until else None,
-                })
+                await event_bus.publish(
+                    EventType.DRAWDOWN_THRESHOLD_HIT,
+                    {
+                        "level": level,
+                        "drawdown_pct": round(dd, 2),
+                        "account_peak": self.account_peak,
+                        "account_value": account_value,
+                        "pause_until": self.pause_until.isoformat() if self.pause_until else None,
+                    },
+                )
 
         self._last_ladder_level = level
 
@@ -137,7 +134,7 @@ class DrawdownTracker:
         """True if in a 3-day pause window (10% drawdown)."""
         if self.pause_until is None:
             return False
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         if now >= self.pause_until:
             self.pause_until = None
             logger.info("Drawdown pause expired — trading may resume")
@@ -151,7 +148,10 @@ class DrawdownTracker:
     def can_trade(self) -> tuple[bool, str]:
         """Check if trading is allowed. Returns (allowed, reason)."""
         if self.is_stopped():
-            return False, f"drawdown {self.current_drawdown_pct:.1f}% >= 15% — full stop, manual review"
+            return (
+                False,
+                f"drawdown {self.current_drawdown_pct:.1f}% >= 15% — full stop, manual review",
+            )
         if self.is_paused():
             return False, f"drawdown pause until {self.pause_until.isoformat()}"
         return True, "ok"
@@ -160,6 +160,7 @@ class DrawdownTracker:
         """Restore account peak from daily_state table on startup."""
         try:
             from db.connection import db
+
             row = await db.fetchrow(
                 "SELECT account_peak FROM daily_state ORDER BY state_date DESC LIMIT 1"
             )
@@ -173,6 +174,7 @@ class DrawdownTracker:
         """Save current state to daily_state table."""
         try:
             from db.connection import db
+
             await db.execute(
                 """
                 INSERT INTO daily_state (state_date, account_peak, drawdown_pct, account_value)
@@ -182,7 +184,9 @@ class DrawdownTracker:
                       drawdown_pct = $2,
                       account_value = $3
                 """,
-                self.account_peak, round(self.current_drawdown_pct, 4), account_value,
+                self.account_peak,
+                round(self.current_drawdown_pct, 4),
+                account_value,
             )
         except Exception as e:
             logger.warning(f"Could not persist drawdown state: {e}")

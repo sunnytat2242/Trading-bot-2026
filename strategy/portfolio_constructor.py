@@ -13,10 +13,9 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from typing import Any, Optional
 
 from config.settings import settings
-from core.models import Signal, RiskState, Direction
+from core.models import Direction, RiskState, Signal
 from strategy.options_policy import is_aggressive_paper_options_mode, resolve_options_policy
 
 logger = logging.getLogger(__name__)
@@ -25,13 +24,14 @@ logger = logging.getLogger(__name__)
 @dataclass
 class AllocationResult:
     """One allocation decision from the portfolio constructor."""
+
     ticker: str
     signal: Signal
-    ai_conviction: int          # 0-100 from AI verdict
+    ai_conviction: int  # 0-100 from AI verdict
     allocated_risk_budget: float  # USD risk allocated
-    rank_score: float           # composite ranking score
-    size_multiplier: float      # from regime/drawdown
-    reason: str                 # why selected
+    rank_score: float  # composite ranking score
+    size_multiplier: float  # from regime/drawdown
+    reason: str  # why selected
 
 
 class PortfolioConstructor:
@@ -75,7 +75,7 @@ class PortfolioConstructor:
         approved_signals: list[tuple],  # list of (Signal, AIVerdictResult) tuples
         risk_state: RiskState,
         account_value: float,
-        max_risk_pct: Optional[float] = None,
+        max_risk_pct: float | None = None,
     ) -> list[AllocationResult]:
         """
         Rank and allocate capital to AI-approved signals.
@@ -118,9 +118,7 @@ class PortfolioConstructor:
 
         max_open, max_sector, beta_cap = resolve_active_portfolio_limits()
         resolved_max_risk_pct = (
-            settings.risk.max_risk_per_trade_pct
-            if max_risk_pct is None
-            else max_risk_pct
+            settings.risk.max_risk_per_trade_pct if max_risk_pct is None else max_risk_pct
         )
 
         # Track constraints as we allocate
@@ -174,8 +172,7 @@ class PortfolioConstructor:
             sector_count = sector_counts.get(sector, 0)
             if not relaxed_aggressive_paper and sector_count >= max_sector:
                 logger.debug(
-                    f"Skip {ticker}: sector '{sector}' at limit "
-                    f"({sector_count}/{max_sector})"
+                    f"Skip {ticker}: sector '{sector}' at limit " f"({sector_count}/{max_sector})"
                 )
                 continue
 

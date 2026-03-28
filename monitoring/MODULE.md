@@ -1,82 +1,58 @@
 # monitoring/ — Monitoring & Alerting Module
 
-**Status:** Stubs only (Phase 4-5)
-**Phase:** 4 (Telegram alerts) / 5 (dashboard, attribution, weekly report)
+**Status:** Active operator-surface package
 
 ## Purpose
 
-Observability layer — Telegram notifications for real-time alerts, Streamlit dashboard for visual monitoring, attribution analysis for performance review, and automated weekly reports.
+Provides the operator-facing observability layer: Telegram alerts, service-health snapshots, monitoring query helpers, reporting formatters, and the Streamlit dashboard.
 
-## Files
+Most of this package is live. A few files, such as deeper attribution work, are still more research-oriented or partial.
 
-### `telegram_alerts.py` — Telegram Notifications (Stub)
+## Main Files
 
-**Import:** `from monitoring.telegram_alerts import telegram`
+### `telegram_alerts.py`
 
-**TODO: Implement in Phase 4**
+Primary alert engine used by the runtime. Sends startup, shutdown, fill, risk, connection, scan-summary, and end-of-day messages to Telegram.
 
-Alert types:
-- Fill notifications (entry/exit with price and P&L)
-- Risk breaches (kill switch trigger, PDT limit reached)
-- Daily P&L summary
-- Regime transitions
-- Model weight drops / PSI drift
-- Connection lost/restored
+### `service_health.py`
 
----
+Maintains durable service heartbeat state and builds operator snapshots for monitoring surfaces.
 
-### `dashboard.py` — Streamlit Dashboard (Stub)
+### `db_queries.py`
 
-**Import:** `streamlit run monitoring/dashboard.py`
+Shared async query helpers used by alerts, reports, dashboard support, and service-health logic.
 
-**TODO: Implement in Phase 5**
+### `reporting.py`
 
-Displays:
-- Current regime state
-- Model weights and confidence distributions
-- IC decay charts per feature
-- Slippage tracker (expected vs actual)
-- Portfolio beta gauge
-- P&L attribution tables (4 views)
-- Open positions with real-time Greeks
+Formats human-readable monitoring messages such as startup/shutdown notifications, scan summaries, and position heartbeat blocks.
 
----
+### `dashboard.py`
 
-### `attribution.py` — Performance Attribution (Stub)
+Streamlit dashboard for operator visibility into health, trades, and position state.
 
-**Import:** `from monitoring.attribution import compute_weekly_attribution`
+### `dashboard_position_truth.py`
 
-**TODO: Implement in Phase 5** — 4 attribution tables (Two Sigma/AQR inspired):
+Builds broker-vs-DB open-position views used by the dashboard.
 
-| Table | DB Table | Measures |
-|---|---|---|
-| Model attribution | `attribution_model` | P&L, win rate, avg confidence per model |
-| Regime attribution | `attribution_regime` | P&L, win rate, avg position size per regime |
-| Slippage attribution | `attribution_slippage` | Expected vs actual fill, spread at signal vs fill |
-| Construction attribution | `attribution_construction` | Raw signal vs portfolio construction decision, hypothetical P&L for blocked trades |
+### `weekly_report.py`
 
----
+Generates a weekly summary for operators using monitoring query data.
 
-### `weekly_report.py` — Automated Weekly Report (Stub)
+### `telegram_text.py`
 
-**Import:** `from monitoring.weekly_report import generate_weekly_report`
+Text-sanitization helpers used before sending Telegram content.
 
-**TODO: Implement in Phase 5** — Runs Friday at close:
-- Win rate, avg win, avg loss, expectancy
-- Sharpe ratio (trailing 30 trades)
-- Feature IC table (top/bottom 5 features)
-- Slippage report
-- PSI status per feature
-- Model weight trends
-- 2-week win rate check (halve size if < 45%)
+### `attribution.py`
 
-## Dependencies
+Still partial relative to the rest of the package. Treat it as a narrower research/placeholder surface rather than a complete current monitoring contract.
 
-- `python-telegram-bot` (Telegram API)
-- `streamlit` (dashboard)
-- `db/connection` (attribution data)
-- `core/events` (subscribe to alerts)
+## Primary Consumers
 
-## Consumed By
+- `scripts/run_paper.py`
+- operator workflows via Telegram and Streamlit
+- review/reporting utilities
 
-End users (Telegram + dashboard). Weekly report consumed by review process.
+## Notes
+
+- Older “stub only” wording in this file was stale.
+- If monitoring behavior matters operationally, trust the code in this package and the root `README.md`.

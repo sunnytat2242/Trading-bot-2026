@@ -20,11 +20,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import datetime, timezone
 
 from config.settings import settings
-from core.events import event_bus, EventType
 from core.clock import market_clock
+from core.events import EventType, event_bus
 from db.connection import db
 
 logger = logging.getLogger(__name__)
@@ -112,6 +111,7 @@ class KillSwitch:
         """Query the active broker for daily P&L values."""
         try:
             from data.execution import execution_broker
+
             if not execution_broker.is_connected:
                 return
 
@@ -128,6 +128,7 @@ class KillSwitch:
 
         # Get current account value via active broker
         from data.execution import execution_broker
+
         acct = await execution_broker.get_account()
         account_value = acct.equity
 
@@ -151,12 +152,15 @@ class KillSwitch:
             # Persist so restarts within the same trading day don't bypass the cap.
             await self._persist_triggered()
 
-            await event_bus.publish(EventType.KILL_SWITCH_TRIGGERED, {
-                "pnl": self.kill_switch_pnl,
-                "cap": -cap,
-                "account_value": account_value,
-                "reason": f"daily loss cap (${cap:.0f})",
-            })
+            await event_bus.publish(
+                EventType.KILL_SWITCH_TRIGGERED,
+                {
+                    "pnl": self.kill_switch_pnl,
+                    "cap": -cap,
+                    "account_value": account_value,
+                    "reason": f"daily loss cap (${cap:.0f})",
+                },
+            )
 
     # ================================================================
     # Persistence — survive restarts within the same trading day
@@ -242,6 +246,7 @@ class KillSwitch:
         # Clear the DB flag so a same-day restart check sees the new day
         try:
             from core.clock import market_clock
+
             today = market_clock.today_et()
             await db.execute(
                 "UPDATE daily_state SET kill_switch_triggered = FALSE WHERE state_date = $1",

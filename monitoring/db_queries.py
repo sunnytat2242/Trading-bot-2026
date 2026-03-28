@@ -13,13 +13,12 @@ from __future__ import annotations
 
 import logging
 from datetime import datetime, timedelta
-from typing import Any, Optional
+from typing import Any
 
 import asyncpg
 
 from db.connection import db
 from execution.position_truth import (
-    load_latest_broker_positions_view,
     load_resolved_live_positions_view,
     summarize_latest_broker_positions,
 )
@@ -36,9 +35,7 @@ class MonitoringQueries:
         """Count bars collected in the last N minutes. 0 = possible data gap."""
         try:
             cutoff = datetime.utcnow() - timedelta(minutes=minutes)
-            count = await db.fetchval(
-                "SELECT count(*) FROM bars WHERE bar_time >= $1", cutoff
-            )
+            count = await db.fetchval("SELECT count(*) FROM bars WHERE bar_time >= $1", cutoff)
             return count or 0
         except Exception as e:
             logger.error(f"get_bars_count_since failed: {e}")
@@ -62,36 +59,45 @@ class MonitoringQueries:
     async def get_daily_summary(self) -> dict[str, Any]:
         """Aggregate today's stats for the daily summary message."""
         try:
-            bars_today = await db.fetchval(
-                "SELECT count(*) FROM bars WHERE bar_time >= CURRENT_DATE"
-            ) or 0
+            bars_today = (
+                await db.fetchval("SELECT count(*) FROM bars WHERE bar_time >= CURRENT_DATE") or 0
+            )
 
-            snaps_today = await db.fetchval(
-                "SELECT count(*) FROM option_snapshots WHERE snapshot_time >= CURRENT_DATE"
-            ) or 0
+            snaps_today = (
+                await db.fetchval(
+                    "SELECT count(*) FROM option_snapshots WHERE snapshot_time >= CURRENT_DATE"
+                )
+                or 0
+            )
 
-            features_today = await db.fetchval(
-                "SELECT count(*) FROM features WHERE created_at >= CURRENT_DATE"
-            ) or 0
+            features_today = (
+                await db.fetchval("SELECT count(*) FROM features WHERE created_at >= CURRENT_DATE")
+                or 0
+            )
 
-            vectors_today = await db.fetchval(
-                "SELECT count(*) FROM feature_vectors WHERE feature_time >= CURRENT_DATE"
-            ) or 0
+            vectors_today = (
+                await db.fetchval(
+                    "SELECT count(*) FROM feature_vectors WHERE feature_time >= CURRENT_DATE"
+                )
+                or 0
+            )
 
-            tickers_today = await db.fetchval(
-                "SELECT count(DISTINCT instrument_id) FROM bars WHERE bar_time >= CURRENT_DATE"
-            ) or 0
+            tickers_today = (
+                await db.fetchval(
+                    "SELECT count(DISTINCT instrument_id) FROM bars WHERE bar_time >= CURRENT_DATE"
+                )
+                or 0
+            )
 
             # Daily state (P&L, streaks)
-            state = await db.fetchrow(
-                "SELECT * FROM daily_state WHERE state_date = CURRENT_DATE"
-            )
+            state = await db.fetchrow("SELECT * FROM daily_state WHERE state_date = CURRENT_DATE")
             broker_summary = await summarize_latest_broker_positions("run_paper")
 
             # Today's trades
-            trade_count = await db.fetchval(
-                "SELECT count(*) FROM trades WHERE entry_time >= CURRENT_DATE"
-            ) or 0
+            trade_count = (
+                await db.fetchval("SELECT count(*) FROM trades WHERE entry_time >= CURRENT_DATE")
+                or 0
+            )
 
             # Risk events
             risk_events = await db.fetch("""
@@ -114,14 +120,20 @@ class MonitoringQueries:
             """)
 
             # Error count from system_log
-            error_count = await db.fetchval("""
+            error_count = (
+                await db.fetchval("""
                 SELECT count(*) FROM system_log
                 WHERE log_time >= CURRENT_DATE AND level = 'ERROR'
-            """) or 0
-            service_error_count = await db.fetchval("""
+            """)
+                or 0
+            )
+            service_error_count = (
+                await db.fetchval("""
                 SELECT count(*) FROM service_events
                 WHERE created_at >= CURRENT_DATE AND severity = 'ERROR'
-            """) or 0
+            """)
+                or 0
+            )
             latest_cycle = await self.get_latest_scan_cycle()
 
             return {
@@ -138,9 +150,7 @@ class MonitoringQueries:
                     else (state["unrealized_pnl"] if state else 0)
                 ),
                 "unrealized_pnl_source": (
-                    "broker_position_snapshots"
-                    if broker_summary["available"]
-                    else "daily_state"
+                    "broker_position_snapshots" if broker_summary["available"] else "daily_state"
                 ),
                 "broker_truth_status": broker_summary["reason"] or "fresh",
                 "broker_position_count": broker_summary["position_count"],
@@ -206,7 +216,8 @@ class MonitoringQueries:
         Returns win rate, avg P&L, and total P&L split by trade type.
         """
         try:
-            rows = await db.fetch("""
+            rows = await db.fetch(
+                """
                 SELECT
                     is_reversal_trade,
                     COUNT(*)                                                      AS trades,
@@ -221,7 +232,9 @@ class MonitoringQueries:
                   AND entry_time >= CURRENT_DATE - ($1 || ' days')::interval
                 GROUP BY is_reversal_trade
                 ORDER BY is_reversal_trade
-            """, days)
+            """,
+                days,
+            )
             result: dict[str, Any] = {"days": days, "normal": {}, "reversal": {}}
             for row in rows:
                 key = "reversal" if row["is_reversal_trade"] else "normal"
@@ -277,9 +290,7 @@ class MonitoringQueries:
         if not resolved_view.get("available"):
             return len(positions)
         return sum(
-            1
-            for position in positions
-            if position.get("source") == "broker_position_snapshots"
+            1 for position in positions if position.get("source") == "broker_position_snapshots"
         )
 
     # ── System health ─────────────────────────────────────────────
@@ -288,16 +299,22 @@ class MonitoringQueries:
         """Quick health check: DB responsive, pool stats, recent errors."""
         try:
             db_ok = await db.health_check()
-            recent_errors = await db.fetchval("""
+            recent_errors = (
+                await db.fetchval("""
                 SELECT count(*) FROM system_log
                 WHERE log_time >= now() - interval '1 hour'
                 AND level IN ('ERROR', 'CRITICAL')
-            """) or 0
-            service_errors = await db.fetchval("""
+            """)
+                or 0
+            )
+            service_errors = (
+                await db.fetchval("""
                 SELECT count(*) FROM service_events
                 WHERE created_at >= now() - interval '1 hour'
                 AND severity IN ('ERROR', 'CRITICAL')
-            """) or 0
+            """)
+                or 0
+            )
             latest_status = await db.fetchrow("""
                 SELECT status, pid, heartbeat_at, details
                 FROM service_heartbeats
@@ -325,7 +342,9 @@ class MonitoringQueries:
                 "service_pid": latest_status["pid"] if latest_status else None,
                 "heartbeat_at": latest_status["heartbeat_at"] if latest_status else None,
                 "heartbeat_details": latest_status["details"] if latest_status else {},
-                "latest_reconciliation": dict(latest_reconciliation) if latest_reconciliation else None,
+                "latest_reconciliation": dict(latest_reconciliation)
+                if latest_reconciliation
+                else None,
             }
         except Exception as e:
             logger.error(f"get_system_health failed: {e}")
@@ -334,15 +353,18 @@ class MonitoringQueries:
     async def get_latest_service_heartbeat(
         self,
         service_name: str = "run_paper",
-    ) -> Optional[asyncpg.Record]:
+    ) -> asyncpg.Record | None:
         try:
-            return await db.fetchrow("""
+            return await db.fetchrow(
+                """
                 SELECT service_name, pid, status, heartbeat_at, details
                 FROM service_heartbeats
                 WHERE service_name = $1
                 ORDER BY heartbeat_at DESC
                 LIMIT 1
-            """, service_name)
+            """,
+                service_name,
+            )
         except Exception as e:
             logger.error(f"get_latest_service_heartbeat failed: {e}")
             return None
@@ -350,15 +372,18 @@ class MonitoringQueries:
     async def get_latest_scan_cycle(
         self,
         service_name: str = "run_paper",
-    ) -> Optional[asyncpg.Record]:
+    ) -> asyncpg.Record | None:
         try:
-            return await db.fetchrow("""
+            return await db.fetchrow(
+                """
                 SELECT *
                 FROM scan_cycles
                 WHERE service_name = $1
                 ORDER BY started_at DESC
                 LIMIT 1
-            """, service_name)
+            """,
+                service_name,
+            )
         except Exception as e:
             logger.error(f"get_latest_scan_cycle failed: {e}")
             return None
@@ -366,15 +391,18 @@ class MonitoringQueries:
     async def get_latest_reconciliation(
         self,
         service_name: str = "run_paper",
-    ) -> Optional[asyncpg.Record]:
+    ) -> asyncpg.Record | None:
         try:
-            return await db.fetchrow("""
+            return await db.fetchrow(
+                """
                 SELECT *
                 FROM position_reconciliations
                 WHERE service_name = $1
                 ORDER BY started_at DESC
                 LIMIT 1
-            """, service_name)
+            """,
+                service_name,
+            )
         except Exception as e:
             logger.error(f"get_latest_reconciliation failed: {e}")
             return None
@@ -386,44 +414,73 @@ class MonitoringQueries:
         try:
             week_ago = datetime.utcnow() - timedelta(days=7)
 
-            bars_week = await db.fetchval(
-                "SELECT count(*) FROM bars WHERE bar_time >= $1", week_ago
-            ) or 0
+            bars_week = (
+                await db.fetchval("SELECT count(*) FROM bars WHERE bar_time >= $1", week_ago) or 0
+            )
 
-            snaps_week = await db.fetchval(
-                "SELECT count(*) FROM option_snapshots WHERE snapshot_time >= $1",
-                week_ago,
-            ) or 0
+            snaps_week = (
+                await db.fetchval(
+                    "SELECT count(*) FROM option_snapshots WHERE snapshot_time >= $1",
+                    week_ago,
+                )
+                or 0
+            )
 
-            features_week = await db.fetchval(
-                "SELECT count(*) FROM features WHERE created_at >= $1", week_ago
-            ) or 0
+            features_week = (
+                await db.fetchval("SELECT count(*) FROM features WHERE created_at >= $1", week_ago)
+                or 0
+            )
 
-            trades_week = await db.fetchval(
-                "SELECT count(*) FROM trades WHERE entry_time >= $1", week_ago
-            ) or 0
+            trades_week = (
+                await db.fetchval("SELECT count(*) FROM trades WHERE entry_time >= $1", week_ago)
+                or 0
+            )
 
             # Connection drops
-            conn_drops = await db.fetchval("""
+            conn_drops = (
+                await db.fetchval(
+                    """
                 SELECT count(*) FROM system_log
                 WHERE log_time >= $1 AND event_type = 'CONNECTION_LOST'
-            """, week_ago) or 0
+            """,
+                    week_ago,
+                )
+                or 0
+            )
 
-            conn_restores = await db.fetchval("""
+            conn_restores = (
+                await db.fetchval(
+                    """
                 SELECT count(*) FROM system_log
                 WHERE log_time >= $1 AND event_type = 'CONNECTION_RESTORED'
-            """, week_ago) or 0
+            """,
+                    week_ago,
+                )
+                or 0
+            )
 
-            errors_week = await db.fetchval("""
+            errors_week = (
+                await db.fetchval(
+                    """
                 SELECT count(*) FROM system_log
                 WHERE log_time >= $1 AND level IN ('ERROR', 'CRITICAL')
-            """, week_ago) or 0
+            """,
+                    week_ago,
+                )
+                or 0
+            )
 
             # Days with data
-            days_with_data = await db.fetchval("""
+            days_with_data = (
+                await db.fetchval(
+                    """
                 SELECT count(DISTINCT bar_time::date) FROM bars
                 WHERE bar_time >= $1
-            """, week_ago) or 0
+            """,
+                    week_ago,
+                )
+                or 0
+            )
 
             return {
                 "bars_week": bars_week,

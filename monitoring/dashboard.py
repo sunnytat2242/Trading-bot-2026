@@ -17,13 +17,14 @@ from pathlib import Path
 # Ensure project root is on path
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-import streamlit as st
+from datetime import date, datetime
+from zoneinfo import ZoneInfo
+
+import plotly.graph_objects as go
 import psycopg2
 import psycopg2.extras
-import plotly.graph_objects as go
-import plotly.express as px
-from datetime import datetime, timedelta, date
-from zoneinfo import ZoneInfo
+import streamlit as st
+
 from monitoring.dashboard_position_truth import load_dashboard_resolved_positions
 
 ET = ZoneInfo("US/Eastern")
@@ -55,6 +56,7 @@ def get_db_connection():
                     secrets[k.strip()] = v.strip()
 
         import os
+
         db_password = secrets.get("DB_PASSWORD") or os.environ.get("DB_PASSWORD", "")
         if not db_password:
             st.error("DB_PASSWORD not found in config/secrets.env or environment")
@@ -109,6 +111,7 @@ auto_refresh = st.sidebar.toggle("Auto-refresh (30s)", value=False)
 if auto_refresh:
     st.sidebar.info("Refreshing every 30 seconds")
     import time
+
     # Streamlit will re-run the script on each interaction
     # For auto-refresh, we use st.rerun with a timer
     if "last_refresh" not in st.session_state:
@@ -126,6 +129,7 @@ st.sidebar.caption(f"Last updated: {now_et.strftime('%H:%M:%S ET')}")
 # Page 1: System Status
 # ================================================================
 
+
 def page_system_status():
     st.title("🏠 System Status")
     resolved_positions_view = load_dashboard_resolved_positions()
@@ -142,11 +146,15 @@ def page_system_status():
     col2.metric("Bars Today", f"{bars['cnt']:,}" if bars else "0")
 
     # Today's snapshots
-    snaps = query_one("SELECT count(*) AS cnt FROM option_snapshots WHERE snapshot_time >= CURRENT_DATE")
+    snaps = query_one(
+        "SELECT count(*) AS cnt FROM option_snapshots WHERE snapshot_time >= CURRENT_DATE"
+    )
     col3.metric("Snapshots Today", f"{snaps['cnt']:,}" if snaps else "0")
 
     # Active tickers
-    tickers = query_one("SELECT count(DISTINCT instrument_id) AS cnt FROM bars WHERE bar_time >= CURRENT_DATE")
+    tickers = query_one(
+        "SELECT count(DISTINCT instrument_id) AS cnt FROM bars WHERE bar_time >= CURRENT_DATE"
+    )
     col4.metric("Active Tickers", tickers["cnt"] if tickers else 0)
 
     st.markdown("---")
@@ -201,10 +209,9 @@ def page_system_status():
     """)
     if events:
         import pandas as pd
+
         df = pd.DataFrame(events)
-        df["log_time"] = df["log_time"].apply(
-            lambda x: x.strftime("%H:%M:%S") if x else ""
-        )
+        df["log_time"] = df["log_time"].apply(lambda x: x.strftime("%H:%M:%S") if x else "")
         st.dataframe(df, use_container_width=True, hide_index=True)
     else:
         st.info("No events logged today")
@@ -223,6 +230,7 @@ def page_system_status():
     """)
     if conn_events:
         import pandas as pd
+
         df = pd.DataFrame(conn_events)
         fig = go.Figure()
         fig.add_trace(go.Bar(x=df["day"], y=df["drops"], name="Drops", marker_color="red"))
@@ -236,6 +244,7 @@ def page_system_status():
 # ================================================================
 # Page 2: Data Quality
 # ================================================================
+
 
 def page_data_quality():
     st.title("📊 Data Quality")
@@ -252,14 +261,20 @@ def page_data_quality():
     """)
     if bars_daily:
         import pandas as pd
+
         df = pd.DataFrame(bars_daily)
         fig = go.Figure()
         fig.add_trace(go.Bar(x=df["day"], y=df["bar_count"], name="Bars", marker_color="#1f77b4"))
-        fig.add_trace(go.Scatter(x=df["day"], y=df["tickers"], name="Tickers", yaxis="y2", marker_color="orange"))
+        fig.add_trace(
+            go.Scatter(
+                x=df["day"], y=df["tickers"], name="Tickers", yaxis="y2", marker_color="orange"
+            )
+        )
         fig.update_layout(
             yaxis=dict(title="Bar Count"),
             yaxis2=dict(title="Tickers", overlaying="y", side="right"),
-            height=350, margin=dict(t=20, b=20),
+            height=350,
+            margin=dict(t=20, b=20),
         )
         st.plotly_chart(fig, use_container_width=True)
     else:
@@ -279,9 +294,12 @@ def page_data_quality():
     """)
     if snaps_daily:
         import pandas as pd
+
         df = pd.DataFrame(snaps_daily)
         fig = go.Figure()
-        fig.add_trace(go.Bar(x=df["day"], y=df["snap_count"], name="Snapshots", marker_color="#2ca02c"))
+        fig.add_trace(
+            go.Bar(x=df["day"], y=df["snap_count"], name="Snapshots", marker_color="#2ca02c")
+        )
         fig.update_layout(height=300, margin=dict(t=20, b=20))
         st.plotly_chart(fig, use_container_width=True)
     else:
@@ -301,9 +319,12 @@ def page_data_quality():
     """)
     if features_daily:
         import pandas as pd
+
         df = pd.DataFrame(features_daily)
         fig = go.Figure()
-        fig.add_trace(go.Bar(x=df["day"], y=df["feature_count"], name="Features", marker_color="#9467bd"))
+        fig.add_trace(
+            go.Bar(x=df["day"], y=df["feature_count"], name="Features", marker_color="#9467bd")
+        )
         fig.update_layout(height=300, margin=dict(t=20, b=20))
         st.plotly_chart(fig, use_container_width=True)
     else:
@@ -326,6 +347,7 @@ def page_data_quality():
     """)
     if gaps:
         import pandas as pd
+
         df = pd.DataFrame(gaps)
         df["last_bar"] = df["last_bar"].apply(
             lambda x: x.strftime("%Y-%m-%d %H:%M") if x else "Never"
@@ -337,14 +359,17 @@ def page_data_quality():
 # Page 3: Trades & P&L
 # ================================================================
 
+
 def page_trades_pnl():
     st.title("💰 Trades & P&L")
+    resolved_positions_view = load_dashboard_resolved_positions()
 
     # Date selector
     selected_date = st.date_input("Select date", value=date.today())
 
     # Trades for selected date
-    trades = query("""
+    trades = query(
+        """
         SELECT t.trade_id, i.ticker, t.direction, t.option_type, t.strike,
                t.expiry, t.entry_price, t.exit_price, t.contracts,
                t.actual_pnl, t.status, t.entry_time, t.exit_time,
@@ -353,7 +378,9 @@ def page_trades_pnl():
         JOIN instruments i ON t.instrument_id = i.instrument_id
         WHERE t.entry_time::date = %s
         ORDER BY t.entry_time DESC
-    """, (selected_date,))
+    """,
+        (selected_date,),
+    )
 
     if trades:
         import pandas as pd
@@ -362,7 +389,6 @@ def page_trades_pnl():
         closed = [t for t in trades if t["status"] == "closed"]
         open_trades = [t for t in trades if t["status"] == "open"]
         winners = [t for t in closed if (t["actual_pnl"] or 0) > 0]
-        losers = [t for t in closed if (t["actual_pnl"] or 0) < 0]
 
         c1, c2, c3, c4 = st.columns(4)
         c1.metric("Total Trades", len(trades))
@@ -379,9 +405,19 @@ def page_trades_pnl():
         # Trade table
         st.subheader("Trade Details")
         df = pd.DataFrame(trades)
-        display_cols = ["ticker", "direction", "option_type", "strike",
-                       "entry_price", "exit_price", "contracts",
-                       "actual_pnl", "status", "regime", "ml_confidence"]
+        display_cols = [
+            "ticker",
+            "direction",
+            "option_type",
+            "strike",
+            "entry_price",
+            "exit_price",
+            "contracts",
+            "actual_pnl",
+            "status",
+            "regime",
+            "ml_confidence",
+        ]
         available = [c for c in display_cols if c in df.columns]
         st.dataframe(df[available], use_container_width=True, hide_index=True)
 
@@ -390,11 +426,13 @@ def page_trades_pnl():
             st.subheader("P&L by Trade")
             df_closed = pd.DataFrame(closed)
             colors = ["green" if (p or 0) > 0 else "red" for p in df_closed["actual_pnl"]]
-            fig = go.Figure(go.Bar(
-                x=[f"{t['ticker']} {t.get('option_type', '')}" for t in closed],
-                y=[t["actual_pnl"] or 0 for t in closed],
-                marker_color=colors,
-            ))
+            fig = go.Figure(
+                go.Bar(
+                    x=[f"{t['ticker']} {t.get('option_type', '')}" for t in closed],
+                    y=[t["actual_pnl"] or 0 for t in closed],
+                    marker_color=colors,
+                )
+            )
             fig.update_layout(height=300, margin=dict(t=20, b=20), yaxis_title="P&L ($)")
             st.plotly_chart(fig, use_container_width=True)
 
@@ -408,6 +446,7 @@ def page_trades_pnl():
     positions = resolved_positions_view["positions"]
     if positions:
         import pandas as pd
+
         df = pd.DataFrame(positions)
         display_cols = [
             "ticker",
@@ -430,7 +469,9 @@ def page_trades_pnl():
                 "rows are DB fallback only."
             )
         elif any(p.get("resolution_status") != "matched" for p in positions):
-            st.warning("Open-position drift detected. Review non-matched rows before trusting live inventory.")
+            st.warning(
+                "Open-position drift detected. Review non-matched rows before trusting live inventory."
+            )
     else:
         st.info("No open positions")
 
@@ -438,6 +479,7 @@ def page_trades_pnl():
 # ================================================================
 # Page 4: Historical Trends
 # ================================================================
+
 
 def page_historical_trends():
     st.title("📈 Historical Trends")
@@ -452,29 +494,42 @@ def page_historical_trends():
     """)
     if pnl_daily:
         import pandas as pd
+
         df = pd.DataFrame(pnl_daily)
-        df["total_pnl"] = (df["realized_pnl"].fillna(0) + df["unrealized_pnl"].fillna(0))
+        df["total_pnl"] = df["realized_pnl"].fillna(0) + df["unrealized_pnl"].fillna(0)
         df["cumulative_pnl"] = df["total_pnl"].cumsum()
 
         fig = go.Figure()
-        fig.add_trace(go.Scatter(
-            x=df["state_date"], y=df["cumulative_pnl"],
-            name="Cumulative P&L", fill="tozeroy",
-            line=dict(color="#1f77b4"),
-        ))
-        fig.add_trace(go.Bar(
-            x=df["state_date"], y=df["total_pnl"],
-            name="Daily P&L", marker_color=["green" if v >= 0 else "red" for v in df["total_pnl"]],
-            opacity=0.5,
-        ))
+        fig.add_trace(
+            go.Scatter(
+                x=df["state_date"],
+                y=df["cumulative_pnl"],
+                name="Cumulative P&L",
+                fill="tozeroy",
+                line=dict(color="#1f77b4"),
+            )
+        )
+        fig.add_trace(
+            go.Bar(
+                x=df["state_date"],
+                y=df["total_pnl"],
+                name="Daily P&L",
+                marker_color=["green" if v >= 0 else "red" for v in df["total_pnl"]],
+                opacity=0.5,
+            )
+        )
         fig.update_layout(height=400, margin=dict(t=20, b=20), yaxis_title="P&L ($)")
         st.plotly_chart(fig, use_container_width=True)
 
         # Stats table
         st.subheader("Daily Stats")
-        st.dataframe(df[["state_date", "realized_pnl", "unrealized_pnl", "total_pnl",
-                         "day_trade_count"]].sort_values("state_date", ascending=False),
-                     use_container_width=True, hide_index=True)
+        st.dataframe(
+            df[
+                ["state_date", "realized_pnl", "unrealized_pnl", "total_pnl", "day_trade_count"]
+            ].sort_values("state_date", ascending=False),
+            use_container_width=True,
+            hide_index=True,
+        )
     else:
         st.info("No historical data yet — will populate after trading days")
 
@@ -493,6 +548,7 @@ def page_historical_trends():
     """)
     if errors:
         import pandas as pd
+
         df = pd.DataFrame(errors)
         fig = go.Figure()
         fig.add_trace(go.Bar(x=df["day"], y=df["errors"], name="Errors", marker_color="red"))
@@ -519,10 +575,14 @@ def page_historical_trends():
     """)
     if regime_perf:
         import pandas as pd
+
         df = pd.DataFrame(regime_perf)
         df["win_rate"] = (df["wins"] / df["trades"] * 100).round(1)
-        st.dataframe(df[["regime", "trades", "wins", "win_rate", "total_pnl", "avg_pnl"]],
-                     use_container_width=True, hide_index=True)
+        st.dataframe(
+            df[["regime", "trades", "wins", "win_rate", "total_pnl", "avg_pnl"]],
+            use_container_width=True,
+            hide_index=True,
+        )
     else:
         st.info("No closed trades yet")
 

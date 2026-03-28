@@ -1,85 +1,54 @@
 # execution/ — Order Execution Module
 
-**Status:** Stubs only (Phase 3-5)
-**Phase:** 3 (order manager, stops, pyramiding) / 5 (fill tracker)
+**Status:** Active runtime package
 
 ## Purpose
 
-Handles all order placement, stop management, pyramiding, and fill reconciliation. Translates qualified signals into IBKR orders with smart execution policies.
+Handles live order routing, stop logic, scaling, reconciliation, fill telemetry, and broker-vs-DB position truth. This package is part of the live path used by the trading runtime.
 
-## Files
+This overview replaces the older phase-based stub notes. For exact behavior, trust the code, tests, and runtime docstrings.
 
-### `order_manager.py` — Order Placement (Stub)
+## Main Files
 
-**Import:** `from execution.order_manager import order_manager`
+### `order_manager.py`
 
-**TODO: Implement in Phase 3** — Rule 6 execution policy:
+Primary execution entry point. Handles broker-backed entries and exits, spread-aware options routing, paper-account safety checks, fill persistence, and broker-specific behavior.
 
-| Spread | Order Type | Behavior |
-|---|---|---|
-| <= 5% | Marketable limit | Immediate fill expected |
-| 5-10% | Passive limit | Cancel if unfilled after 30s |
-| Widens | Cancel | Abort trade |
-| Partial + edge decays | Do not complete | Keep partial, cancel remainder |
+### `stop_manager.py`
 
-High-Vol regime forces passive limit regardless of spread.
+Tracks dual stop logic for active trades, including ATR-based underlying stops and premium-decay stops.
 
----
+### `pyramid_manager.py`
 
-### `stop_manager.py` — Dual Stop System (Stub)
+Coordinates staged add-on behavior for positions that scale in over time.
 
-**Import:** `from execution.stop_manager import stop_manager`
+### `fill_tracker.py`
 
-**TODO: Implement in Phase 3** — Rule 6, Fix #15:
+Tracks order attempts and fills so downstream monitoring and review tooling can reason about slippage, execution outcomes, and retries.
 
-**Stop 1 — ATR-based (underlying price):**
-- Initial: 1.5x ATR below entry
-- Breakeven: move stop to entry at 2x ATR profit
-- Trailing: start trailing at 4x ATR profit, trail at 1x ATR below high
-- Gamma-adjusted: tighten to 1.0x ATR when gamma > 0.05
+### `reconciliation.py`
 
-**Stop 2 — Premium decay (option price):**
-- 40% premium decay from entry triggers close
-- Checked every 30 minutes
+Normalizes broker positions, compares them against DB open trades, and produces actionable startup/runtime reconciliation reports.
 
-Both run in parallel. First to trigger closes the position.
+### `position_truth.py`
 
----
+Builds normalized broker position snapshots and reporting views consumed by monitoring and operator surfaces.
 
-### `pyramid_manager.py` — Pyramiding (Stub)
+### `service.py`
 
-**Import:** `from execution.pyramid_manager import pyramid_manager`
+Higher-level execution helpers used by the runtime loop.
 
-**TODO: Implement in Phase 3** — Rule 6, Minervini 50/30/20:
+### `models.py`
 
-| Leg | Size | Trigger |
-|---|---|---|
-| Entry (ENTRY_1) | 50% of planned | Signal qualifies |
-| Add 1 (PYRAMID_2) | 30% | Price moves 2-3% in favor |
-| Add 2 (PYRAMID_3) | 20% | Momentum continues, volume holds |
+Shared execution dataclasses and supporting types.
 
-Total risk stays constant — stop tightens as tranches are added.
+## Primary Consumers
 
----
+- `scripts/run_paper.py`
+- `engine/scan_cycle.py`
+- `monitoring/`
 
-### `fill_tracker.py` — Fill Reconciliation (Stub)
+## Notes
 
-**Import:** `from execution.fill_tracker import fill_tracker`
-
-**TODO: Implement in Phase 5**
-- Track expected vs actual fill prices
-- Log slippage per trade
-- Alert at 1.5x backtest slippage → reduce size 25%
-- Halt at 2x backtest slippage
-
-## Dependencies
-
-- `data/ibkr_connector` (order placement via IBKR API)
-- `core/events` (fill events, kill switch integration)
-- `core/models` (Signal, TradeRecord, OrderAction, StopType)
-- `risk/` (pre-trade risk checks)
-- `config/settings` (execution parameters)
-
-## Consumed By
-
-`scripts/run_paper.py` (main trading loop), `monitoring/` (slippage attribution).
+- This package is not “stub only” anymore.
+- Historical execution design notes under `docs/` are retained for context, not as the source of truth for current behavior.
