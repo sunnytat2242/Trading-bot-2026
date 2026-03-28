@@ -286,7 +286,18 @@ freshness_gate:
   first_bar_put_relative_volume_ratio_min: 1.5 # time-adjusted RV needed for bearish first-bar setups
   first_bar_put_intraday_follow_through_min: 0.0075 # require at least -0.75% live follow-through, unless break is very strong
   first_bar_put_strong_break_distance_min: 0.015 # strong same-day downside dislocation can offset only-moderate RV
+  mega_cap_put_same_bar_relative_volume_ratio_min: 1.8 # mega-cap PUT override needs unusually strong adjusted RV
+  mega_cap_put_same_bar_break_distance_min: 0.020 # mega-cap PUT override also needs a deeper break than the general same-bar minimum
   mega_cap_min_bars_since_event: 1          # mega-caps require at least one full follow-through bar
+
+# ---- Intraday Session Regime ----
+# Diagnostics-only phase 1 layer: classify each scan cycle as chop/trend_up/trend_down.
+intraday_session_regime:
+  proxy_move_open_threshold_pct: 0.0035
+  proxy_move_vwap_threshold_pct: 0.0025
+  breadth_balance_threshold: 0.15
+  candidate_balance_threshold: 0.20
+  trend_score_threshold: 2
 
 # ---- Sizing Cascade Multipliers ----
 # These stack on top of regime/streak/drawdown multipliers.
@@ -297,6 +308,7 @@ sizing_cascade:
   confirmation_mult_bar0: 0.5    # 50% size on same-bar entry (bars_since_event == 0)
   confirmation_mult_bar1: 0.75   # 25% reduction on next-bar entry (bars_since_event == 1)
   htf_bias_penalty: 0.80         # 20% penalty when price is on wrong side of SMA-50
+  regime_chop_mult: 0.80         # phase 2: reduce all trade size in chop; trending regimes stay neutral
 
 # ---- Option EV Heuristics ----
 # Soft economics layer for ranking acceptable contracts and vetoing poor premium buys.

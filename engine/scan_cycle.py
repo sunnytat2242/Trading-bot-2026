@@ -27,6 +27,11 @@ from data.execution import execution_broker
 from data.historical import backfill
 from data.market import market_data_provider
 from db.connection import db
+from engine.intraday_session_regime import (
+    classify_intraday_session_regime,
+    resolve_intraday_session_regime_size_multiplier,
+)
+from engine.mega_cap_override_tracker import persist_mega_cap_same_bar_override_pass
 from engine.near_miss import persist_same_bar_bearish_near_miss
 from engines.options.direction import DirectionEngine
 from engines.options.models import INDEX_ETF_TICKERS, MEGA_CAP_TICKERS, FilterThresholds, MarketBias
@@ -670,6 +675,36 @@ def _time_adjusted_relative_volume(
     return volume_ratio, expected_volume_now, curve_fraction
 
 
+def _record_mega_cap_same_bar_override_pass_if_needed(
+    *,
+    ticker: str,
+    option_type: OptionType,
+    freshness_meta: dict,
+    setup_type: str,
+    spot_price: float | None,
+    now_et: datetime | None,
+) -> None:
+    if option_type != OptionType.PUT:
+        return
+    if not freshness_meta.get("mega_cap_same_bar_override_used", False):
+        return
+    cfg = settings.freshness_gate
+    persist_mega_cap_same_bar_override_pass(
+        timestamp=now_et,
+        symbol=ticker,
+        side="PUT",
+        setup_type=setup_type,
+        pass_stage="freshness_gate_pass",
+        adjusted_relative_volume=freshness_meta.get("volume_ratio"),
+        adjusted_relative_volume_threshold=cfg.mega_cap_put_same_bar_relative_volume_ratio_min,
+        break_distance_actual=freshness_meta.get("live_break_distance_pct"),
+        break_distance_threshold=cfg.mega_cap_put_same_bar_break_distance_min,
+        intraday_chg_actual=freshness_meta.get("intraday_chg"),
+        bars_since_event=freshness_meta.get("bars_since_event"),
+        spot_price_actual=spot_price,
+    )
+
+
 def _passes_freshness_gate(
     ticker: str,
     option_type: OptionType,
@@ -767,6 +802,7 @@ def _passes_freshness_gate(
             "first_bar_exception_used": first_bar_exception_used,
             "is_index_etf": is_index_etf,
             "is_mega_cap": is_mega_cap,
+            "mega_cap_same_bar_override_used": False,
         }
         # Require: at least one of the last max_bars completed closes broke below
         # the 20-day low.  No breakdown = stock is just drifting in Stage 4.
@@ -777,34 +813,6 @@ def _passes_freshness_gate(
                 (
                     f"late_after_breakdown: no close at/below 20-day low within "
                     f"{max_bars} bars ({etf_label})"
-                ),
-                meta,
-            )
-        # Mega-cap hard block: no same-bar entries for high-fakeout names.
-        # No exceptions — institutional participation on these names means the
-        # first breakdown bar is frequently faded before continuation.
-        if bse == 0 and is_mega_cap:
-            persist_same_bar_bearish_near_miss(
-                timestamp=now_et,
-                symbol=ticker,
-                reject_stage="freshness_gate",
-                reject_reason=(
-                    f"mega-cap follow-through required: {ticker} bars_since_event=0 "
-                    f"(need >= {cfg.mega_cap_min_bars_since_event})"
-                ),
-                rv_actual=volume_ratio,
-                rv_threshold=cfg.first_bar_put_relative_volume_ratio_min,
-                intraday_chg_actual=intraday_chg,
-                intraday_chg_threshold=-cfg.first_bar_put_intraday_follow_through_min,
-                break_distance_actual=live_break_distance,
-                break_distance_threshold=cfg.first_bar_exception_break_distance_min,
-                spot_price_actual=snap_last if snap_last > 0 else None,
-            )
-            return (
-                False,
-                (
-                    f"mega-cap follow-through required: {ticker} bars_since_event=0 "
-                    f"(need >= {cfg.mega_cap_min_bars_since_event})"
                 ),
                 meta,
             )
@@ -820,51 +828,91 @@ def _passes_freshness_gate(
             )
             has_strong_break = live_break_distance >= cfg.first_bar_put_strong_break_distance_min
 
-            confirmed = has_min_break and (
-                (has_rel_vol and has_intraday_follow_through)
-                or (has_strong_break and (has_rel_vol or has_intraday_follow_through))
-            )
+            if is_mega_cap:
+                has_mega_cap_rel_vol = (
+                    volume_ratio >= cfg.mega_cap_put_same_bar_relative_volume_ratio_min
+                )
+                has_mega_cap_break = (
+                    live_break_distance >= cfg.mega_cap_put_same_bar_break_distance_min
+                )
+                if not (has_mega_cap_rel_vol and has_mega_cap_break):
+                    missing_checks: list[str] = []
+                    if not has_mega_cap_rel_vol:
+                        missing_checks.append(
+                            f"rv={volume_ratio:.1f}x < "
+                            f"{cfg.mega_cap_put_same_bar_relative_volume_ratio_min:.1f}x"
+                        )
+                    if not has_mega_cap_break:
+                        missing_checks.append(
+                            f"break={live_break_distance:.2%} < "
+                            f"{cfg.mega_cap_put_same_bar_break_distance_min:.1%}"
+                        )
+                    reason = (
+                        f"mega-cap follow-through required: {ticker} same-bar PUT breakdown "
+                        f"({' ; '.join(missing_checks)})"
+                    )
+                    persist_same_bar_bearish_near_miss(
+                        timestamp=now_et,
+                        symbol=ticker,
+                        reject_stage="freshness_gate",
+                        reject_reason=reason,
+                        rv_actual=volume_ratio,
+                        rv_threshold=cfg.mega_cap_put_same_bar_relative_volume_ratio_min,
+                        intraday_chg_actual=intraday_chg,
+                        intraday_chg_threshold=None,
+                        break_distance_actual=live_break_distance,
+                        break_distance_threshold=cfg.mega_cap_put_same_bar_break_distance_min,
+                        spot_price_actual=snap_last if snap_last > 0 else None,
+                    )
+                    return False, reason, meta
+                meta["first_bar_exception_used"] = True
+                meta["mega_cap_same_bar_override_used"] = True
+            else:
+                confirmed = has_min_break and (
+                    (has_rel_vol and has_intraday_follow_through)
+                    or (has_strong_break and (has_rel_vol or has_intraday_follow_through))
+                )
 
-            if not confirmed:
-                if not has_min_break:
-                    reason = (
-                        "first_bar_breakdown_lacks_confirmation: "
-                        f"{ticker} below trigger by only {live_break_distance:.2%} "
-                        f"(need >{cfg.first_bar_exception_break_distance_min:.1%})"
+                if not confirmed:
+                    if not has_min_break:
+                        reason = (
+                            "first_bar_breakdown_lacks_confirmation: "
+                            f"{ticker} below trigger by only {live_break_distance:.2%} "
+                            f"(need >{cfg.first_bar_exception_break_distance_min:.1%})"
+                        )
+                    elif not has_rel_vol and not has_intraday_follow_through:
+                        reason = (
+                            "low_relative_volume_for_time_of_day: "
+                            f"{ticker} PUT breakdown on bar[-1] "
+                            f"(rv={volume_ratio:.1f}x, expected_now={expected_volume_now:,.0f}, "
+                            f"intraday={intraday_chg:.2%})"
+                        )
+                    else:
+                        reason = (
+                            "first_bar_breakdown_lacks_confirmation: "
+                            f"{ticker} PUT breakdown on bar[-1] "
+                            f"(rv={volume_ratio:.1f}x, intraday={intraday_chg:.2%}, "
+                            f"break={live_break_distance:.2%})"
+                        )
+                    persist_same_bar_bearish_near_miss(
+                        timestamp=now_et,
+                        symbol=ticker,
+                        reject_stage="freshness_gate",
+                        reject_reason=reason,
+                        rv_actual=volume_ratio,
+                        rv_threshold=cfg.first_bar_put_relative_volume_ratio_min,
+                        intraday_chg_actual=intraday_chg,
+                        intraday_chg_threshold=-cfg.first_bar_put_intraday_follow_through_min,
+                        break_distance_actual=live_break_distance,
+                        break_distance_threshold=cfg.first_bar_exception_break_distance_min,
+                        spot_price_actual=snap_last if snap_last > 0 else None,
                     )
-                elif not has_rel_vol and not has_intraday_follow_through:
-                    reason = (
-                        "low_relative_volume_for_time_of_day: "
-                        f"{ticker} PUT breakdown on bar[-1] "
-                        f"(rv={volume_ratio:.1f}x, expected_now={expected_volume_now:,.0f}, "
-                        f"intraday={intraday_chg:.2%})"
+                    return (
+                        False,
+                        reason,
+                        meta,
                     )
-                else:
-                    reason = (
-                        "first_bar_breakdown_lacks_confirmation: "
-                        f"{ticker} PUT breakdown on bar[-1] "
-                        f"(rv={volume_ratio:.1f}x, intraday={intraday_chg:.2%}, "
-                        f"break={live_break_distance:.2%})"
-                    )
-                persist_same_bar_bearish_near_miss(
-                    timestamp=now_et,
-                    symbol=ticker,
-                    reject_stage="freshness_gate",
-                    reject_reason=reason,
-                    rv_actual=volume_ratio,
-                    rv_threshold=cfg.first_bar_put_relative_volume_ratio_min,
-                    intraday_chg_actual=intraday_chg,
-                    intraday_chg_threshold=-cfg.first_bar_put_intraday_follow_through_min,
-                    break_distance_actual=live_break_distance,
-                    break_distance_threshold=cfg.first_bar_exception_break_distance_min,
-                    spot_price_actual=snap_last if snap_last > 0 else None,
-                )
-                return (
-                    False,
-                    reason,
-                    meta,
-                )
-            meta["first_bar_exception_used"] = True
+                meta["first_bar_exception_used"] = True
         # Require: stock is not strongly up intraday — a PUT on a stock that is
         # surging today burns premium while waiting for direction.
         if intraday_chg > 0.005:
@@ -1322,6 +1370,7 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
         "scan_duration_ms": 0,
         "reversal_mode_active": False,
         "reversal_trades_executed": 0,
+        "intraday_session_regime": {},
     }
 
     if not await deps.ensure_db_ready("scan cycle"):
@@ -1354,6 +1403,7 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
             metadata={
                 "funnel_counts": scan_summary.get("funnel_counts", {}),
                 "hard_block_audit": scan_summary.get("hard_block_audit", {}),
+                "intraday_session_regime": scan_summary.get("intraday_session_regime", {}),
             },
         )
 
@@ -1764,6 +1814,33 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
             }
         )
 
+    session_regime = classify_intraday_session_regime(
+        snapshot_rows=list(snap_prices.values()),
+        qualified_candidates=qualified,
+    )
+    scan_summary["intraday_session_regime"] = session_regime.to_metadata()
+    scan_summary["intraday_session_regime"]["size_multiplier_default"] = (
+        resolve_intraday_session_regime_size_multiplier(regime_label=session_regime.label)
+    )
+    logger.info(
+        "Intraday session regime: %s | proxy=%s ref=%s move=%.2f%% breadth=%s candidate_balance=%s score=%s",
+        session_regime.label,
+        session_regime.market_proxy or "none",
+        session_regime.proxy_reference or "n/a",
+        (session_regime.proxy_change_pct or 0.0) * 100.0,
+        (
+            f"{session_regime.breadth_balance:.2f}"
+            if session_regime.breadth_balance is not None
+            else "n/a"
+        ),
+        (
+            f"{session_regime.candidate_balance:.2f}"
+            if session_regime.candidate_balance is not None
+            else "n/a"
+        ),
+        session_regime.score,
+    )
+
     logger.info(
         "Step 2 readiness: "
         f"{int(scan_summary['ready_count'])} ready, "
@@ -1797,6 +1874,14 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
             is_reversal=bool(candidate.get("is_reversal_trade", False)),
             bars_since_event=_freshness_meta.get("bars_since_event"),
             break_distance_pct=_freshness_meta.get("break_distance_pct"),
+        )
+        _record_mega_cap_same_bar_override_pass_if_needed(
+            ticker=ticker,
+            option_type=candidate["option_type"],
+            freshness_meta=_freshness_meta,
+            setup_type=_setup_type,
+            spot_price=price if price else None,
+            now_et=market_clock.now_et(),
         )
 
         sig = Signal(
@@ -1855,6 +1940,11 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                 "first_bar_exception_used": _freshness_meta.get("first_bar_exception_used", False),
                 "is_index_etf": _freshness_meta.get("is_index_etf", False),
                 "is_mega_cap": _freshness_meta.get("is_mega_cap", False),
+                "mega_cap_same_bar_override_used": _freshness_meta.get(
+                    "mega_cap_same_bar_override_used", False
+                ),
+                "intraday_session_regime": session_regime.label,
+                "intraday_session_regime_score": session_regime.score,
                 "setup_type": _setup_type,
                 # 20-day historical volatility (annualised) at signal time.
                 # Used at contract selection to reject IV-expensive options.
@@ -2600,6 +2690,11 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                     _confirm_mult = _cascade.confirmation_mult_bar1
                 else:
                     _confirm_mult = 1.0
+                _session_regime_mult = resolve_intraday_session_regime_size_multiplier(
+                    regime_label=session_regime.label,
+                    option_type=sig.option_type,
+                )
+                sig.fingerprint["intraday_session_regime_size_multiplier"] = _session_regime_mult
 
                 size_result = calculate_position_size(
                     account_value=account_value,
@@ -2614,16 +2709,19 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                     leg="options_entry",
                     vix_multiplier=_vix_mult,
                     confirmation_multiplier=_confirm_mult,
+                    session_regime_multiplier=_session_regime_mult,
                 )
-                if _vix_mult < 1.0 or _confirm_mult < 1.0:
+                if _vix_mult < 1.0 or _confirm_mult < 1.0 or _session_regime_mult < 1.0:
                     logger.info(
                         "  %s: cascade size penalty — VIX=%.1f (×%.2f), bse=%d (×%.2f), "
-                        "HTF=%s (×%.2f) → %d contracts",
+                        "session=%s (×%.2f), HTF=%s (×%.2f) → %d contracts",
                         sig.ticker,
                         _vix_val,
                         _vix_mult,
                         _bse,
                         _confirm_mult,
+                        session_regime.label,
+                        _session_regime_mult,
                         "aligned" if _htf_aligned else "misaligned",
                         1.0 if _htf_aligned else settings.sizing_cascade.htf_bias_penalty,
                         size_result.contracts,

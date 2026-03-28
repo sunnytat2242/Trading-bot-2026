@@ -1,3 +1,7 @@
+from datetime import datetime
+from unittest.mock import AsyncMock
+from zoneinfo import ZoneInfo
+
 import pytest
 
 from scripts.monitor_agent import MonitorAgent, parse_log_event
@@ -68,3 +72,43 @@ async def test_build_summary_uses_authoritative_open_position_count():
     summary = await agent.build_summary()
 
     assert "Open positions: 1" in summary
+
+
+@pytest.mark.asyncio
+async def test_after_hours_summary_is_suppressed_until_next_open(monkeypatch):
+    import scripts.monitor_agent as monitor_agent
+
+    agent = MonitorAgent()
+    agent._send_message = AsyncMock()
+    agent.build_summary = AsyncMock(return_value="summary")
+
+    now_et = datetime(2026, 3, 27, 18, 15, tzinfo=ZoneInfo("US/Eastern"))
+    next_open = datetime(2026, 3, 30, 9, 30, tzinfo=ZoneInfo("US/Eastern"))
+    monkeypatch.setattr(monitor_agent.market_clock, "now_et", lambda: now_et)
+    monkeypatch.setattr(monitor_agent.market_clock, "is_market_open", lambda now=None: False)
+    monkeypatch.setattr(monitor_agent.market_clock, "next_market_open", lambda now=None: next_open)
+
+    deadline = await agent._maybe_emit_summary(100.0, 3600)
+
+    agent._send_message.assert_not_awaited()
+    agent.build_summary.assert_not_awaited()
+    assert deadline == pytest.approx(100.0 + (next_open - now_et).total_seconds())
+
+
+@pytest.mark.asyncio
+async def test_once_mode_still_emits_summary_after_hours(monkeypatch):
+    import scripts.monitor_agent as monitor_agent
+
+    agent = MonitorAgent()
+    agent._send_message = AsyncMock()
+    agent.build_summary = AsyncMock(return_value="summary")
+
+    now_et = datetime(2026, 3, 27, 18, 15, tzinfo=ZoneInfo("US/Eastern"))
+    monkeypatch.setattr(monitor_agent.market_clock, "now_et", lambda: now_et)
+    monkeypatch.setattr(monitor_agent.market_clock, "is_market_open", lambda now=None: False)
+
+    deadline = await agent._maybe_emit_summary(100.0, 3600, once=True)
+
+    agent.build_summary.assert_awaited_once()
+    agent._send_message.assert_awaited_once_with("summary")
+    assert deadline == 3700.0

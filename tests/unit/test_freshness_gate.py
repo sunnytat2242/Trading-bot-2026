@@ -359,6 +359,51 @@ def test_mega_cap_same_bar_put_blocked_even_with_exceptional_confirmation():
     assert "mega-cap follow-through required" in reason
     assert meta["is_mega_cap"] is True
     assert meta["bars_since_event"] == 0
+    assert meta["mega_cap_same_bar_override_used"] is False
+
+
+def test_mega_cap_same_bar_put_passes_with_strong_override():
+    bars = _flat_bars(60, close=100.0)
+    bars[-1] = _make_bar(97.0)
+    passed, reason, meta = _passes_freshness_gate(
+        "META",
+        OptionType.PUT,
+        bars,
+        _snap(last=96.8, volume=2_000_000),
+    )
+    assert passed, reason
+    assert meta["is_mega_cap"] is True
+    assert meta["bars_since_event"] == 0
+    assert meta["mega_cap_same_bar_override_used"] is True
+    assert meta["first_bar_exception_used"] is True
+
+
+def test_non_mega_cap_same_bar_put_still_uses_standard_confirmation():
+    bars = _flat_bars(60, close=100.0)
+    bars[-1] = _make_bar(97.5)
+    passed, reason, meta = _passes_freshness_gate(
+        "ROKU",
+        OptionType.PUT,
+        bars,
+        _snap(last=97.5, volume=1_600_000),
+    )
+    assert passed, reason
+    assert meta["is_mega_cap"] is False
+    assert meta["first_bar_exception_used"] is True
+
+
+def test_mega_cap_same_bar_call_still_blocked():
+    bars = _flat_bars(60, close=100.0)
+    bars[-1] = _make_bar(103.0, high=104.0)
+    passed, reason, meta = _passes_freshness_gate(
+        "AAPL",
+        OptionType.CALL,
+        bars,
+        _snap(last=103.5, volume=4_000_000),
+    )
+    assert not passed
+    assert "mega-cap follow-through required" in reason
+    assert meta["is_mega_cap"] is True
 
 
 def test_non_etf_breakdown_3_bars_ago_passes():

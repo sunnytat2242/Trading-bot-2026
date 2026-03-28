@@ -16,6 +16,7 @@ from config.settings import (
     DatabaseConfig,
     FreshnessGateConfig,
     IBKRConfig,
+    IntradaySessionRegimeConfig,
     OptionEVConfig,
     OptionExitExecutionConfig,
     OptionsConfig,
@@ -116,6 +117,12 @@ class TestFreshnessGateConfigValidation:
         assert config.first_bar_exception_volume_ratio_min == 3.0
         assert config.first_bar_put_relative_volume_ratio_min > 0.0
         assert config.first_bar_put_intraday_follow_through_min > 0.0
+        assert config.mega_cap_put_same_bar_relative_volume_ratio_min > (
+            config.first_bar_put_relative_volume_ratio_min
+        )
+        assert config.mega_cap_put_same_bar_break_distance_min > (
+            config.first_bar_exception_break_distance_min
+        )
 
     def test_invalid_bar_window_rejected(self):
         with pytest.raises(ValidationError):
@@ -129,6 +136,22 @@ class TestFreshnessGateConfigValidation:
         with pytest.raises(ValidationError):
             FreshnessGateConfig(first_bar_put_relative_volume_ratio_min=0.0)
 
+    def test_invalid_mega_cap_same_bar_break_distance_rejected(self):
+        with pytest.raises(ValidationError):
+            FreshnessGateConfig(mega_cap_put_same_bar_break_distance_min=0.0)
+
+
+class TestIntradaySessionRegimeConfigValidation:
+    def test_valid_defaults(self):
+        config = IntradaySessionRegimeConfig()
+        assert config.proxy_move_open_threshold_pct > 0.0
+        assert config.breadth_balance_threshold > 0.0
+        assert config.trend_score_threshold >= 1
+
+    def test_invalid_threshold_rejected(self):
+        with pytest.raises(ValidationError):
+            IntradaySessionRegimeConfig(breadth_balance_threshold=1.5)
+
 
 class TestSizingCascadeConfigValidation:
     def test_valid_defaults(self):
@@ -136,10 +159,15 @@ class TestSizingCascadeConfigValidation:
         assert config.vix_high_threshold == 22.0
         assert config.confirmation_mult_bar0 == 0.5
         assert config.htf_bias_penalty == 0.80
+        assert config.regime_chop_mult == 0.80
 
     def test_invalid_confirmation_multiplier_rejected(self):
         with pytest.raises(ValidationError):
             SizingCascadeConfig(confirmation_mult_bar0=1.2)
+
+    def test_invalid_regime_chop_multiplier_rejected(self):
+        with pytest.raises(ValidationError):
+            SizingCascadeConfig(regime_chop_mult=1.2)
 
 
 class TestOptionEVConfigValidation:

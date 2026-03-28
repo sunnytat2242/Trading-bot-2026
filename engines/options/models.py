@@ -13,10 +13,12 @@ from data.brokers.base import OptionContract, OptionSnapshot
 # freshness gate (stricter bars_since_event threshold).
 INDEX_ETF_TICKERS: frozenset[str] = frozenset({"SPY", "QQQ", "IWM", "DIA", "VTI", "VOO"})
 
-# Mega-cap tickers: require bars_since_event >= 1 before entry (no exceptions).
+# Mega-cap tickers: require bars_since_event >= 1 before entry by default.
 # These are deep-liquid names with high institutional participation — the first
 # breakdown/breakout bar has an elevated fakeout rate vs mid-caps because large
-# buyers/sellers often fade the initial move before confirming direction.
+# buyers/sellers often fade the initial move before confirming direction. The
+# live freshness gate has one narrow exception for unusually strong same-bar
+# PUT breakdowns; CALLs still require follow-through with no exception.
 MEGA_CAP_TICKERS: frozenset[str] = frozenset(
     {"META", "AAPL", "MSFT", "NVDA", "AMZN", "GOOGL", "GOOG", "TSLA", "NFLX", "AMD"}
 )
@@ -106,7 +108,8 @@ class FilterThresholds:
     max_iv_over_hv: float = 1.5
     # First-bar fakeout guard: on bars_since_event == 0, both conditions must hold
     # to allow entry (exceptional confirmation exception to the general block).
-    # Mega-cap tickers ignore this exception — they are hard-blocked regardless.
+    # Mega-cap PUTs use a stricter dedicated override in engine.scan_cycle;
+    # mega-cap CALLs remain hard-blocked on the first bar.
     first_bar_block_volume_ratio_min: float = 3.0  # snapshot volume > 3x 20-bar avg
     first_bar_block_break_distance_min: float = 0.005  # price > 0.5% beyond the level
 

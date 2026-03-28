@@ -494,7 +494,25 @@ class FreshnessGateConfig(BaseModel):
     first_bar_put_relative_volume_ratio_min: float = Field(default=1.5, gt=0.0, le=10.0)
     first_bar_put_intraday_follow_through_min: float = Field(default=0.0075, gt=0.0, le=0.10)
     first_bar_put_strong_break_distance_min: float = Field(default=0.015, gt=0.0, le=0.20)
+    mega_cap_put_same_bar_relative_volume_ratio_min: float = Field(default=1.8, gt=0.0, le=10.0)
+    mega_cap_put_same_bar_break_distance_min: float = Field(default=0.020, gt=0.0, le=0.20)
     mega_cap_min_bars_since_event: int = Field(default=1, ge=1, le=5)
+
+    model_config = {"frozen": False}
+
+
+class IntradaySessionRegimeConfig(BaseModel):
+    """Lightweight intraday session regime classifier thresholds.
+
+    Phase 1 is diagnostics-only: classify each scan cycle as chop, trend_up,
+    or trend_down using a small, explainable set of live inputs.
+    """
+
+    proxy_move_open_threshold_pct: float = Field(default=0.0035, ge=0.0, le=0.05)
+    proxy_move_vwap_threshold_pct: float = Field(default=0.0025, ge=0.0, le=0.05)
+    breadth_balance_threshold: float = Field(default=0.15, ge=0.0, le=1.0)
+    candidate_balance_threshold: float = Field(default=0.20, ge=0.0, le=1.0)
+    trend_score_threshold: int = Field(default=2, ge=1, le=4)
 
     model_config = {"frozen": False}
 
@@ -505,7 +523,7 @@ class SizingCascadeConfig(BaseModel):
     Each multiplier represents an independent risk dimension and stacks
     multiplicatively with the others.  Final position size =
         base_size × regime_mult × streak/drawdown_mult × mode_mult
-                  × vix_mult × confirmation_mult × htf_bias_penalty
+                  × vix_mult × confirmation_mult × session_regime_mult
     """
 
     # VIX-based penalty: elevated vol means more expensive premium decay risk.
@@ -519,6 +537,9 @@ class SizingCascadeConfig(BaseModel):
 
     # Higher-timeframe bias: penalise trades against the SMA-50 trend direction.
     htf_bias_penalty: float = Field(default=0.80, gt=0, le=1.0)
+    # Phase 2 intraday session regime sizing: chop only. Trend-up / trend-down
+    # stay neutral for now to avoid widening the hot-path logic.
+    regime_chop_mult: float = Field(default=0.80, gt=0, le=1.0)
 
     model_config = {"frozen": False}
 
@@ -690,6 +711,9 @@ class Settings:
         self.profit_taking = ProfitTakingConfig(**raw.get("profit_taking", {}))
         self.reversal = ReversalConfig(**raw.get("reversal", {}))
         self.freshness_gate = FreshnessGateConfig(**raw.get("freshness_gate", {}))
+        self.intraday_session_regime = IntradaySessionRegimeConfig(
+            **raw.get("intraday_session_regime", {})
+        )
         self.sizing_cascade = SizingCascadeConfig(**raw.get("sizing_cascade", {}))
         self.option_ev = OptionEVConfig(**raw.get("option_ev", {}))
         self.option_exit_execution = OptionExitExecutionConfig(
@@ -732,6 +756,7 @@ class Settings:
             ("profit_taking", self.profit_taking),
             ("reversal", self.reversal),
             ("freshness_gate", self.freshness_gate),
+            ("intraday_session_regime", self.intraday_session_regime),
             ("sizing_cascade", self.sizing_cascade),
             ("option_ev", self.option_ev),
             ("option_exit_execution", self.option_exit_execution),

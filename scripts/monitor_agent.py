@@ -28,6 +28,7 @@ sys.path.insert(0, str(PROJECT_ROOT))
 LOG_DIR = PROJECT_ROOT / "logs"
 
 from config.settings import settings
+from core.clock import market_clock
 from db.connection import db
 from monitoring.db_queries import MonitoringQueries
 
@@ -212,6 +213,28 @@ class MonitorAgent:
             f"Recent warnings/errors: {health.get('recent_errors_1h', 0)} db, {self.warnings} log"
         )
 
+    async def _maybe_emit_summary(
+        self,
+        now_monotonic: float,
+        summary_sec: int,
+        *,
+        once: bool = False,
+    ) -> float:
+        """Send summaries during market hours, rescheduling to the next open otherwise."""
+        now_et = market_clock.now_et()
+        if once or market_clock.is_market_open(now_et):
+            summary = await self.build_summary()
+            await self._send_message(summary)
+            return now_monotonic + summary_sec
+
+        next_open = market_clock.next_market_open(now_et)
+        delay_sec = max((next_open - now_et).total_seconds(), 1.0)
+        logger.info(
+            "Skipping monitor summary outside market hours; next summary window at %s",
+            next_open.strftime("%Y-%m-%d %H:%M:%S %Z"),
+        )
+        return now_monotonic + delay_sec
+
     async def run(self, poll_sec: int, summary_sec: int, once: bool = False) -> None:
         await db.init()
         try:
@@ -221,9 +244,7 @@ class MonitorAgent:
 
                 now = asyncio.get_running_loop().time()
                 if now >= next_summary:
-                    summary = await self.build_summary()
-                    await self._send_message(summary)
-                    next_summary = now + summary_sec
+                    next_summary = await self._maybe_emit_summary(now, summary_sec, once=once)
 
                 if once:
                     break

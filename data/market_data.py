@@ -19,13 +19,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import datetime, timezone
-from typing import Optional
+from datetime import UTC, datetime
 
-from ib_insync import Stock, Option, Contract, Ticker
+from ib_insync import Contract, Option, Stock, Ticker
 
 from config.settings import settings
-from core.models import Bar, OptionQuote, Timeframe, MarketDataStage
+from core.models import OptionQuote, Timeframe
 from data.brokers import BrokerCapabilityError, active_broker
 from data.ibkr_connector import ibkr
 from db.connection import db
@@ -78,11 +77,12 @@ class MarketDataPipeline:
         self._persistent_streams: dict[int, Ticker] = {}  # conId → Ticker
         self._bar_aggregators: dict[str, _BarAggregator] = {}
         self._ibkr_analysis_broker = None
-        self._last_ibkr_analysis_connect_attempt: Optional[datetime] = None
+        self._last_ibkr_analysis_connect_attempt: datetime | None = None
 
     def _is_alpaca_execution_broker(self) -> bool:
         """True when Alpaca is the active execution broker."""
         from data.brokers.alpaca import AlpacaBroker
+
         return isinstance(active_broker, AlpacaBroker)
 
     def _build_snapshot_rows(self, raw: dict) -> list[dict]:
@@ -95,6 +95,9 @@ class MarketDataPipeline:
                 "ask": snap.ask,
                 "volume": snap.volume,
                 "spread": snap.spread,
+                "day_open": getattr(snap, "day_open", None),
+                "prev_close": getattr(snap, "prev_close", None),
+                "vwap": getattr(snap, "vwap", None),
             }
             for snap in raw.values()
         ]
@@ -115,16 +118,18 @@ class MarketDataPipeline:
         # actual broker-specific issues we want to validate.
         return None
 
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         if (
             self._last_ibkr_analysis_connect_attempt is not None
-            and (now - self._last_ibkr_analysis_connect_attempt).total_seconds() < _IBKR_ANALYSIS_CONNECT_COOLDOWN_SEC
+            and (now - self._last_ibkr_analysis_connect_attempt).total_seconds()
+            < _IBKR_ANALYSIS_CONNECT_COOLDOWN_SEC
             and not ibkr.ib.isConnected()
         ):
             return None
 
         if self._ibkr_analysis_broker is None:
             from data.brokers.ibkr import IBKRBroker
+
             self._ibkr_analysis_broker = IBKRBroker()
 
         if ibkr.ib.isConnected():
@@ -210,9 +215,7 @@ class MarketDataPipeline:
                 count = len(source_tickers)
                 source_bucket_counts[source_key] = count
 
-                logger.info(
-                    f"Stage 0: scanner '{scan_code}' returned {count} tickers"
-                )
+                logger.info(f"Stage 0: scanner '{scan_code}' returned {count} tickers")
 
             except BrokerCapabilityError as e:
                 source_bucket_counts[source_key] = 0
@@ -270,7 +273,7 @@ class MarketDataPipeline:
         )
 
         for start in range(0, len(tickers), scan_size):
-            symbols = tickers[start:start + scan_size]
+            symbols = tickers[start : start + scan_size]
             ibkr_rows: list[dict] = []
             try:
                 ibkr_raw = await analysis_broker.get_snapshots(symbols)
@@ -314,7 +317,7 @@ class MarketDataPipeline:
             f"in batches of {scan_size}"
         )
         for start in range(0, len(tickers), scan_size):
-            symbols = tickers[start:start + scan_size]
+            symbols = tickers[start : start + scan_size]
             try:
                 raw = await active_broker.get_snapshots(symbols)
             except Exception as e:
@@ -333,11 +336,14 @@ class MarketDataPipeline:
     async def _stage1_ibkr(self, tickers: list[str]) -> list[dict]:
         """IBKR brief-streaming fallback for Stage 1."""
         import math
+
         results = []
         scan_size = settings.ibkr.snapshot_scan_size
         settle_sec = 2.0
 
-        logger.info(f"Stage 1 (IBKR): Scanning {min(len(tickers), scan_size)} tickers via brief-stream")
+        logger.info(
+            f"Stage 1 (IBKR): Scanning {min(len(tickers), scan_size)} tickers via brief-stream"
+        )
 
         def _safe(v: float) -> float | None:
             if v is None or (isinstance(v, float) and (math.isnan(v) or math.isinf(v))):
@@ -346,7 +352,7 @@ class MarketDataPipeline:
 
         batch_size = 10
         for batch_start in range(0, min(len(tickers), scan_size), batch_size):
-            batch = tickers[batch_start:batch_start + batch_size]
+            batch = tickers[batch_start : batch_start + batch_size]
             streams = []
 
             for ticker_str in batch:
@@ -369,15 +375,19 @@ class MarketDataPipeline:
                     ibkr.ib.cancelMktData(tick)
 
                     if last and last > 0:
-                        results.append({
-                            "ticker": ticker_str,
-                            "contract": contract,
-                            "last": last,
-                            "bid": bid,
-                            "ask": ask,
-                            "volume": vol,
-                            "spread": (ask - bid) if (ask is not None and bid is not None) else None,
-                        })
+                        results.append(
+                            {
+                                "ticker": ticker_str,
+                                "contract": contract,
+                                "last": last,
+                                "bid": bid,
+                                "ask": ask,
+                                "volume": vol,
+                                "spread": (ask - bid)
+                                if (ask is not None and bid is not None)
+                                else None,
+                            }
+                        )
                 except Exception as e:
                     logger.debug(f"Stream harvest failed for {ticker_str}: {e}")
                     try:
@@ -410,7 +420,9 @@ class MarketDataPipeline:
         settle_time = settings.ibkr.greeks_settle_sec
         qualified = []
 
-        logger.info(f"Stage 2: Streaming Greeks for {min(len(candidates), max_candidates)} candidates")
+        logger.info(
+            f"Stage 2: Streaming Greeks for {min(len(candidates), max_candidates)} candidates"
+        )
 
         for candidate in candidates[:max_candidates]:
             try:
@@ -424,9 +436,7 @@ class MarketDataPipeline:
                     continue
 
                 # Select promising strikes based on DTE and delta range
-                strikes = await self._select_promising_strikes(
-                    candidate, chains
-                )
+                strikes = await self._select_promising_strikes(candidate, chains)
 
                 for strike_contract in strikes:
                     # Check data line availability
@@ -447,9 +457,7 @@ class MarketDataPipeline:
                     await asyncio.sleep(settle_time)
 
                     # Extract Greeks and build OptionQuote
-                    quote = self._ticker_to_option_quote(
-                        ticker, candidate["ticker"]
-                    )
+                    quote = self._ticker_to_option_quote(ticker, candidate["ticker"])
 
                     # Cancel stream — release data line
                     ibkr.ib.cancelMktData(ticker)
@@ -483,7 +491,9 @@ class MarketDataPipeline:
         max_streams = max_streams or settings.ibkr.persistent_stream_size
         active = []
 
-        logger.info(f"Stage 3: Persistent streaming for top {min(len(top_quotes), max_streams)} contracts")
+        logger.info(
+            f"Stage 3: Persistent streaming for top {min(len(top_quotes), max_streams)} contracts"
+        )
 
         for quote in top_quotes[:max_streams]:
             if ibkr.data_lines_available <= 0:
@@ -494,6 +504,7 @@ class MarketDataPipeline:
                 # Build contract from quote data
                 # (In production, we'd store the qualified Contract object from Stage 2)
                 from ib_insync import Option
+
                 contract = Option(
                     quote.ticker,
                     quote.expiry.strftime("%Y%m%d"),
@@ -577,9 +588,7 @@ class MarketDataPipeline:
                         f"{len(watchlist)} watchlist tickers → {len(tickers)} total"
                     )
             except Exception as e:
-                logger.error(
-                    f"Scanner discovery failed, falling back to static watchlist: {e}"
-                )
+                logger.error(f"Scanner discovery failed, falling back to static watchlist: {e}")
 
         # Stage 1: Snapshot
         snapshots = await self.stage1_snapshot_scan(tickers)
@@ -599,15 +608,13 @@ class MarketDataPipeline:
     # Internal helpers
     # ================================================================
 
-    async def _select_promising_strikes(
-        self, candidate: dict, chains: list
-    ) -> list[Contract]:
+    async def _select_promising_strikes(self, candidate: dict, chains: list) -> list[Contract]:
         """Select option strikes by DTE and delta range.
 
         Picks ATM strikes in the preferred DTE window (14-30 days).
         Returns up to 2 Option contracts for streaming.
         """
-        from datetime import date, timedelta
+        from datetime import date
 
         price = candidate.get("snap", {}).get("last", 0)
         if not price or not chains:
@@ -661,9 +668,7 @@ class MarketDataPipeline:
         # Return top 2 contracts
         return [r[0] for r in results[:2]]
 
-    def _ticker_to_option_quote(
-        self, ticker: Ticker, underlying_ticker: str
-    ) -> Optional[OptionQuote]:
+    def _ticker_to_option_quote(self, ticker: Ticker, underlying_ticker: str) -> OptionQuote | None:
         """Convert ib_insync Ticker to our OptionQuote model."""
         try:
             if not ticker.bid or not ticker.ask:
@@ -672,9 +677,10 @@ class MarketDataPipeline:
             return OptionQuote(
                 instrument_id=0,  # looked up from DB
                 ticker=underlying_ticker,
-                snapshot_time=datetime.now(timezone.utc),
+                snapshot_time=datetime.now(UTC),
                 expiry=ticker.contract.lastTradeDateOrContractMonth
-                if hasattr(ticker, "contract") else None,
+                if hasattr(ticker, "contract")
+                else None,
                 strike=ticker.contract.strike if hasattr(ticker, "contract") else 0,
                 option_type=ticker.contract.right if hasattr(ticker, "contract") else "C",
                 bid=ticker.bid or 0,
@@ -741,11 +747,25 @@ class MarketDataPipeline:
                 """,
                 [
                     (
-                        q.instrument_id, q.snapshot_time, q.expiry, q.strike,
-                        q.option_type.value, q.bid, q.ask, q.mid, q.last,
-                        q.volume, q.open_interest, q.implied_vol,
-                        q.delta, q.gamma, q.theta, q.vega,
-                        q.iv_rank, q.underlying_price, q.source,
+                        q.instrument_id,
+                        q.snapshot_time,
+                        q.expiry,
+                        q.strike,
+                        q.option_type.value,
+                        q.bid,
+                        q.ask,
+                        q.mid,
+                        q.last,
+                        q.volume,
+                        q.open_interest,
+                        q.implied_vol,
+                        q.delta,
+                        q.gamma,
+                        q.theta,
+                        q.vega,
+                        q.iv_rank,
+                        q.underlying_price,
+                        q.source,
                     )
                     for q in quotes
                 ],
@@ -761,7 +781,7 @@ class _BarAggregator:
     def __init__(self, ticker: str, timeframe: Timeframe):
         self.ticker = ticker
         self.timeframe = timeframe
-        self._current_bar: Optional[dict] = None
+        self._current_bar: dict | None = None
 
     # TODO: Implement tick aggregation into bars
     # - Track open/high/low/close/volume for current period

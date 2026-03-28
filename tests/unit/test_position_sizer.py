@@ -176,6 +176,26 @@ class TestMultipliers:
         assert penalized.contracts < base.contracts
         assert penalized.confirmation_multiplier == pytest.approx(0.50)
 
+    def test_session_regime_multiplier_reduces_contracts_when_enabled(self):
+        base = calculate_position_size(
+            account_value=100_000,
+            entry_price=5.00,
+            stop_price=4.00,
+            spread_cost=0.10,
+            regime_multiplier=1.0,
+        )
+        penalized = calculate_position_size(
+            account_value=100_000,
+            entry_price=5.00,
+            stop_price=4.00,
+            spread_cost=0.10,
+            regime_multiplier=1.0,
+            session_regime_multiplier=0.80,
+        )
+
+        assert penalized.contracts < base.contracts
+        assert penalized.session_regime_multiplier == pytest.approx(0.80)
+
     def test_cascade_multipliers_stack_multiplicatively(self):
         result = calculate_position_size(
             account_value=100_000,
@@ -188,9 +208,10 @@ class TestMultipliers:
             mode_multiplier=0.85,
             vix_multiplier=0.70,
             confirmation_multiplier=0.50,
+            session_regime_multiplier=0.80,
         )
 
-        assert result.combined_multiplier == pytest.approx(0.2142)
+        assert result.combined_multiplier == pytest.approx(0.1714)
 
     def test_max_risk_pct_override_increases_contract_budget(self):
         base = calculate_position_size(

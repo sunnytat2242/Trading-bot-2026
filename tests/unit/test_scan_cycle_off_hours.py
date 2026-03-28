@@ -10,7 +10,11 @@ import pytest
 
 from config.settings import settings
 from core.models import Direction, OptionType, Regime, RiskState, Signal
-from engine.scan_cycle import ScanCycleDependencies, run_full_scan_cycle
+from engine.scan_cycle import (
+    ScanCycleDependencies,
+    _record_mega_cap_same_bar_override_pass_if_needed,
+    run_full_scan_cycle,
+)
 
 
 @contextmanager
@@ -111,6 +115,37 @@ def _make_option_quote(**overrides) -> SimpleNamespace:
     )
     defaults.update(overrides)
     return SimpleNamespace(**defaults)
+
+
+def test_record_mega_cap_same_bar_override_pass_if_needed(monkeypatch):
+    captured: dict = {}
+
+    def _capture(**kwargs):
+        captured.update(kwargs)
+        return None
+
+    monkeypatch.setattr("engine.scan_cycle.persist_mega_cap_same_bar_override_pass", _capture)
+
+    _record_mega_cap_same_bar_override_pass_if_needed(
+        ticker="META",
+        option_type=OptionType.PUT,
+        freshness_meta={
+            "mega_cap_same_bar_override_used": True,
+            "volume_ratio": 1.95,
+            "live_break_distance_pct": 0.025,
+            "intraday_chg": -0.001,
+            "bars_since_event": 0,
+        },
+        setup_type="impulse",
+        spot_price=523.4,
+        now_et=datetime(2026, 3, 27, 11, 15, tzinfo=UTC),
+    )
+
+    assert captured["symbol"] == "META"
+    assert captured["pass_stage"] == "freshness_gate_pass"
+    assert captured["setup_type"] == "impulse"
+    assert captured["adjusted_relative_volume"] == pytest.approx(1.95)
+    assert captured["break_distance_actual"] == pytest.approx(0.025)
 
 
 def _scan_fetchrow_mock(*, cnt: int = 252, last_bar: datetime | None = None):
@@ -356,6 +391,8 @@ async def test_scan_cycle_skips_live_execution_when_allow_execution_is_false():
     assert metadata["funnel_counts"]["passed_contract_filter"] == 1
     assert metadata["funnel_counts"]["executed"] == 0
     assert metadata["hard_block_audit"]["by_category"] == {}
+    assert metadata["intraday_session_regime"]["label"] == "chop"
+    assert metadata["intraday_session_regime"]["bullish_candidate_count"] == 1
     logger.info.assert_any_call("Step 10: Off-hours test mode — execution disabled")
 
 
@@ -2141,6 +2178,13 @@ async def test_scan_cycle_carries_freshness_and_htf_bias_into_size_penalties():
         settings.sizing_cascade.confirmation_mult_bar0
     )
     assert kwargs["mode_multiplier"] == pytest.approx(settings.sizing_cascade.htf_bias_penalty)
+    assert kwargs["session_regime_multiplier"] == pytest.approx(
+        settings.sizing_cascade.regime_chop_mult
+    )
+    assert captured_signal.fingerprint["intraday_session_regime"] == "chop"
+    assert captured_signal.fingerprint["intraday_session_regime_size_multiplier"] == pytest.approx(
+        settings.sizing_cascade.regime_chop_mult
+    )
 
 
 def test_build_live_portfolio_state_counts_unknown_sector():
