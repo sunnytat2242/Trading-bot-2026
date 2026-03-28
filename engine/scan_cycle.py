@@ -1123,6 +1123,167 @@ def _record_option_economics_metrics(
         fingerprint["ev_veto_reason"] = veto_reason
 
 
+def _record_prefixed_option_economics_metrics(
+    signal: Signal,
+    metrics: dict[str, float],
+    *,
+    prefix: str,
+) -> None:
+    """Persist prefixed learning-only option-economics telemetry."""
+    fingerprint = signal.fingerprint or {}
+    signal.fingerprint = fingerprint
+    for key in (
+        "theta_burden",
+        "spread_tax",
+        "iv_richness_soft_penalty",
+        "premium_to_move_ratio",
+        "expected_underlying_move",
+        "expected_option_gain_dollars",
+        "spread_cost_dollars",
+        "theta_decay_dollars",
+        "iv_richness_penalty_dollars",
+        "ev_proxy",
+        "ev_proxy_ratio",
+        "term_structure_penalty",
+        "dte_preference_penalty",
+    ):
+        if key in metrics:
+            fingerprint[f"{prefix}_{key}"] = float(metrics[key])
+
+
+def _record_gate_option_preflight_snapshot(
+    signal: Signal,
+    option_quote: OptionQuote,
+    *,
+    snapshot_price: float,
+    features: dict | None = None,
+) -> None:
+    """Capture gate-time option quote + economics for learning only.
+
+    This telemetry is intentionally non-blocking: any exception is swallowed so
+    learning instrumentation can never affect approvals or execution.
+    """
+    try:
+        fingerprint = signal.fingerprint or {}
+        signal.fingerprint = fingerprint
+        gate_bid = float(getattr(option_quote, "bid", 0.0) or 0.0)
+        gate_ask = float(getattr(option_quote, "ask", 0.0) or 0.0)
+        gate_mid = float(getattr(option_quote, "mid", 0.0) or 0.0)
+        if gate_mid <= 0 and gate_bid > 0 and gate_ask > 0:
+            gate_mid = (gate_bid + gate_ask) / 2.0
+        fingerprint["gate_quote_bid"] = gate_bid
+        fingerprint["gate_quote_ask"] = gate_ask
+        fingerprint["gate_quote_mid"] = gate_mid
+        fingerprint["gate_quote_spread_pct"] = float(
+            getattr(option_quote, "spread_pct", 0.0) or 0.0
+        )
+        fingerprint["gate_quote_volume"] = int(getattr(option_quote, "volume", 0) or 0)
+        fingerprint["gate_quote_open_interest"] = int(
+            getattr(option_quote, "open_interest", 0) or 0
+        )
+        fingerprint["gate_quote_delta"] = float(getattr(option_quote, "delta", 0.0) or 0.0)
+        fingerprint["gate_quote_gamma"] = float(getattr(option_quote, "gamma", 0.0) or 0.0)
+        fingerprint["gate_quote_theta"] = float(getattr(option_quote, "theta", 0.0) or 0.0)
+        fingerprint["gate_quote_vega"] = float(getattr(option_quote, "vega", 0.0) or 0.0)
+        fingerprint["gate_quote_iv"] = float(getattr(option_quote, "implied_vol", 0.0) or 0.0)
+        fingerprint["gate_quote_dte"] = int(getattr(option_quote, "dte", 0) or 0)
+        fingerprint["gate_quote_underlying_price"] = float(
+            getattr(option_quote, "underlying_price", snapshot_price) or snapshot_price
+        )
+
+        option_economics = _compute_option_economics_metrics(
+            ask=gate_ask,
+            bid=gate_bid,
+            dte=int(getattr(option_quote, "dte", 0) or 0),
+            implied_vol=float(getattr(option_quote, "implied_vol", 0.0) or 0.0),
+            hv_20=float(fingerprint.get("hv_20", 0.0) or 0.0),
+            delta=float(getattr(option_quote, "delta", 0.0) or 0.0),
+            gamma=float(getattr(option_quote, "gamma", 0.0) or 0.0),
+            theta=float(getattr(option_quote, "theta", 0.0) or 0.0),
+            underlying_price=float(
+                getattr(option_quote, "underlying_price", snapshot_price) or snapshot_price
+            ),
+            atr_14=float((features or {}).get("atr_14", 0.0) or 0.0),
+        )
+        _record_prefixed_option_economics_metrics(
+            signal,
+            option_economics,
+            prefix="gate",
+        )
+    except Exception:
+        logger.debug(
+            "Gate option learning telemetry failed for %s",
+            signal.ticker,
+            exc_info=True,
+        )
+
+
+def _build_learning_signal_item(
+    signal: Signal,
+    *,
+    stage: str,
+    reason: str | None = None,
+    option_quote: OptionQuote | None = None,
+    extra: dict[str, object] | None = None,
+) -> dict[str, object]:
+    """Build a compact learning row for scan-cycle metadata."""
+    fingerprint = signal.fingerprint or {}
+    item: dict[str, object] = {
+        "ticker": signal.ticker,
+        "direction": signal.resolved_thesis_direction.name,
+        "option_type": signal.option_type.name if signal.option_type is not None else "",
+        "stage": stage,
+        "reason": reason,
+        "signal_time": signal.signal_time.isoformat(),
+        "setup_type": fingerprint.get("setup_type"),
+        "bars_since_event": fingerprint.get("bars_since_event"),
+        "snapshot_price": fingerprint.get("snapshot_price"),
+        "entry_intraday_chg": fingerprint.get("entry_intraday_chg"),
+        "htf_bias_aligned": fingerprint.get("htf_bias_aligned"),
+        "intraday_session_regime": fingerprint.get("intraday_session_regime"),
+        "preflight_spread_pct": fingerprint.get("preflight_spread_pct"),
+        "preflight_open_interest": fingerprint.get("preflight_open_interest"),
+        "preflight_volume": fingerprint.get("preflight_volume"),
+        "gate_quote_bid": fingerprint.get("gate_quote_bid"),
+        "gate_quote_ask": fingerprint.get("gate_quote_ask"),
+        "gate_quote_mid": fingerprint.get("gate_quote_mid"),
+        "gate_quote_spread_pct": fingerprint.get("gate_quote_spread_pct"),
+        "gate_quote_volume": fingerprint.get("gate_quote_volume"),
+        "gate_quote_open_interest": fingerprint.get("gate_quote_open_interest"),
+        "gate_quote_delta": fingerprint.get("gate_quote_delta"),
+        "gate_quote_gamma": fingerprint.get("gate_quote_gamma"),
+        "gate_quote_theta": fingerprint.get("gate_quote_theta"),
+        "gate_quote_vega": fingerprint.get("gate_quote_vega"),
+        "gate_quote_iv": fingerprint.get("gate_quote_iv"),
+        "gate_quote_dte": fingerprint.get("gate_quote_dte"),
+        "gate_quote_underlying_price": fingerprint.get("gate_quote_underlying_price"),
+        "gate_expected_option_gain_dollars": fingerprint.get("gate_expected_option_gain_dollars"),
+        "gate_spread_cost_dollars": fingerprint.get("gate_spread_cost_dollars"),
+        "gate_ev_proxy": fingerprint.get("gate_ev_proxy"),
+        "gate_ev_proxy_ratio": fingerprint.get("gate_ev_proxy_ratio"),
+    }
+    if option_quote is not None:
+        gate_bid = float(getattr(option_quote, "bid", 0.0) or 0.0)
+        gate_ask = float(getattr(option_quote, "ask", 0.0) or 0.0)
+        gate_mid = float(getattr(option_quote, "mid", 0.0) or 0.0)
+        if gate_mid <= 0 and gate_bid > 0 and gate_ask > 0:
+            gate_mid = (gate_bid + gate_ask) / 2.0
+        item.setdefault("gate_quote_bid", gate_bid)
+        item.setdefault("gate_quote_ask", gate_ask)
+        item.setdefault("gate_quote_mid", gate_mid)
+        item.setdefault(
+            "gate_quote_spread_pct",
+            float(getattr(option_quote, "spread_pct", 0.0) or 0.0),
+        )
+        item.setdefault(
+            "gate_quote_open_interest", int(getattr(option_quote, "open_interest", 0) or 0)
+        )
+        item.setdefault("gate_quote_volume", int(getattr(option_quote, "volume", 0) or 0))
+    if extra:
+        item.update(extra)
+    return {key: value for key, value in item.items() if value is not None and value != ""}
+
+
 def _open_position_from_option_exposure(
     *,
     signal: Signal,
@@ -1363,6 +1524,8 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
         "ai_approved": [],
         "ai_rejected": [],
         "macro_blocked": [],
+        "contract_blocked": [],
+        "ev_veto_blocked": [],
         "trades_allocated": 0,
         "trades_executed": 0,
         "ai_evaluated": 0,
@@ -1404,6 +1567,8 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                 "funnel_counts": scan_summary.get("funnel_counts", {}),
                 "hard_block_audit": scan_summary.get("hard_block_audit", {}),
                 "intraday_session_regime": scan_summary.get("intraday_session_regime", {}),
+                "contract_blocked": scan_summary.get("contract_blocked", []),
+                "ev_veto_blocked": scan_summary.get("ev_veto_blocked", []),
             },
         )
 
@@ -2009,6 +2174,12 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
             gate_option_quote = await deps.fetch_live_option_quote(sig, snapshot_price)
             if gate_option_quote is not None:
                 gate_preflight_option_quote_lookup[sig.ticker] = gate_option_quote
+                _record_gate_option_preflight_snapshot(
+                    sig,
+                    gate_option_quote,
+                    snapshot_price=snapshot_price,
+                    features=features,
+                )
                 # Signal-gate portfolio risk runs before final sizing/allocation, so
                 # Step 4 uses a normalized 1-contract exposure as a cheap option-book
                 # screen even in off-hours / dry-run mode. Step 10 repeats the same
@@ -2043,12 +2214,14 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
             )
             setup_label = "Stage 2" if sig.fingerprint.get("stage2") else "Stage 4"
             gate_passed_items.append(
-                {
-                    "ticker": sig.ticker,
-                    "direction": sig.resolved_thesis_direction.name,
-                    "setup": setup_label,
-                    "rr_ratio": rr_check.replace("rr_ratio ", "", 1) if rr_check else "",
-                }
+                _build_learning_signal_item(
+                    sig,
+                    stage="signal_gate_pass",
+                    extra={
+                        "setup": setup_label,
+                        "rr_ratio": rr_check.replace("rr_ratio ", "", 1) if rr_check else "",
+                    },
+                )
             )
         else:
             logger.info(f"  BLOCK: {sig.ticker} — {result.checks_failed}")
@@ -2060,10 +2233,12 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                 reason=", ".join(result.checks_failed[:2]),
             )
             gate_blocked_items.append(
-                {
-                    "ticker": sig.ticker,
-                    "reason": ", ".join(result.checks_failed[:2]),
-                }
+                _build_learning_signal_item(
+                    sig,
+                    stage="signal_gate",
+                    reason=", ".join(result.checks_failed[:2]),
+                    option_quote=gate_preflight_option_quote_lookup.get(sig.ticker),
+                )
             )
 
     logger.info(f"Step 4: {len(gate_passed)} signals pass gate")
@@ -2114,14 +2289,16 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
             if not passes_quality:
                 logger.info("  MECH REJECT: %s — %s", sig.ticker, quality_reason)
                 ai_rejected_items.append(
-                    {
-                        "ticker": sig.ticker,
-                        "direction": sig.resolved_thesis_direction.name,
-                        "conviction": 0,
-                        "recommendation": "avoid",
-                        "reason": quality_reason,
-                        "key_risk": "underlying_quality",
-                    }
+                    _build_learning_signal_item(
+                        sig,
+                        stage="ai_approval",
+                        reason=quality_reason,
+                        extra={
+                            "conviction": 0,
+                            "recommendation": "avoid",
+                            "key_risk": "underlying_quality",
+                        },
+                    )
                 )
                 _record_hard_block(
                     scan_summary,
@@ -2146,14 +2323,25 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                         sig.ticker,
                     )
                 ai_rejected_items.append(
-                    {
-                        "ticker": sig.ticker,
-                        "direction": sig.resolved_thesis_direction.name,
-                        "conviction": 0,
-                        "recommendation": "avoid",
-                        "reason": "no tradable live option contract/quote",
-                        "key_risk": "contract_unavailable",
-                    }
+                    _build_learning_signal_item(
+                        sig,
+                        stage="contract_filter",
+                        reason="no tradable live option contract/quote",
+                        extra={
+                            "conviction": 0,
+                            "recommendation": "avoid",
+                            "key_risk": "contract_unavailable",
+                        },
+                    )
+                )
+                contract_blocked_items = scan_summary["contract_blocked"]
+                assert isinstance(contract_blocked_items, list)
+                contract_blocked_items.append(
+                    _build_learning_signal_item(
+                        sig,
+                        stage="contract_filter",
+                        reason="no tradable live option contract/quote",
+                    )
                 )
                 _record_hard_block(
                     scan_summary,
@@ -2173,17 +2361,33 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                     _hv20 * 100,
                 )
                 ai_rejected_items.append(
-                    {
-                        "ticker": sig.ticker,
-                        "direction": sig.resolved_thesis_direction.name,
-                        "conviction": 0,
-                        "recommendation": "avoid",
-                        "reason": (
+                    _build_learning_signal_item(
+                        sig,
+                        stage="contract_filter",
+                        reason=(
                             f"IV too expensive: {_quote_iv:.0%} > "
                             f"{_MAX_IV_OVER_HV}x HV20 ({_hv20:.0%})"
                         ),
-                        "key_risk": "iv_expensiveness",
-                    }
+                        option_quote=option_quote,
+                        extra={
+                            "conviction": 0,
+                            "recommendation": "avoid",
+                            "key_risk": "iv_expensiveness",
+                        },
+                    )
+                )
+                contract_blocked_items = scan_summary["contract_blocked"]
+                assert isinstance(contract_blocked_items, list)
+                contract_blocked_items.append(
+                    _build_learning_signal_item(
+                        sig,
+                        stage="contract_filter",
+                        reason=(
+                            f"IV too expensive: {_quote_iv:.0%} > "
+                            f"{_MAX_IV_OVER_HV}x HV20 ({_hv20:.0%})"
+                        ),
+                        option_quote=option_quote,
+                    )
                 )
                 _record_hard_block(
                     scan_summary,
@@ -2227,13 +2431,16 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
             sig.fingerprint["contract_filter_passed"] = True
             ai_approved.append((sig, verdict, enrichment, option_quote))
             ai_approved_items.append(
-                {
-                    "ticker": sig.ticker,
-                    "direction": sig.resolved_thesis_direction.name,
-                    "conviction": verdict.conviction,
-                    "recommendation": "mechanical_buy",
-                    "key_risk": verdict.key_risk,
-                }
+                _build_learning_signal_item(
+                    sig,
+                    stage="mechanical_preflight",
+                    option_quote=option_quote,
+                    extra={
+                        "conviction": verdict.conviction,
+                        "recommendation": "mechanical_buy",
+                        "key_risk": verdict.key_risk,
+                    },
+                )
             )
             logger.info(
                 "  MECH APPROVE: %s — conviction %s, spread %.1f%%, oi=%s, vol=%s",
@@ -2338,10 +2545,11 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                 ai_rejected_items = scan_summary["ai_rejected"]
                 assert isinstance(ai_rejected_items, list)
                 ai_rejected_items.append(
-                    {
-                        "ticker": sig.ticker,
-                        "reason": f"Enrichment error: {str(enrichment_error)[:60]}",
-                    }
+                    _build_learning_signal_item(
+                        sig,
+                        stage="ai_approval",
+                        reason=f"Enrichment error: {str(enrichment_error)[:60]}",
+                    )
                 )
                 _record_hard_block(
                     scan_summary,
@@ -2386,14 +2594,17 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                 ai_approved_items = scan_summary["ai_approved"]
                 assert isinstance(ai_approved_items, list)
                 ai_approved_items.append(
-                    {
-                        "ticker": sig.ticker,
-                        "direction": sig.resolved_thesis_direction.name,
-                        "verdict": _v,
-                        "conviction": verdict.conviction,
-                        "recommendation": verdict.recommendation,
-                        "key_risk": verdict.key_risk,
-                    }
+                    _build_learning_signal_item(
+                        sig,
+                        stage="ai_approval",
+                        option_quote=gate_preflight_option_quote_lookup.get(sig.ticker),
+                        extra={
+                            "verdict": _v,
+                            "conviction": verdict.conviction,
+                            "recommendation": verdict.recommendation,
+                            "key_risk": verdict.key_risk,
+                        },
+                    )
                 )
             else:
                 _v = getattr(verdict, "verdict", "") or ""
@@ -2431,15 +2642,18 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                         f"{verdict.conviction}% conviction < {min_ai_conviction}% threshold"
                     )
                 ai_rejected_items.append(
-                    {
-                        "ticker": sig.ticker,
-                        "direction": sig.resolved_thesis_direction.name,
-                        "verdict": _v,
-                        "conviction": verdict.conviction,
-                        "recommendation": verdict.recommendation,
-                        "reason": rejection_reason,
-                        "key_risk": verdict.key_risk,
-                    }
+                    _build_learning_signal_item(
+                        sig,
+                        stage="ai_approval",
+                        reason=rejection_reason,
+                        option_quote=gate_preflight_option_quote_lookup.get(sig.ticker),
+                        extra={
+                            "verdict": _v,
+                            "conviction": verdict.conviction,
+                            "recommendation": verdict.recommendation,
+                            "key_risk": verdict.key_risk,
+                        },
+                    )
                 )
                 _record_hard_block(
                     scan_summary,
@@ -2492,10 +2706,12 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
             macro_blocked_items = scan_summary["macro_blocked"]
             assert isinstance(macro_blocked_items, list)
             macro_blocked_items.append(
-                {
-                    "ticker": sig.ticker,
-                    "reason": macro_result.reason,
-                }
+                _build_learning_signal_item(
+                    sig,
+                    stage="macro_filter",
+                    reason=str(macro_result.reason or "macro block"),
+                    option_quote=option_quote,
+                )
             )
 
     if not macro_passed:
@@ -2616,6 +2832,15 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                     option_quote = preflight_option_quote_lookup.get(sig.ticker)
                 if not option_quote:
                     logger.warning(f"  SKIP {sig.ticker}: could not get live option quote")
+                    contract_blocked_items = scan_summary["contract_blocked"]
+                    assert isinstance(contract_blocked_items, list)
+                    contract_blocked_items.append(
+                        _build_learning_signal_item(
+                            sig,
+                            stage="contract_filter",
+                            reason="could not get live option quote",
+                        )
+                    )
                     _record_hard_block(
                         scan_summary,
                         stage="contract_filter",
@@ -2635,6 +2860,19 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                         _quote_iv * 100,
                         _MAX_IV_OVER_HV,
                         _hv20 * 100,
+                    )
+                    contract_blocked_items = scan_summary["contract_blocked"]
+                    assert isinstance(contract_blocked_items, list)
+                    contract_blocked_items.append(
+                        _build_learning_signal_item(
+                            sig,
+                            stage="contract_filter",
+                            reason=(
+                                f"IV too expensive: {_quote_iv:.0%} > "
+                                f"{_MAX_IV_OVER_HV}x HV20 ({_hv20:.0%})"
+                            ),
+                            option_quote=option_quote,
+                        )
                     )
                     _record_hard_block(
                         scan_summary,
@@ -2824,6 +3062,16 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                 _record_option_economics_metrics(sig, option_economics, veto_reason=ev_veto_reason)
                 if ev_veto_reason is not None:
                     logger.info("  SKIP %s: %s", sig.ticker, ev_veto_reason)
+                    ev_veto_blocked_items = scan_summary["ev_veto_blocked"]
+                    assert isinstance(ev_veto_blocked_items, list)
+                    ev_veto_blocked_items.append(
+                        _build_learning_signal_item(
+                            sig,
+                            stage="ev_veto",
+                            reason=str(ev_veto_reason),
+                            option_quote=option_quote,
+                        )
+                    )
                     _record_hard_block(
                         scan_summary,
                         stage="ev_veto",
