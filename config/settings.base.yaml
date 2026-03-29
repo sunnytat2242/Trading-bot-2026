@@ -210,6 +210,15 @@ finnhub:
   base_url: "https://finnhub.io"
   rate_limit_per_min: 60
 
+# ---- Unusual Whales ----
+# Separate optional whale-flow enrichment module. Safe to leave disabled until
+# API access is configured.
+unusual_whales:
+  enabled: false
+  api_key: "${UNUSUAL_WHALES_API_KEY}"
+  base_url: "https://api.unusualwhales.com/api"
+  rate_limit_per_min: 30
+
 # ---- Earnings ----
 earnings:
   force_exit_stocks_days_before: 1
@@ -289,6 +298,30 @@ freshness_gate:
   mega_cap_put_same_bar_relative_volume_ratio_min: 1.8 # mega-cap PUT override needs unusually strong adjusted RV
   mega_cap_put_same_bar_break_distance_min: 0.020 # mega-cap PUT override also needs a deeper break than the general same-bar minimum
   mega_cap_min_bars_since_event: 1          # mega-caps require at least one full follow-through bar
+
+# ---- Whale Engine ----
+# Master switch for all optional whale-flow runtime behavior.
+whale_engine:
+  enabled: false
+  reversal_enabled: false
+  reversal_telemetry_enabled: true
+  reversal_confidence_enabled: true
+  reversal_strictness_mode: "loose"
+  reversal_required_tide_samples: 2
+  reversal_min_tide_alignment_votes: 2
+  reversal_tide_min_directional_share: 0.10
+  reversal_exposure_significance_ratio: 0.75
+  reversal_greek_timeframe: "2M"
+  reversal_spot_strike_limit: 100
+  reversal_spot_wall_distance_pct: 0.02
+
+# ---- Whale Flow Filter ----
+# Optional post-macro, pre-allocation filter. Blocks only contradictory or
+# event-risk flow and can add a small ranking boost on aligned flow.
+whale_filter:
+  enabled: true
+  strong_ncp_net_threshold: 25000000.0
+  prefer_native_opening_signals: true
 
 # ---- Intraday Session Regime ----
 # Diagnostics-only phase 1 layer: classify each scan cycle as chop/trend_up/trend_down.

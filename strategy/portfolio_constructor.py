@@ -60,14 +60,27 @@ class PortfolioConstructor:
         Composite ranking score:
             conviction * (expected_return or 1.0) / (risk_score * execution_cost)
 
+        A small deterministic whale-flow bonus can be attached upstream via
+        signal.fingerprint["whale_score_adjust"]. This changes ranking only;
+        it does not alter sizing or risk checks.
+
         Higher is better. Guards against division by zero.
         """
         conviction_norm = ai_conviction / 100.0
         expected_return = signal.expected_return if signal.expected_return is not None else 1.0
         risk_score = max(signal.risk_score, 0.01)
         execution_cost = max(signal.execution_cost, 0.001)
+        whale_score_adjust = 0.0
+        if isinstance(signal.fingerprint, dict):
+            raw_adjust = signal.fingerprint.get("whale_score_adjust", 0.0)
+            try:
+                whale_score_adjust = float(raw_adjust or 0.0)
+            except (TypeError, ValueError):
+                whale_score_adjust = 0.0
 
-        score = (conviction_norm * expected_return) / (risk_score * execution_cost)
+        score = ((conviction_norm * expected_return) / (risk_score * execution_cost)) + (
+            whale_score_adjust
+        )
         return round(score, 6)
 
     async def construct(

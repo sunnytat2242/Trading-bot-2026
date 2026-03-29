@@ -397,6 +397,36 @@ class FinnhubConfig(BaseModel):
     model_config = {"frozen": False}
 
 
+class WhaleEngineConfig(BaseModel):
+    """Master switch for the isolated whale-flow runtime module."""
+
+    enabled: bool = False
+    reversal_enabled: bool = False
+    reversal_telemetry_enabled: bool = True
+    reversal_confidence_enabled: bool = True
+    reversal_strictness_mode: Literal["loose", "balanced", "strict"] = "loose"
+    reversal_required_tide_samples: int = Field(default=2, ge=1, le=5)
+    reversal_min_tide_alignment_votes: int = Field(default=2, ge=1, le=3)
+    reversal_tide_min_directional_share: float = Field(default=0.10, ge=0.0, le=1.0)
+    reversal_exposure_significance_ratio: float = Field(default=0.75, gt=0.0, le=5.0)
+    reversal_greek_timeframe: str = "2M"
+    reversal_spot_strike_limit: int = Field(default=100, ge=1, le=500)
+    reversal_spot_wall_distance_pct: float = Field(default=0.02, gt=0.0, le=0.20)
+
+    model_config = {"frozen": False}
+
+
+class UnusualWhalesConfig(BaseModel):
+    """Config for the optional Unusual Whales enrichment module."""
+
+    enabled: bool = False
+    api_key: str = ""
+    base_url: str = "https://api.unusualwhales.com/api"
+    rate_limit_per_min: int = Field(default=30, gt=0)
+
+    model_config = {"frozen": False}
+
+
 class EarningsConfig(BaseModel):
     force_exit_stocks_days_before: int = Field(default=1, ge=0)
     force_exit_options_days_before: int = Field(default=1, ge=0)
@@ -497,6 +527,16 @@ class FreshnessGateConfig(BaseModel):
     mega_cap_put_same_bar_relative_volume_ratio_min: float = Field(default=1.8, gt=0.0, le=10.0)
     mega_cap_put_same_bar_break_distance_min: float = Field(default=0.020, gt=0.0, le=0.20)
     mega_cap_min_bars_since_event: int = Field(default=1, ge=1, le=5)
+
+    model_config = {"frozen": False}
+
+
+class WhaleFilterConfig(BaseModel):
+    """Config for the optional whale-flow filter layer."""
+
+    enabled: bool = True
+    strong_ncp_net_threshold: float = Field(default=25_000_000.0, gt=0.0)
+    prefer_native_opening_signals: bool = True
 
     model_config = {"frozen": False}
 
@@ -703,6 +743,8 @@ class Settings:
         self.data = DataConfig(**raw.get("data", {}))
         self.anthropic = AnthropicConfig(**raw.get("anthropic", {}))
         self.finnhub = FinnhubConfig(**raw.get("finnhub", {}))
+        self.whale_engine = WhaleEngineConfig(**raw.get("whale_engine", {}))
+        self.unusual_whales = UnusualWhalesConfig(**raw.get("unusual_whales", {}))
         self.earnings = EarningsConfig(**raw.get("earnings", {}))
         self.ai_verdict = AIVerdictConfig(**raw.get("ai_verdict", {}))
         self.alpaca = AlpacaConfig(**raw.get("alpaca", {}))
@@ -711,6 +753,7 @@ class Settings:
         self.profit_taking = ProfitTakingConfig(**raw.get("profit_taking", {}))
         self.reversal = ReversalConfig(**raw.get("reversal", {}))
         self.freshness_gate = FreshnessGateConfig(**raw.get("freshness_gate", {}))
+        self.whale_filter = WhaleFilterConfig(**raw.get("whale_filter", {}))
         self.intraday_session_regime = IntradaySessionRegimeConfig(
             **raw.get("intraday_session_regime", {})
         )
@@ -748,6 +791,8 @@ class Settings:
             ("data", self.data),
             ("anthropic", self.anthropic),
             ("finnhub", self.finnhub),
+            ("whale_engine", self.whale_engine),
+            ("unusual_whales", self.unusual_whales),
             ("earnings", self.earnings),
             ("ai_verdict", self.ai_verdict),
             ("alpaca", self.alpaca),
@@ -756,6 +801,7 @@ class Settings:
             ("profit_taking", self.profit_taking),
             ("reversal", self.reversal),
             ("freshness_gate", self.freshness_gate),
+            ("whale_filter", self.whale_filter),
             ("intraday_session_regime", self.intraday_session_regime),
             ("sizing_cascade", self.sizing_cascade),
             ("option_ev", self.option_ev),

@@ -33,6 +33,7 @@ from engine.intraday_session_regime import (
 )
 from engine.mega_cap_override_tracker import persist_mega_cap_same_bar_override_pass
 from engine.near_miss import persist_same_bar_bearish_near_miss
+from engine.whale_engine import whale_engine
 from engines.options.direction import DirectionEngine
 from engines.options.models import INDEX_ETF_TICKERS, MEGA_CAP_TICKERS, FilterThresholds, MarketBias
 from engines.options.scanning import (
@@ -281,6 +282,46 @@ def _record_hard_block(
     category_counts[resolved_category] = int(category_counts.get(resolved_category, 0) or 0) + 1
     stage_counts[stage] = int(stage_counts.get(stage, 0) or 0) + 1
     reason_counts[reason] = int(reason_counts.get(reason, 0) or 0) + 1
+
+
+def _apply_whale_filter_to_macro_passed(
+    macro_passed: list[tuple],
+    *,
+    scan_summary: dict[str, object],
+    logger: object,
+) -> list[tuple]:
+    filtered: list[tuple] = []
+
+    for sig, verdict, enrichment, macro_size_multiplier, option_quote in macro_passed:
+        whale_result = whale_engine.evaluate_signal(sig, enrichment)
+        sig.fingerprint["whale_filter_reason"] = whale_result.reason
+        sig.fingerprint["whale_filter_allow"] = whale_result.allow
+        sig.fingerprint["whale_score_adjust"] = whale_result.score_adjust
+
+        if not whale_result.allow:
+            logger.info("  WHALE BLOCK: %s — %s", sig.ticker, whale_result.reason)
+            _record_hard_block(
+                scan_summary,
+                stage="whale_filter",
+                reason=str(whale_result.reason or "whale filter block"),
+                category=(
+                    "event_risk"
+                    if whale_result.reason == "event_risk_flow"
+                    else "timing_uncertainty"
+                ),
+            )
+            continue
+
+        if whale_result.score_adjust > 0:
+            logger.info(
+                "  WHALE BOOST: %s — +%d rank score",
+                sig.ticker,
+                whale_result.score_adjust,
+            )
+
+        filtered.append((sig, verdict, enrichment, macro_size_multiplier, option_quote))
+
+    return filtered
 
 
 def _average_dollar_volume_lookback(
@@ -1532,6 +1573,10 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
         "ai_timeouts": 0,
         "scan_duration_ms": 0,
         "reversal_mode_active": False,
+        "reversal_whale_verdict": "",
+        "reversal_whale_reason": "",
+        "reversal_whale_confidence": 0.0,
+        "reversal_whale_telemetry": {},
         "reversal_trades_executed": 0,
         "intraday_session_regime": {},
     }
@@ -1569,6 +1614,12 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                 "intraday_session_regime": scan_summary.get("intraday_session_regime", {}),
                 "contract_blocked": scan_summary.get("contract_blocked", []),
                 "ev_veto_blocked": scan_summary.get("ev_veto_blocked", []),
+                "reversal_whale": {
+                    "verdict": scan_summary.get("reversal_whale_verdict", ""),
+                    "reason": scan_summary.get("reversal_whale_reason", ""),
+                    "confidence": scan_summary.get("reversal_whale_confidence", 0.0),
+                    "telemetry": scan_summary.get("reversal_whale_telemetry", {}),
+                },
             },
         )
 
@@ -1733,18 +1784,42 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
     # is_reversal=True and bias=BULLISH (or BEARISH for a fade), which downstream
     # uses to override the per-ticker Minervini option_type and apply tighter sizing.
     _direction_decision = None
+    _reversal_whale_result = None
     if settings.trade_mode == "options" and settings.reversal.enabled:
         try:
             from data.execution import execution_broker as _exec_broker
 
             _direction_decision = await DirectionEngine(_exec_broker).assess()
             if _direction_decision.is_reversal:
-                ri = _direction_decision.reversal_info
-                scan_summary["reversal_mode_active"] = True
-                logger.info(
-                    f"REVERSAL MODE active: type={ri.reversal_type} "
-                    f"strength={ri.strength:.2f} signals={ri.signals}"
-                )
+                if whale_engine.should_run_reversal_confirmation():
+                    _reversal_whale_result = await whale_engine.assess_reversal(_direction_decision)
+                    scan_summary["reversal_whale_verdict"] = _reversal_whale_result.verdict
+                    scan_summary["reversal_whale_reason"] = _reversal_whale_result.reason
+                    scan_summary["reversal_whale_confidence"] = _reversal_whale_result.confidence
+                    if whale_engine.reversal_telemetry_enabled():
+                        scan_summary["reversal_whale_telemetry"] = dict(
+                            _reversal_whale_result.context
+                        )
+                    logger.info(
+                        "REVERSAL UW %s: %s confidence=%.2f context=%s",
+                        _reversal_whale_result.verdict.upper(),
+                        _reversal_whale_result.reason,
+                        _reversal_whale_result.confidence,
+                        _reversal_whale_result.context,
+                    )
+                    if _reversal_whale_result.verdict == "veto":
+                        _direction_decision = whale_engine.neutralize_reversal_decision(
+                            _direction_decision,
+                            reason=_reversal_whale_result.reason,
+                        )
+
+                if _direction_decision is not None and _direction_decision.is_reversal:
+                    ri = _direction_decision.reversal_info
+                    scan_summary["reversal_mode_active"] = True
+                    logger.info(
+                        f"REVERSAL MODE active: type={ri.reversal_type} "
+                        f"strength={ri.strength:.2f} signals={ri.signals}"
+                    )
             else:
                 logger.debug(
                     f"Direction: bias={_direction_decision.bias.value} "
@@ -2027,6 +2102,38 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
     current_regime = regime_classifier.current_regime or Regime.UNKNOWN
     options_policy = _resolve_active_options_policy()
 
+    # Pre-compute reversal whale fingerprint fields once — shared across all candidates.
+    _reversal_whale_fp: dict[str, object] = {}
+    if (
+        _reversal_whale_result is not None
+        and _direction_decision
+        and _direction_decision.is_reversal
+    ):
+        _reversal_whale_fp = {
+            "reversal_whale_verdict": _reversal_whale_result.verdict,
+            "reversal_whale_reason": _reversal_whale_result.reason,
+            "reversal_whale_confidence": _reversal_whale_result.confidence,
+        }
+        if whale_engine.reversal_telemetry_enabled():
+            _ctx = _reversal_whale_result.context
+            _reversal_whale_fp.update(
+                {
+                    "reversal_whale_strictness_mode": _ctx.get("strictness_mode", ""),
+                    "reversal_whale_supportive_tides": _ctx.get("supportive_tides", 0),
+                    "reversal_whale_contradictory_tides": _ctx.get("contradictory_tides", 0),
+                    "reversal_whale_supportive_gamma": _ctx.get("supportive_gamma", 0),
+                    "reversal_whale_contradictory_gamma": _ctx.get("contradictory_gamma", 0),
+                    "reversal_whale_supportive_charm": _ctx.get("supportive_charm", 0),
+                    "reversal_whale_contradictory_charm": _ctx.get("contradictory_charm", 0),
+                    "reversal_whale_supportive_category_hits": _ctx.get(
+                        "supportive_category_hits", 0
+                    ),
+                    "reversal_whale_contradictory_category_hits": _ctx.get(
+                        "contradictory_category_hits", 0
+                    ),
+                }
+            )
+
     signals_with_data = []
     for candidate in qualified:
         ticker = candidate["snap"]["ticker"]
@@ -2092,6 +2199,7 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                     if _direction_decision and _direction_decision.is_reversal
                     else ""
                 ),
+                **_reversal_whale_fp,
                 # Freshness telemetry — persisted for postmortem analysis.
                 # prior_level: 20-day low (PUT) or high (CALL) at entry time.
                 # bars_since_event: bars back to most recent qualifying close (-1 = none).
@@ -2725,9 +2833,31 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
         await send_scan_summary(macro_skip_reason)
         return
 
+    whale_passed = macro_passed
+    if whale_engine.should_run_filter():
+        logger.info("Step 8b: Running whale flow filter...")
+        whale_passed = _apply_whale_filter_to_macro_passed(
+            macro_passed,
+            scan_summary=scan_summary,
+            logger=logger,
+        )
+    else:
+        logger.info("Step 8b: Whale engine/filter disabled — skipping")
+
+    if not whale_passed:
+        whale_skip_reason = (
+            "Whale filter blocked all mechanically approved signals."
+            if scan_summary.get("approval_mode") == "mechanical_options"
+            else "Whale filter blocked all AI-approved signals."
+        )
+        logger.info("All signals blocked by whale filter — skipping cycle")
+        await finalize_cycle(whale_skip_reason)
+        await send_scan_summary(whale_skip_reason)
+        return
+
     logger.info("Step 9: Portfolio construction...")
     account_value = (await execution_broker.get_account()).equity
-    approved_for_constructor = [(sig, verdict) for sig, verdict, _, _, _ in macro_passed]
+    approved_for_constructor = [(sig, verdict) for sig, verdict, _, _, _ in whale_passed]
     active_options_policy = options_policy or _resolve_active_options_policy()
     allocations = await portfolio_constructor.construct(
         approved_for_constructor,
@@ -2751,10 +2881,10 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
         return
 
     logger.info("Step 10: Executing trades...")
-    enrichment_lookup = {sig.ticker: enrichment for sig, _, enrichment, _, _ in macro_passed}
+    enrichment_lookup = {sig.ticker: enrichment for sig, _, enrichment, _, _ in whale_passed}
     preflight_option_quote_lookup = {
         sig.ticker: option_quote
-        for sig, _, _, _, option_quote in macro_passed
+        for sig, _, _, _, option_quote in whale_passed
         if option_quote is not None
     }
     cycle_option_premium_reserved = 0.0

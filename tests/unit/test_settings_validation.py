@@ -24,6 +24,9 @@ from config.settings import (
     RiskConfig,
     Settings,
     SizingCascadeConfig,
+    UnusualWhalesConfig,
+    WhaleEngineConfig,
+    WhaleFilterConfig,
 )
 
 
@@ -153,6 +156,29 @@ class TestIntradaySessionRegimeConfigValidation:
             IntradaySessionRegimeConfig(breadth_balance_threshold=1.5)
 
 
+class TestWhaleFilterConfigValidation:
+    def test_valid_defaults(self):
+        config = WhaleFilterConfig()
+        assert config.enabled is True
+        assert config.strong_ncp_net_threshold > 0.0
+        assert config.prefer_native_opening_signals is True
+
+    def test_invalid_threshold_rejected(self):
+        with pytest.raises(ValidationError):
+            WhaleFilterConfig(strong_ncp_net_threshold=0.0)
+
+
+class TestUnusualWhalesConfigValidation:
+    def test_valid_defaults(self):
+        config = UnusualWhalesConfig()
+        assert config.enabled is False
+        assert config.rate_limit_per_min > 0
+
+    def test_invalid_rate_limit_rejected(self):
+        with pytest.raises(ValidationError):
+            UnusualWhalesConfig(rate_limit_per_min=0)
+
+
 class TestSizingCascadeConfigValidation:
     def test_valid_defaults(self):
         config = SizingCascadeConfig()
@@ -227,12 +253,27 @@ class TestSettingsSingleton:
         assert 0 < settings.risk.max_risk_per_trade_pct <= 0.10
         assert settings.active_profiles == ["paper", "alpaca-options"]
         assert settings.freshness_gate.max_bars_stock >= settings.freshness_gate.max_bars_index_etf
+        assert settings.whale_engine.enabled is False
+        assert settings.whale_filter.strong_ncp_net_threshold > 0.0
+        assert settings.unusual_whales.rate_limit_per_min > 0
         assert settings.sizing_cascade.confirmation_mult_bar0 <= 1.0
         assert settings.option_ev.min_ev_proxy_dollars >= 0.0
         assert (
             settings.option_exit_execution.medium_spread_pct
             > settings.option_exit_execution.tight_spread_pct
         )
+
+    def test_whale_engine_config_defaults(self):
+        config = WhaleEngineConfig()
+        assert config.enabled is False
+        assert config.reversal_enabled is False
+        assert config.reversal_telemetry_enabled is True
+        assert config.reversal_confidence_enabled is True
+        assert config.reversal_strictness_mode == "loose"
+        assert config.reversal_required_tide_samples >= 1
+        assert config.reversal_min_tide_alignment_votes >= 1
+        assert config.reversal_spot_strike_limit >= 1
+        assert 0.0 < config.reversal_spot_wall_distance_pct <= 0.20
 
     def test_dsn_property(self):
         config = DatabaseConfig(host="localhost", port=5432, name="test", user="u", password="p")
