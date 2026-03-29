@@ -297,6 +297,14 @@ def _apply_whale_filter_to_macro_passed(
         sig.fingerprint["whale_filter_reason"] = whale_result.reason
         sig.fingerprint["whale_filter_allow"] = whale_result.allow
         sig.fingerprint["whale_score_adjust"] = whale_result.score_adjust
+        sig.fingerprint["whale_trade_score"] = whale_result.trade_score
+        sig.fingerprint["whale_size_boost_multiplier"] = (
+            whale_engine.resolve_paper_size_boost_multiplier(
+                ticker=sig.ticker,
+                is_reversal_trade=bool(sig.fingerprint.get("is_reversal_trade")),
+                whale_trade_score=whale_result.trade_score,
+            )
+        )
 
         if not whale_result.allow:
             logger.info("  WHALE BLOCK: %s — %s", sig.ticker, whale_result.reason)
@@ -1577,6 +1585,7 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
         "reversal_whale_reason": "",
         "reversal_whale_confidence": 0.0,
         "reversal_whale_telemetry": {},
+        "whale_trade_alerts_sent": 0,
         "reversal_trades_executed": 0,
         "intraday_session_regime": {},
     }
@@ -1691,6 +1700,21 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
         allowed_keys=_FUNNEL_STAGE_KEYS,
     )
     funnel_counts["candidates_found"] = len(merged)
+
+    if whale_engine.should_run_trade_alerts():
+        try:
+            whale_trade_alerts = await asyncio.wait_for(
+                whale_engine.collect_unusual_trade_alerts(watchlist_tickers=db_tickers),
+                timeout=15.0,
+            )
+            for alert in whale_trade_alerts:
+                sent = await telegram_alerter.send_message(alert.message, alert.alert_type)
+                if sent:
+                    scan_summary["whale_trade_alerts_sent"] = (
+                        int(scan_summary.get("whale_trade_alerts_sent", 0) or 0) + 1
+                    )
+        except Exception as exc:
+            logger.warning("Whale unusual-trade alerts failed: %s", exc)
 
     if not scanner_tickers:
         logger.info("No candidates at all — skipping cycle")
@@ -3039,6 +3063,18 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                 _htf_aligned = bool(sig.fingerprint.get("htf_bias_aligned", True))
                 if not _htf_aligned:
                     _mode_mult *= settings.sizing_cascade.htf_bias_penalty
+
+                _whale_size_boost = float(
+                    sig.fingerprint.get("whale_size_boost_multiplier", 1.0) or 1.0
+                )
+                if _whale_size_boost > 1.0:
+                    _mode_mult *= _whale_size_boost
+                    logger.info(
+                        "  %s: whale paper size boost ×%.2f (score=%s)",
+                        sig.ticker,
+                        _whale_size_boost,
+                        sig.fingerprint.get("whale_trade_score", 0),
+                    )
 
                 # Cascade: VIX-based penalty and confirmation-timing penalty.
                 # These are independent risk dimensions and stack multiplicatively.

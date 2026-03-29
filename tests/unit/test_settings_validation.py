@@ -266,6 +266,12 @@ class TestSettingsSingleton:
     def test_whale_engine_config_defaults(self):
         config = WhaleEngineConfig()
         assert config.enabled is False
+        assert config.alerts_enabled is False
+        assert config.index_alerts_enabled is False
+        assert config.watchlist_alerts_enabled is False
+        assert config.alert_flow_limit >= 1
+        assert config.alert_min_total_premium > 0.0
+        assert 0 <= config.alert_min_score <= 100
         assert config.reversal_enabled is False
         assert config.reversal_telemetry_enabled is True
         assert config.reversal_confidence_enabled is True
@@ -274,6 +280,9 @@ class TestSettingsSingleton:
         assert config.reversal_min_tide_alignment_votes >= 1
         assert config.reversal_spot_strike_limit >= 1
         assert 0.0 < config.reversal_spot_wall_distance_pct <= 0.20
+        assert config.paper_size_boost_enabled is False
+        assert 0 <= config.paper_size_boost_min_score <= 100
+        assert config.paper_size_boost_aggressiveness >= 0.0
 
     def test_dsn_property(self):
         config = DatabaseConfig(host="localhost", port=5432, name="test", user="u", password="p")

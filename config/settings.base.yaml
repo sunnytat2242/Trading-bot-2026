@@ -303,6 +303,12 @@ freshness_gate:
 # Master switch for all optional whale-flow runtime behavior.
 whale_engine:
   enabled: false
+  alerts_enabled: false
+  index_alerts_enabled: false
+  watchlist_alerts_enabled: false
+  alert_flow_limit: 5
+  alert_min_total_premium: 250000.0
+  alert_min_score: 50
   reversal_enabled: false
   reversal_telemetry_enabled: true
   reversal_confidence_enabled: true
@@ -314,6 +320,9 @@ whale_engine:
   reversal_greek_timeframe: "2M"
   reversal_spot_strike_limit: 100
   reversal_spot_wall_distance_pct: 0.02
+  paper_size_boost_enabled: false
+  paper_size_boost_min_score: 60
+  paper_size_boost_aggressiveness: 0.50
 
 # ---- Whale Flow Filter ----
 # Optional post-macro, pre-allocation filter. Blocks only contradictory or

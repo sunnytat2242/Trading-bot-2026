@@ -87,6 +87,7 @@ def test_whale_filter_allows_weak_flow_without_impact():
 
     assert result.allow is True
     assert result.score_adjust == 0
+    assert result.trade_score == 0
     assert result.reason == "weak_flow"
 
 
@@ -166,6 +167,43 @@ def test_whale_filter_ignores_multileg_flow():
     assert result.score_adjust == 0
 
 
+def test_whale_filter_blocks_high_zscore_when_multileg_status_is_unknown():
+    whale_data = _valid_whale_data()
+    whale_data.pop("is_multileg")
+
+    result = evaluate_whale_filter(
+        SimpleNamespace(direction="CALL"),
+        whale_data,
+    )
+
+    assert result.allow is False
+    assert result.reason == "multileg_unknown_high_zscore"
+    assert result.score_adjust == 0
+
+
+def test_whale_filter_allows_lower_conviction_flow_when_multileg_status_is_unknown():
+    whale_data = _valid_whale_data(npp_zscore=1.5)
+    whale_data.pop("is_multileg")
+
+    result = evaluate_whale_filter(
+        SimpleNamespace(direction="CALL"),
+        whale_data,
+    )
+
+    assert result.allow is True
+    assert result.reason == "flow_ok"
+
+
+def test_whale_filter_allows_explicit_single_leg_flow_without_regression():
+    result = evaluate_whale_filter(
+        SimpleNamespace(direction="CALL"),
+        _valid_whale_data(is_multileg=False),
+    )
+
+    assert result.allow is True
+    assert result.reason == "flow_ok"
+
+
 def test_whale_filter_ignores_bid_side_flow():
     result = evaluate_whale_filter(
         SimpleNamespace(direction="CALL"),
@@ -219,6 +257,7 @@ def test_whale_filter_adds_small_alignment_boost():
     assert result.allow is True
     assert result.reason == "flow_ok"
     assert result.score_adjust == 5
+    assert result.trade_score > 0
 
 
 def test_whale_filter_uses_configurable_strong_flow_threshold():
@@ -309,8 +348,53 @@ def test_scan_cycle_whale_filter_allows_normal_trade_without_conflict():
     assert len(filtered) == 1
     assert signal.fingerprint["whale_filter_allow"] is True
     assert signal.fingerprint["whale_score_adjust"] == 0
+    assert signal.fingerprint["whale_trade_score"] > 0
+    assert signal.fingerprint["whale_size_boost_multiplier"] == 1.0
     assert signal.fingerprint["whale_filter_reason"] == "flow_ok"
     assert scan_summary["hard_block_audit"]["by_stage"] == {}
+
+
+def test_scan_cycle_whale_filter_sets_paper_size_boost_when_enabled(monkeypatch):
+    import engine.scan_cycle as sc
+
+    signal = _make_signal("MSFT", option_type=OptionType.CALL, is_reversal_trade=False)
+    logger = Mock()
+    logger.info = Mock()
+    scan_summary = _empty_scan_summary()
+
+    original_mode = sc.settings.mode
+    original_engine_enabled = sc.settings.whale_engine.enabled
+    original_size_boost_enabled = sc.settings.whale_engine.paper_size_boost_enabled
+    original_min_score = sc.settings.whale_engine.paper_size_boost_min_score
+    original_aggressiveness = sc.settings.whale_engine.paper_size_boost_aggressiveness
+
+    sc.settings.mode = "paper"
+    sc.settings.whale_engine.enabled = True
+    sc.settings.whale_engine.paper_size_boost_enabled = True
+    sc.settings.whale_engine.paper_size_boost_min_score = 40
+    sc.settings.whale_engine.paper_size_boost_aggressiveness = 1.0
+
+    try:
+        filtered = _apply_whale_filter_to_macro_passed(
+            [
+                _macro_tuple(
+                    signal,
+                    {"whale_data": _valid_whale_data()},
+                )
+            ],
+            scan_summary=scan_summary,
+            logger=logger,
+        )
+    finally:
+        sc.settings.mode = original_mode
+        sc.settings.whale_engine.enabled = original_engine_enabled
+        sc.settings.whale_engine.paper_size_boost_enabled = original_size_boost_enabled
+        sc.settings.whale_engine.paper_size_boost_min_score = original_min_score
+        sc.settings.whale_engine.paper_size_boost_aggressiveness = original_aggressiveness
+
+    assert len(filtered) == 1
+    assert signal.fingerprint["whale_trade_score"] >= 40
+    assert signal.fingerprint["whale_size_boost_multiplier"] > 1.0
 
 
 @pytest.mark.asyncio

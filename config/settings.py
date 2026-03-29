@@ -401,6 +401,12 @@ class WhaleEngineConfig(BaseModel):
     """Master switch for the isolated whale-flow runtime module."""
 
     enabled: bool = False
+    alerts_enabled: bool = False
+    index_alerts_enabled: bool = False
+    watchlist_alerts_enabled: bool = False
+    alert_flow_limit: int = Field(default=5, ge=1, le=50)
+    alert_min_total_premium: float = Field(default=250_000.0, gt=0.0)
+    alert_min_score: int = Field(default=50, ge=0, le=100)
     reversal_enabled: bool = False
     reversal_telemetry_enabled: bool = True
     reversal_confidence_enabled: bool = True
@@ -412,6 +418,9 @@ class WhaleEngineConfig(BaseModel):
     reversal_greek_timeframe: str = "2M"
     reversal_spot_strike_limit: int = Field(default=100, ge=1, le=500)
     reversal_spot_wall_distance_pct: float = Field(default=0.02, gt=0.0, le=0.20)
+    paper_size_boost_enabled: bool = False
+    paper_size_boost_min_score: int = Field(default=60, ge=0, le=100)
+    paper_size_boost_aggressiveness: float = Field(default=0.50, ge=0.0, le=3.0)
 
     model_config = {"frozen": False}
 

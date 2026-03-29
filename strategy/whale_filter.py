@@ -11,6 +11,7 @@ class WhaleFilterResult:
     allow: bool
     reason: str
     score_adjust: int
+    trade_score: int = 0
 
 
 def _coerce_float(value: Any) -> float | None:
@@ -129,8 +130,15 @@ def is_valid_flow(
     if not opening_signal:
         return False, "likely_closing_flow"
 
-    is_multileg = whale_data.get("is_multileg", whale_data.get("has_multileg"))
-    if _coerce_bool(is_multileg):
+    has_multileg_key = "is_multileg" in whale_data or "has_multileg" in whale_data
+    is_multileg_raw = (
+        whale_data.get("is_multileg")
+        if "is_multileg" in whale_data
+        else whale_data.get("has_multileg")
+    )
+    if not has_multileg_key and npp_zscore > 1.5:
+        return False, "multileg_unknown_high_zscore"
+    if _coerce_bool(is_multileg_raw):
         return False, "multileg_uncertain"
 
     side = whale_data.get("side")
@@ -150,6 +158,37 @@ def is_valid_flow(
     return True, "valid_flow"
 
 
+def _compute_trade_score(
+    *,
+    trade_direction: str,
+    uwd_direction: str,
+    flow_structure: str,
+    npp_zscore: float | None,
+    valid_flow: bool,
+    strong_flow: bool,
+) -> int:
+    if not valid_flow or npp_zscore is None:
+        return 0
+
+    score = 20
+    score += min(30, max(0, int(round((npp_zscore - 0.8) * 18))))
+
+    if flow_structure == "one_sided":
+        score += 10
+
+    aligned = (trade_direction == "CALL" and uwd_direction == "bullish") or (
+        trade_direction == "PUT" and uwd_direction == "bearish"
+    )
+    if aligned:
+        score += 25
+        if strong_flow:
+            score += 15
+    elif uwd_direction == "mixed":
+        score += 5
+
+    return max(0, min(score, 100))
+
+
 def evaluate_whale_filter(
     trade: Any,
     whale_data: dict[str, Any] | None,
@@ -158,7 +197,7 @@ def evaluate_whale_filter(
     prefer_native_opening_signals: bool = True,
 ) -> WhaleFilterResult:
     if not isinstance(whale_data, dict):
-        return WhaleFilterResult(allow=True, reason="no_whale_data", score_adjust=0)
+        return WhaleFilterResult(allow=True, reason="no_whale_data", score_adjust=0, trade_score=0)
 
     trade_direction = _resolve_trade_direction(trade)
     npp_zscore = _coerce_float(whale_data.get("npp_zscore"))
@@ -167,24 +206,41 @@ def evaluate_whale_filter(
     flow_structure = _normalize_text(whale_data.get("flow_structure"))
 
     if npp_zscore is None:
-        return WhaleFilterResult(allow=True, reason="no_whale_data", score_adjust=0)
+        return WhaleFilterResult(allow=True, reason="no_whale_data", score_adjust=0, trade_score=0)
 
     valid_flow, invalid_reason = is_valid_flow(
         whale_data,
         prefer_native_opening_signals=prefer_native_opening_signals,
     )
     if not valid_flow:
-        return WhaleFilterResult(allow=True, reason=invalid_reason, score_adjust=0)
+        return WhaleFilterResult(
+            allow=invalid_reason != "multileg_unknown_high_zscore",
+            reason=invalid_reason,
+            score_adjust=0,
+            trade_score=0,
+        )
 
     if npp_zscore > 2.5 and flow_structure == "two_sided":
-        return WhaleFilterResult(allow=False, reason="event_risk_flow", score_adjust=0)
+        return WhaleFilterResult(
+            allow=False, reason="event_risk_flow", score_adjust=0, trade_score=0
+        )
 
     strong_flow = abs(ncp_net) > strong_ncp_net_threshold and npp_zscore > 1.5
     if strong_flow:
         if trade_direction == "CALL" and uwd_direction == "bearish":
-            return WhaleFilterResult(allow=False, reason="flow_contradiction", score_adjust=0)
+            return WhaleFilterResult(
+                allow=False,
+                reason="flow_contradiction",
+                score_adjust=0,
+                trade_score=0,
+            )
         if trade_direction == "PUT" and uwd_direction == "bullish":
-            return WhaleFilterResult(allow=False, reason="flow_contradiction", score_adjust=0)
+            return WhaleFilterResult(
+                allow=False,
+                reason="flow_contradiction",
+                score_adjust=0,
+                trade_score=0,
+            )
 
     score_adjust = 0
     if npp_zscore >= 1.0:
@@ -193,4 +249,18 @@ def evaluate_whale_filter(
         elif trade_direction == "PUT" and uwd_direction == "bearish":
             score_adjust = 5
 
-    return WhaleFilterResult(allow=True, reason="flow_ok", score_adjust=score_adjust)
+    trade_score = _compute_trade_score(
+        trade_direction=trade_direction,
+        uwd_direction=uwd_direction,
+        flow_structure=flow_structure,
+        npp_zscore=npp_zscore,
+        valid_flow=valid_flow,
+        strong_flow=strong_flow,
+    )
+
+    return WhaleFilterResult(
+        allow=True,
+        reason="flow_ok",
+        score_adjust=score_adjust,
+        trade_score=trade_score,
+    )
