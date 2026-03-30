@@ -14,7 +14,6 @@ from db.connection import db
 from monitoring.db_queries import monitoring_queries
 from risk.kill_switch import kill_switch
 
-
 ET = ZoneInfo("US/Eastern")
 
 
@@ -243,6 +242,10 @@ class MonitoringStateService:
             "ready_count": int(summary.get("ready_count", 0) or 0),
             "warming_count": int(summary.get("warming_count", 0) or 0),
             "unavailable_count": int(summary.get("unavailable_count", 0) or 0),
+            "minervini_ambiguous_count": int(summary.get("minervini_ambiguous_count", 0) or 0),
+            "freshness_passed_count": int(summary.get("freshness_passed_count", 0) or 0),
+            "freshness_blocked_count": int(summary.get("freshness_blocked_count", 0) or 0),
+            "freshness_block_reasons": summary.get("freshness_block_reasons", {}),
             "ai_queue_count": int(summary.get("ai_queue_count", 0) or 0),
             "ai_queue_cap": int(summary.get("ai_queue_cap", 0) or 0),
             "ai_deferred_count": int(summary.get("ai_deferred_count", 0) or 0),
@@ -331,7 +334,9 @@ class MonitoringStateService:
         )
         if reconciliation:
             snapshot.details["startup_reconciliation"] = {
-                "started_at": reconciliation["started_at"].isoformat() if reconciliation["started_at"] else None,
+                "started_at": reconciliation["started_at"].isoformat()
+                if reconciliation["started_at"]
+                else None,
                 "matched_count": reconciliation["matched_count"],
                 "broker_only_count": reconciliation["broker_only_count"],
                 "db_only_count": reconciliation["db_only_count"],

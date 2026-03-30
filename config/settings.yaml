@@ -18,6 +18,8 @@ profiles:
 overrides:
   regime:
     update_interval_min: 30
+  freshness_gate:
+    live_volume_source: unusual_whales
   unusual_whales:
     enabled: true
   whale_engine:

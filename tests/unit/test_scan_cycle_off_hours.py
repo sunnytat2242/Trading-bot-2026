@@ -12,9 +12,13 @@ from config.settings import settings
 from core.models import Direction, OptionType, Regime, RiskState, Signal
 from engine.scan_cycle import (
     ScanCycleDependencies,
+    _apply_freshness_live_data_overrides,
+    _format_reversal_status_line,
     _record_mega_cap_same_bar_override_pass_if_needed,
     run_full_scan_cycle,
 )
+from engine.whale_engine import WhaleReversalResult
+from engines.options.models import DirectionDecision, MarketBias, ReversalInfo
 
 
 @contextmanager
@@ -148,6 +152,49 @@ def test_record_mega_cap_same_bar_override_pass_if_needed(monkeypatch):
     assert captured["break_distance_actual"] == pytest.approx(0.025)
 
 
+@pytest.mark.asyncio
+async def test_apply_freshness_live_data_overrides_uses_unusual_whales_regular_volume(monkeypatch):
+    import engine.scan_cycle as sc
+
+    original_source = settings.freshness_gate.live_volume_source
+    settings.freshness_gate.live_volume_source = "unusual_whales"
+    monkeypatch.setattr(
+        sc.unusual_whales,
+        "get_stock_ohlc",
+        AsyncMock(
+            return_value=[
+                {
+                    "market_time": "pr",
+                    "close": "126.87",
+                    "total_volume": 2_970_565,
+                },
+                {
+                    "market_time": "r",
+                    "close": "128.93",
+                    "total_volume": 28_280_136,
+                },
+            ]
+        ),
+    )
+
+    try:
+        scan_summary: dict[str, object] = {}
+        updated = await _apply_freshness_live_data_overrides(
+            "USO",
+            {"last": 128.90, "volume": 271_882, "source": "alpaca:iex"},
+            now_et=datetime(2026, 3, 30, 12, 35, tzinfo=UTC),
+            cache={},
+            scan_summary=scan_summary,
+        )
+    finally:
+        settings.freshness_gate.live_volume_source = original_source
+
+    assert updated["last"] == pytest.approx(128.93)
+    assert updated["volume"] == pytest.approx(28_280_136.0)
+    assert updated["source"] == "alpaca:iex+unusual_whales:freshness"
+    assert scan_summary["freshness_live_volume_override_applied_count"] == 1
+
+
 def _scan_fetchrow_mock(*, cnt: int = 252, last_bar: datetime | None = None):
     coverage_last_bar = last_bar or datetime.now(UTC)
 
@@ -166,8 +213,98 @@ def test_live_scan_warmup_symbol_hygiene_accepts_common_class_shares_only():
 
     assert sc._is_live_scan_warmup_eligible_ticker("AAPL")
     assert sc._is_live_scan_warmup_eligible_ticker("BRK.B")
+    assert not sc._is_live_scan_warmup_eligible_ticker("DMAAR")
     assert not sc._is_live_scan_warmup_eligible_ticker("GAB.RT")
+    assert not sc._is_live_scan_warmup_eligible_ticker("SES.WS")
     assert not sc._is_live_scan_warmup_eligible_ticker("ANNAW")
+
+
+def test_filter_live_scan_candidate_tickers_normalizes_and_rejects_non_optionables():
+    import engine.scan_cycle as sc
+
+    accepted, rejected = sc._filter_live_scan_candidate_tickers(
+        ["aapl", "BRK.B", "ANNAW", "CELG.RT", "DMAAR", "AAPL", ""]
+    )
+
+    assert accepted == ["AAPL", "BRK.B"]
+    assert rejected == ["ANNAW", "CELG.RT", "DMAAR"]
+
+
+def test_format_reversal_status_line_reports_not_triggered_bias_and_conflict():
+    decision = DirectionDecision(
+        bias=MarketBias.BEARISH,
+        confidence=0.62,
+        intraday_conflict=True,
+        structural_bias=MarketBias.BEARISH,
+    )
+
+    assert (
+        _format_reversal_status_line(decision)
+        == "REVERSAL STATUS: not triggered (bias=bearish, conflict=yes)"
+    )
+
+
+def test_format_reversal_status_line_reports_whale_confirmation():
+    decision = DirectionDecision(
+        bias=MarketBias.BULLISH,
+        confidence=0.74,
+        intraday_conflict=True,
+        structural_bias=MarketBias.BEARISH,
+        reversal_info=ReversalInfo(reversal_type="bounce", strength=0.83, signals=["rsi"]),
+    )
+    whale_result = WhaleReversalResult(
+        verdict="confirm",
+        reason="uw_reversal_confirmation",
+        confidence=0.91,
+    )
+
+    assert _format_reversal_status_line(decision, whale_result) == (
+        "REVERSAL STATUS: type=bounce strength=0.83 bias=bullish confirmed by whale "
+        "(reason=uw_reversal_confirmation, confidence=0.91)"
+    )
+
+
+def test_format_reversal_status_line_reports_whale_veto_even_after_neutralization():
+    decision = DirectionDecision(
+        bias=MarketBias.NEUTRAL,
+        confidence=0.5,
+        structural_bias=MarketBias.BEARISH,
+    )
+    whale_result = WhaleReversalResult(
+        verdict="veto",
+        reason="uw_reversal_contradiction",
+        confidence=0.27,
+    )
+
+    assert _format_reversal_status_line(decision, whale_result) == (
+        "REVERSAL STATUS: vetoed by whale " "(reason=uw_reversal_contradiction, confidence=0.27)"
+    )
+
+
+def test_filter_snapshot_prices_by_min_price_rejects_sub_floor_candidates():
+    import engine.scan_cycle as sc
+
+    accepted, rejected = sc._filter_snapshot_prices_by_min_price(
+        {
+            "CHEAP": {"ticker": "CHEAP", "last": 9.99},
+            "TEN": {"ticker": "TEN", "last": 10.00},
+            "BIG": {"ticker": "BIG", "last": 125.50},
+        },
+        min_price=10.0,
+    )
+
+    assert list(accepted) == ["TEN", "BIG"]
+    assert rejected == [("CHEAP", 9.99)]
+
+
+def test_resolve_live_scan_snapshot_price_floor_uses_active_options_policy():
+    import engine.scan_cycle as sc
+
+    with _temporary_trade_settings(trade_mode="options", options_mode="aggressive"):
+        assert sc._resolve_live_scan_snapshot_price_floor() == 15.0
+
+    with _temporary_trade_settings(trade_mode="options", options_mode="stable"):
+        assert sc._resolve_live_scan_snapshot_price_floor() == 20.0
 
 
 @pytest.mark.asyncio
@@ -2173,10 +2310,13 @@ async def test_scan_cycle_carries_freshness_and_htf_bias_into_size_penalties():
     assert captured_signal.fingerprint["htf_bias_aligned"] is False
 
     kwargs = mock_size.call_args.kwargs
+    assert kwargs["risk_budget_override"] == pytest.approx(1000.0)
     assert kwargs["vix_multiplier"] == pytest.approx(settings.sizing_cascade.vix_multiplier_high)
     assert kwargs["confirmation_multiplier"] == pytest.approx(
         settings.sizing_cascade.confirmation_mult_bar0
     )
+    assert kwargs["streak_multiplier"] == pytest.approx(1.0)
+    assert kwargs["drawdown_multiplier"] == pytest.approx(1.0)
     assert kwargs["mode_multiplier"] == pytest.approx(settings.sizing_cascade.htf_bias_penalty)
     assert kwargs["session_regime_multiplier"] == pytest.approx(
         settings.sizing_cascade.regime_chop_mult
@@ -2549,33 +2689,39 @@ async def test_prepare_priced_tickers_reports_deferred_when_budget_is_exhausted(
             return 21
         raise AssertionError(f"Unexpected query: {query}")
 
-    with ExitStack() as stack:
-        stack.enter_context(patch.object(sc.db, "fetch", AsyncMock(side_effect=fetch_side_effect)))
-        stack.enter_context(
-            patch.object(sc.db, "fetchval", AsyncMock(side_effect=fetchval_side_effect))
-        )
-        stack.enter_context(
-            patch.object(
-                sc,
-                "_load_local_daily_bar_coverage",
-                AsyncMock(return_value={"cnt": 0, "last_bar": None}),
+    original_budget = sc.settings.scheduler.live_scan_prep_budget_sec
+    sc.settings.scheduler.live_scan_prep_budget_sec = 0
+    try:
+        with ExitStack() as stack:
+            stack.enter_context(
+                patch.object(sc.db, "fetch", AsyncMock(side_effect=fetch_side_effect))
             )
-        )
-        mock_backfill = stack.enter_context(
-            patch.object(
-                sc.backfill,
-                "backfill_daily",
-                AsyncMock(return_value={"tickers": 1, "bars": 252, "errors": 0}),
+            stack.enter_context(
+                patch.object(sc.db, "fetchval", AsyncMock(side_effect=fetchval_side_effect))
             )
-        )
-        stack.enter_context(patch.object(sc, "_LIVE_SCAN_WARMUP_BUDGET_SEC", 0))
+            stack.enter_context(
+                patch.object(
+                    sc,
+                    "_load_local_daily_bar_coverage",
+                    AsyncMock(return_value={"cnt": 0, "last_bar": None}),
+                )
+            )
+            mock_backfill = stack.enter_context(
+                patch.object(
+                    sc.backfill,
+                    "backfill_daily",
+                    AsyncMock(return_value={"tickers": 1, "bars": 252, "errors": 0}),
+                )
+            )
 
-        _, prep_stats = await sc._prepare_priced_tickers_for_scan(
-            ["NEWA"],
-            {},
-            now_utc=datetime.now(UTC),
-            logger=Mock(),
-        )
+            _, prep_stats = await sc._prepare_priced_tickers_for_scan(
+                ["NEWA"],
+                {},
+                now_utc=datetime.now(UTC),
+                logger=Mock(),
+            )
+    finally:
+        sc.settings.scheduler.live_scan_prep_budget_sec = original_budget
 
     mock_backfill.assert_not_awaited()
     assert prep_stats["backfill_requested"] == 1
@@ -2968,6 +3114,12 @@ async def test_scan_cycle_reports_readiness_partition_invariant():
     assert kwargs["ready_count"] == 2
     assert kwargs["warming_count"] == 0
     assert kwargs["unavailable_count"] == 1
+    assert kwargs["minervini_passed"] == 2
+    assert kwargs["minervini_ambiguous_count"] == 0
+    assert kwargs["freshness_enabled"] is True
+    assert kwargs["freshness_passed_count"] == 2
+    assert kwargs["freshness_blocked_count"] == 0
+    assert kwargs["freshness_block_reasons"] == {}
     assert (
         kwargs["ready_count"] + kwargs["warming_count"] + kwargs["unavailable_count"]
         == kwargs["priced_count"]

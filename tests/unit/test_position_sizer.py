@@ -234,6 +234,20 @@ class TestMultipliers:
         assert aggressive.risk_budget == pytest.approx(base.risk_budget * 5)
         assert aggressive.contracts > base.contracts
 
+    def test_risk_budget_override_bypasses_default_budget_calculation(self):
+        result = calculate_position_size(
+            account_value=100_000,
+            entry_price=5.00,
+            stop_price=4.00,
+            spread_cost=0.10,
+            regime_multiplier=1.0,
+            max_risk_pct=0.05,
+            risk_budget_override=1_250.0,
+        )
+
+        assert result.risk_budget == pytest.approx(1_250.0)
+        assert result.contracts == 11
+
 
 class TestPyramiding:
     def test_options_entry_gets_full_budget(self):

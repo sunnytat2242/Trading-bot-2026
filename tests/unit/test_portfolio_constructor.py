@@ -1,5 +1,5 @@
 from contextlib import contextmanager
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 
 import pytest
 
@@ -31,7 +31,7 @@ def _make_signal(
         alpha_score=0.9,
         regime=Regime.TRENDING,
         fingerprint={"gics_sector": sector, "beta": 1.0},
-        signal_time=datetime.now(timezone.utc),
+        signal_time=datetime.now(UTC),
         thesis_direction=thesis_direction,
     )
 
@@ -68,6 +68,25 @@ async def test_portfolio_constructor_respects_explicit_max_risk_pct_override():
 
     assert len(results) == 1
     assert results[0].allocated_risk_budget == pytest.approx(5000.0)
+
+
+@pytest.mark.asyncio
+async def test_portfolio_constructor_applies_signal_macro_size_multiplier():
+    portfolio_constructor.update_held_tickers(set())
+    risk_state = RiskState(account_value=100_000, account_peak=100_000)
+    signal = _make_signal()
+    signal.fingerprint["macro_size_multiplier"] = 0.5
+
+    results = await portfolio_constructor.construct(
+        [(signal, type("Verdict", (), {"conviction": 70})())],
+        risk_state,
+        account_value=100_000,
+        max_risk_pct=0.02,
+    )
+
+    assert len(results) == 1
+    assert results[0].allocated_risk_budget == pytest.approx(1000.0)
+    assert results[0].size_multiplier == pytest.approx(0.5)
 
 
 def test_resolve_active_portfolio_limits_uses_aggressive_option_overrides():
@@ -207,9 +226,27 @@ async def test_portfolio_constructor_live_aggressive_still_respects_limits():
 async def test_portfolio_constructor_interleaves_bullish_and_bearish_candidates_in_paper_aggressive():
     portfolio_constructor.update_held_tickers(set())
     approved = [
-        (_make_signal("QQQ", thesis_direction=Direction.LONG, option_type=OptionType.CALL, sector="ETF"), type("Verdict", (), {"conviction": 70})()),
-        (_make_signal("JPM", thesis_direction=Direction.SHORT, option_type=OptionType.PUT, sector="Financials"), type("Verdict", (), {"conviction": 70})()),
-        (_make_signal("IWM", thesis_direction=Direction.LONG, option_type=OptionType.CALL, sector="ETF"), type("Verdict", (), {"conviction": 70})()),
+        (
+            _make_signal(
+                "QQQ", thesis_direction=Direction.LONG, option_type=OptionType.CALL, sector="ETF"
+            ),
+            type("Verdict", (), {"conviction": 70})(),
+        ),
+        (
+            _make_signal(
+                "JPM",
+                thesis_direction=Direction.SHORT,
+                option_type=OptionType.PUT,
+                sector="Financials",
+            ),
+            type("Verdict", (), {"conviction": 70})(),
+        ),
+        (
+            _make_signal(
+                "IWM", thesis_direction=Direction.LONG, option_type=OptionType.CALL, sector="ETF"
+            ),
+            type("Verdict", (), {"conviction": 70})(),
+        ),
     ]
     risk_state = RiskState(account_value=100_000, account_peak=100_000)
 

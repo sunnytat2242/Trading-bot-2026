@@ -196,6 +196,21 @@ def test_put_breakdown_5_bars_ago_blocked():
     assert "late_after_breakdown" in reason
 
 
+def test_stale_put_passes_with_strong_live_continuation():
+    bars = _flat_bars(60, close=100.0)
+    passed, reason, meta = _passes_freshness_gate(
+        "ROKU",
+        OptionType.PUT,
+        bars,
+        _snap(last=97.9, volume=1_300_000),
+    )
+    assert passed, reason
+    assert "continuation" in reason
+    assert meta["put_continuation_exception_used"] is True
+    assert meta["live_break_distance_pct"] >= 0.01
+    assert meta["volume_ratio"] >= 1.2
+
+
 def test_put_blocked_when_stock_up_intraday():
     """
     PUT with a fresh prior-bar breakdown is blocked when the stock is up >0.5% intraday.
@@ -240,6 +255,7 @@ def test_same_bar_call_breakout_blocked_without_exceptional_confirmation():
     passed, reason, meta = _passes_freshness_gate("ROKU", OptionType.CALL, bars, _snap(last=103.5))
     assert not passed, f"Expected blocked but got: {reason}"
     assert "first-bar block" in reason
+    assert "relaxed needs break>=" in reason
     assert meta["bars_since_event"] == 0
     assert meta["first_bar_exception_used"] is False
 
@@ -256,6 +272,51 @@ def test_same_bar_call_breakout_passes_with_exceptional_confirmation():
     assert passed, reason
     assert meta["bars_since_event"] == 0
     assert meta["first_bar_exception_used"] is True
+
+
+def test_same_bar_call_breakout_passes_with_strong_break_and_relaxed_volume():
+    bars = _flat_bars(60, close=100.0)
+    bars[-1] = _make_bar(103.0, high=104.0)
+    passed, reason, meta = _passes_freshness_gate(
+        "ROKU",
+        OptionType.CALL,
+        bars,
+        _snap(last=103.5, volume=1_100_000),
+    )
+    assert passed, reason
+    assert "strong-break exception" in reason
+    assert meta["first_bar_exception_used"] is True
+    assert meta["call_first_bar_relaxed_exception_used"] is True
+
+
+def test_same_bar_call_breakout_passes_with_extreme_break_and_low_relaxed_volume():
+    bars = _flat_bars(60, close=100.0)
+    bars[-1] = _make_bar(102.95, high=103.5)
+    passed, reason, meta = _passes_freshness_gate(
+        "ROKU",
+        OptionType.CALL,
+        bars,
+        _snap(last=103.1, volume=400_000),
+    )
+    assert passed, reason
+    assert "strong-break exception" in reason
+    assert "break=" in reason
+    assert "rv=" in reason
+    assert meta["call_first_bar_relaxed_exception_used"] is True
+
+
+def test_same_bar_call_breakout_still_blocked_when_break_not_extreme_enough():
+    bars = _flat_bars(60, close=100.0)
+    bars[-1] = _make_bar(102.8, high=103.2)
+    passed, reason, meta = _passes_freshness_gate(
+        "ROKU",
+        OptionType.CALL,
+        bars,
+        _snap(last=102.9, volume=1_000_000),
+    )
+    assert not passed, reason
+    assert "first-bar block" in reason
+    assert meta["call_first_bar_relaxed_exception_used"] is False
 
 
 def test_stale_call_blocked():

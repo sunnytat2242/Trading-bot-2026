@@ -248,6 +248,7 @@ scheduler:
   trading_start_buffer_min: 5
   post_close_buffer_min: 20
   scan_prep_budget_min: 20
+  live_scan_prep_budget_sec: 20
   scan_prep_backfill_batch_size: 10
   max_restart_attempts: 3
   pre_market_client_id: 2
@@ -290,14 +291,19 @@ data:
 freshness_gate:
   max_bars_stock: 4                         # stocks: require event within last 4 completed bars
   max_bars_index_etf: 2                     # broad index ETFs: stricter 2-bar freshness
+  live_volume_source: "alpaca"             # use Alpaca by default; override when a broader live volume source is desired
   first_bar_exception_volume_ratio_min: 3.0 # allow same-bar entry only with >3x avg volume
   first_bar_exception_break_distance_min: 0.005 # and >0.5% break beyond the 20-day level
   first_bar_put_relative_volume_ratio_min: 1.5 # time-adjusted RV needed for bearish first-bar setups
   first_bar_put_intraday_follow_through_min: 0.0075 # require at least -0.75% live follow-through, unless break is very strong
   first_bar_put_strong_break_distance_min: 0.015 # strong same-day downside dislocation can offset only-moderate RV
+  put_continuation_break_distance_min: 0.010 # allow stale PUTs only when live price is still >=1.0% through the breakdown level
+  put_continuation_volume_ratio_min: 1.2    # continuation exception still requires elevated time-adjusted RV
   mega_cap_put_same_bar_relative_volume_ratio_min: 1.8 # mega-cap PUT override needs unusually strong adjusted RV
   mega_cap_put_same_bar_break_distance_min: 0.020 # mega-cap PUT override also needs a deeper break than the general same-bar minimum
   mega_cap_min_bars_since_event: 1          # mega-caps require at least one full follow-through bar
+  call_first_bar_strong_break_distance_min: 0.019 # only very strong first-bar CALL breakouts may use the relaxed path
+  call_first_bar_relaxed_volume_ratio_min: 0.4 # relaxed RV floor for those extreme-break CALL setups
 
 # ---- Whale Engine ----
 # Master switch for all optional whale-flow runtime behavior.

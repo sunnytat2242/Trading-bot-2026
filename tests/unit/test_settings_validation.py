@@ -120,6 +120,12 @@ class TestFreshnessGateConfigValidation:
         assert config.first_bar_exception_volume_ratio_min == 3.0
         assert config.first_bar_put_relative_volume_ratio_min > 0.0
         assert config.first_bar_put_intraday_follow_through_min > 0.0
+        assert config.put_continuation_break_distance_min > 0.0
+        assert config.put_continuation_volume_ratio_min > 0.0
+        assert config.call_first_bar_strong_break_distance_min > (
+            config.first_bar_exception_break_distance_min
+        )
+        assert config.call_first_bar_relaxed_volume_ratio_min > 0.0
         assert config.mega_cap_put_same_bar_relative_volume_ratio_min > (
             config.first_bar_put_relative_volume_ratio_min
         )
@@ -138,6 +144,10 @@ class TestFreshnessGateConfigValidation:
     def test_invalid_first_bar_put_relative_volume_rejected(self):
         with pytest.raises(ValidationError):
             FreshnessGateConfig(first_bar_put_relative_volume_ratio_min=0.0)
+
+    def test_invalid_put_continuation_break_distance_rejected(self):
+        with pytest.raises(ValidationError):
+            FreshnessGateConfig(put_continuation_break_distance_min=0.0)
 
     def test_invalid_mega_cap_same_bar_break_distance_rejected(self):
         with pytest.raises(ValidationError):
@@ -253,6 +263,7 @@ class TestSettingsSingleton:
         assert 0 < settings.risk.max_risk_per_trade_pct <= 0.10
         assert settings.active_profiles == ["paper", "alpaca-options"]
         assert settings.freshness_gate.max_bars_stock >= settings.freshness_gate.max_bars_index_etf
+        assert settings.freshness_gate.live_volume_source in ("alpaca", "unusual_whales")
         assert isinstance(settings.whale_engine.enabled, bool)
         assert settings.whale_filter.strong_ncp_net_threshold > 0.0
         assert settings.unusual_whales.rate_limit_per_min > 0

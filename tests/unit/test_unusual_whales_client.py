@@ -7,7 +7,7 @@ from pydantic import ValidationError
 
 from config.settings import UnusualWhalesConfig
 from data.research.service import ResearchService
-from services.unusual_whales_client import unusual_whales
+from services.unusual_whales_client import UnusualWhalesClient, unusual_whales
 
 
 def test_unusual_whales_config_defaults():
@@ -20,6 +20,25 @@ def test_unusual_whales_config_defaults():
 def test_unusual_whales_config_rejects_invalid_rate_limit():
     with pytest.raises(ValidationError):
         UnusualWhalesConfig(rate_limit_per_min=0)
+
+
+def test_unusual_whales_usage_snapshot_tracks_bucketed_daily_counts():
+    client = UnusualWhalesClient()
+
+    client._record_usage_start("/stock/USO/ohlc/1d")
+    client._record_usage_result("/stock/USO/ohlc/1d", succeeded=True)
+    client._record_usage_start("/option-trades/flow-alerts")
+    client._record_usage_result("/option-trades/flow-alerts", succeeded=False)
+
+    snapshot = client.get_usage_snapshot()
+
+    assert snapshot["total_calls"] == 2
+    assert snapshot["successful_calls"] == 1
+    assert snapshot["failed_calls"] == 1
+    assert snapshot["by_bucket"]["stock_ohlc_1d"] == 1
+    assert snapshot["by_bucket"]["option_flow_alerts"] == 1
+    assert snapshot["successful_by_bucket"]["stock_ohlc_1d"] == 1
+    assert snapshot["failed_by_bucket"]["option_flow_alerts"] == 1
 
 
 @pytest.mark.asyncio

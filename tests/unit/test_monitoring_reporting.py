@@ -92,6 +92,15 @@ def test_scan_summary_rendering():
             warming_count=15,
             unavailable_count=3,
             minervini_passed=46,
+            minervini_ambiguous_count=14,
+            freshness_enabled=True,
+            freshness_passed_count=31,
+            freshness_blocked_count=15,
+            freshness_block_reasons={
+                "late_after_breakdown": 12,
+                "stale CALL": 2,
+                "first-bar block": 1,
+            },
             ai_queue_count=5,
             ai_queue_cap=8,
             ai_deferred_count=3,
@@ -113,21 +122,25 @@ def test_scan_summary_rendering():
                 },
             ],
             gate_blocked=[{"ticker": "NVDA", "summary": "already open"}],
-            ai_approved=[{
-                "ticker": "PFE",
-                "direction": "LONG",
-                "conviction": 62,
-                "recommendation": "buy",
-                "key_risk": "earnings volatility",
-            }],
-            ai_rejected=[{
-                "ticker": "BAC",
-                "direction": "SHORT",
-                "conviction": 35,
-                "recommendation": "avoid",
-                "reason": "35% conviction < 50% threshold",
-                "key_risk": "weak follow-through",
-            }],
+            ai_approved=[
+                {
+                    "ticker": "PFE",
+                    "direction": "LONG",
+                    "conviction": 62,
+                    "recommendation": "buy",
+                    "key_risk": "earnings volatility",
+                }
+            ],
+            ai_rejected=[
+                {
+                    "ticker": "BAC",
+                    "direction": "SHORT",
+                    "conviction": 35,
+                    "recommendation": "avoid",
+                    "reason": "35% conviction < 50% threshold",
+                    "key_risk": "weak follow-through",
+                }
+            ],
             macro_blocked=[{"ticker": "PFE", "reason": "FOMC meeting day"}],
             trades_allocated=0,
             ai_evaluated=2,
@@ -144,7 +157,11 @@ def test_scan_summary_rendering():
     assert "Candidates: 91 from scanner, 135 after universe merge" in text
     assert "Sources: top_perc_gain=20, hot_by_volume=30, db_watchlist=18" in text
     assert "Funnel: 55 known instruments, 50 priced, 32 ready, 15 warming, 3 unavailable" in text
-    assert "Post-template: 46 passed, 5/8 queued for AI, 3 deferred, 5 enriched, 5 signals built" in text
+    assert (
+        "Post-template: 46 Minervini-clear, 14 ambiguous, 31 passed freshness, "
+        "15 blocked freshness, 5/8 queued for AI, 3 deferred, 5 enriched, 5 signals built" in text
+    )
+    assert "Freshness blockers: late_after_breakdown=12, stale CALL=2, first-bar block=1" in text
     assert "Rules Check: 2 passed gate / 1 blocked" in text
     assert "Timing: 1842 ms" in text
     assert "Awaiting AI Review" in text

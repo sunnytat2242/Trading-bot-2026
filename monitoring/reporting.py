@@ -19,6 +19,11 @@ class ScanSummaryView:
     macro_blocked: list[dict[str, Any]]
     trades_allocated: int
     approval_mode: str = "ai"
+    freshness_enabled: bool = False
+    minervini_ambiguous_count: int = 0
+    freshness_passed_count: int = 0
+    freshness_blocked_count: int = 0
+    freshness_block_reasons: dict[str, int] | None = None
     source_bucket_counts: dict[str, int] | None = None
     db_backed_count: int = 0
     priced_count: int = 0
@@ -86,6 +91,18 @@ def render_scan_summary(summary: ScanSummaryView, now_et: datetime) -> str:
     source_counts = summary.source_bucket_counts or {}
     source_parts = [f"{label}={count}" for label, count in source_counts.items()]
     source_line = ", ".join(source_parts) if source_parts else "n/a"
+    freshness_reason_counts = summary.freshness_block_reasons or {}
+    freshness_reason_line = ", ".join(
+        f"{reason}={count}"
+        for reason, count in sorted(
+            (
+                (label, int(value or 0))
+                for label, value in freshness_reason_counts.items()
+                if int(value or 0) > 0
+            ),
+            key=lambda item: (-item[1], item[0]),
+        )[:3]
+    )
 
     msg = (
         f"<b>Scan Update</b>\n"
@@ -105,13 +122,27 @@ def render_scan_summary(summary: ScanSummaryView, now_et: datetime) -> str:
         f"Funnel: {summary.db_backed_count} known instruments, {summary.priced_count} priced, "
         f"{summary.ready_count} ready, {summary.warming_count} warming, "
         f"{summary.unavailable_count} unavailable\n"
-        f"Post-template: {summary.minervini_passed} passed, "
+    )
+    msg += f"Post-template: {summary.minervini_passed} Minervini-clear"
+    if summary.minervini_ambiguous_count > 0:
+        msg += f", {summary.minervini_ambiguous_count} ambiguous"
+    if summary.freshness_enabled:
+        msg += (
+            f", {summary.freshness_passed_count} passed freshness, "
+            f"{summary.freshness_blocked_count} blocked freshness"
+        )
+    msg += (
+        ", "
         f"{summary.ai_queue_count}/{summary.ai_queue_cap} queued for "
         f"{'AI' if summary.approval_mode == 'ai' else 'mechanical preflight'}"
         + (f", {summary.ai_deferred_count} deferred" if summary.ai_deferred_count > 0 else "")
         + ", "
         f"{summary.enriched_count} enriched, "
         f"{summary.signals_built_count} signals built\n"
+    )
+    if summary.freshness_enabled and freshness_reason_line:
+        msg += f"Freshness blockers: {freshness_reason_line}\n"
+    msg += (
         f"Rules Check: {len(summary.gate_passed)} passed gate / "
         f"{len(summary.gate_blocked)} blocked\n"
         f"Selection: {len(summary.ai_approved)} approved / {len(summary.ai_rejected)} rejected\n"

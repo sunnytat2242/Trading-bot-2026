@@ -539,14 +539,19 @@ class FreshnessGateConfig(BaseModel):
 
     max_bars_stock: int = Field(default=4, ge=1, le=10)
     max_bars_index_etf: int = Field(default=2, ge=1, le=10)
+    live_volume_source: Literal["alpaca", "unusual_whales"] = "alpaca"
     first_bar_exception_volume_ratio_min: float = Field(default=3.0, gt=0.0, le=10.0)
     first_bar_exception_break_distance_min: float = Field(default=0.005, gt=0.0, le=0.05)
     first_bar_put_relative_volume_ratio_min: float = Field(default=1.5, gt=0.0, le=10.0)
     first_bar_put_intraday_follow_through_min: float = Field(default=0.0075, gt=0.0, le=0.10)
     first_bar_put_strong_break_distance_min: float = Field(default=0.015, gt=0.0, le=0.20)
+    put_continuation_break_distance_min: float = Field(default=0.010, gt=0.0, le=0.20)
+    put_continuation_volume_ratio_min: float = Field(default=1.2, gt=0.0, le=10.0)
     mega_cap_put_same_bar_relative_volume_ratio_min: float = Field(default=1.8, gt=0.0, le=10.0)
     mega_cap_put_same_bar_break_distance_min: float = Field(default=0.020, gt=0.0, le=0.20)
     mega_cap_min_bars_since_event: int = Field(default=1, ge=1, le=5)
+    call_first_bar_strong_break_distance_min: float = Field(default=0.019, gt=0.0, le=0.20)
+    call_first_bar_relaxed_volume_ratio_min: float = Field(default=0.4, gt=0.0, le=10.0)
 
     model_config = {"frozen": False}
 
@@ -702,6 +707,7 @@ class SchedulerConfig(BaseModel):
     trading_start_buffer_min: int = Field(default=5, ge=1)
     post_close_buffer_min: int = Field(default=20, ge=5)
     scan_prep_budget_min: int = Field(default=20, ge=1)
+    live_scan_prep_budget_sec: int = Field(default=20, ge=1)
     scan_prep_backfill_batch_size: int = Field(default=10, ge=1)
     max_restart_attempts: int = Field(default=3, ge=1)
     pre_market_client_id: int = Field(default=2, ge=0)

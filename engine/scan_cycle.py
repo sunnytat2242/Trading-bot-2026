@@ -63,6 +63,7 @@ from risk.portfolio_risk import (
     required_option_greek_fields,
 )
 from risk.position_sizer import calculate_position_size, max_premium_check
+from services.unusual_whales_client import unusual_whales
 from strategy.ai_verdict import AIVerdictResult, ai_verdict, is_ai_trade_approved
 from strategy.macro_filter import macro_filter
 from strategy.minervini_filter import check_stage2, check_stage4
@@ -79,6 +80,7 @@ _READINESS_MAX_BAR_AGE_DAYS = 10
 _LIVE_SCAN_WARMUP_BUDGET_SEC = 20
 _LIVE_SCAN_WARMUP_CONCURRENCY = 4
 _LIVE_SCAN_ELIGIBLE_TICKER_RE = re.compile(r"^[A-Z]{1,5}(?:\.[A-Z])?$")
+_NON_OPTIONABLE_FIVE_CHAR_SUFFIXES = frozenset({"R", "U", "W"})
 logger = logging.getLogger(__name__)
 _FUNNEL_STAGE_KEYS = (
     "candidates_found",
@@ -282,6 +284,211 @@ def _record_hard_block(
     category_counts[resolved_category] = int(category_counts.get(resolved_category, 0) or 0) + 1
     stage_counts[stage] = int(stage_counts.get(stage, 0) or 0) + 1
     reason_counts[reason] = int(reason_counts.get(reason, 0) or 0) + 1
+
+
+def _freshness_reason_bucket(reason: str) -> str:
+    text = str(reason or "").strip()
+    if not text:
+        return "unknown"
+    bucket, sep, _rest = text.partition(":")
+    normalized = bucket.strip()
+    return normalized if sep and normalized else text
+
+
+def _record_freshness_block(scan_summary: dict[str, object], reason: str) -> None:
+    scan_summary["freshness_blocked"] = int(scan_summary.get("freshness_blocked", 0) or 0) + 1
+    scan_summary["freshness_blocked_count"] = (
+        int(scan_summary.get("freshness_blocked_count", 0) or 0) + 1
+    )
+    grouped_reasons = scan_summary.setdefault("freshness_block_reasons", {})
+    if not isinstance(grouped_reasons, dict):
+        grouped_reasons = {}
+        scan_summary["freshness_block_reasons"] = grouped_reasons
+    bucket = _freshness_reason_bucket(reason)
+    grouped_reasons[bucket] = int(grouped_reasons.get(bucket, 0) or 0) + 1
+
+
+def _format_top_reason_counts(reason_counts: dict[str, object], *, limit: int = 3) -> str:
+    if not reason_counts:
+        return "none"
+    ranked = sorted(
+        (
+            (str(reason), int(count or 0))
+            for reason, count in reason_counts.items()
+            if int(count or 0) > 0
+        ),
+        key=lambda item: (-item[1], item[0]),
+    )
+    if not ranked:
+        return "none"
+    return ", ".join(f"{reason}={count}" for reason, count in ranked[: max(int(limit), 1)])
+
+
+def _coerce_optional_float(value: object) -> float | None:
+    try:
+        if value is None or value == "":
+            return None
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _select_freshness_unusual_whales_row(
+    rows: list[dict[str, object]],
+) -> dict[str, object] | None:
+    if not rows:
+        return None
+
+    regular_rows = [row for row in rows if str(row.get("market_time") or "").strip().lower() == "r"]
+    candidates = regular_rows or rows
+    return max(
+        candidates,
+        key=lambda row: _coerce_optional_float(row.get("total_volume") or row.get("volume")) or 0.0,
+    )
+
+
+async def _apply_freshness_live_data_overrides(
+    ticker: str,
+    snap: dict[str, object],
+    *,
+    now_et: datetime,
+    cache: dict[str, dict[str, object] | None],
+    scan_summary: dict[str, object],
+) -> dict[str, object]:
+    if settings.freshness_gate.live_volume_source != "unusual_whales":
+        return snap
+
+    if ticker not in cache:
+        cache[ticker] = _select_freshness_unusual_whales_row(
+            await unusual_whales.get_stock_ohlc(
+                ticker,
+                "1d",
+                date=now_et.date().isoformat(),
+                limit=10,
+            )
+        )
+
+    row = cache.get(ticker)
+    if not row:
+        scan_summary["freshness_live_volume_missing_count"] = (
+            int(scan_summary.get("freshness_live_volume_missing_count", 0) or 0) + 1
+        )
+        return snap
+
+    updated = dict(snap)
+    applied = False
+
+    whale_last = _coerce_optional_float(row.get("close"))
+    if whale_last is not None and whale_last > 0:
+        updated["last"] = whale_last
+        applied = True
+
+    whale_volume = _coerce_optional_float(row.get("total_volume"))
+    if whale_volume is None or whale_volume <= 0:
+        whale_volume = _coerce_optional_float(row.get("volume"))
+    if whale_volume is not None and whale_volume > 0:
+        updated["volume"] = whale_volume
+        applied = True
+
+    if not applied:
+        scan_summary["freshness_live_volume_missing_count"] = (
+            int(scan_summary.get("freshness_live_volume_missing_count", 0) or 0) + 1
+        )
+        return snap
+
+    scan_summary["freshness_live_volume_override_applied_count"] = (
+        int(scan_summary.get("freshness_live_volume_override_applied_count", 0) or 0) + 1
+    )
+    updated["source"] = f"{snap.get('source') or 'alpaca'}+unusual_whales:freshness"
+    return updated
+
+
+def _diff_usage_snapshots(
+    before: dict[str, object],
+    after: dict[str, object],
+) -> dict[str, object]:
+    before_total = int(before.get("total_calls", 0) or 0)
+    after_total = int(after.get("total_calls", 0) or 0)
+    before_success = int(before.get("successful_calls", 0) or 0)
+    after_success = int(after.get("successful_calls", 0) or 0)
+    before_failed = int(before.get("failed_calls", 0) or 0)
+    after_failed = int(after.get("failed_calls", 0) or 0)
+
+    before_buckets = before.get("by_bucket")
+    after_buckets = after.get("by_bucket")
+    before_bucket_counts = before_buckets if isinstance(before_buckets, dict) else {}
+    after_bucket_counts = after_buckets if isinstance(after_buckets, dict) else {}
+    delta_buckets: dict[str, int] = {}
+    for bucket in set(before_bucket_counts) | set(after_bucket_counts):
+        delta = int(after_bucket_counts.get(bucket, 0) or 0) - int(
+            before_bucket_counts.get(bucket, 0) or 0
+        )
+        if delta > 0:
+            delta_buckets[bucket] = delta
+
+    return {
+        "total_calls": max(0, after_total - before_total),
+        "successful_calls": max(0, after_success - before_success),
+        "failed_calls": max(0, after_failed - before_failed),
+        "by_bucket": dict(sorted(delta_buckets.items())),
+    }
+
+
+def _format_reversal_status_line(
+    direction_decision,
+    reversal_whale_result=None,
+) -> str:
+    def _confidence_text(value: object) -> str:
+        try:
+            numeric = float(value)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            return "N/A"
+        return f"{numeric:.2f}"
+
+    whale_verdict = str(getattr(reversal_whale_result, "verdict", "") or "").strip().lower()
+    whale_reason = str(getattr(reversal_whale_result, "reason", "") or "").strip() or "n/a"
+    whale_confidence = _confidence_text(getattr(reversal_whale_result, "confidence", None))
+
+    if whale_verdict == "veto":
+        return (
+            "REVERSAL STATUS: vetoed by whale "
+            f"(reason={whale_reason}, confidence={whale_confidence})"
+        )
+
+    if direction_decision is None:
+        return "REVERSAL STATUS: direction assessment unavailable"
+
+    bias = getattr(getattr(direction_decision, "bias", None), "value", "unknown")
+    intraday_conflict = bool(getattr(direction_decision, "intraday_conflict", False))
+    if not bool(getattr(direction_decision, "is_reversal", False)):
+        return (
+            "REVERSAL STATUS: not triggered "
+            f"(bias={bias}, conflict={'yes' if intraday_conflict else 'no'})"
+        )
+
+    reversal_info = getattr(direction_decision, "reversal_info", None)
+    reversal_type = getattr(reversal_info, "reversal_type", "unknown")
+    reversal_strength = float(getattr(reversal_info, "strength", 0.0) or 0.0)
+    prefix = (
+        "REVERSAL STATUS: " f"type={reversal_type} strength={reversal_strength:.2f} bias={bias}"
+    )
+
+    if whale_verdict == "confirm":
+        return (
+            f"{prefix} confirmed by whale "
+            f"(reason={whale_reason}, confidence={whale_confidence})"
+        )
+    if whale_verdict == "neutral":
+        return (
+            f"{prefix} active without whale confirmation "
+            f"(reason={whale_reason}, confidence={whale_confidence})"
+        )
+    if whale_verdict:
+        return (
+            f"{prefix} active with whale verdict={whale_verdict} "
+            f"(reason={whale_reason}, confidence={whale_confidence})"
+        )
+    return f"{prefix} active (whale confirmation not run)"
 
 
 def _apply_whale_filter_to_macro_passed(
@@ -555,11 +762,62 @@ async def _ensure_instrument_row(ticker: str) -> tuple[int | None, bool]:
 
 
 def _is_live_scan_warmup_eligible_ticker(ticker: str) -> bool:
-    if not _LIVE_SCAN_ELIGIBLE_TICKER_RE.fullmatch(ticker):
+    normalized = str(ticker or "").strip().upper()
+    if not _LIVE_SCAN_ELIGIBLE_TICKER_RE.fullmatch(normalized):
         return False
-    if len(ticker) == 5 and ticker.endswith("W"):
+    if len(normalized) == 5 and normalized[-1] in _NON_OPTIONABLE_FIVE_CHAR_SUFFIXES:
         return False
     return True
+
+
+def _filter_live_scan_candidate_tickers(tickers: list[str]) -> tuple[list[str], list[str]]:
+    accepted: list[str] = []
+    rejected: list[str] = []
+    seen: set[str] = set()
+
+    for ticker in tickers:
+        normalized = str(ticker or "").strip().upper()
+        if not normalized or normalized in seen:
+            continue
+        seen.add(normalized)
+        if _is_live_scan_warmup_eligible_ticker(normalized):
+            accepted.append(normalized)
+        else:
+            rejected.append(normalized)
+
+    return accepted, rejected
+
+
+def _resolve_live_scan_warmup_budget_sec() -> int:
+    try:
+        return max(0, int(settings.scheduler.live_scan_prep_budget_sec))
+    except Exception:
+        return _LIVE_SCAN_WARMUP_BUDGET_SEC
+
+
+def _resolve_live_scan_snapshot_price_floor() -> float:
+    options_policy = _resolve_active_options_policy()
+    if options_policy is not None:
+        return float(options_policy.min_underlying_price)
+    return 10.0
+
+
+def _filter_snapshot_prices_by_min_price(
+    snapshots_by_ticker: dict[str, dict],
+    *,
+    min_price: float,
+) -> tuple[dict[str, dict], list[tuple[str, float]]]:
+    accepted: dict[str, dict] = {}
+    rejected: list[tuple[str, float]] = []
+
+    for ticker, snapshot in snapshots_by_ticker.items():
+        price = float(snapshot.get("last", 0.0) or 0.0)
+        if price < min_price:
+            rejected.append((ticker, price))
+            continue
+        accepted[ticker] = snapshot
+
+    return accepted, rejected
 
 
 def _needs_same_cycle_warmup(
@@ -594,7 +852,8 @@ async def _prepare_priced_tickers_for_scan(
     if not tickers:
         return instrument_map, prep_stats
 
-    deadline = time.monotonic() + _LIVE_SCAN_WARMUP_BUDGET_SEC
+    warmup_budget_sec = _resolve_live_scan_warmup_budget_sec()
+    deadline = time.monotonic() + warmup_budget_sec
     backfill_targets: list[str] = []
     for ticker in tickers:
         inst_row = instrument_map.get(ticker)
@@ -624,7 +883,7 @@ async def _prepare_priced_tickers_for_scan(
                 prep_stats["backfill_deferred"] = len(backfill_targets) - start
                 logger.info(
                     "Same-cycle scan prep hit %ss budget; deferring %s tickers",
-                    _LIVE_SCAN_WARMUP_BUDGET_SEC,
+                    warmup_budget_sec,
                     prep_stats["backfill_deferred"],
                 )
                 break
@@ -669,6 +928,18 @@ async def _prepare_priced_tickers_for_scan(
 # IV expensiveness gate: reject a contract when its implied vol exceeds HV20
 # by this multiple.  Single source of truth: FilterThresholds.max_iv_over_hv.
 _MAX_IV_OVER_HV: float = FilterThresholds().max_iv_over_hv
+
+
+def _iv_is_too_expensive(quote_iv: float, hv_20: float) -> bool:
+    """Return True when the option's IV exceeds HV20 × _MAX_IV_OVER_HV.
+
+    Silently bypasses the check (returns False) when ``hv_20 == 0`` —
+    consistent with the inline guard that protected both the preflight and
+    execution paths before this helper was extracted.
+    """
+    return hv_20 > 0 and quote_iv > hv_20 * _MAX_IV_OVER_HV
+
+
 # Higher-timeframe SMA period for bias alignment check.
 _HTF_SMA_PERIOD = 50
 _INTRADAY_VOLUME_CURVE = (
@@ -849,6 +1120,7 @@ def _passes_freshness_gate(
             "break_distance_pct": break_distance,
             "live_break_distance_pct": live_break_distance,
             "first_bar_exception_used": first_bar_exception_used,
+            "put_continuation_exception_used": False,
             "is_index_etf": is_index_etf,
             "is_mega_cap": is_mega_cap,
             "mega_cap_same_bar_override_used": False,
@@ -857,14 +1129,28 @@ def _passes_freshness_gate(
         # the 20-day low.  No breakdown = stock is just drifting in Stage 4.
         recent_closes = closes[-max_bars:]
         if not any(c <= prior_low20 for c in recent_closes):
-            return (
-                False,
-                (
-                    f"late_after_breakdown: no close at/below 20-day low within "
-                    f"{max_bars} bars ({etf_label})"
-                ),
-                meta,
+            has_live_continuation_break = (
+                live_break_distance >= cfg.put_continuation_break_distance_min
             )
+            has_live_continuation_volume = volume_ratio >= cfg.put_continuation_volume_ratio_min
+            has_live_continuation_intraday = (
+                intraday_chg <= -cfg.first_bar_put_intraday_follow_through_min
+            )
+            if (
+                has_live_continuation_break
+                and has_live_continuation_volume
+                and has_live_continuation_intraday
+            ):
+                meta["put_continuation_exception_used"] = True
+            else:
+                return (
+                    False,
+                    (
+                        f"late_after_breakdown: no close at/below 20-day low within "
+                        f"{max_bars} bars ({etf_label})"
+                    ),
+                    meta,
+                )
         # Same-bar bearish entries are allowed only when downside momentum is
         # genuinely strong once volume is normalized for time of day. This keeps
         # us from rejecting valid fast selloffs just because we are comparing
@@ -966,6 +1252,15 @@ def _passes_freshness_gate(
         # surging today burns premium while waiting for direction.
         if intraday_chg > 0.005:
             return False, (f"PUT freshness blocked: {ticker} up {intraday_chg:.1%} intraday"), meta
+        if meta["put_continuation_exception_used"]:
+            return (
+                True,
+                (
+                    f"fresh PUT continuation confirmed ({etf_label}, live break "
+                    f"{live_break_distance:.2%}, rv={volume_ratio:.1f}x)"
+                ),
+                meta,
+            )
         return True, f"fresh PUT breakdown confirmed ({etf_label}, {max_bars}-bar window)", meta
 
     else:  # CALL
@@ -982,6 +1277,7 @@ def _passes_freshness_gate(
             "volume_curve_fraction": volume_curve_fraction,
             "break_distance_pct": break_distance,
             "first_bar_exception_used": first_bar_exception_used,
+            "call_first_bar_relaxed_exception_used": False,
             "is_index_etf": is_index_etf,
             "is_mega_cap": is_mega_cap,
         }
@@ -1008,22 +1304,40 @@ def _passes_freshness_gate(
                 volume_ratio > cfg.first_bar_exception_volume_ratio_min
                 and break_distance > cfg.first_bar_exception_break_distance_min
             )
-            if not exceptional:
+            strong_break_exception = (
+                break_distance >= cfg.call_first_bar_strong_break_distance_min
+                and volume_ratio >= cfg.call_first_bar_relaxed_volume_ratio_min
+            )
+            if not (exceptional or strong_break_exception):
                 return (
                     False,
                     (
                         f"first-bar block: {ticker} CALL breakout on bar[-1] "
-                        f"(vol={volume_ratio:.1f}x, break={break_distance:.2%}) — "
-                        f"needs vol>{cfg.first_bar_exception_volume_ratio_min}x "
-                        f"AND break>{cfg.first_bar_exception_break_distance_min:.1%}"
+                        f"(vol={volume_ratio:.2f}x, break={break_distance:.2%}) — "
+                        f"classic needs vol>{cfg.first_bar_exception_volume_ratio_min:.2f}x "
+                        f"AND break>{cfg.first_bar_exception_break_distance_min:.2%}; "
+                        f"relaxed needs break>={cfg.call_first_bar_strong_break_distance_min:.2%} "
+                        f"AND vol>={cfg.call_first_bar_relaxed_volume_ratio_min:.2f}x"
                     ),
                     meta,
                 )
             meta["first_bar_exception_used"] = True
+            meta["call_first_bar_relaxed_exception_used"] = (
+                strong_break_exception and not exceptional
+            )
         if intraday_chg < -0.005:
             return (
                 False,
                 (f"CALL freshness blocked: {ticker} down {abs(intraday_chg):.1%} intraday"),
+                meta,
+            )
+        if meta["call_first_bar_relaxed_exception_used"]:
+            return (
+                True,
+                (
+                    f"fresh CALL breakout confirmed ({etf_label}, strong-break exception, "
+                    f"break={break_distance:.2%}, rv={volume_ratio:.2f}x)"
+                ),
                 meta,
             )
         return True, f"fresh CALL breakout confirmed ({etf_label}, {max_bars}-bar window)", meta
@@ -1538,6 +1852,8 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
     logger = deps.logger
     ET = deps.et
     cycle_started_at = time.perf_counter()
+    uw_usage_before = unusual_whales.get_usage_snapshot(now_et=market_clock.now_et())
+    freshness_live_data_cache: dict[str, dict[str, object] | None] = {}
 
     scan_summary: dict[str, object] = {
         "scanner_count": 0,
@@ -1551,6 +1867,8 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
         },
         "db_backed_count": 0,
         "priced_count": 0,
+        "priced_count_raw": 0,
+        "price_floor_filtered_count": 0,
         "ready_count": 0,
         "warming_count": 0,
         "unavailable_count": 0,
@@ -1561,6 +1879,11 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
         "inline_backfill_errors": 0,
         "inline_backfill_deferred": 0,
         "minervini_passed": 0,
+        "minervini_ambiguous_count": 0,
+        "freshness_passed_count": 0,
+        "freshness_blocked": 0,
+        "freshness_blocked_count": 0,
+        "freshness_block_reasons": {},
         "approval_mode": "ai",
         "ai_queue_count": 0,
         "ai_queue_cap": settings.ai_verdict.max_calls_per_cycle,
@@ -1588,6 +1911,11 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
         "whale_trade_alerts_sent": 0,
         "reversal_trades_executed": 0,
         "intraday_session_regime": {},
+        "freshness_live_volume_source": settings.freshness_gate.live_volume_source,
+        "freshness_live_volume_override_applied_count": 0,
+        "freshness_live_volume_missing_count": 0,
+        "uw_usage_cycle": {},
+        "uw_usage_day_total": 0,
     }
 
     if not await deps.ensure_db_ready("scan cycle"):
@@ -1612,6 +1940,22 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
 
     async def finalize_cycle(skipped_reason: str | None = None) -> None:
         scan_summary["scan_duration_ms"] = int((time.perf_counter() - cycle_started_at) * 1000)
+        uw_usage_after = unusual_whales.get_usage_snapshot(now_et=market_clock.now_et())
+        uw_usage_cycle = _diff_usage_snapshots(uw_usage_before, uw_usage_after)
+        scan_summary["uw_usage_cycle"] = uw_usage_cycle
+        scan_summary["uw_usage_day_total"] = int(uw_usage_after.get("total_calls", 0) or 0)
+        if int(uw_usage_cycle.get("total_calls", 0) or 0) > 0:
+            logger.info(
+                "Unusual Whales usage: cycle=%s calls (%s) | day_total=%s calls",
+                int(uw_usage_cycle.get("total_calls", 0) or 0),
+                _format_top_reason_counts(
+                    uw_usage_cycle.get("by_bucket", {})
+                    if isinstance(uw_usage_cycle.get("by_bucket"), dict)
+                    else {},
+                    limit=5,
+                ),
+                int(uw_usage_after.get("total_calls", 0) or 0),
+            )
         await monitoring_state.finish_scan_cycle(
             cycle_id,
             scan_summary,
@@ -1629,6 +1973,8 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                     "confidence": scan_summary.get("reversal_whale_confidence"),
                     "telemetry": scan_summary.get("reversal_whale_telemetry", {}),
                 },
+                "uw_usage_cycle": scan_summary.get("uw_usage_cycle", {}),
+                "uw_usage_day_total": scan_summary.get("uw_usage_day_total", 0),
             },
         )
 
@@ -1651,6 +1997,11 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
             warming_count=int(scan_summary["warming_count"]),
             unavailable_count=int(scan_summary["unavailable_count"]),
             minervini_passed=int(scan_summary["minervini_passed"]),
+            minervini_ambiguous_count=int(scan_summary.get("minervini_ambiguous_count", 0) or 0),
+            freshness_enabled=settings.trade_mode == "options",
+            freshness_passed_count=int(scan_summary.get("freshness_passed_count", 0) or 0),
+            freshness_blocked_count=int(scan_summary.get("freshness_blocked_count", 0) or 0),
+            freshness_block_reasons=scan_summary.get("freshness_block_reasons", {}),
             approval_mode=str(scan_summary.get("approval_mode", "ai")),
             ai_queue_count=int(scan_summary["ai_queue_count"]),
             ai_queue_cap=int(scan_summary["ai_queue_cap"]),
@@ -1687,13 +2038,35 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
     source_bucket_counts = dict(scan_summary["source_bucket_counts"])
     source_bucket_counts["db_watchlist"] = len(db_tickers)
     scan_summary["source_bucket_counts"] = source_bucket_counts
-    merged = list(dict.fromkeys(db_tickers + scanner_tickers))
+    merged = list(
+        dict.fromkeys(
+            str(ticker or "").strip().upper()
+            for ticker in db_tickers + scanner_tickers
+            if str(ticker or "").strip()
+        )
+    )
+    raw_merged_count = len(merged)
+    filtered_symbols: list[str] = []
+    if settings.trade_mode == "options":
+        merged, filtered_symbols = _filter_live_scan_candidate_tickers(merged)
     logger.info(
         f"Merged candidates: {len(db_tickers)} DB watchlist + "
-        f"{len(scanner_tickers)} scanner = {len(merged)} unique"
+        f"{len(scanner_tickers)} scanner = {raw_merged_count} unique"
     )
+    if filtered_symbols:
+        sample = ", ".join(filtered_symbols[:8])
+        remainder = len(filtered_symbols) - min(len(filtered_symbols), 8)
+        suffix = f" (+{remainder} more)" if remainder > 0 else ""
+        logger.info(
+            "Symbol hygiene filtered %s non-standard/non-optionable tickers before snapshot scan: %s%s",
+            len(filtered_symbols),
+            sample,
+            suffix,
+        )
     scanner_tickers = merged
     scan_summary["merged_count"] = len(merged)
+    scan_summary["merged_count_raw"] = raw_merged_count
+    scan_summary["symbol_hygiene_filtered_count"] = len(filtered_symbols)
     funnel_counts = _ensure_scan_counter_container(
         scan_summary,
         "funnel_counts",
@@ -1868,6 +2241,12 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                     f"Direction: bias={_direction_decision.bias.value} "
                     f"conflict={_direction_decision.intraday_conflict}"
                 )
+            logger.info(
+                _format_reversal_status_line(
+                    _direction_decision,
+                    _reversal_whale_result,
+                )
+            )
         except Exception as _dir_err:
             logger.warning(f"Direction assessment failed (reversal mode skipped): {_dir_err}")
 
@@ -1884,7 +2263,27 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
 
     snapshots = await market_data_provider.stage1_snapshot_scan(scanner_tickers)
     snap_prices = {s["ticker"]: s for s in snapshots if s.get("last") and s["last"] > 0}
-    logger.info(f"Snapshots with valid price: {len(snap_prices)}")
+    raw_priced_count = len(snap_prices)
+    logger.info(f"Snapshots with valid price: {raw_priced_count}")
+    scan_summary["priced_count_raw"] = raw_priced_count
+
+    price_floor = _resolve_live_scan_snapshot_price_floor()
+    snap_prices, price_floor_filtered = _filter_snapshot_prices_by_min_price(
+        snap_prices,
+        min_price=price_floor,
+    )
+    if price_floor_filtered:
+        sample = ", ".join(f"{ticker}=${price:.2f}" for ticker, price in price_floor_filtered[:8])
+        remainder = len(price_floor_filtered) - min(len(price_floor_filtered), 8)
+        suffix = f" (+{remainder} more)" if remainder > 0 else ""
+        logger.info(
+            "Top-level price floor filtered %s tickers below $%.2f before readiness: %s%s",
+            len(price_floor_filtered),
+            price_floor,
+            sample,
+            suffix,
+        )
+    scan_summary["price_floor_filtered_count"] = len(price_floor_filtered)
     scan_summary["priced_count"] = len(snap_prices)
 
     qualified = []
@@ -1969,6 +2368,9 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
             # (Previously fell through to an MA20 fallback which produced wrong direction
             # in correcting markets, e.g. QQQ/NVDA PUTs during a broad-market rally.)
             if not s2_pass and not s4_pass:
+                scan_summary["minervini_ambiguous_count"] = (
+                    int(scan_summary.get("minervini_ambiguous_count", 0) or 0) + 1
+                )
                 logger.info(
                     f"  {ticker}: Minervini ambiguous — neither S2 nor S4 met "
                     f"(S2: {s2_fails[:2]}, S4: {s4_fails[:2]}) — skipping"
@@ -1976,8 +2378,13 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                 continue
         else:
             if not s2_pass and not s4_pass:
+                scan_summary["minervini_ambiguous_count"] = (
+                    int(scan_summary.get("minervini_ambiguous_count", 0) or 0) + 1
+                )
                 logger.info(f"  {ticker}: Minervini fail — S2: {s2_fails[:2]}, S4: {s4_fails[:2]}")
                 continue
+
+        scan_summary["minervini_passed"] = int(scan_summary.get("minervini_passed", 0) or 0) + 1
 
         try:
             features = compute_technical_features(bar_list)
@@ -2052,19 +2459,29 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
         # Reversal entries are deliberately counter-trend and bypass the block.
         _fresh_meta: dict = {}
         if settings.trade_mode == "options":
+            freshness_snap = snap
+            if not _is_reversal_trade:
+                freshness_snap = await _apply_freshness_live_data_overrides(
+                    ticker,
+                    snap,
+                    now_et=market_clock.now_et(),
+                    cache=freshness_live_data_cache,
+                    scan_summary=scan_summary,
+                )
             _fresh, _fresh_reason, _fresh_meta = _passes_freshness_gate(
                 ticker,
                 option_type,
                 bar_list,
-                snap,
+                freshness_snap,
                 now_et=market_clock.now_et(),
             )
+            if freshness_snap is not snap:
+                _fresh_meta["live_volume_source"] = settings.freshness_gate.live_volume_source
+                _fresh_meta["live_data_source"] = str(freshness_snap.get("source") or "")
             if not _is_reversal_trade:
                 if not _fresh:
                     logger.info("  %s: freshness gate blocked — %s", ticker, _fresh_reason)
-                    scan_summary["freshness_blocked"] = (
-                        int(scan_summary.get("freshness_blocked", 0)) + 1
-                    )
+                    _record_freshness_block(scan_summary, str(_fresh_reason))
                     _record_hard_block(
                         scan_summary,
                         stage="freshness_gate",
@@ -2095,6 +2512,9 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                 "sma_50": _sma50,
                 "price_vs_sma50_pct": _price_vs_sma50_pct,
             }
+        )
+        scan_summary["freshness_passed_count"] = (
+            int(scan_summary.get("freshness_passed_count", 0) or 0) + 1
         )
 
     session_regime = classify_intraday_session_regime(
@@ -2130,11 +2550,43 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
         f"{int(scan_summary['warming_count'])} warming, "
         f"{int(scan_summary['unavailable_count'])} unavailable"
     )
-    logger.info(f"Step 2: {len(qualified)} candidates have a clear Minervini directional thesis")
-    scan_summary["minervini_passed"] = len(qualified)
+    scan_summary["freshness_passed_count"] = len(qualified)
+    logger.info(
+        "Step 2 thesis: %s clear Minervini directional theses, %s ambiguous",
+        int(scan_summary["minervini_passed"]),
+        int(scan_summary.get("minervini_ambiguous_count", 0) or 0),
+    )
+    if settings.trade_mode == "options":
+        logger.info(
+            "Step 2 freshness: %s passed, %s blocked",
+            int(scan_summary.get("freshness_passed_count", 0) or 0),
+            int(scan_summary.get("freshness_blocked_count", 0) or 0),
+        )
+        freshness_block_reasons = scan_summary.get("freshness_block_reasons", {})
+        if isinstance(freshness_block_reasons, dict) and freshness_block_reasons:
+            logger.info(
+                "Step 2 freshness blockers: %s",
+                _format_top_reason_counts(freshness_block_reasons),
+            )
+        if settings.freshness_gate.live_volume_source != "alpaca":
+            logger.info(
+                "Step 2 freshness live volume: source=%s overrides=%s missing=%s",
+                settings.freshness_gate.live_volume_source,
+                int(scan_summary.get("freshness_live_volume_override_applied_count", 0) or 0),
+                int(scan_summary.get("freshness_live_volume_missing_count", 0) or 0),
+            )
+    logger.info("Step 2: %s candidates qualified for signal building", len(qualified))
 
     if not qualified:
-        no_cand_msg = "No candidates had a clear Minervini directional thesis (S2 or S4)."
+        if int(scan_summary.get("minervini_passed", 0) or 0) == 0:
+            no_cand_msg = "No candidates had a clear Minervini directional thesis (S2 or S4)."
+        elif (
+            settings.trade_mode == "options"
+            and int(scan_summary.get("freshness_blocked_count", 0) or 0) > 0
+        ):
+            no_cand_msg = "No clear Minervini candidates survived the freshness gate."
+        else:
+            no_cand_msg = "No candidates qualified for signal building."
         logger.info(no_cand_msg)
         await finalize_cycle(no_cand_msg)
         await send_scan_summary(no_cand_msg)
@@ -2503,7 +2955,7 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                 continue
             _hv20 = float(sig.fingerprint.get("hv_20") or 0.0)
             _quote_iv = float(getattr(option_quote, "implied_vol", 0.0) or 0.0)
-            if _hv20 > 0 and _quote_iv > _hv20 * _MAX_IV_OVER_HV:
+            if _iv_is_too_expensive(_quote_iv, _hv20):
                 logger.info(
                     "  MECH REJECT: %s — IV too expensive (IV=%.0f%% > %.1fx HV20=%.0f%%)",
                     sig.ticker,
@@ -2842,6 +3294,8 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
         )
         macro_result = await macro_filter.check(current_regime, vix, sig.ticker)
         if macro_result.allowed:
+            if isinstance(sig.fingerprint, dict):
+                sig.fingerprint["macro_size_multiplier"] = float(macro_result.size_multiplier)
             logger.info(f"  MACRO OK: {sig.ticker} — size_mult={macro_result.size_multiplier}")
             _record_pipeline_pass(scan_summary, "passed_macro_filter")
             macro_passed.append(
@@ -3026,7 +3480,7 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
 
                 _hv20 = float(sig.fingerprint.get("hv_20") or 0.0)
                 _quote_iv = float(getattr(option_quote, "implied_vol", 0.0) or 0.0)
-                if _hv20 > 0 and _quote_iv > _hv20 * _MAX_IV_OVER_HV:
+                if _iv_is_too_expensive(_quote_iv, _hv20):
                     logger.info(
                         "  SKIP %s: IV too expensive (IV=%.0f%% > %.1fx HV20=%.0f%%)",
                         sig.ticker,
@@ -3126,8 +3580,9 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                     spread_cost=option_quote.ask - option_quote.bid,
                     regime_multiplier=regime_mult,
                     max_risk_pct=active_options_policy.max_risk_per_trade_pct,
-                    streak_multiplier=risk_state.size_multiplier_streak,
-                    drawdown_multiplier=risk_state.size_multiplier_drawdown,
+                    risk_budget_override=alloc.allocated_risk_budget,
+                    streak_multiplier=1.0,
+                    drawdown_multiplier=1.0,
                     mode_multiplier=_mode_mult,
                     leg="options_entry",
                     vix_multiplier=_vix_mult,
@@ -3151,7 +3606,11 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                     )
 
                 if size_result.contracts <= 0:
-                    logger.info(f"  SKIP {sig.ticker}: position sizer returned 0 contracts")
+                    size_reason = getattr(size_result, "reason", None)
+                    reason_suffix = f" ({size_reason})" if size_reason else ""
+                    logger.info(
+                        f"  SKIP {sig.ticker}: position sizer returned 0 contracts{reason_suffix}"
+                    )
                     _record_hard_block(
                         scan_summary,
                         stage="portfolio_risk",

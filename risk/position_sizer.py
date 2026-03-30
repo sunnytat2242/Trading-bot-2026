@@ -62,6 +62,7 @@ def calculate_position_size(
     spread_cost: float,
     regime_multiplier: float,
     max_risk_pct: float | None = None,
+    risk_budget_override: float | None = None,
     streak_multiplier: float = 1.0,
     drawdown_multiplier: float = 1.0,
     mode_multiplier: float = 1.0,
@@ -79,6 +80,9 @@ def calculate_position_size(
         stop_price: Option premium at stop level (bid side estimate).
         spread_cost: Bid-ask spread cost per contract.
         regime_multiplier: From regime classifier (0.0 for crisis, 1.0 for trending).
+        risk_budget_override: Explicit post-allocation USD risk budget. When
+            provided, this bypasses the account_value × max_risk_pct budget
+            calculation and uses the supplied budget directly.
         streak_multiplier: From RiskState.size_multiplier_streak.
         drawdown_multiplier: From drawdown_tracker.get_size_multiplier().
         leg: Position leg — "options_entry" (100%), "stock_entry" (100%),
@@ -93,9 +97,12 @@ def calculate_position_size(
     )
     full_risk_budget = account_value * resolved_max_risk_pct
 
-    # Apply pyramid allocation
-    allocation = PYRAMID_ALLOCATION.get(leg, 1.0)
-    risk_budget = full_risk_budget * allocation
+    if risk_budget_override is not None:
+        risk_budget = max(float(risk_budget_override), 0.0)
+    else:
+        # Apply pyramid allocation
+        allocation = PYRAMID_ALLOCATION.get(leg, 1.0)
+        risk_budget = full_risk_budget * allocation
 
     # Effective stop: how much we lose per contract if stopped out
     # Spread cost is NEVER ignored (Rule 6, Fix #1)

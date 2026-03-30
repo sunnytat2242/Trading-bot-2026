@@ -24,7 +24,10 @@ import asyncio
 import logging
 import math
 import time
+from collections import defaultdict
+from datetime import datetime
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import aiohttp
 
@@ -34,6 +37,7 @@ logger = logging.getLogger(__name__)
 
 _ONE_SIDED_DOMINANCE_MIN = 0.65
 _DIRECTION_DOMINANCE_MIN = 0.60
+_USAGE_TZ = ZoneInfo("America/New_York")
 
 
 def _coerce_float(value: Any) -> float | None:
@@ -73,6 +77,27 @@ def _extract_data_rows(payload: Any) -> list[dict[str, Any]]:
         if isinstance(nested, list):
             return [row for row in nested if isinstance(row, dict)]
     return []
+
+
+def _usage_bucket_for_endpoint(endpoint: str) -> str:
+    if endpoint == "/option-trades/flow-alerts":
+        return "option_flow_alerts"
+    if endpoint == "/market/market-tide":
+        return "market_tide"
+    if endpoint.endswith("/etf-tide"):
+        return "etf_tide"
+    if endpoint.endswith("/greek-exposure"):
+        return "greek_exposure"
+    if endpoint.endswith("/spot-exposures/strike"):
+        return "spot_exposures_by_strike"
+    if endpoint.endswith("/spot-exposures"):
+        return "spot_exposures"
+    if endpoint.endswith("/net-prem-ticks"):
+        return "stock_net_prem_ticks"
+    if endpoint.startswith("/stock/") and "/ohlc/" in endpoint:
+        candle_size = endpoint.rsplit("/", 1)[-1]
+        return f"stock_ohlc_{candle_size}"
+    return endpoint.strip("/") or "root"
 
 
 def _build_cumulative_net_prem_ticks(rows: list[dict[str, Any]]) -> list[dict[str, float]]:
@@ -223,6 +248,60 @@ class UnusualWhalesClient:
         self._last_call_time: float = 0.0
         self._min_interval: float = 60.0 / max(settings.unusual_whales.rate_limit_per_min, 1)
         self._rate_lock: asyncio.Lock = asyncio.Lock()
+        self._usage_day_key: str = self._current_usage_day_key()
+        self._usage_total_calls: int = 0
+        self._usage_successful_calls: int = 0
+        self._usage_failed_calls: int = 0
+        self._usage_by_bucket: dict[str, int] = defaultdict(int)
+        self._usage_success_by_bucket: dict[str, int] = defaultdict(int)
+        self._usage_failure_by_bucket: dict[str, int] = defaultdict(int)
+
+    def _current_usage_day_key(self, *, now_et: datetime | None = None) -> str:
+        if now_et is None:
+            return datetime.now(_USAGE_TZ).date().isoformat()
+        if now_et.tzinfo is None:
+            return now_et.replace(tzinfo=_USAGE_TZ).date().isoformat()
+        return now_et.astimezone(_USAGE_TZ).date().isoformat()
+
+    def _ensure_usage_day(self, *, now_et: datetime | None = None) -> None:
+        day_key = self._current_usage_day_key(now_et=now_et)
+        if day_key == self._usage_day_key:
+            return
+        self._usage_day_key = day_key
+        self._usage_total_calls = 0
+        self._usage_successful_calls = 0
+        self._usage_failed_calls = 0
+        self._usage_by_bucket = defaultdict(int)
+        self._usage_success_by_bucket = defaultdict(int)
+        self._usage_failure_by_bucket = defaultdict(int)
+
+    def _record_usage_start(self, endpoint: str) -> None:
+        self._ensure_usage_day()
+        bucket = _usage_bucket_for_endpoint(endpoint)
+        self._usage_total_calls += 1
+        self._usage_by_bucket[bucket] += 1
+
+    def _record_usage_result(self, endpoint: str, *, succeeded: bool) -> None:
+        self._ensure_usage_day()
+        bucket = _usage_bucket_for_endpoint(endpoint)
+        if succeeded:
+            self._usage_successful_calls += 1
+            self._usage_success_by_bucket[bucket] += 1
+        else:
+            self._usage_failed_calls += 1
+            self._usage_failure_by_bucket[bucket] += 1
+
+    def get_usage_snapshot(self, *, now_et: datetime | None = None) -> dict[str, Any]:
+        self._ensure_usage_day(now_et=now_et)
+        return {
+            "date": self._usage_day_key,
+            "total_calls": self._usage_total_calls,
+            "successful_calls": self._usage_successful_calls,
+            "failed_calls": self._usage_failed_calls,
+            "by_bucket": dict(sorted(self._usage_by_bucket.items())),
+            "successful_by_bucket": dict(sorted(self._usage_success_by_bucket.items())),
+            "failed_by_bucket": dict(sorted(self._usage_failure_by_bucket.items())),
+        }
 
     async def _get_session(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
@@ -254,14 +333,17 @@ class UnusualWhalesClient:
         }
 
         session = await self._get_session()
+        self._record_usage_start(endpoint)
         logger.info("Unusual Whales request start: %s", endpoint)
 
         try:
             async with session.get(url, params=params or {}, headers=headers) as resp:
                 if resp.status == 200:
+                    self._record_usage_result(endpoint, succeeded=True)
                     logger.info("Unusual Whales request ok: %s", endpoint)
                     return await resp.json()
                 if resp.status == 429:
+                    self._record_usage_result(endpoint, succeeded=False)
                     if _retry >= 1:
                         logger.error(
                             "Unusual Whales rate limit hit twice — giving up on %s", endpoint
@@ -271,6 +353,7 @@ class UnusualWhalesClient:
                     await asyncio.sleep(60)
                     return await self._rate_limited_get(endpoint, params, _retry=_retry + 1)
 
+                self._record_usage_result(endpoint, succeeded=False)
                 logger.error(
                     "Unusual Whales API error %s on %s: %s",
                     resp.status,
@@ -279,6 +362,7 @@ class UnusualWhalesClient:
                 )
                 return {}
         except (TimeoutError, aiohttp.ClientError) as exc:
+            self._record_usage_result(endpoint, succeeded=False)
             logger.error("Unusual Whales request failed for %s: %s", endpoint, exc)
             return {}
 

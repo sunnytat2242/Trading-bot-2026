@@ -166,10 +166,21 @@ class PortfolioConstructor:
 
         for rank_score, signal, conviction in scored:
             ticker = signal.ticker
+            signal_size_mult = 1.0
+            if isinstance(signal.fingerprint, dict):
+                raw_signal_mult = signal.fingerprint.get("macro_size_multiplier", 1.0)
+                try:
+                    signal_size_mult = max(float(raw_signal_mult), 0.0)
+                except (TypeError, ValueError):
+                    signal_size_mult = 1.0
 
             # Constraint 5: already holding
             if ticker in self._held_tickers:
                 logger.debug(f"Skip {ticker}: already holding")
+                continue
+
+            if signal_size_mult <= 0:
+                logger.debug(f"Skip {ticker}: signal size multiplier reduced allocation to zero")
                 continue
 
             # Constraint 1: max open positions
@@ -199,7 +210,7 @@ class PortfolioConstructor:
                 continue
 
             # Constraint 4: available capital
-            risk_budget = account_value * resolved_max_risk_pct * size_mult
+            risk_budget = account_value * resolved_max_risk_pct * size_mult * signal_size_mult
             if total_allocated + risk_budget > account_value:
                 logger.debug(
                     f"Skip {ticker}: insufficient capital "
@@ -214,7 +225,7 @@ class PortfolioConstructor:
                 ai_conviction=conviction,
                 allocated_risk_budget=round(risk_budget, 2),
                 rank_score=rank_score,
-                size_multiplier=size_mult,
+                size_multiplier=round(size_mult * signal_size_mult, 4),
                 reason=(
                     f"rank={rank_score:.4f} conviction={conviction} "
                     f"sector={sector}({sector_count + 1}/{max_sector})"
