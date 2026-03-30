@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from statistics import median
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from config.settings import settings
 from engines.options.models import INDEX_ETF_TICKERS, DirectionDecision, MarketBias
@@ -11,6 +13,18 @@ from services.unusual_whales_client import unusual_whales
 from strategy.whale_filter import WhaleFilterResult, evaluate_whale_filter
 
 _INDEX_ALERT_TICKERS: tuple[str, ...] = ("SPY", "QQQ", "SPX")
+_INDEX_VOLUME_ALERT_TICKERS: tuple[str, ...] = ("SPY", "QQQ", "IWM", "DIA")
+_REVERSAL_CORE_SOURCES: tuple[str, ...] = (
+    "market_tide",
+    "spy_tide",
+    "qqq_tide",
+    "spx_greek",
+    "spy_greek",
+    "qqq_greek",
+    "spx_strike",
+    "spy_strike",
+)
+ET = ZoneInfo("US/Eastern")
 
 
 @dataclass(slots=True)
@@ -27,12 +41,28 @@ class WhaleTradeAlert:
     category: str
     score: int
     total_premium: float
+    placed_at: str
     direction_hint: str
     option_type: str
     side: str
     opening_signal: bool
     is_multileg: bool
     volume_oi_ratio: float
+    message: str
+    alert_type: str
+
+
+@dataclass(slots=True)
+class WhaleIndexVolumeAlert:
+    ticker: str
+    session: str
+    direction_hint: str
+    volume_ratio: float
+    recent_volume: int
+    baseline_volume_per_bar: float
+    price_change_pct: float
+    last_price: float
+    placed_at: str
     message: str
     alert_type: str
 
@@ -73,6 +103,49 @@ def _normalize_text(value: Any) -> str:
     if hasattr(value, "name") and not isinstance(value, str):
         value = value.name
     return str(value).strip().lower()
+
+
+def _parse_alert_timestamp(value: Any) -> datetime | None:
+    if isinstance(value, datetime):
+        return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
+    if isinstance(value, int | float):
+        timestamp = float(value)
+        if timestamp > 1e12:
+            timestamp /= 1000.0
+        try:
+            return datetime.fromtimestamp(timestamp, tz=UTC)
+        except (OverflowError, OSError, ValueError):
+            return None
+
+    text = str(value or "").strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = f"{text[:-1]}+00:00"
+
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
+
+
+def _format_et_timestamp(value: Any) -> str:
+    parsed = _parse_alert_timestamp(value)
+    if parsed is None:
+        return "unknown"
+    return parsed.astimezone(ET).strftime("%Y-%m-%d %H:%M:%S ET")
+
+
+def _market_session_label(session_code: Any) -> str:
+    normalized = _normalize_text(session_code)
+    if normalized == "pr":
+        return "premarket"
+    if normalized == "r":
+        return "regular"
+    if normalized == "po":
+        return "postmarket"
+    return "unknown"
 
 
 class WhaleEngine:
@@ -122,6 +195,18 @@ class WhaleEngine:
             )
         )
 
+    def should_run_index_volume_alerts(self) -> bool:
+        return (
+            self.is_enabled()
+            and bool(settings.whale_engine.index_volume_alerts_enabled)
+            and bool(settings.unusual_whales.enabled)
+        )
+
+    def should_use_reversal_stock_volume(self) -> bool:
+        return self.should_run_reversal_confirmation() and bool(
+            settings.whale_engine.reversal_stock_volume_enabled
+        )
+
     def should_apply_paper_size_boost(self) -> bool:
         return (
             self.is_enabled()
@@ -134,7 +219,11 @@ class WhaleEngine:
             return None
         return await unusual_whales.get_whale_data(ticker)
 
-    async def fetch_reversal_context(self) -> dict[str, list[dict[str, Any]]] | None:
+    async def fetch_reversal_context(
+        self,
+        *,
+        market_date: str | None = None,
+    ) -> dict[str, Any] | None:
         if not self.should_run_reversal_confirmation():
             return None
 
@@ -148,6 +237,23 @@ class WhaleEngine:
         qqq_greek_task = unusual_whales.get_greek_exposure("QQQ", timeframe=greek_timeframe)
         spx_strike_task = unusual_whales.get_spot_exposures_by_strike("SPX", limit=strike_limit)
         spy_strike_task = unusual_whales.get_spot_exposures_by_strike("SPY", limit=strike_limit)
+        if self.should_use_reversal_stock_volume():
+            stock_ohlc_kwargs: dict[str, Any] = {"limit": 2500}
+            if market_date:
+                stock_ohlc_kwargs["date"] = market_date
+            spy_stock_volume_task = unusual_whales.get_stock_ohlc(
+                "SPY",
+                "1m",
+                **stock_ohlc_kwargs,
+            )
+            qqq_stock_volume_task = unusual_whales.get_stock_ohlc(
+                "QQQ",
+                "1m",
+                **stock_ohlc_kwargs,
+            )
+        else:
+            spy_stock_volume_task = asyncio.sleep(0, result=[])
+            qqq_stock_volume_task = asyncio.sleep(0, result=[])
 
         (
             market_tide,
@@ -158,6 +264,8 @@ class WhaleEngine:
             qqq_greek,
             spx_strike,
             spy_strike,
+            spy_stock_volume,
+            qqq_stock_volume,
         ) = await asyncio.gather(
             market_tide_task,
             spy_tide_task,
@@ -167,20 +275,47 @@ class WhaleEngine:
             qqq_greek_task,
             spx_strike_task,
             spy_strike_task,
+            spy_stock_volume_task,
+            qqq_stock_volume_task,
             return_exceptions=True,
         )
 
-        context = {
-            "market_tide": market_tide if isinstance(market_tide, list) else [],
-            "spy_tide": spy_tide if isinstance(spy_tide, list) else [],
-            "qqq_tide": qqq_tide if isinstance(qqq_tide, list) else [],
-            "spx_greek": spx_greek if isinstance(spx_greek, list) else [],
-            "spy_greek": spy_greek if isinstance(spy_greek, list) else [],
-            "qqq_greek": qqq_greek if isinstance(qqq_greek, list) else [],
-            "spx_strike": spx_strike if isinstance(spx_strike, list) else [],
-            "spy_strike": spy_strike if isinstance(spy_strike, list) else [],
+        raw_results = {
+            "market_tide": market_tide,
+            "spy_tide": spy_tide,
+            "qqq_tide": qqq_tide,
+            "spx_greek": spx_greek,
+            "spy_greek": spy_greek,
+            "qqq_greek": qqq_greek,
+            "spx_strike": spx_strike,
+            "spy_strike": spy_strike,
+            "spy_stock_volume": spy_stock_volume,
+            "qqq_stock_volume": qqq_stock_volume,
         }
-        if not any(context.values()):
+        context: dict[str, Any] = {
+            name: value if isinstance(value, list) else [] for name, value in raw_results.items()
+        }
+        failed_sources = sorted(
+            name for name, value in raw_results.items() if isinstance(value, Exception)
+        )
+        missing_core_sources = sorted(
+            name
+            for name in _REVERSAL_CORE_SOURCES
+            if not isinstance(context.get(name), list) or not context.get(name)
+        )
+        context["_meta"] = {
+            "requested_date": market_date or "",
+            "failed_sources": failed_sources,
+            "missing_core_sources": missing_core_sources,
+            "available_sources": sorted(
+                name
+                for name, value in context.items()
+                if name != "_meta" and isinstance(value, list) and value
+            ),
+        }
+        if not any(
+            isinstance(value, list) and value for key, value in context.items() if key != "_meta"
+        ):
             return None
         return context
 
@@ -237,6 +372,23 @@ class WhaleEngine:
                 return "bullish"
         return "mixed"
 
+    def _resolve_alert_placed_at(self, row: dict[str, Any]) -> str:
+        raw_value = next(
+            (
+                row.get(key)
+                for key in (
+                    "timestamp",
+                    "occurred_at",
+                    "created_at",
+                    "executed_at",
+                    "trade_time",
+                )
+                if row.get(key) not in {None, ""}
+            ),
+            None,
+        )
+        return _format_et_timestamp(raw_value)
+
     def _score_unusual_trade_alert(self, row: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         total_premium = _coerce_float(row.get("total_premium")) or 0.0
         side = self._resolve_alert_side(row)
@@ -279,6 +431,204 @@ class WhaleEngine:
         }
         return max(0, min(score, 100)), details
 
+    def _classify_stock_volume_signal(
+        self,
+        rows: list[dict[str, Any]],
+        *,
+        recent_bars: int,
+        baseline_bars: int,
+        min_ratio: float,
+        min_move_pct: float,
+    ) -> dict[str, Any]:
+        valid_rows = [
+            row
+            for row in rows
+            if isinstance(row, dict)
+            and row.get("start_time") not in {None, ""}
+            and _coerce_float(row.get("volume")) is not None
+        ]
+        if not valid_rows:
+            return {
+                "direction": "mixed",
+                "session": "unknown",
+                "session_label": "unknown",
+                "volume_ratio": 0.0,
+                "recent_volume": 0,
+                "baseline_volume_per_bar": 0.0,
+                "price_change_pct": 0.0,
+                "last_price": 0.0,
+                "window_start": "unknown",
+                "window_end": "unknown",
+            }
+
+        ordered_rows = sorted(valid_rows, key=lambda row: str(row.get("start_time") or ""))
+        session_order: list[str] = []
+        session_buckets: dict[str, list[dict[str, Any]]] = {}
+        session_metadata: dict[str, dict[str, str]] = {}
+        for row in ordered_rows:
+            session_code = _normalize_text(row.get("market_time")) or "unknown"
+            parsed_start = _parse_alert_timestamp(row.get("start_time"))
+            session_date = (
+                parsed_start.astimezone(ET).date().isoformat()
+                if parsed_start is not None
+                else "unknown"
+            )
+            bucket_key = f"{session_date}:{session_code}"
+            session_buckets.setdefault(bucket_key, []).append(row)
+            session_metadata.setdefault(
+                bucket_key,
+                {
+                    "session": session_code,
+                    "session_label": _market_session_label(session_code),
+                },
+            )
+            if not session_order or session_order[-1] != bucket_key:
+                session_order.append(bucket_key)
+
+        latest_bucket = session_order[-1]
+        latest_meta = session_metadata[latest_bucket]
+        latest_session = latest_meta["session"]
+        session_rows = session_buckets.get(latest_bucket, [])
+        min_required_rows = recent_bars + baseline_bars
+        if len(session_rows) < min_required_rows:
+            for candidate_bucket in reversed(session_order[:-1]):
+                candidate_rows = session_buckets.get(candidate_bucket, [])
+                if len(candidate_rows) >= min_required_rows:
+                    latest_bucket = candidate_bucket
+                    latest_meta = session_metadata[candidate_bucket]
+                    latest_session = latest_meta["session"]
+                    session_rows = candidate_rows
+                    break
+        if len(session_rows) < recent_bars + baseline_bars:
+            return {
+                "direction": "mixed",
+                "session": latest_session,
+                "session_label": latest_meta["session_label"],
+                "volume_ratio": 0.0,
+                "recent_volume": 0,
+                "baseline_volume_per_bar": 0.0,
+                "price_change_pct": 0.0,
+                "last_price": _coerce_float(session_rows[-1].get("close")) or 0.0,
+                "window_start": "unknown",
+                "window_end": "unknown",
+            }
+
+        recent_window = session_rows[-recent_bars:]
+        baseline_window = session_rows[-(recent_bars + baseline_bars) : -recent_bars]
+        baseline_volumes = [
+            _coerce_float(row.get("volume")) or 0.0
+            for row in baseline_window
+            if (_coerce_float(row.get("volume")) or 0.0) > 0.0
+        ]
+        baseline_volume_per_bar = median(baseline_volumes) if baseline_volumes else 0.0
+        recent_volume = int(
+            round(sum((_coerce_float(row.get("volume")) or 0.0) for row in recent_window))
+        )
+        volume_ratio = (
+            recent_volume / (baseline_volume_per_bar * len(recent_window))
+            if baseline_volume_per_bar > 0.0
+            else 0.0
+        )
+
+        start_price = (
+            _coerce_float(recent_window[0].get("open"))
+            or _coerce_float(recent_window[0].get("close"))
+            or 0.0
+        )
+        last_price = _coerce_float(recent_window[-1].get("close")) or start_price
+        price_change_pct = (
+            (((last_price / start_price) - 1.0) * 100.0)
+            if start_price > 0.0 and last_price > 0.0
+            else 0.0
+        )
+
+        direction = "mixed"
+        if volume_ratio >= min_ratio and abs(price_change_pct) >= min_move_pct:
+            direction = _sign_to_direction(price_change_pct)
+
+        return {
+            "direction": direction,
+            "session": latest_session,
+            "session_label": latest_meta["session_label"],
+            "volume_ratio": round(volume_ratio, 4),
+            "recent_volume": recent_volume,
+            "baseline_volume_per_bar": round(baseline_volume_per_bar, 2),
+            "price_change_pct": round(price_change_pct, 4),
+            "last_price": round(last_price, 4),
+            "window_start": _format_et_timestamp(recent_window[0].get("start_time")),
+            "window_end": _format_et_timestamp(recent_window[-1].get("end_time")),
+        }
+
+    async def collect_unusual_index_volume_alerts(
+        self,
+        *,
+        market_date: str | None = None,
+    ) -> list[WhaleIndexVolumeAlert]:
+        if not self.should_run_index_volume_alerts():
+            return []
+
+        stock_ohlc_kwargs: dict[str, Any] = {"limit": 2500}
+        if market_date:
+            stock_ohlc_kwargs["date"] = market_date
+        tasks = [
+            unusual_whales.get_stock_ohlc(ticker, "1m", **stock_ohlc_kwargs)
+            for ticker in _INDEX_VOLUME_ALERT_TICKERS
+        ]
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+
+        recent_bars = int(settings.whale_engine.index_volume_alert_recent_bars)
+        baseline_bars = int(settings.whale_engine.index_volume_alert_baseline_bars)
+        min_ratio = float(settings.whale_engine.index_volume_alert_min_ratio)
+        min_move_pct = float(settings.whale_engine.index_volume_alert_min_move_pct)
+        min_total_volume = int(settings.whale_engine.index_volume_alert_min_total_volume)
+        alerts: list[WhaleIndexVolumeAlert] = []
+
+        for ticker, rows in zip(_INDEX_VOLUME_ALERT_TICKERS, results, strict=True):
+            if not isinstance(rows, list):
+                continue
+            signal = self._classify_stock_volume_signal(
+                rows,
+                recent_bars=recent_bars,
+                baseline_bars=baseline_bars,
+                min_ratio=min_ratio,
+                min_move_pct=min_move_pct,
+            )
+            if signal["direction"] == "mixed":
+                continue
+            if signal["recent_volume"] < min_total_volume:
+                continue
+
+            direction_hint = str(signal["direction"])
+            move_pct = float(signal["price_change_pct"])
+            message = (
+                f"<b>UW Index Volume</b>\n"
+                f"<code>{ticker}</code> {signal['session_label']} volume alert — {direction_hint}\n"
+                f"Window: {signal['window_start']} to {signal['window_end']}\n"
+                f"Volume: {int(signal['recent_volume']):,} | "
+                f"Baseline/min: {float(signal['baseline_volume_per_bar']):,.0f} | "
+                f"Ratio: {float(signal['volume_ratio']):.2f}x\n"
+                f"Move: {move_pct:+.2f}% | Last: {float(signal['last_price']):.2f}"
+            )
+
+            alerts.append(
+                WhaleIndexVolumeAlert(
+                    ticker=ticker,
+                    session=str(signal["session"]),
+                    direction_hint=direction_hint,
+                    volume_ratio=float(signal["volume_ratio"]),
+                    recent_volume=int(signal["recent_volume"]),
+                    baseline_volume_per_bar=float(signal["baseline_volume_per_bar"]),
+                    price_change_pct=move_pct,
+                    last_price=float(signal["last_price"]),
+                    placed_at=str(signal["window_end"]),
+                    message=message,
+                    alert_type=f"uw_index_volume_{ticker.lower()}",
+                )
+            )
+
+        alerts.sort(key=lambda alert: (alert.volume_ratio, alert.recent_volume), reverse=True)
+        return alerts
+
     async def collect_unusual_trade_alerts(
         self,
         *,
@@ -287,41 +637,45 @@ class WhaleEngine:
         if not self.should_run_trade_alerts():
             return []
 
-        targets: list[tuple[str, str]] = []
-        seen: set[str] = set()
-
-        if settings.whale_engine.index_alerts_enabled:
-            for ticker in _INDEX_ALERT_TICKERS:
-                if ticker not in seen:
-                    targets.append((ticker, "index"))
-                    seen.add(ticker)
-
-        if settings.whale_engine.watchlist_alerts_enabled:
-            for ticker in watchlist_tickers or []:
-                normalized = str(ticker or "").strip().upper()
-                if normalized and normalized not in seen:
-                    targets.append((normalized, "watchlist"))
-                    seen.add(normalized)
-
-        if not targets:
+        index_targets = {
+            ticker for ticker in _INDEX_ALERT_TICKERS if settings.whale_engine.index_alerts_enabled
+        }
+        watchlist_targets = {
+            str(ticker or "").strip().upper()
+            for ticker in (watchlist_tickers or [])
+            if settings.whale_engine.watchlist_alerts_enabled and str(ticker or "").strip()
+        }
+        all_targets = index_targets | watchlist_targets
+        if not all_targets:
             return []
 
-        limit = int(settings.whale_engine.alert_flow_limit)
-        results = await asyncio.gather(
-            *(unusual_whales.get_flow_alerts(ticker, limit=limit) for ticker, _ in targets),
-            return_exceptions=True,
-        )
-
-        alerts: list[WhaleTradeAlert] = []
+        per_ticker_limit = int(settings.whale_engine.alert_flow_limit)
+        global_limit = min(200, max(per_ticker_limit, per_ticker_limit * len(all_targets)))
         min_premium = float(settings.whale_engine.alert_min_total_premium)
+        rows = await unusual_whales.get_flow_alerts(
+            None,
+            limit=global_limit,
+            min_premium=min_premium,
+        )
+        alerts: list[WhaleTradeAlert] = []
         min_score = int(settings.whale_engine.alert_min_score)
+        if not isinstance(rows, list) or not rows:
+            return []
 
-        for (ticker, category), rows in zip(targets, results, strict=False):
-            if isinstance(rows, Exception) or not isinstance(rows, list) or not rows:
+        grouped_rows: dict[str, list[dict[str, Any]]] = {}
+        for row in rows:
+            if not isinstance(row, dict):
                 continue
+            ticker = str(row.get("ticker") or row.get("ticker_symbol") or "").strip().upper()
+            if not ticker or ticker not in all_targets:
+                continue
+            grouped_rows.setdefault(ticker, []).append(row)
 
+        for ticker, ticker_rows in grouped_rows.items():
+            category = "index" if ticker in index_targets else "watchlist"
             representative = max(
-                rows, key=lambda row: _coerce_float(row.get("total_premium")) or 0.0
+                ticker_rows,
+                key=lambda row: _coerce_float(row.get("total_premium")) or 0.0,
             )
             score, details = self._score_unusual_trade_alert(representative)
             total_premium = float(details["total_premium"])
@@ -334,10 +688,12 @@ class WhaleEngine:
             direction_hint = str(details["direction_hint"])
             side = str(details["side"])
             volume_oi_ratio = float(details["volume_oi_ratio"])
+            placed_at = self._resolve_alert_placed_at(representative)
 
             message = (
                 f"<b>UW Unusual Flow</b>\n"
                 f"<code>{ticker}</code> {category} alert — score {score}/100\n"
+                f"Placed: {placed_at}\n"
                 f"Premium: ${total_premium:,.0f} | Direction: {direction_hint} | "
                 f"Type: {option_label} | Side: {side}\n"
                 f"Opening: {opening_label} | Multileg: {multileg_label} | "
@@ -350,6 +706,7 @@ class WhaleEngine:
                     category=category,
                     score=score,
                     total_premium=total_premium,
+                    placed_at=placed_at,
                     direction_hint=direction_hint,
                     option_type=option_label,
                     side=side,
@@ -564,12 +921,32 @@ class WhaleEngine:
     def evaluate_reversal(
         self,
         decision: DirectionDecision | None,
-        context: dict[str, list[dict[str, Any]]] | None,
+        context: dict[str, Any] | None,
     ) -> WhaleReversalResult:
         if decision is None or not decision.is_reversal:
             return WhaleReversalResult(verdict="neutral", reason="not_reversal")
         if not context:
             return WhaleReversalResult(verdict="neutral", reason="no_reversal_whale_data")
+
+        strictness_mode = str(settings.whale_engine.reversal_strictness_mode or "").strip().lower()
+        if strictness_mode not in {"loose", "balanced", "strict"}:
+            strictness_mode = self.reversal_strictness_mode()
+
+        meta = context.get("_meta", {}) if isinstance(context, dict) else {}
+        failed_sources = list(meta.get("failed_sources", [])) if isinstance(meta, dict) else []
+        missing_core_sources = (
+            list(meta.get("missing_core_sources", [])) if isinstance(meta, dict) else []
+        )
+        if failed_sources or missing_core_sources:
+            return WhaleReversalResult(
+                verdict="neutral",
+                reason="incomplete_reversal_whale_data",
+                context={
+                    "strictness_mode": strictness_mode,
+                    "failed_sources": failed_sources,
+                    "missing_core_sources": missing_core_sources,
+                },
+            )
 
         desired_direction = "bullish" if decision.bias == MarketBias.BULLISH else "bearish"
         opposite_direction = "bearish" if desired_direction == "bullish" else "bullish"
@@ -583,6 +960,20 @@ class WhaleEngine:
             "qqq_greek": self._classify_greek_exposure_direction(context.get("qqq_greek", [])),
             "spx_wall": self._classify_spot_wall_direction(context.get("spx_strike", [])),
             "spy_wall": self._classify_spot_wall_direction(context.get("spy_strike", [])),
+            "spy_stock_volume": self._classify_stock_volume_signal(
+                context.get("spy_stock_volume", []),
+                recent_bars=int(settings.whale_engine.reversal_stock_volume_recent_bars),
+                baseline_bars=int(settings.whale_engine.reversal_stock_volume_baseline_bars),
+                min_ratio=float(settings.whale_engine.reversal_stock_volume_min_ratio),
+                min_move_pct=float(settings.whale_engine.reversal_stock_volume_min_move_pct),
+            ),
+            "qqq_stock_volume": self._classify_stock_volume_signal(
+                context.get("qqq_stock_volume", []),
+                recent_bars=int(settings.whale_engine.reversal_stock_volume_recent_bars),
+                baseline_bars=int(settings.whale_engine.reversal_stock_volume_baseline_bars),
+                min_ratio=float(settings.whale_engine.reversal_stock_volume_min_ratio),
+                min_move_pct=float(settings.whale_engine.reversal_stock_volume_min_move_pct),
+            ),
         }
 
         tide_votes = (summary["market_tide"], summary["spy_tide"], summary["qqq_tide"])
@@ -632,6 +1023,22 @@ class WhaleEngine:
             )
             if vote == opposite_direction
         )
+        supportive_stock_volume = sum(
+            1
+            for vote in (
+                summary["spy_stock_volume"]["direction"],
+                summary["qqq_stock_volume"]["direction"],
+            )
+            if vote == desired_direction
+        )
+        contradictory_stock_volume = sum(
+            1
+            for vote in (
+                summary["spy_stock_volume"]["direction"],
+                summary["qqq_stock_volume"]["direction"],
+            )
+            if vote == opposite_direction
+        )
 
         min_alignment_votes = int(settings.whale_engine.reversal_min_tide_alignment_votes)
         supportive_category_hits = sum(
@@ -639,6 +1046,7 @@ class WhaleEngine:
                 int(supportive_tides >= min_alignment_votes),
                 int(supportive_gamma >= 1),
                 int(supportive_charm >= 1),
+                int(self.should_use_reversal_stock_volume() and supportive_stock_volume >= 1),
             )
         )
         contradictory_category_hits = sum(
@@ -646,13 +1054,18 @@ class WhaleEngine:
                 int(contradictory_tides >= min_alignment_votes),
                 int(contradictory_gamma >= 1),
                 int(contradictory_charm >= 1),
+                int(self.should_use_reversal_stock_volume() and contradictory_stock_volume >= 1),
             )
         )
-        supportive_total_votes = supportive_tides + supportive_gamma + supportive_charm
-        contradictory_total_votes = contradictory_tides + contradictory_gamma + contradictory_charm
-        strictness_mode = str(settings.whale_engine.reversal_strictness_mode or "").strip().lower()
-        if strictness_mode not in {"loose", "balanced", "strict"}:
-            strictness_mode = self.reversal_strictness_mode()
+        supportive_total_votes = (
+            supportive_tides + supportive_gamma + supportive_charm + supportive_stock_volume
+        )
+        contradictory_total_votes = (
+            contradictory_tides
+            + contradictory_gamma
+            + contradictory_charm
+            + contradictory_stock_volume
+        )
         if strictness_mode == "loose":
             max_contradictory_gamma = 1
         else:
@@ -671,10 +1084,14 @@ class WhaleEngine:
             "contradictory_gamma": contradictory_gamma,
             "supportive_charm": supportive_charm,
             "contradictory_charm": contradictory_charm,
+            "supportive_stock_volume": supportive_stock_volume,
+            "contradictory_stock_volume": contradictory_stock_volume,
             "supportive_category_hits": supportive_category_hits,
             "contradictory_category_hits": contradictory_category_hits,
             "supportive_total_votes": supportive_total_votes,
             "contradictory_total_votes": contradictory_total_votes,
+            "failed_sources": failed_sources,
+            "missing_core_sources": missing_core_sources,
         }
         if strictness_mode == "strict":
             should_veto = contradictory_category_hits >= 3
@@ -724,10 +1141,15 @@ class WhaleEngine:
             context=details,
         )
 
-    async def assess_reversal(self, decision: DirectionDecision | None) -> WhaleReversalResult:
+    async def assess_reversal(
+        self,
+        decision: DirectionDecision | None,
+        *,
+        market_date: str | None = None,
+    ) -> WhaleReversalResult:
         if not self.should_run_reversal_confirmation():
             return WhaleReversalResult(verdict="neutral", reason="whale_reversal_disabled")
-        context = await self.fetch_reversal_context()
+        context = await self.fetch_reversal_context(market_date=market_date)
         return self.evaluate_reversal(decision, context)
 
     def neutralize_reversal_decision(

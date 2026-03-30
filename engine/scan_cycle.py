@@ -1701,11 +1701,22 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
     )
     funnel_counts["candidates_found"] = len(merged)
 
-    if whale_engine.should_run_trade_alerts():
+    if whale_engine.should_run_trade_alerts() or whale_engine.should_run_index_volume_alerts():
         try:
-            whale_trade_alerts = await asyncio.wait_for(
-                whale_engine.collect_unusual_trade_alerts(watchlist_tickers=db_tickers),
-                timeout=15.0,
+            whale_trade_alerts, whale_index_volume_alerts = await asyncio.wait_for(
+                asyncio.gather(
+                    (
+                        whale_engine.collect_unusual_trade_alerts(watchlist_tickers=db_tickers)
+                        if whale_engine.should_run_trade_alerts()
+                        else asyncio.sleep(0, result=[])
+                    ),
+                    (
+                        whale_engine.collect_unusual_index_volume_alerts()
+                        if whale_engine.should_run_index_volume_alerts()
+                        else asyncio.sleep(0, result=[])
+                    ),
+                ),
+                timeout=20.0,
             )
             for alert in whale_trade_alerts:
                 sent = await telegram_alerter.send_message(alert.message, alert.alert_type)
@@ -1713,8 +1724,14 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                     scan_summary["whale_trade_alerts_sent"] = (
                         int(scan_summary.get("whale_trade_alerts_sent", 0) or 0) + 1
                     )
+            for alert in whale_index_volume_alerts:
+                sent = await telegram_alerter.send_message(alert.message, alert.alert_type)
+                if sent:
+                    scan_summary["whale_index_volume_alerts_sent"] = (
+                        int(scan_summary.get("whale_index_volume_alerts_sent", 0) or 0) + 1
+                    )
         except Exception as exc:
-            logger.warning("Whale unusual-trade alerts failed: %s", exc)
+            logger.warning("Whale alerts failed: %s", exc)
 
     if not scanner_tickers:
         logger.info("No candidates at all — skipping cycle")

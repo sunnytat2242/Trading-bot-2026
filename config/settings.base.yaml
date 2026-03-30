@@ -306,9 +306,15 @@ whale_engine:
   alerts_enabled: false
   index_alerts_enabled: false
   watchlist_alerts_enabled: false
+  index_volume_alerts_enabled: false
   alert_flow_limit: 5
   alert_min_total_premium: 250000.0
   alert_min_score: 50
+  index_volume_alert_recent_bars: 5
+  index_volume_alert_baseline_bars: 30
+  index_volume_alert_min_ratio: 3.0
+  index_volume_alert_min_move_pct: 0.10
+  index_volume_alert_min_total_volume: 250000
   reversal_enabled: false
   reversal_telemetry_enabled: true
   reversal_confidence_enabled: true
@@ -320,6 +326,11 @@ whale_engine:
   reversal_greek_timeframe: "2M"
   reversal_spot_strike_limit: 100
   reversal_spot_wall_distance_pct: 0.02
+  reversal_stock_volume_enabled: false
+  reversal_stock_volume_recent_bars: 5
+  reversal_stock_volume_baseline_bars: 30
+  reversal_stock_volume_min_ratio: 2.0
+  reversal_stock_volume_min_move_pct: 0.10
   paper_size_boost_enabled: false
   paper_size_boost_min_score: 60
   paper_size_boost_aggressiveness: 0.50

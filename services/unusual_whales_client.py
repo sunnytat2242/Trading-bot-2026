@@ -143,6 +143,9 @@ def _select_representative_alert(rows: list[dict[str, Any]]) -> dict[str, Any] |
 def _resolve_alert_side(row: dict[str, Any] | None) -> str:
     if not isinstance(row, dict):
         return "mid"
+    explicit_side = str(row.get("side", "")).strip().lower()
+    if explicit_side in {"ask", "bid", "mid"}:
+        return explicit_side
     ask_premium = _coerce_float(row.get("total_ask_side_prem")) or 0.0
     bid_premium = _coerce_float(row.get("total_bid_side_prem")) or 0.0
     if ask_premium > bid_premium:
@@ -150,6 +153,34 @@ def _resolve_alert_side(row: dict[str, Any] | None) -> str:
     if bid_premium > ask_premium:
         return "bid"
     return "mid"
+
+
+def _build_representative_cohort(
+    rows: list[dict[str, Any]],
+    representative_alert: dict[str, Any] | None,
+) -> list[dict[str, Any]]:
+    if not rows or not isinstance(representative_alert, dict):
+        return []
+
+    representative_type = str(representative_alert.get("type", "")).strip().lower()
+    representative_side = _resolve_alert_side(representative_alert)
+    cohort: list[dict[str, Any]] = []
+
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+
+        row_type = str(row.get("type", "")).strip().lower()
+        if representative_type and row_type != representative_type:
+            continue
+
+        row_side = _resolve_alert_side(row)
+        if representative_side != "mid" and row_side != representative_side:
+            continue
+
+        cohort.append(row)
+
+    return cohort or [representative_alert]
 
 
 def _resolve_uwd_direction(
@@ -255,13 +286,24 @@ class UnusualWhalesClient:
         payload = await self._rate_limited_get(f"/stock/{ticker}/net-prem-ticks")
         return _extract_data_rows(payload)
 
-    async def get_flow_alerts(self, ticker: str, *, limit: int = 25) -> list[dict[str, Any]]:
+    async def get_flow_alerts(
+        self,
+        ticker: str | None = None,
+        *,
+        limit: int = 25,
+        min_premium: float | None = None,
+    ) -> list[dict[str, Any]]:
+        params: dict[str, Any] = {
+            "limit": max(1, min(limit, 200)),
+        }
+        if ticker:
+            params["ticker_symbol"] = ticker
+        if min_premium is not None and min_premium > 0:
+            params["min_premium"] = min_premium
+
         payload = await self._rate_limited_get(
             "/option-trades/flow-alerts",
-            {
-                "ticker_symbol": ticker,
-                "limit": max(1, min(limit, 200)),
-            },
+            params,
         )
         return _extract_data_rows(payload)
 
@@ -313,6 +355,32 @@ class UnusualWhalesClient:
         )
         return _extract_data_rows(payload)
 
+    async def get_stock_ohlc(
+        self,
+        ticker: str,
+        candle_size: str = "1m",
+        *,
+        date: str | None = None,
+        end_date: str | None = None,
+        timeframe: str | None = None,
+        limit: int = 2500,
+    ) -> list[dict[str, Any]]:
+        params: dict[str, Any] = {
+            "limit": max(1, min(limit, 2500)),
+        }
+        if date:
+            params["date"] = date
+        if end_date:
+            params["end_date"] = end_date
+        if timeframe:
+            params["timeframe"] = timeframe
+
+        payload = await self._rate_limited_get(
+            f"/stock/{ticker}/ohlc/{candle_size}",
+            params,
+        )
+        return _extract_data_rows(payload)
+
     async def get_whale_data(self, ticker: str) -> dict[str, Any] | None:
         if not settings.unusual_whales.enabled or not settings.unusual_whales.api_key:
             return None
@@ -341,7 +409,10 @@ class UnusualWhalesClient:
 
         latest_tick = cumulative_ticks[-1]
         representative_alert = _select_representative_alert(alert_rows)
-        bullish_premium, bearish_premium = _aggregate_directional_premium(alert_rows)
+        if representative_alert is None:
+            return None
+        cohort_rows = _build_representative_cohort(alert_rows, representative_alert)
+        bullish_premium, bearish_premium = _aggregate_directional_premium(cohort_rows)
 
         return {
             "ncp_net": float(latest_tick.get("net_call_premium", 0.0) or 0.0),

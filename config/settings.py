@@ -404,9 +404,15 @@ class WhaleEngineConfig(BaseModel):
     alerts_enabled: bool = False
     index_alerts_enabled: bool = False
     watchlist_alerts_enabled: bool = False
+    index_volume_alerts_enabled: bool = False
     alert_flow_limit: int = Field(default=5, ge=1, le=50)
     alert_min_total_premium: float = Field(default=250_000.0, gt=0.0)
     alert_min_score: int = Field(default=50, ge=0, le=100)
+    index_volume_alert_recent_bars: int = Field(default=5, ge=1, le=30)
+    index_volume_alert_baseline_bars: int = Field(default=30, ge=5, le=2500)
+    index_volume_alert_min_ratio: float = Field(default=3.0, gt=1.0, le=50.0)
+    index_volume_alert_min_move_pct: float = Field(default=0.10, ge=0.0, le=20.0)
+    index_volume_alert_min_total_volume: int = Field(default=250_000, ge=0)
     reversal_enabled: bool = False
     reversal_telemetry_enabled: bool = True
     reversal_confidence_enabled: bool = True
@@ -418,6 +424,11 @@ class WhaleEngineConfig(BaseModel):
     reversal_greek_timeframe: str = "2M"
     reversal_spot_strike_limit: int = Field(default=100, ge=1, le=500)
     reversal_spot_wall_distance_pct: float = Field(default=0.02, gt=0.0, le=0.20)
+    reversal_stock_volume_enabled: bool = False
+    reversal_stock_volume_recent_bars: int = Field(default=5, ge=1, le=30)
+    reversal_stock_volume_baseline_bars: int = Field(default=30, ge=5, le=2500)
+    reversal_stock_volume_min_ratio: float = Field(default=2.0, gt=1.0, le=50.0)
+    reversal_stock_volume_min_move_pct: float = Field(default=0.10, ge=0.0, le=20.0)
     paper_size_boost_enabled: bool = False
     paper_size_boost_min_score: int = Field(default=60, ge=0, le=100)
     paper_size_boost_aggressiveness: float = Field(default=0.50, ge=0.0, le=3.0)

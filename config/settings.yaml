@@ -15,4 +15,17 @@ profiles:
   - paper
   - alpaca-options
 
-overrides: {}
+overrides:
+  regime:
+    update_interval_min: 30
+  unusual_whales:
+    enabled: true
+  whale_engine:
+    enabled: true
+    alerts_enabled: true
+    index_alerts_enabled: true
+    watchlist_alerts_enabled: true
+    index_volume_alerts_enabled: true
+    alert_min_total_premium: 10000000.0
+    reversal_enabled: true
+    reversal_stock_volume_enabled: true

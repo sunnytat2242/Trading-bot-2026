@@ -253,7 +253,7 @@ class TestSettingsSingleton:
         assert 0 < settings.risk.max_risk_per_trade_pct <= 0.10
         assert settings.active_profiles == ["paper", "alpaca-options"]
         assert settings.freshness_gate.max_bars_stock >= settings.freshness_gate.max_bars_index_etf
-        assert settings.whale_engine.enabled is False
+        assert isinstance(settings.whale_engine.enabled, bool)
         assert settings.whale_filter.strong_ncp_net_threshold > 0.0
         assert settings.unusual_whales.rate_limit_per_min > 0
         assert settings.sizing_cascade.confirmation_mult_bar0 <= 1.0
@@ -269,9 +269,14 @@ class TestSettingsSingleton:
         assert config.alerts_enabled is False
         assert config.index_alerts_enabled is False
         assert config.watchlist_alerts_enabled is False
+        assert config.index_volume_alerts_enabled is False
         assert config.alert_flow_limit >= 1
         assert config.alert_min_total_premium > 0.0
         assert 0 <= config.alert_min_score <= 100
+        assert config.index_volume_alert_recent_bars >= 1
+        assert config.index_volume_alert_baseline_bars >= 5
+        assert config.index_volume_alert_min_ratio > 1.0
+        assert config.index_volume_alert_min_total_volume >= 0
         assert config.reversal_enabled is False
         assert config.reversal_telemetry_enabled is True
         assert config.reversal_confidence_enabled is True
@@ -280,6 +285,11 @@ class TestSettingsSingleton:
         assert config.reversal_min_tide_alignment_votes >= 1
         assert config.reversal_spot_strike_limit >= 1
         assert 0.0 < config.reversal_spot_wall_distance_pct <= 0.20
+        assert config.reversal_stock_volume_enabled is False
+        assert config.reversal_stock_volume_recent_bars >= 1
+        assert config.reversal_stock_volume_baseline_bars >= 5
+        assert config.reversal_stock_volume_min_ratio > 1.0
+        assert config.reversal_stock_volume_min_move_pct >= 0.0
         assert config.paper_size_boost_enabled is False
         assert 0 <= config.paper_size_boost_min_score <= 100
         assert config.paper_size_boost_aggressiveness >= 0.0

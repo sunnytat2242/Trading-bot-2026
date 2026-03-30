@@ -103,6 +103,119 @@ async def test_unusual_whales_client_derives_whale_fields(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_unusual_whales_client_prefers_representative_cohort_and_explicit_side(monkeypatch):
+    import services.unusual_whales_client as uw
+
+    original_enabled = uw.settings.unusual_whales.enabled
+    original_api_key = uw.settings.unusual_whales.api_key
+    uw.settings.unusual_whales.enabled = True
+    uw.settings.unusual_whales.api_key = "test-key"
+
+    monkeypatch.setattr(
+        unusual_whales,
+        "get_net_prem_ticks",
+        AsyncMock(
+            return_value=[
+                {"net_call_premium": "1000000", "net_put_premium": "500000"},
+                {"net_call_premium": "2000000", "net_put_premium": "700000"},
+                {"net_call_premium": "3000000", "net_put_premium": "900000"},
+            ]
+        ),
+    )
+    monkeypatch.setattr(
+        unusual_whales,
+        "get_flow_alerts",
+        AsyncMock(
+            return_value=[
+                {
+                    "type": "call",
+                    "side": "ask",
+                    "total_premium": "5000000",
+                    "total_ask_side_prem": "4900000",
+                    "total_bid_side_prem": "100000",
+                    "volume": 2000,
+                    "open_interest": 1000,
+                    "has_multileg": False,
+                    "all_opening_trades": True,
+                },
+                {
+                    "type": "put",
+                    "side": "ask",
+                    "total_premium": "4500000",
+                    "total_ask_side_prem": "4400000",
+                    "total_bid_side_prem": "100000",
+                    "volume": 2200,
+                    "open_interest": 1100,
+                    "has_multileg": False,
+                    "all_opening_trades": True,
+                },
+            ]
+        ),
+    )
+
+    try:
+        result = await unusual_whales.get_whale_data("AAPL")
+    finally:
+        uw.settings.unusual_whales.enabled = original_enabled
+        uw.settings.unusual_whales.api_key = original_api_key
+
+    assert result is not None
+    assert result["side"] == "ask"
+    assert result["uwd_direction"] == "bullish"
+    assert result["flow_structure"] == "one_sided"
+
+
+@pytest.mark.asyncio
+async def test_unusual_whales_client_prefers_explicit_side_over_premium_inference(monkeypatch):
+    import services.unusual_whales_client as uw
+
+    original_enabled = uw.settings.unusual_whales.enabled
+    original_api_key = uw.settings.unusual_whales.api_key
+    uw.settings.unusual_whales.enabled = True
+    uw.settings.unusual_whales.api_key = "test-key"
+
+    monkeypatch.setattr(
+        unusual_whales,
+        "get_net_prem_ticks",
+        AsyncMock(
+            return_value=[
+                {"net_call_premium": "1000000", "net_put_premium": "500000"},
+                {"net_call_premium": "2000000", "net_put_premium": "700000"},
+                {"net_call_premium": "3000000", "net_put_premium": "900000"},
+            ]
+        ),
+    )
+    monkeypatch.setattr(
+        unusual_whales,
+        "get_flow_alerts",
+        AsyncMock(
+            return_value=[
+                {
+                    "type": "call",
+                    "side": "bid",
+                    "total_premium": "5000000",
+                    "total_ask_side_prem": "4900000",
+                    "total_bid_side_prem": "100000",
+                    "volume": 2000,
+                    "open_interest": 1000,
+                    "has_multileg": False,
+                    "all_opening_trades": True,
+                }
+            ]
+        ),
+    )
+
+    try:
+        result = await unusual_whales.get_whale_data("AAPL")
+    finally:
+        uw.settings.unusual_whales.enabled = original_enabled
+        uw.settings.unusual_whales.api_key = original_api_key
+
+    assert result is not None
+    assert result["side"] == "bid"
+
+
+@pytest.mark.asyncio
 async def test_unusual_whales_client_returns_none_on_incomplete_payload(monkeypatch):
     import services.unusual_whales_client as uw
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
 
 import pytest
@@ -78,6 +79,41 @@ def _strike_rows(
                 "put_charm_oi": charm_value if charm_value < 0 else 0.0,
             }
         )
+    return rows
+
+
+def _stock_ohlc_rows(
+    volumes: list[int],
+    closes: list[float],
+    *,
+    market_time: str = "r",
+    start_time: str = "2026-03-29T13:30:00+00:00",
+) -> list[dict[str, object]]:
+    start_dt = datetime.fromisoformat(start_time)
+    rows: list[dict[str, object]] = []
+    previous_close = closes[0]
+    total_volume = 0
+    for index, (volume, close) in enumerate(zip(volumes, closes, strict=True)):
+        bar_start = start_dt + timedelta(minutes=index)
+        bar_end = bar_start + timedelta(minutes=1)
+        total_volume += volume
+        open_price = previous_close
+        high_price = max(open_price, close)
+        low_price = min(open_price, close)
+        rows.append(
+            {
+                "open": f"{open_price:.4f}",
+                "high": f"{high_price:.4f}",
+                "low": f"{low_price:.4f}",
+                "close": f"{close:.4f}",
+                "volume": volume,
+                "market_time": market_time,
+                "start_time": bar_start.astimezone(UTC).isoformat().replace("+00:00", "Z"),
+                "end_time": bar_end.astimezone(UTC).isoformat().replace("+00:00", "Z"),
+                "total_volume": total_volume,
+            }
+        )
+        previous_close = close
     return rows
 
 
@@ -371,6 +407,79 @@ async def test_whale_engine_fetch_reversal_context_includes_qqq_greek(monkeypatc
     assert isinstance(context["qqq_greek"], list)
 
 
+@pytest.mark.asyncio
+async def test_whale_engine_fetch_reversal_context_includes_stock_volume_when_enabled(
+    monkeypatch,
+):
+    monkeypatch.setattr(settings.unusual_whales, "enabled", True)
+    monkeypatch.setattr(
+        "engine.whale_engine.unusual_whales.get_market_tide",
+        AsyncMock(return_value=[{"net_call_premium": 1.0, "net_put_premium": 0.0}]),
+    )
+    monkeypatch.setattr(
+        "engine.whale_engine.unusual_whales.get_etf_tide",
+        AsyncMock(return_value=[{"net_call_premium": 1.0, "net_put_premium": 0.0}]),
+    )
+    monkeypatch.setattr(
+        "engine.whale_engine.unusual_whales.get_greek_exposure",
+        AsyncMock(return_value=[{"call_gamma": 1.0, "put_gamma": 0.0}]),
+    )
+    monkeypatch.setattr(
+        "engine.whale_engine.unusual_whales.get_spot_exposures_by_strike",
+        AsyncMock(return_value=[{"price": 100.0, "strike": 100.0, "call_gamma_oi": 1.0}]),
+    )
+    stock_ohlc_mock = AsyncMock(return_value=_stock_ohlc_rows([100] * 40, [100.0] * 40))
+    monkeypatch.setattr("engine.whale_engine.unusual_whales.get_stock_ohlc", stock_ohlc_mock)
+
+    with _temporary_whale_reversal_settings(
+        enabled=True,
+        reversal_enabled=True,
+        reversal_stock_volume_enabled=True,
+    ):
+        context = await whale_engine.fetch_reversal_context()
+
+    assert context is not None
+    assert "spy_stock_volume" in context
+    assert "qqq_stock_volume" in context
+    assert stock_ohlc_mock.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_whale_engine_fetch_reversal_context_marks_partial_failures(monkeypatch):
+    monkeypatch.setattr(settings.unusual_whales, "enabled", True)
+    monkeypatch.setattr(
+        "engine.whale_engine.unusual_whales.get_market_tide",
+        AsyncMock(return_value=[{"net_call_premium": 1.0, "net_put_premium": 0.0}]),
+    )
+    monkeypatch.setattr(
+        "engine.whale_engine.unusual_whales.get_etf_tide",
+        AsyncMock(return_value=[{"net_call_premium": 1.0, "net_put_premium": 0.0}]),
+    )
+    monkeypatch.setattr(
+        "engine.whale_engine.unusual_whales.get_greek_exposure",
+        AsyncMock(
+            side_effect=[
+                [{"call_gamma": 1.0, "put_gamma": 0.0}],
+                RuntimeError("boom"),
+                [{"call_gamma": 1.0, "put_gamma": 0.0}],
+            ]
+        ),
+    )
+    monkeypatch.setattr(
+        "engine.whale_engine.unusual_whales.get_spot_exposures_by_strike",
+        AsyncMock(return_value=[{"price": 100.0, "strike": 100.0, "call_gamma_oi": 1.0}]),
+    )
+
+    with _temporary_whale_reversal_settings(enabled=True, reversal_enabled=True):
+        context = await whale_engine.fetch_reversal_context()
+        result = whale_engine.evaluate_reversal(_reversal_decision(MarketBias.BULLISH), context)
+
+    assert context is not None
+    assert "spy_greek" in context["_meta"]["failed_sources"]
+    assert result.verdict == "neutral"
+    assert result.reason == "incomplete_reversal_whale_data"
+
+
 def test_whale_engine_qqq_greek_counts_toward_gamma_and_charm_votes():
     context = {
         "market_tide": _tide_rows(4_000_000.0, 5_000_000.0),
@@ -403,6 +512,76 @@ def test_whale_engine_qqq_greek_counts_toward_gamma_and_charm_votes():
     assert result.context["supportive_charm"] == 1
 
 
+def test_whale_engine_stock_volume_falls_back_to_latest_complete_session():
+    regular_rows = _stock_ohlc_rows(
+        [120_000] * 30 + [600_000, 650_000, 700_000, 720_000, 750_000],
+        [650.0] * 30 + [650.4, 650.8, 651.1, 651.6, 652.0],
+        market_time="r",
+    )
+    postmarket_rows = _stock_ohlc_rows(
+        [5_000, 6_000],
+        [652.1, 652.2],
+        market_time="po",
+        start_time="2026-03-29T20:00:00+00:00",
+    )
+
+    signal = whale_engine._classify_stock_volume_signal(
+        regular_rows + postmarket_rows,
+        recent_bars=5,
+        baseline_bars=30,
+        min_ratio=3.0,
+        min_move_pct=0.10,
+    )
+
+    assert signal["session"] == "r"
+    assert signal["direction"] == "bullish"
+
+
+def test_whale_engine_stock_volume_can_confirm_reversal_when_enabled():
+    context = {
+        "market_tide": _tide_rows(4_000_000.0, 5_000_000.0),
+        "spy_tide": _tide_rows(2_000_000.0, 2_200_000.0),
+        "qqq_tide": _tide_rows(0.0, 0.0),
+        "spx_greek": _greek_rows([(0.0, 0.0), (0.0, 0.0)]),
+        "spy_greek": _greek_rows([(0.0, 0.0), (0.0, 0.0)]),
+        "qqq_greek": _greek_rows([(0.0, 0.0), (0.0, 0.0)]),
+        "spx_strike": _strike_rows([(0.0, 0.0), (0.0, 0.0), (0.0, 0.0)]),
+        "spy_strike": _strike_rows([(0.0, 0.0), (0.0, 0.0), (0.0, 0.0)]),
+        "spy_stock_volume": _stock_ohlc_rows(
+            [100] * 30 + [500, 520, 540, 560, 580],
+            [100.0] * 30 + [100.2, 100.4, 100.7, 101.0, 101.4],
+        ),
+        "qqq_stock_volume": _stock_ohlc_rows(
+            [100] * 30 + [480, 500, 520, 540, 560],
+            [200.0] * 30 + [200.3, 200.6, 200.9, 201.2, 201.6],
+        ),
+    }
+
+    with _temporary_whale_reversal_settings(
+        enabled=True,
+        reversal_enabled=True,
+        reversal_stock_volume_enabled=True,
+        reversal_strictness_mode="loose",
+        reversal_min_tide_alignment_votes=2,
+        reversal_required_tide_samples=2,
+        reversal_tide_min_directional_share=0.10,
+        reversal_exposure_significance_ratio=0.75,
+        reversal_stock_volume_recent_bars=5,
+        reversal_stock_volume_baseline_bars=30,
+        reversal_stock_volume_min_ratio=2.0,
+        reversal_stock_volume_min_move_pct=0.10,
+    ):
+        result = whale_engine.evaluate_reversal(
+            _reversal_decision(MarketBias.BULLISH),
+            context,
+        )
+
+    assert result.verdict == "confirm"
+    assert result.context["supportive_stock_volume"] == 2
+    assert result.context["spy_stock_volume"]["direction"] == "bullish"
+    assert result.context["qqq_stock_volume"]["direction"] == "bullish"
+
+
 @pytest.mark.asyncio
 async def test_whale_engine_collects_watchlist_unusual_trade_alerts(monkeypatch):
     monkeypatch.setattr(settings.unusual_whales, "enabled", True)
@@ -422,19 +601,18 @@ async def test_whale_engine_collects_watchlist_unusual_trade_alerts(monkeypatch)
             },
         ),
     )
-    monkeypatch.setattr(
-        "engine.whale_engine.unusual_whales.get_flow_alerts",
-        AsyncMock(
-            return_value=[
-                {
-                    "type": "call",
-                    "total_premium": 850_000.0,
-                    "total_ask_side_prem": 800_000.0,
-                    "total_bid_side_prem": 50_000.0,
-                }
-            ]
-        ),
+    flow_mock = AsyncMock(
+        return_value=[
+            {
+                "ticker": "AAPL",
+                "type": "call",
+                "total_premium": 850_000.0,
+                "total_ask_side_prem": 800_000.0,
+                "total_bid_side_prem": 50_000.0,
+            }
+        ]
     )
+    monkeypatch.setattr("engine.whale_engine.unusual_whales.get_flow_alerts", flow_mock)
 
     with _temporary_whale_reversal_settings(
         enabled=True,
@@ -452,6 +630,42 @@ async def test_whale_engine_collects_watchlist_unusual_trade_alerts(monkeypatch)
     assert alerts[0].category == "watchlist"
     assert alerts[0].score == 82
     assert "UW Unusual Flow" in alerts[0].message
+    flow_mock.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_whale_engine_alert_message_uses_trade_timestamp(monkeypatch):
+    monkeypatch.setattr(settings.unusual_whales, "enabled", True)
+    flow_mock = AsyncMock(
+        return_value=[
+            {
+                "ticker": "AAPL",
+                "type": "call",
+                "timestamp": "2026-03-29T13:31:45Z",
+                "total_premium": 12_500_000.0,
+                "total_ask_side_prem": 12_000_000.0,
+                "total_bid_side_prem": 500_000.0,
+                "volume_oi_ratio": 2.2,
+                "all_opening_trades": True,
+            }
+        ]
+    )
+    monkeypatch.setattr("engine.whale_engine.unusual_whales.get_flow_alerts", flow_mock)
+
+    with _temporary_whale_reversal_settings(
+        enabled=True,
+        alerts_enabled=True,
+        index_alerts_enabled=False,
+        watchlist_alerts_enabled=True,
+        alert_flow_limit=3,
+        alert_min_total_premium=10_000_000.0,
+        alert_min_score=0,
+    ):
+        alerts = await whale_engine.collect_unusual_trade_alerts(watchlist_tickers=["AAPL"])
+
+    assert len(alerts) == 1
+    assert alerts[0].placed_at == "2026-03-29 09:31:45 ET"
+    assert "Placed: 2026-03-29 09:31:45 ET" in alerts[0].message
 
 
 @pytest.mark.asyncio
@@ -469,6 +683,170 @@ async def test_whale_engine_alerts_respect_master_toggle(monkeypatch):
 
     assert alerts == []
     flow_mock.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_whale_engine_uses_single_marketwide_call_for_index_and_watchlist_alerts(monkeypatch):
+    monkeypatch.setattr(settings.unusual_whales, "enabled", True)
+    flow_mock = AsyncMock(
+        return_value=[
+            {
+                "ticker": "SPY",
+                "type": "call",
+                "total_premium": 12_000_000.0,
+                "total_ask_side_prem": 11_000_000.0,
+                "total_bid_side_prem": 1_000_000.0,
+                "volume_oi_ratio": 2.0,
+                "all_opening_trades": True,
+            },
+            {
+                "ticker": "NVDA",
+                "type": "put",
+                "total_premium": 14_000_000.0,
+                "total_ask_side_prem": 13_000_000.0,
+                "total_bid_side_prem": 1_000_000.0,
+                "volume_oi_ratio": 1.5,
+                "all_opening_trades": True,
+            },
+        ]
+    )
+    monkeypatch.setattr("engine.whale_engine.unusual_whales.get_flow_alerts", flow_mock)
+
+    with _temporary_whale_reversal_settings(
+        enabled=True,
+        alerts_enabled=True,
+        index_alerts_enabled=True,
+        watchlist_alerts_enabled=True,
+        alert_flow_limit=5,
+        alert_min_total_premium=10_000_000.0,
+        alert_min_score=0,
+    ):
+        alerts = await whale_engine.collect_unusual_trade_alerts(
+            watchlist_tickers=["NVDA", "META"],
+        )
+
+    assert {alert.ticker for alert in alerts} == {"SPY", "NVDA"}
+    assert flow_mock.await_count == 1
+    _, kwargs = flow_mock.await_args
+    assert kwargs["limit"] == 25
+    assert kwargs["min_premium"] == 10_000_000.0
+
+
+@pytest.mark.asyncio
+async def test_whale_engine_groups_marketwide_rows_by_ticker_before_alerting(monkeypatch):
+    monkeypatch.setattr(settings.unusual_whales, "enabled", True)
+    flow_mock = AsyncMock(
+        return_value=[
+            {
+                "ticker": "META",
+                "type": "call",
+                "total_premium": 11_000_000.0,
+                "total_ask_side_prem": 10_000_000.0,
+                "total_bid_side_prem": 1_000_000.0,
+            },
+            {
+                "ticker": "META",
+                "type": "call",
+                "total_premium": 16_000_000.0,
+                "total_ask_side_prem": 15_000_000.0,
+                "total_bid_side_prem": 1_000_000.0,
+            },
+            {
+                "ticker": "QQQ",
+                "type": "put",
+                "total_premium": 13_000_000.0,
+                "total_ask_side_prem": 12_000_000.0,
+                "total_bid_side_prem": 1_000_000.0,
+            },
+        ]
+    )
+    monkeypatch.setattr("engine.whale_engine.unusual_whales.get_flow_alerts", flow_mock)
+
+    with _temporary_whale_reversal_settings(
+        enabled=True,
+        alerts_enabled=True,
+        index_alerts_enabled=True,
+        watchlist_alerts_enabled=True,
+        alert_flow_limit=3,
+        alert_min_total_premium=10_000_000.0,
+        alert_min_score=0,
+    ):
+        alerts = await whale_engine.collect_unusual_trade_alerts(
+            watchlist_tickers=["META"],
+        )
+
+    assert len(alerts) == 2
+    meta_alert = next(alert for alert in alerts if alert.ticker == "META")
+    qqq_alert = next(alert for alert in alerts if alert.ticker == "QQQ")
+    assert meta_alert.category == "watchlist"
+    assert qqq_alert.category == "index"
+    assert meta_alert.total_premium == 16_000_000.0
+
+
+@pytest.mark.asyncio
+async def test_whale_engine_collects_unusual_index_volume_alerts(monkeypatch):
+    monkeypatch.setattr(settings.unusual_whales, "enabled", True)
+
+    def _rows_for_ticker(ticker: str, *_args, **_kwargs):
+        if ticker == "SPY":
+            return _stock_ohlc_rows(
+                [120_000] * 30 + [600_000, 650_000, 700_000, 720_000, 750_000],
+                [650.0] * 30 + [650.4, 650.8, 651.1, 651.6, 652.0],
+                market_time="r",
+            )
+        return _stock_ohlc_rows(
+            [80_000] * 35,
+            [300.0] * 35,
+            market_time="r",
+        )
+
+    stock_ohlc_mock = AsyncMock(side_effect=_rows_for_ticker)
+    monkeypatch.setattr("engine.whale_engine.unusual_whales.get_stock_ohlc", stock_ohlc_mock)
+
+    with _temporary_whale_reversal_settings(
+        enabled=True,
+        index_volume_alerts_enabled=True,
+        index_volume_alert_recent_bars=5,
+        index_volume_alert_baseline_bars=30,
+        index_volume_alert_min_ratio=3.0,
+        index_volume_alert_min_total_volume=1_000_000,
+    ):
+        alerts = await whale_engine.collect_unusual_index_volume_alerts()
+
+    assert len(alerts) == 1
+    assert alerts[0].ticker == "SPY"
+    assert alerts[0].direction_hint == "bullish"
+    assert alerts[0].volume_ratio > 3.0
+    assert "UW Index Volume" in alerts[0].message
+    assert stock_ohlc_mock.await_count == 4
+
+
+@pytest.mark.asyncio
+async def test_whale_engine_index_volume_alerts_require_real_price_move(monkeypatch):
+    monkeypatch.setattr(settings.unusual_whales, "enabled", True)
+
+    def _rows_for_ticker(_ticker: str, *_args, **_kwargs):
+        return _stock_ohlc_rows(
+            [120_000] * 30 + [600_000, 650_000, 700_000, 720_000, 750_000],
+            [650.0] * 35,
+            market_time="r",
+        )
+
+    stock_ohlc_mock = AsyncMock(side_effect=_rows_for_ticker)
+    monkeypatch.setattr("engine.whale_engine.unusual_whales.get_stock_ohlc", stock_ohlc_mock)
+
+    with _temporary_whale_reversal_settings(
+        enabled=True,
+        index_volume_alerts_enabled=True,
+        index_volume_alert_recent_bars=5,
+        index_volume_alert_baseline_bars=30,
+        index_volume_alert_min_ratio=3.0,
+        index_volume_alert_min_move_pct=0.10,
+        index_volume_alert_min_total_volume=1_000_000,
+    ):
+        alerts = await whale_engine.collect_unusual_index_volume_alerts()
+
+    assert alerts == []
 
 
 def test_whale_engine_resolves_paper_size_boost_for_scored_stock_trade(monkeypatch):
