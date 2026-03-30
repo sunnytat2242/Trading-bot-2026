@@ -288,7 +288,8 @@ def test_whale_engine_can_disable_confidence_scoring():
         )
 
     assert result.verdict == "confirm"
-    assert result.confidence == 0.0
+    # confidence is None when disabled, not 0.0 — avoids "weak signal" misreading in telemetry
+    assert result.confidence is None
 
 
 @pytest.mark.parametrize(
@@ -911,3 +912,396 @@ def test_whale_engine_neutralize_reversal_decision_removes_override():
     assert neutralized.bias == MarketBias.NEUTRAL
     assert neutralized.is_reversal is False
     assert "uw_reversal_contradiction" in neutralized.reasons
+
+
+# ---------------------------------------------------------------------------
+# Fix 1 — Narrow _REVERSAL_CORE_SOURCES tests
+# ---------------------------------------------------------------------------
+
+
+def test_evaluate_reversal_proceeds_when_qqq_greek_empty_but_core_sources_present():
+    """qqq_greek is now optional — missing it must not cause early-exit neutral."""
+    context = {
+        "market_tide": _tide_rows(4_000_000.0, 5_000_000.0),
+        "spy_tide": _tide_rows(2_000_000.0, 2_200_000.0),
+        "qqq_tide": _tide_rows(1_000_000.0, 1_100_000.0),
+        "spx_greek": _greek_rows([(8.0, 6.0), (10.0, 7.0)]),
+        "spy_greek": _greek_rows([(5.0, 4.0), (6.0, 5.0)]),
+        # qqq_greek intentionally absent
+        "spx_strike": _strike_rows([(4.0, 3.0), (5.0, 4.0), (3.0, 2.0)]),
+        "spy_strike": _strike_rows([(2.0, 1.5), (3.0, 2.0), (2.5, 1.8)]),
+    }
+
+    with _temporary_whale_reversal_settings(
+        enabled=True,
+        reversal_strictness_mode="loose",
+        reversal_min_tide_alignment_votes=2,
+        reversal_required_tide_samples=2,
+        reversal_tide_min_directional_share=0.10,
+        reversal_exposure_significance_ratio=0.75,
+    ):
+        result = whale_engine.evaluate_reversal(
+            _reversal_decision(MarketBias.BULLISH),
+            context,
+        )
+
+    # Must NOT return neutral/incomplete_reversal_whale_data — qqq_greek is optional
+    assert result.verdict != "neutral" or result.reason != "incomplete_reversal_whale_data"
+    assert result.verdict in {"confirm", "veto", "neutral"}
+    # Specifically this supportive context should confirm
+    assert result.verdict == "confirm"
+
+
+def test_evaluate_reversal_meta_records_missing_optional_sources_when_qqq_greek_absent():
+    """_meta.missing_optional_sources is populated when qqq_greek is missing."""
+    context = {
+        "market_tide": _tide_rows(4_000_000.0, 5_000_000.0),
+        "spy_tide": _tide_rows(2_000_000.0, 2_200_000.0),
+        "qqq_tide": _tide_rows(1_000_000.0, 1_100_000.0),
+        "spx_greek": _greek_rows([(8.0, 6.0), (10.0, 7.0)]),
+        "spy_greek": _greek_rows([(5.0, 4.0), (6.0, 5.0)]),
+        # qqq_greek intentionally absent
+        "spx_strike": _strike_rows([(4.0, 3.0), (5.0, 4.0)]),
+        "spy_strike": _strike_rows([(2.0, 1.5), (3.0, 2.0)]),
+        "_meta": {
+            "failed_sources": [],
+            "missing_core_sources": [],
+            "missing_optional_sources": ["qqq_greek"],
+            "available_sources": [],
+        },
+    }
+
+    with _temporary_whale_reversal_settings(
+        enabled=True,
+        reversal_strictness_mode="loose",
+        reversal_min_tide_alignment_votes=2,
+        reversal_required_tide_samples=2,
+        reversal_tide_min_directional_share=0.10,
+        reversal_exposure_significance_ratio=0.75,
+    ):
+        result = whale_engine.evaluate_reversal(
+            _reversal_decision(MarketBias.BULLISH),
+            context,
+        )
+
+    # With a properly-populated _meta, the optional missing source is visible
+    # but does not block execution
+    assert result.verdict == "confirm"
+
+
+def test_evaluate_reversal_returns_neutral_when_true_core_source_spy_tide_missing():
+    """Missing a true core source (spy_tide) must still cause early-exit neutral."""
+    context = {
+        "market_tide": _tide_rows(4_000_000.0, 5_000_000.0),
+        # spy_tide intentionally absent — this IS a core source
+        "qqq_tide": _tide_rows(1_000_000.0, 1_100_000.0),
+        "spx_greek": _greek_rows([(8.0, 6.0), (10.0, 7.0)]),
+        "spy_greek": _greek_rows([(5.0, 4.0), (6.0, 5.0)]),
+        "qqq_greek": _greek_rows([(3.0, 2.0), (4.0, 3.0)]),
+        "spx_strike": _strike_rows([(4.0, 3.0), (5.0, 4.0)]),
+        "spy_strike": _strike_rows([(2.0, 1.5), (3.0, 2.0)]),
+        "_meta": {
+            "failed_sources": [],
+            "missing_core_sources": ["spy_tide"],
+            "missing_optional_sources": [],
+            "available_sources": [],
+        },
+    }
+
+    with _temporary_whale_reversal_settings(
+        enabled=True,
+        reversal_strictness_mode="loose",
+        reversal_min_tide_alignment_votes=2,
+        reversal_required_tide_samples=2,
+        reversal_tide_min_directional_share=0.10,
+        reversal_exposure_significance_ratio=0.75,
+    ):
+        result = whale_engine.evaluate_reversal(
+            _reversal_decision(MarketBias.BULLISH),
+            context,
+        )
+
+    assert result.verdict == "neutral"
+    assert result.reason == "incomplete_reversal_whale_data"
+
+
+# ---------------------------------------------------------------------------
+# Fix 2 — Spot-wall proximity filtering tests
+# ---------------------------------------------------------------------------
+
+
+def _proximity_strike_rows(
+    strike_values: list[float],
+    gamma: float = 5.0,
+    charm: float = 3.0,
+) -> list[dict[str, object]]:
+    """Build strike rows without a 'price' field (matches real API shape)."""
+    return [
+        {
+            "strike": strike,
+            "call_gamma_oi": gamma,
+            "put_gamma_oi": 0.0,
+            "call_charm_oi": charm,
+            "put_charm_oi": 0.0,
+        }
+        for strike in strike_values
+    ]
+
+
+def test_classify_spot_wall_direction_filters_by_underlying_price():
+    """When underlying_price is passed, only nearby strikes contribute."""
+    # Strikes: 440, 450, 460 (within 5% of 450) and 400 (outside 5%)
+    rows = _proximity_strike_rows([400.0, 440.0, 450.0, 460.0])
+    result = whale_engine._classify_spot_wall_direction(rows, underlying_price=450.0)
+    # All four rows have positive gamma — direction should be bullish regardless of filter
+    assert result["gamma"] == "bullish"
+    assert result["charm"] == "bullish"
+
+
+def test_classify_spot_wall_direction_uses_all_rows_when_price_is_none():
+    """When underlying_price=None, all rows are included (fallback behavior)."""
+    rows = _proximity_strike_rows([400.0, 440.0, 450.0, 460.0])
+    result = whale_engine._classify_spot_wall_direction(rows, underlying_price=None)
+    assert result["gamma"] == "bullish"
+    assert result["charm"] == "bullish"
+
+
+def test_classify_spot_wall_direction_excludes_far_strikes_when_price_given():
+    """Only strikes within distance_pct contribute when underlying_price is passed."""
+    # 2 rows near 450 with positive gamma, 2 rows at 380/390 with large negative gamma
+    rows = [
+        {
+            "strike": 380.0,
+            "call_gamma_oi": 0.0,
+            "put_gamma_oi": -100.0,
+            "call_charm_oi": 0.0,
+            "put_charm_oi": -50.0,
+        },
+        {
+            "strike": 390.0,
+            "call_gamma_oi": 0.0,
+            "put_gamma_oi": -100.0,
+            "call_charm_oi": 0.0,
+            "put_charm_oi": -50.0,
+        },
+        {
+            "strike": 448.0,
+            "call_gamma_oi": 10.0,
+            "put_gamma_oi": 0.0,
+            "call_charm_oi": 5.0,
+            "put_charm_oi": 0.0,
+        },
+        {
+            "strike": 452.0,
+            "call_gamma_oi": 10.0,
+            "put_gamma_oi": 0.0,
+            "call_charm_oi": 5.0,
+            "put_charm_oi": 0.0,
+        },
+    ]
+
+    with _temporary_whale_reversal_settings(reversal_spot_wall_distance_pct=0.05):
+        result = whale_engine._classify_spot_wall_direction(rows, underlying_price=450.0)
+
+    # Only 448 and 452 are within 5% of 450; those are both positive gamma
+    assert result["gamma"] == "bullish"
+    assert result["charm"] == "bullish"
+
+
+def test_classify_spot_wall_direction_returns_mixed_on_empty_rows():
+    result = whale_engine._classify_spot_wall_direction([], underlying_price=450.0)
+    assert result == {"gamma": "mixed", "charm": "mixed"}
+
+
+# ---------------------------------------------------------------------------
+# Fix 3 — Confidence telemetry semantics tests
+# ---------------------------------------------------------------------------
+
+
+def test_reversal_confidence_returns_none_when_disabled():
+    with _temporary_whale_reversal_settings(
+        enabled=True,
+        reversal_confidence_enabled=False,
+    ):
+        result = whale_engine._reversal_confidence(
+            supportive_category_hits=3,
+            contradictory_category_hits=0,
+        )
+    assert result is None
+
+
+def test_reversal_confidence_returns_float_when_enabled():
+    with _temporary_whale_reversal_settings(
+        enabled=True,
+        reversal_confidence_enabled=True,
+    ):
+        result = whale_engine._reversal_confidence(
+            supportive_category_hits=3,
+            contradictory_category_hits=0,
+        )
+    assert isinstance(result, float)
+    assert result == 1.0
+
+
+def test_whale_reversal_result_accepts_confidence_none():
+    from engine.whale_engine import WhaleReversalResult
+
+    result = WhaleReversalResult(verdict="neutral", reason="test", confidence=None)
+    assert result.confidence is None
+
+
+def test_whale_reversal_result_accepts_confidence_float():
+    from engine.whale_engine import WhaleReversalResult
+
+    result = WhaleReversalResult(verdict="confirm", reason="test", confidence=0.75)
+    assert result.confidence == 0.75
+
+
+# ---------------------------------------------------------------------------
+# Fix 4 — Consolidated opening-signal tests
+# ---------------------------------------------------------------------------
+
+
+def test_infer_opening_signal_returns_true_for_all_opening_trades():
+    from strategy.whale_filter import infer_opening_signal
+
+    assert infer_opening_signal({"all_opening_trades": True}) is True
+    assert infer_opening_signal({"all_opening_trades": False}) is False
+
+
+def test_infer_opening_signal_returns_true_when_vol_greater_oi():
+    from strategy.whale_filter import infer_opening_signal
+
+    assert infer_opening_signal({"vol_greater_oi": True}) is True
+
+
+def test_infer_opening_signal_returns_true_when_size_greater_oi():
+    from strategy.whale_filter import infer_opening_signal
+
+    assert infer_opening_signal({"size_greater_oi": True}) is True
+
+
+def test_infer_opening_signal_returns_true_when_volume_oi_ratio_high():
+    from strategy.whale_filter import infer_opening_signal
+
+    assert infer_opening_signal({"volume_oi_ratio": 1.5}) is True
+    assert infer_opening_signal({"volume_oi_ratio": 1.2}) is False  # boundary: > 1.2 required
+
+
+def test_infer_opening_signal_returns_true_when_volume_exceeds_oi_times_1p2():
+    from strategy.whale_filter import infer_opening_signal
+
+    assert infer_opening_signal({"volume": 1500, "open_interest": 1000}) is True  # 1500 > 1200
+    assert infer_opening_signal({"volume": 1000, "open_interest": 1000}) is False  # 1000 == 1000
+
+
+def test_infer_opening_signal_returns_false_when_all_signals_absent():
+    from strategy.whale_filter import infer_opening_signal
+
+    assert infer_opening_signal({}) is False
+    assert infer_opening_signal({"npp_zscore": 2.0}) is False
+
+
+def test_whale_engine_alert_scoring_uses_same_opening_logic_as_filter():
+    """Alert scoring via _opening_signal_from_alert_row delegates to infer_opening_signal."""
+    row_with_all_opening = {
+        "type": "call",
+        "total_premium": 1_000_000.0,
+        "all_opening_trades": True,
+        "side": "ask",
+    }
+    row_via_vol_greater_oi = {
+        "type": "call",
+        "total_premium": 1_000_000.0,
+        "vol_greater_oi": True,
+        "side": "ask",
+    }
+    row_no_opening = {
+        "type": "call",
+        "total_premium": 1_000_000.0,
+        "all_opening_trades": False,
+        "volume": 100,
+        "open_interest": 10_000,
+        "side": "ask",
+    }
+
+    assert whale_engine._opening_signal_from_alert_row(row_with_all_opening) is True
+    assert whale_engine._opening_signal_from_alert_row(row_via_vol_greater_oi) is True
+    assert whale_engine._opening_signal_from_alert_row(row_no_opening) is False
+
+
+# ---------------------------------------------------------------------------
+# Fix 5 — Tide consensus tests
+# ---------------------------------------------------------------------------
+
+
+def test_classify_tide_direction_all_bullish():
+    rows = _tide_rows(5_000_000.0, 5_000_000.0, 5_000_000.0)
+    with _temporary_whale_reversal_settings(
+        enabled=True,
+        reversal_required_tide_samples=3,
+        reversal_tide_min_directional_share=0.10,
+    ):
+        result = whale_engine._classify_tide_direction(rows)
+    assert result == "bullish"
+
+
+def test_classify_tide_direction_leading_mixed_then_bullish_returns_bullish():
+    """Prior first-bar anchor bug would return 'mixed' for this input.
+    The fixed consensus rule ignores the leading mixed bar."""
+    # First bar: balanced (mixed). Bars 2-3: strongly bullish.
+    mixed_then_bullish = _tide_rows(0.0, 5_000_000.0, 5_000_000.0)
+    # Force 0.0 to produce a "mixed" classification via the directional share threshold
+    mixed_then_bullish[0] = {
+        "net_call_premium": 0.0,
+        "net_put_premium": 0.0,
+        "timestamp": mixed_then_bullish[0]["timestamp"],
+    }
+    with _temporary_whale_reversal_settings(
+        enabled=True,
+        reversal_required_tide_samples=3,
+        reversal_tide_min_directional_share=0.10,
+    ):
+        result = whale_engine._classify_tide_direction(mixed_then_bullish)
+    assert result == "bullish"
+
+
+def test_classify_tide_direction_bearish_then_mixed_returns_bearish():
+    rows = _tide_rows(-5_000_000.0, -5_000_000.0, 0.0)
+    rows[-1] = {
+        "net_call_premium": 0.0,
+        "net_put_premium": 0.0,
+        "timestamp": rows[-1]["timestamp"],
+    }
+    with _temporary_whale_reversal_settings(
+        enabled=True,
+        reversal_required_tide_samples=3,
+        reversal_tide_min_directional_share=0.10,
+    ):
+        result = whale_engine._classify_tide_direction(rows)
+    assert result == "bearish"
+
+
+def test_classify_tide_direction_contradictory_returns_mixed():
+    rows = _tide_rows(5_000_000.0, -5_000_000.0, 5_000_000.0)
+    with _temporary_whale_reversal_settings(
+        enabled=True,
+        reversal_required_tide_samples=3,
+        reversal_tide_min_directional_share=0.10,
+    ):
+        result = whale_engine._classify_tide_direction(rows)
+    assert result == "mixed"
+
+
+def test_classify_tide_direction_all_mixed_returns_mixed():
+    rows = [
+        {"net_call_premium": 0.0, "net_put_premium": 0.0, "timestamp": f"2026-03-29T09:{i:02d}:00Z"}
+        for i in range(1, 4)
+    ]
+    with _temporary_whale_reversal_settings(
+        enabled=True,
+        reversal_required_tide_samples=3,
+        reversal_tide_min_directional_share=0.10,
+    ):
+        result = whale_engine._classify_tide_direction(rows)
+    assert result == "mixed"

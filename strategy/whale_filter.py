@@ -102,6 +102,42 @@ def _opening_signal_from_native_fields(
     return None
 
 
+def infer_opening_signal(row: dict[str, Any]) -> bool:
+    """Consolidated opening-signal inference used by both whale_filter and whale_engine.
+
+    Checks, in order:
+    1. ``all_opening_trades`` boolean field
+    2. ``vol_greater_oi`` / ``size_greater_oi`` votes
+    3. ``volume_oi_ratio > 1.2``
+    4. Fallback: ``volume > open_interest * 1.2``
+    5. Default: False
+    """
+    all_opening = _coerce_optional_bool(row.get("all_opening_trades"))
+    if all_opening is not None:
+        return all_opening
+
+    native_votes = [
+        vote
+        for vote in (
+            _coerce_optional_bool(row.get("vol_greater_oi")),
+            _coerce_optional_bool(row.get("size_greater_oi")),
+        )
+        if vote is not None
+    ]
+    if native_votes:
+        return any(native_votes)
+
+    volume_oi_ratio = _coerce_float(row.get("volume_oi_ratio"))
+    if volume_oi_ratio is not None:
+        return volume_oi_ratio > 1.2
+
+    volume = _coerce_float(row.get("volume")) or 0.0
+    open_interest = _coerce_float(row.get("open_interest")) or 0.0
+    if volume <= 0.0 or open_interest <= 0.0:
+        return False
+    return volume > open_interest * 1.2
+
+
 def is_aggressive_flow(side: Any) -> bool:
     normalized_side = _normalize_text(side)
     if normalized_side:
@@ -118,11 +154,9 @@ def is_valid_flow(
     if npp_zscore is None or npp_zscore < 0.8:
         return False, "weak_flow"
 
-    opening_signal = _opening_signal_from_native_fields(
-        whale_data,
-        prefer_native_signals=prefer_native_opening_signals,
-    )
-    if opening_signal is None:
+    if prefer_native_opening_signals:
+        opening_signal = infer_opening_signal(whale_data)
+    else:
         opening_signal = is_opening_flow(
             whale_data.get("volume"),
             whale_data.get("open_interest"),

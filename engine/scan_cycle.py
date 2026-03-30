@@ -1583,7 +1583,7 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
         "reversal_mode_active": False,
         "reversal_whale_verdict": "",
         "reversal_whale_reason": "",
-        "reversal_whale_confidence": 0.0,
+        "reversal_whale_confidence": None,
         "reversal_whale_telemetry": {},
         "whale_trade_alerts_sent": 0,
         "reversal_trades_executed": 0,
@@ -1626,7 +1626,7 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                 "reversal_whale": {
                     "verdict": scan_summary.get("reversal_whale_verdict", ""),
                     "reason": scan_summary.get("reversal_whale_reason", ""),
-                    "confidence": scan_summary.get("reversal_whale_confidence", 0.0),
+                    "confidence": scan_summary.get("reversal_whale_confidence"),
                     "telemetry": scan_summary.get("reversal_whale_telemetry", {}),
                 },
             },
@@ -1841,11 +1841,13 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                         scan_summary["reversal_whale_telemetry"] = dict(
                             _reversal_whale_result.context
                         )
+                    _conf = _reversal_whale_result.confidence
+                    _conf_str = f"{_conf:.2f}" if _conf is not None else "N/A"
                     logger.info(
-                        "REVERSAL UW %s: %s confidence=%.2f context=%s",
+                        "REVERSAL UW %s: %s confidence=%s context=%s",
                         _reversal_whale_result.verdict.upper(),
                         _reversal_whale_result.reason,
-                        _reversal_whale_result.confidence,
+                        _conf_str,
                         _reversal_whale_result.context,
                     )
                     if _reversal_whale_result.verdict == "veto":

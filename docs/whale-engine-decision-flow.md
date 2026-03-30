@@ -101,17 +101,58 @@ It builds metadata:
 - `missing_core_sources`
 - `available_sources`
 
-### 3.2 Early exits
-`evaluate_reversal(decision, context)` returns `neutral` immediately if:
+### 3.2 Early exits and optional sources
+
+#### Core sources (any absence triggers early exit)
+`evaluate_reversal(decision, context)` returns `neutral/incomplete_reversal_whale_data` immediately if:
 - decision is missing or not reversal
 - no context exists
 - failed sources exist
 - missing core sources exist
 
+Core sources:
+- `market_tide`
+- `spy_tide`
+- `qqq_tide`
+- `spx_greek`
+- `spy_greek`
+- `spx_strike`
+- `spy_strike`
+
 **Output reasons**
 - `not_reversal`
 - `no_reversal_whale_data`
 - `incomplete_reversal_whale_data`
+
+#### Optional sources (absence does NOT trigger early exit)
+`qqq_greek` is an optional source. If it is absent or empty:
+- `_meta.missing_optional_sources` is populated for telemetry
+- A log line is emitted at INFO level (not WARNING or ERROR)
+- Vote counting proceeds normally without it
+- The overall verdict is unaffected by its absence alone
+
+This prevents an empty `qqq_greek` API response (which is common on quiet QQQ days)
+from silencing an otherwise complete reversal signal.
+
+#### Confidence semantics
+`_reversal_confidence()` returns:
+- `None` when `reversal_confidence_enabled` is False (disabled)
+- A float in [0.0, 1.0] when enabled
+
+`WhaleReversalResult.confidence` is typed `float | None`.
+Callers must handle `None` — it means "disabled", not "zero confidence".
+Telemetry showing `confidence=None` means the feature was turned off, not that the
+signal was weak. This avoids misreading disabled confidence as a weak signal.
+
+#### Tide consensus rule change
+`_classify_tide_direction()` uses a non-mixed consensus rule:
+- Mixed bars in the sampled window are treated as noise and excluded from the consensus check.
+- If all non-mixed bars agree on a single direction, that direction is returned.
+- If non-mixed bars disagree, or if no non-mixed bars exist, returns `"mixed"`.
+
+This replaces the prior "first-bar anchor" pattern where a leading `mixed` bar
+from a balanced early session would return `"mixed"` immediately, silencing a
+strong directional signal in the later bars of the window.
 
 ### 3.3 Directional classification
 If context is complete enough, the whale engine classifies:

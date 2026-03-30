@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from statistics import median
@@ -10,7 +11,9 @@ from zoneinfo import ZoneInfo
 from config.settings import settings
 from engines.options.models import INDEX_ETF_TICKERS, DirectionDecision, MarketBias
 from services.unusual_whales_client import unusual_whales
-from strategy.whale_filter import WhaleFilterResult, evaluate_whale_filter
+from strategy.whale_filter import WhaleFilterResult, evaluate_whale_filter, infer_opening_signal
+
+logger = logging.getLogger(__name__)
 
 _INDEX_ALERT_TICKERS: tuple[str, ...] = ("SPY", "QQQ", "SPX")
 _INDEX_VOLUME_ALERT_TICKERS: tuple[str, ...] = ("SPY", "QQQ", "IWM", "DIA")
@@ -20,10 +23,10 @@ _REVERSAL_CORE_SOURCES: tuple[str, ...] = (
     "qqq_tide",
     "spx_greek",
     "spy_greek",
-    "qqq_greek",
     "spx_strike",
     "spy_strike",
 )
+_REVERSAL_OPTIONAL_SOURCES: tuple[str, ...] = ("qqq_greek",)
 ET = ZoneInfo("US/Eastern")
 
 
@@ -31,7 +34,7 @@ ET = ZoneInfo("US/Eastern")
 class WhaleReversalResult:
     verdict: str
     reason: str
-    confidence: float = 0.0
+    confidence: float | None = None
     context: dict[str, object] = field(default_factory=dict)
 
 
@@ -303,10 +306,16 @@ class WhaleEngine:
             for name in _REVERSAL_CORE_SOURCES
             if not isinstance(context.get(name), list) or not context.get(name)
         )
+        missing_optional_sources = sorted(
+            name
+            for name in _REVERSAL_OPTIONAL_SOURCES
+            if not isinstance(context.get(name), list) or not context.get(name)
+        )
         context["_meta"] = {
             "requested_date": market_date or "",
             "failed_sources": failed_sources,
             "missing_core_sources": missing_core_sources,
+            "missing_optional_sources": missing_optional_sources,
             "available_sources": sorted(
                 name
                 for name, value in context.items()
@@ -320,30 +329,7 @@ class WhaleEngine:
         return context
 
     def _opening_signal_from_alert_row(self, row: dict[str, Any]) -> bool:
-        all_opening = row.get("all_opening_trades")
-        if all_opening not in {None, ""}:
-            return _coerce_bool(all_opening)
-
-        native_votes = [
-            vote
-            for vote in (
-                row.get("vol_greater_oi"),
-                row.get("size_greater_oi"),
-            )
-            if vote not in {None, ""}
-        ]
-        if native_votes:
-            return any(_coerce_bool(vote) for vote in native_votes)
-
-        volume_oi_ratio = _coerce_float(row.get("volume_oi_ratio"))
-        if volume_oi_ratio is not None:
-            return volume_oi_ratio > 1.2
-
-        volume = _coerce_float(row.get("volume")) or 0.0
-        open_interest = _coerce_float(row.get("open_interest")) or 0.0
-        if volume <= 0.0 or open_interest <= 0.0:
-            return False
-        return volume > open_interest * 1.2
+        return infer_opening_signal(row)
 
     def _resolve_alert_side(self, row: dict[str, Any]) -> str:
         explicit_side = _normalize_text(row.get("side"))
@@ -810,11 +796,14 @@ class WhaleEngine:
 
         if not directions:
             return "mixed"
-        first = directions[0]
-        if first == "mixed":
+        # Consensus rule: all non-mixed bars must agree. Mixed bars are noise, not contradiction.
+        # This avoids the brittle "first-bar anchor" pattern where a leading mixed bar
+        # from a balanced early session silences a strong directional signal later in the window.
+        non_mixed = [d for d in directions if d != "mixed"]
+        if not non_mixed:
             return "mixed"
-        if all(direction == first for direction in directions):
-            return first
+        if len(set(non_mixed)) == 1:
+            return non_mixed[0]
         return "mixed"
 
     def _classify_greek_exposure_direction(self, rows: list[dict[str, Any]]) -> dict[str, str]:
@@ -873,19 +862,27 @@ class WhaleEngine:
         *,
         supportive_category_hits: int,
         contradictory_category_hits: int,
-    ) -> float:
+    ) -> float | None:
         if not self.reversal_confidence_enabled():
-            return 0.0
+            return None
         dominant_hits = max(supportive_category_hits, contradictory_category_hits)
         return round(min(dominant_hits / 3.0, 1.0), 4)
 
-    def _classify_spot_wall_direction(self, rows: list[dict[str, Any]]) -> dict[str, str]:
+    def _classify_spot_wall_direction(
+        self,
+        rows: list[dict[str, Any]],
+        *,
+        underlying_price: float | None = None,
+    ) -> dict[str, str]:
         if not rows:
             return {"gamma": "mixed", "charm": "mixed"}
 
         nearest_rows = rows
-        latest_price = _coerce_float(rows[-1].get("price"))
-        if latest_price is not None and latest_price > 0:
+        # Use the explicitly-passed underlying price for proximity filtering.
+        # The old code tried rows[-1].get("price") which is not a field on
+        # strike-by-strike rows — it never activated the filter.
+        # When underlying_price is None, fall back to using all rows (safe default).
+        if underlying_price is not None and underlying_price > 0:
             distance_pct = float(settings.whale_engine.reversal_spot_wall_distance_pct)
             filtered_rows: list[dict[str, Any]] = []
             for row in rows:
@@ -894,7 +891,7 @@ class WhaleEngine:
                 )
                 if strike_value is None or strike_value <= 0:
                     continue
-                if abs(strike_value - latest_price) / latest_price <= distance_pct:
+                if abs(strike_value - underlying_price) / underlying_price <= distance_pct:
                     filtered_rows.append(row)
             if filtered_rows:
                 nearest_rows = filtered_rows
@@ -937,6 +934,14 @@ class WhaleEngine:
         missing_core_sources = (
             list(meta.get("missing_core_sources", [])) if isinstance(meta, dict) else []
         )
+        missing_optional_sources = (
+            list(meta.get("missing_optional_sources", [])) if isinstance(meta, dict) else []
+        )
+        if missing_optional_sources:
+            logger.info(
+                "Reversal context: optional sources absent (non-blocking): %s",
+                missing_optional_sources,
+            )
         if failed_sources or missing_core_sources:
             return WhaleReversalResult(
                 verdict="neutral",
@@ -958,8 +963,14 @@ class WhaleEngine:
             "spx_greek": self._classify_greek_exposure_direction(context.get("spx_greek", [])),
             "spy_greek": self._classify_greek_exposure_direction(context.get("spy_greek", [])),
             "qqq_greek": self._classify_greek_exposure_direction(context.get("qqq_greek", [])),
-            "spx_wall": self._classify_spot_wall_direction(context.get("spx_strike", [])),
-            "spy_wall": self._classify_spot_wall_direction(context.get("spy_strike", [])),
+            # TODO: pass live SPX/SPY underlying price once available in reversal context
+            "spx_wall": self._classify_spot_wall_direction(
+                context.get("spx_strike", []), underlying_price=None
+            ),
+            # TODO: pass live SPX/SPY underlying price once available in reversal context
+            "spy_wall": self._classify_spot_wall_direction(
+                context.get("spy_strike", []), underlying_price=None
+            ),
             "spy_stock_volume": self._classify_stock_volume_signal(
                 context.get("spy_stock_volume", []),
                 recent_bars=int(settings.whale_engine.reversal_stock_volume_recent_bars),
