@@ -31,7 +31,7 @@ exposure — using `contracts=1` as an early screen before exact sizing is known
 | `signal` | `Signal` | Built in scan_cycle Step 3 |
 | `bars` | `list[Bar]` | Historical daily bars for the ticker |
 | `risk_state` | `RiskState` | Built at cycle start; carries drawdown state, PDT count, swing mode |
-| `open_positions` | `list[dict]` | Live broker positions (for reversal count check) |
+| `open_positions` | `list[OpenPosition]` | Gate-time open-position view from scan_cycle (used for reversal count check) |
 | `daily_returns` | `list[float] \| None` | Recent daily returns for correlation check |
 | `options_policy` | `OptionsModePolicy \| None` | Active options mode; drives confirming indicator min and reversal flags |
 | `asset_class` | `str` | `"stock"` or `"option"` — routes portfolio risk check |
@@ -154,8 +154,10 @@ to counter-trend entries. Notably:
   (known gotcha in CLAUDE.md).
 - **MEAN_REVERSION regime block**: ADX < 20 → choppy market → reversals whipsaw.
 - **Max concurrent**: defaults to `options_policy.reversal_max_concurrent` (typically 1).
-  Counted by scanning `open_positions` for `fingerprint["is_reversal_trade"]` or
-  `is_reversal_trade` at the top level.
+  Counted by scanning `open_positions` for the typed `OpenPosition.is_reversal_trade`
+  field. In production, scan_cycle hydrates broker-held reversal identity from the open
+  trades table and appends earlier same-cycle gate-approved reversal signals to this view
+  before evaluating later candidates.
 
 ### Options portfolio precheck
 Check 6 writes a `portfolio_greek_precheck` audit dict to `signal.fingerprint` for every
@@ -232,12 +234,14 @@ importantly, check 9 (PDT caution) also uses `high_confidence_override` as its t
 The two references are independent and correct, but they use the same threshold value from
 settings for different purposes.
 
-### Reversal concurrent count scans `open_positions` dict structure
-`_check_reversal_constraints` counts reversal positions by checking:
-`pos.get("fingerprint", {}).get("is_reversal_trade") or pos.get("is_reversal_trade")`
-on each `open_positions` dict. This is brittle to the exact dict shape returned by
-`_build_live_portfolio_state` in scan_cycle. If the structure changes, the count silently
-returns 0 and the max-concurrent guard is ineffective.
+### Reversal concurrent count depends on the scan-cycle gate view
+`_check_reversal_constraints` only counts `OpenPosition.is_reversal_trade` on the
+`open_positions` list it receives. That makes the scan-cycle boundary important:
+- broker-held positions must be hydrated with trustworthy reversal identity before calling the gate
+- earlier same-cycle reversal passes must be appended to the gate view before later signals are evaluated
+
+The gate itself does not look into broker payloads or the database; it trusts the typed
+`open_positions` view passed in by scan_cycle.
 
 ---
 
@@ -249,9 +253,9 @@ returns 0 and the max-concurrent guard is ineffective.
 - `_check_reversal_constraints` has four `return` statements (early exits per failing guard).
   Each returns after appending to `failed`. Later guards in the same function are only
   reached if earlier ones pass — this is correct but easy to miss when adding a new guard
-- The reversal concurrent count logic duplicates the position-dict structure knowledge
-  that also lives in scan_cycle's `_build_live_portfolio_state`. A typed `OpenPosition`
-  lookup would be more robust
+- The reversal concurrent count logic is only as good as the typed `open_positions` view
+  passed in by scan_cycle. If the gate call site stops hydrating broker-held reversal
+  identity or stops appending same-cycle reversal passes, the cap becomes inaccurate again
 - Check 2 (`high_confidence_override`) short-circuits the entire ml_confidence function
   and marks the result as passing, but this does NOT mean checks 3–10 are skipped — they
   all still run. The comment in the code says "skip check" but means "skip the threshold

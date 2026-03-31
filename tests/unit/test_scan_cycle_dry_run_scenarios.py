@@ -291,6 +291,12 @@ async def test_off_hours_dry_run_scenario_matrix(scenario):
                 patch("engine.scan_cycle._passes_freshness_gate", return_value=(True, "mocked", {}))
             )
             stack.enter_context(
+                patch(
+                    "engine.scan_cycle._apply_freshness_live_data_overrides",
+                    AsyncMock(side_effect=lambda ticker, snap, **kwargs: snap),
+                )
+            )
+            stack.enter_context(
                 patch.object(sc.execution_broker, "get_positions", AsyncMock(return_value=[]))
             )
             stack.enter_context(

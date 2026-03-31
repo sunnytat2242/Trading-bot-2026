@@ -80,10 +80,10 @@ These items can silently break behavior or degrade protection over time if left 
   - `test_dict_does_not_have_is_reversal_trade_attribute`: documents that typed access is required
 - 23 tests pass (18 pre-existing + 5 new)
 
-**Behavior fix (not type-safety only)**: The reversal concurrent cap was always counting 0 because
-the broker-sourced position dicts never contained `fingerprint.is_reversal_trade` or
-`is_reversal_trade` keys. The typed path + `_build_new_option_position` fix means the cap now
-correctly counts same-cycle reversal positions.
+**Follow-up fix (2026-03-30)**: the Step 4 gate view now hydrates broker-held reversal identity
+from open trades in the DB and appends earlier same-cycle gate-approved reversal signals as typed
+`OpenPosition` placeholders. The cap therefore remains correct after restart/reconnect and within
+the same scan cycle, not just for newly created typed positions.
 
 ---
 
@@ -137,7 +137,103 @@ All items in this section have expected behavior impact: **none**.
 
 ---
 
-## Section 3 — Structural Typing / Maintainability Improvements
+## Section 3 — Critical-Path Test Coverage Gaps
+
+These are untested high-consequence code paths identified during PR review. None of the modules below
+have dedicated unit tests. A bug here fails silently in CI and surfaces only in live paper trading.
+Priority is higher than remaining P3 cleanup items.
+
+---
+
+### 3.0a `execution/` Layer — No Unit Tests (position_truth, reconciliation, service)
+
+**Source**: PR review 2026-03-30
+
+**Why it matters**
+Three files totalling ~1,360 lines were added in PR #1 with zero dedicated test coverage:
+- `execution/position_truth.py` (~471 lines) — broker position truth resolution
+- `execution/reconciliation.py` (~691 lines) — trade/position reconciliation against broker state
+- `execution/service.py` (~201 lines) — execution service coordination
+
+These handle the boundary between the bot's internal state and the broker's actual state.
+A silent bug here can result in duplicate entries, missed fills, or phantom positions —
+consequences that compound silently over multiple trading sessions.
+
+**Recommended priority**: P2 — before next scheduled live run.
+
+**Expected behavior impact**: None — tests only.
+
+**Recommended PR scope**: One test file per module. Focus on: happy path round-trips,
+empty/missing broker state, partial fill handling, reconciliation disagreement detection.
+
+**Must-have tests**:
+- `position_truth`: ticker reconciled correctly when broker matches vs diverges from internal
+- `reconciliation`: stale position detected and flagged; fresh position accepted
+- `service`: initialization sequence, error propagation on broker failure
+
+---
+
+### 3.0b `engine/scan_cycle.py` Core Orchestration — No Unit Tests
+
+**Source**: PR review 2026-03-30
+
+**Why it matters**
+`engine/scan_cycle.py` is the critical trading loop (~4,000+ lines, added in PR #2).
+No unit tests exist for its core orchestration logic. The existing off-hours and e2e tests
+cover narrow paths. Untested functions include:
+- `_build_live_portfolio_state` — constructs the OpenPosition list used by signal_gate
+  and risk checks; typing fix in backlog 1.3 is exercised only by signal_gate tests, not here
+- `_run_scan_cycle` — orchestrates the full signal → AI → macro → sizing → execution path
+- IV expensiveness filter, freshness gate, OI bypass logic
+
+**Recommended priority**: P2 — before next scheduled live run.
+
+**Expected behavior impact**: None — tests only.
+
+**Recommended PR scope**: New `tests/unit/test_scan_cycle_core.py`. Use mocks for broker and
+AI calls. Focus on: `_build_live_portfolio_state` return types and content, IV filter bypass
+when hv_20=0, freshness gate block/pass, OI bypass conditions.
+
+**Must-have tests**:
+- `_build_live_portfolio_state` returns `list[OpenPosition]` with correct `is_reversal_trade` flag
+- IV filter: blocks when `implied_vol > hv_20 * 1.5`, passes when hv_20=0 (bypass case)
+- Freshness gate: CALL blocked when no recent 20-day high; PUT blocked when no recent 20-day low
+- Macro filter block propagates correctly (signal dropped, not executed)
+
+---
+
+### 3.0c `scripts/run_paper.py` — No Smoke or Integration Coverage
+
+**Source**: PR review 2026-03-30
+
+**Why it matters**
+`run_paper.py` is the live entry point (~800 lines) that initializes the broker, resolves the
+options policy, builds the exit strategy, and starts the monitoring loop. The full rewrite in
+PR #1 (+784/-1016 lines) has no tests. A misconfiguration in broker selection, account value
+resolution, or policy wiring fails silently on the first trading day.
+
+Key untested paths:
+- Broker selection logic (`settings.broker or alpaca fallback`)
+- `ExitStrategy` construction from active policy (aggressive vs stable)
+- Graceful shutdown on kill signal
+- PDT gate firing before first trade
+
+**Recommended priority**: P2 — before next scheduled live run.
+
+**Expected behavior impact**: None — tests only.
+
+**Recommended PR scope**: Smoke-level integration test in `tests/integration/` using mocked
+broker and DB. Validate broker selection, policy resolution, and that the monitoring loop
+initializes without error in paper mode.
+
+**Must-have tests**:
+- Broker defaults to alpaca when `settings.broker` is unset and `alpaca.enabled=True`
+- Active policy resolves to aggressive when `options_mode="aggressive"` and `mode="paper"`
+- `ExitStrategy` carries correct `time_stop_days` from resolved policy
+
+---
+
+## Section 4 — Structural Typing / Maintainability Improvements
 
 These improve the contract boundaries and schema safety of the codebase without changing behavior.
 

@@ -75,7 +75,7 @@ class SignalGate:
             signal: The candidate trade signal.
             bars: Historical bars for the ticker (for Minervini check).
             risk_state: Current risk state snapshot.
-            open_positions: List of open position dicts (for portfolio risk).
+            open_positions: Gate-time typed open-position view for reversal concurrency.
             daily_returns: Recent daily returns for correlation check.
             asset_class: "stock" or "option" for portfolio-risk routing.
             candidate_option_exposure: Normalized option-book precheck exposure for options.
@@ -423,7 +423,11 @@ class SignalGate:
         passed: list[str],
         failed: list[str],
     ) -> None:
-        """Reversal-specific guardrails: enabled flag, time window, max concurrent, regime."""
+        """Reversal-specific guardrails: enabled flag, time window, max concurrent, regime.
+
+        open_positions must already reflect both broker-held reversal trades and any
+        earlier same-cycle reversal signals that cleared the gate.
+        """
         # Guard: reversal must be enabled for this mode
         if options_policy is not None and not options_policy.reversal_enabled:
             failed.append("reversal_disabled: reversal trades off in stable mode")

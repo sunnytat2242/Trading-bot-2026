@@ -20,6 +20,7 @@ from engine.scan_cycle import (
 )
 from engine.whale_engine import WhaleReversalResult
 from engines.options.models import DirectionDecision, MarketBias, ReversalInfo
+from strategy.options_policy import resolve_options_policy
 
 
 @contextmanager
@@ -120,6 +121,103 @@ def _make_option_quote(**overrides) -> SimpleNamespace:
     )
     defaults.update(overrides)
     return SimpleNamespace(**defaults)
+
+
+def _make_gate_uptrend_bars(ticker: str = "TEST", n: int = 300) -> list[Bar]:
+    bars: list[Bar] = []
+    for i in range(n):
+        close = 50 + (i * 80 / (n - 1))
+        bars.append(
+            Bar(
+                instrument_id=1,
+                ticker=ticker,
+                timeframe=Timeframe.D1,
+                bar_time=datetime(2025, 1, 1, tzinfo=UTC),
+                open=close,
+                high=close * 1.01,
+                low=close * 0.99,
+                close=close,
+                volume=1000,
+            )
+        )
+    return bars
+
+
+def _make_gate_risk_state(**overrides) -> RiskState:
+    defaults = dict(
+        account_value=100_000.0,
+        account_peak=100_000.0,
+        drawdown_pct=0.0,
+        daily_realized_pnl=0.0,
+        daily_unrealized_pnl=0.0,
+        kill_switch_pnl=0.0,
+        day_trade_count=0,
+        streak_count=0,
+        protect_mode=False,
+        swing_only_mode=False,
+        open_positions=0,
+        portfolio_beta=0.0,
+    )
+    defaults.update(overrides)
+    return RiskState(**defaults)
+
+
+def _make_gate_signal(**overrides) -> Signal:
+    defaults = dict(
+        instrument_id=1,
+        ticker="TEST",
+        direction=Direction.LONG,
+        option_type=OptionType.CALL,
+        strike=150.0,
+        expiry=datetime(2026, 4, 15, tzinfo=UTC).date(),
+        dte=30,
+        ml_confidence=0.70,
+        confirming_indicators=["rsi_bullish", "macd_cross", "volume_surge"],
+        expected_return=None,
+        risk_score=0.3,
+        execution_cost=0.50,
+        alpha_score=0.8,
+        regime=Regime.TRENDING,
+        fingerprint={"gics_sector": "Technology", "beta": 1.0},
+        signal_time=datetime.now(UTC),
+    )
+    defaults.update(overrides)
+    return Signal(**defaults)
+
+
+def _make_reversal_gate_signal(ticker: str = "TEST", **overrides) -> Signal:
+    fingerprint = {
+        "gics_sector": "Technology",
+        "beta": 1.0,
+        "is_reversal_trade": True,
+        "reversal_strength": 0.65,
+    }
+    fingerprint.update(overrides.pop("fingerprint", {}))
+    return _make_gate_signal(
+        ticker=ticker,
+        option_type=OptionType.PUT,
+        thesis_direction=Direction.SHORT,
+        fingerprint=fingerprint,
+        **overrides,
+    )
+
+
+@contextmanager
+def _temporary_reversal_gate_context():
+    from zoneinfo import ZoneInfo
+
+    from strategy.regime_classifier import regime_classifier
+
+    original_regime = regime_classifier._current_regime
+    regime_classifier._current_regime = Regime.TRENDING
+    try:
+        with patch(
+            "strategy.signal_gate.market_clock.now_et",
+            return_value=datetime(2026, 3, 30, 10, 0, tzinfo=ZoneInfo("America/New_York")),
+        ):
+            yield
+    finally:
+        regime_classifier._current_regime = original_regime
 
 
 def _make_macro_bars(ticker: str = "SPY", count: int = 40) -> list[Bar]:
@@ -674,6 +772,8 @@ async def test_scan_cycle_pre_execute_hook_blocks_option_execution():
             ]
         if query == "SELECT ticker, gics_sector FROM instruments":
             return [{"ticker": "PFE", "gics_sector": "Health Care"}]
+        if "FROM trades t" in query and "t.is_reversal_trade = TRUE" in query:
+            return []
         if "SELECT * FROM bars WHERE instrument_id = $1 AND timeframe = '1d'" in query:
             return _make_bar_rows(args[0], 252)
         raise AssertionError(f"Unexpected query: {query}")
@@ -1199,6 +1299,8 @@ async def test_scan_cycle_normalizes_option_holdings_to_underlying_slots():
                 }
                 for idx, ticker in enumerate(tickers + ["MSFT"])
             ]
+        if "FROM trades t" in query and "t.is_reversal_trade = TRUE" in query:
+            return []
         if "SELECT * FROM bars WHERE instrument_id = $1 AND timeframe = '1d'" in query:
             return _make_bar_rows(args[0], 252)
         raise AssertionError(f"Unexpected query: {query}")
@@ -1295,6 +1397,13 @@ async def test_scan_cycle_normalizes_option_holdings_to_underlying_slots():
             )
             stack.enter_context(
                 patch("engine.scan_cycle._passes_freshness_gate", return_value=(True, "mocked", {}))
+            )
+            stack.enter_context(
+                patch.object(
+                    sc,
+                    "_apply_freshness_live_data_overrides",
+                    AsyncMock(side_effect=lambda ticker, snap, **kwargs: snap),
+                )
             )
             stack.enter_context(
                 patch.object(
@@ -1425,6 +1534,8 @@ async def test_scan_cycle_skips_option_execution_when_total_premium_cap_would_be
             ]
         if query == "SELECT ticker, gics_sector FROM instruments":
             return [{"ticker": "PFE", "gics_sector": "Health Care"}]
+        if "FROM trades t" in query and "t.is_reversal_trade = TRUE" in query:
+            return []
         if "SELECT * FROM bars WHERE instrument_id = $1 AND timeframe = '1d'" in query:
             return _make_bar_rows(args[0], 252)
         raise AssertionError(f"Unexpected query: {query}")
@@ -1461,6 +1572,7 @@ async def test_scan_cycle_skips_option_execution_when_total_premium_cap_would_be
             symbol="XOM260327C00160000",
             asset_class="option",
             qty=5,
+            avg_entry_price=30.0,
             market_value=7600.0,
         )
     ]
@@ -1508,6 +1620,16 @@ async def test_scan_cycle_skips_option_execution_when_total_premium_cap_would_be
             stack.enter_context(patch.object(sc, "check_stage2", return_value=(True, [])))
             stack.enter_context(
                 patch.object(sc, "check_stage4", return_value=(False, ["not bearish"]))
+            )
+            stack.enter_context(
+                patch("engine.scan_cycle._passes_freshness_gate", return_value=(True, "mocked", {}))
+            )
+            stack.enter_context(
+                patch.object(
+                    sc,
+                    "_apply_freshness_live_data_overrides",
+                    AsyncMock(side_effect=lambda ticker, snap, **kwargs: snap),
+                )
             )
             stack.enter_context(
                 patch.object(
@@ -2457,6 +2579,182 @@ def test_build_live_portfolio_state_counts_unknown_sector():
 
     assert sector_counts == {"Unknown": 1}
     assert portfolio_beta == pytest.approx(1.2)
+
+
+def test_build_live_portfolio_state_marks_reversal_flags_from_db_view():
+    import engine.scan_cycle as sc
+
+    live_positions = [
+        SimpleNamespace(symbol="XOM260327C00157500", asset_class="option", qty=1),
+        SimpleNamespace(symbol="MSFT260327P00390000", asset_class="option", qty=2),
+    ]
+    instrument_map = {
+        "XOM": {"gics_sector": "Energy", "beta_to_spy": 1.1},
+        "MSFT": {"gics_sector": "Information Technology", "beta_to_spy": 1.0},
+    }
+
+    _, gate_open_positions, _, _, _ = sc._build_live_portfolio_state(
+        live_positions,
+        instrument_map,
+        open_reversal_tickers={"XOM"},
+    )
+
+    assert [(pos.ticker, pos.is_reversal_trade) for pos in gate_open_positions] == [
+        ("XOM", True),
+        ("MSFT", False),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_broker_held_reversal_position_counts_toward_reversal_cap():
+    import engine.scan_cycle as sc
+    from strategy.signal_gate import SignalGate
+
+    live_positions = [SimpleNamespace(symbol="XOM260327C00157500", asset_class="option", qty=1)]
+    instrument_map = {"XOM": {"gics_sector": "Energy", "beta_to_spy": 1.1}}
+    _, gate_open_positions, _, _, _ = sc._build_live_portfolio_state(
+        live_positions,
+        instrument_map,
+        open_reversal_tickers={"XOM"},
+    )
+
+    with _temporary_trade_settings(trade_mode="options", options_mode="aggressive"):
+        with _temporary_reversal_gate_context():
+            result = await SignalGate().evaluate(
+                _make_reversal_gate_signal("TSLA"),
+                _make_gate_uptrend_bars("TSLA"),
+                _make_gate_risk_state(),
+                gate_open_positions,
+                options_policy=resolve_options_policy(settings_obj=settings),
+            )
+
+    assert not result.passed
+    assert any("reversal_max_concurrent" in item for item in result.checks_failed)
+
+
+@pytest.mark.asyncio
+async def test_broker_held_non_reversal_position_does_not_count_toward_reversal_cap():
+    import engine.scan_cycle as sc
+    from strategy.signal_gate import SignalGate
+
+    live_positions = [SimpleNamespace(symbol="MSFT260327P00390000", asset_class="option", qty=2)]
+    instrument_map = {"MSFT": {"gics_sector": "Information Technology", "beta_to_spy": 1.0}}
+    _, gate_open_positions, _, _, _ = sc._build_live_portfolio_state(
+        live_positions,
+        instrument_map,
+        open_reversal_tickers=set(),
+    )
+
+    with _temporary_trade_settings(trade_mode="options", options_mode="aggressive"):
+        with _temporary_reversal_gate_context():
+            result = await SignalGate().evaluate(
+                _make_reversal_gate_signal("TSLA"),
+                _make_gate_uptrend_bars("TSLA"),
+                _make_gate_risk_state(),
+                gate_open_positions,
+                options_policy=resolve_options_policy(settings_obj=settings),
+            )
+
+    assert result.passed
+    assert not any("reversal_max_concurrent" in item for item in result.checks_failed)
+
+
+@pytest.mark.asyncio
+async def test_first_reversal_is_allowed_when_below_cap_in_gate_view():
+    import engine.scan_cycle as sc
+    from strategy.signal_gate import SignalGate
+
+    _, gate_open_positions, _, _, _ = sc._build_live_portfolio_state(
+        [],
+        {},
+        open_reversal_tickers=set(),
+    )
+
+    with _temporary_trade_settings(trade_mode="options", options_mode="aggressive"):
+        with _temporary_reversal_gate_context():
+            result = await SignalGate().evaluate(
+                _make_reversal_gate_signal("AAPL"),
+                _make_gate_uptrend_bars("AAPL"),
+                _make_gate_risk_state(),
+                list(gate_open_positions),
+                options_policy=resolve_options_policy(settings_obj=settings),
+            )
+
+    assert result.passed
+    assert not any("reversal_max_concurrent" in item for item in result.checks_failed)
+
+
+@pytest.mark.asyncio
+async def test_second_same_cycle_reversal_is_blocked_after_first_gate_pass():
+    import engine.scan_cycle as sc
+    from strategy.signal_gate import SignalGate
+
+    _, gate_open_positions, _, _, _ = sc._build_live_portfolio_state(
+        [],
+        {},
+        open_reversal_tickers=set(),
+    )
+    gate_open_positions = list(gate_open_positions)
+
+    with _temporary_trade_settings(trade_mode="options", options_mode="aggressive"):
+        policy = resolve_options_policy(settings_obj=settings)
+        gate = SignalGate()
+        first_signal = _make_reversal_gate_signal("AAPL")
+        with _temporary_reversal_gate_context():
+            first = await gate.evaluate(
+                first_signal,
+                _make_gate_uptrend_bars("AAPL"),
+                _make_gate_risk_state(),
+                gate_open_positions,
+                options_policy=policy,
+            )
+            assert first.passed
+
+            gate_open_positions.append(sc._build_gate_open_position_from_signal(first_signal))
+
+            second = await gate.evaluate(
+                _make_reversal_gate_signal("MSFT"),
+                _make_gate_uptrend_bars("MSFT"),
+                _make_gate_risk_state(),
+                gate_open_positions,
+                options_policy=policy,
+            )
+
+    assert sum(1 for pos in gate_open_positions if pos.is_reversal_trade) == 1
+    assert not second.passed
+    assert any("reversal_max_concurrent" in item for item in second.checks_failed)
+
+
+@pytest.mark.asyncio
+async def test_non_reversal_signal_behavior_is_unchanged_by_reversal_open_position_view():
+    import engine.scan_cycle as sc
+    from strategy.signal_gate import SignalGate
+
+    live_positions = [
+        SimpleNamespace(symbol="XOM260327C00157500", asset_class="option", qty=1),
+        SimpleNamespace(symbol="MSFT260327P00390000", asset_class="option", qty=2),
+    ]
+    instrument_map = {
+        "XOM": {"gics_sector": "Energy", "beta_to_spy": 1.1},
+        "MSFT": {"gics_sector": "Information Technology", "beta_to_spy": 1.0},
+    }
+    _, gate_open_positions, _, _, _ = sc._build_live_portfolio_state(
+        live_positions,
+        instrument_map,
+        open_reversal_tickers={"XOM"},
+    )
+
+    with _temporary_trade_settings(trade_mode="options", options_mode="aggressive"):
+        result = await SignalGate().evaluate(
+            _make_gate_signal(ticker="NVDA"),
+            _make_gate_uptrend_bars("NVDA"),
+            _make_gate_risk_state(),
+            gate_open_positions,
+            options_policy=resolve_options_policy(settings_obj=settings),
+        )
+
+    assert result.passed
+    assert not any("reversal_max_concurrent" in item for item in result.checks_failed)
 
 
 @pytest.mark.asyncio

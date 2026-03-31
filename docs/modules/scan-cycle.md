@@ -220,6 +220,19 @@ Step 10 repeats the same `portfolio_risk.check_new_entry` with the exact planned
 count and includes any same-cycle fills in the portfolio snapshot. This is the binding
 check; Step 4 is a cheap early screen.
 
+### 4.9a Step 4 reversal concurrency view
+The signal gate's reversal cap is fed by a separate typed `open_positions` view:
+- broker-held positions come from `_build_live_portfolio_state(...)`
+- broker-held reversal identity is hydrated from `trades.status='open' AND is_reversal_trade=TRUE`
+  because the broker payload itself does not reliably carry reversal metadata
+- after a reversal signal passes Step 4, scan-cycle appends a lightweight typed
+  `OpenPosition` placeholder to the gate view so later candidates in the same cycle
+  see that accepted reversal immediately
+
+This gate-only view is intentionally separate from the Step 10 exact-size Greek snapshot.
+It exists only to make `reversal_max_concurrent` accurate across restarts and within a
+single scan cycle.
+
 ### 4.10 Whale trade alert timing
 Unusual Whales alerts are sent early in the cycle (before Minervini screening), not after
 execution. This is intentional — the alerts are informational about market activity, not

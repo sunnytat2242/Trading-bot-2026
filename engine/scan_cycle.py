@@ -1536,9 +1536,54 @@ def _classify_local_readiness(
     return "ready", ""
 
 
+def _resolve_live_position_ticker(position: object) -> str:
+    """Return the underlying ticker for a broker position."""
+    identity = broker_identity(position)
+    if identity is not None:
+        return identity.ticker
+    return str(getattr(position, "symbol", "") or "")
+
+
+async def _load_open_reversal_tickers_for_live_positions(
+    live_broker_positions: list,
+) -> set[str]:
+    """Return broker-held underlying tickers that map to open reversal trades in the DB.
+
+    The broker feed does not carry trustworthy reversal metadata, so the scan-cycle
+    gate must hydrate that identity from persisted open trades before enforcing
+    reversal_max_concurrent.
+    """
+    live_tickers = sorted(
+        {
+            ticker
+            for ticker in (
+                _resolve_live_position_ticker(position) for position in live_broker_positions
+            )
+            if ticker
+        }
+    )
+    if not live_tickers:
+        return set()
+
+    rows = await db.fetch(
+        """
+        SELECT DISTINCT i.ticker
+        FROM trades t
+        JOIN instruments i ON i.instrument_id = t.instrument_id
+        WHERE t.status = 'open'
+          AND t.is_reversal_trade = TRUE
+          AND i.ticker = ANY($1::text[])
+        """,
+        live_tickers,
+    )
+    return {str(row["ticker"]) for row in rows if row.get("ticker")}
+
+
 def _build_live_portfolio_state(
     live_broker_positions: list,
     instrument_map: dict[str, dict],
+    *,
+    open_reversal_tickers: set[str] | None = None,
 ) -> tuple[set[str], list[OpenPosition], list[OpenPosition], dict[str, int], float]:
     """Normalize live broker positions into underlying-level portfolio state.
 
@@ -1550,14 +1595,15 @@ def _build_live_portfolio_state(
         portfolio_beta:        sum of absolute betas across underlyings
 
     Both open_positions and portfolio_positions reference the same list object.
-    Broker-sourced positions always have is_reversal_trade=False (no reversal metadata
-    is available from the broker feed; the flag is set by _build_new_option_position).
+    Broker-sourced positions get is_reversal_trade from the DB-backed
+    open_reversal_tickers view because the broker feed itself does not carry
+    trustworthy reversal identity.
     """
+    open_reversal_tickers = open_reversal_tickers or set()
     holdings: dict[str, dict[str, float | str | int]] = {}
 
     for position in live_broker_positions:
-        identity = broker_identity(position)
-        ticker = identity.ticker if identity is not None else position.symbol
+        ticker = _resolve_live_position_ticker(position)
         instrument = instrument_map.get(ticker, {})
         contracts = 1
         try:
@@ -1582,8 +1628,7 @@ def _build_live_portfolio_state(
             gics_sector=str(item["sector"]),
             beta=float(item["beta"]),
             contracts=int(item.get("contracts", 1) or 1),
-            # is_reversal_trade intentionally left False — broker positions carry no
-            # reversal metadata; the flag is only set by _build_new_option_position.
+            is_reversal_trade=str(item["ticker"]) in open_reversal_tickers,
         )
         for item in holdings.values()
     ]
@@ -1597,6 +1642,24 @@ def _build_live_portfolio_state(
         portfolio_positions,
         dict(sector_counts),
         portfolio_beta,
+    )
+
+
+def _build_gate_open_position_from_signal(signal: Signal) -> OpenPosition:
+    """Build the gate-only same-cycle position placeholder for reversal concurrency.
+
+    This view is intentionally lightweight and only exists so later Step 4 gate
+    evaluations can see earlier gate-approved reversal candidates in the same cycle.
+    It is not used for option-book Greeks or execution sizing.
+    """
+    fingerprint = signal.fingerprint or {}
+    return OpenPosition(
+        ticker=signal.ticker,
+        gics_sector=str(fingerprint.get("gics_sector", "") or "Unknown"),
+        beta=float(fingerprint.get("beta", 1.0) or 1.0),
+        contracts=1,
+        asset_class="option" if signal.option_type is not None else "stock",
+        is_reversal_trade=bool(fingerprint.get("is_reversal_trade", False)),
     )
 
 
@@ -3023,13 +3086,28 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
 
     logger.info("Step 4: Running signal gate on all built signals...")
     live_broker_positions = await execution_broker.get_positions()
+    open_reversal_tickers: set[str] = set()
+    if live_broker_positions:
+        try:
+            open_reversal_tickers = await _load_open_reversal_tickers_for_live_positions(
+                live_broker_positions
+            )
+        except Exception as exc:
+            logger.warning(
+                "Failed to hydrate broker-held reversal identity for signal gate: %s",
+                exc,
+            )
     (
         held_tickers,
         open_positions,
         normalized_portfolio_positions,
         sector_counts,
         portfolio_beta,
-    ) = _build_live_portfolio_state(live_broker_positions, instrument_map)
+    ) = _build_live_portfolio_state(
+        live_broker_positions,
+        instrument_map,
+        open_reversal_tickers=open_reversal_tickers,
+    )
     current_live_option_premium = sum(
         _estimate_live_option_premium(position) for position in live_broker_positions
     )
@@ -3050,6 +3128,10 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
         len(live_broker_positions),
         len(held_tickers),
     )
+    # Keep a dedicated Step 4 gate view so reversal_max_concurrent can see both
+    # broker-held reversals and earlier same-cycle gate-approved reversals without
+    # mutating the portfolio-risk snapshots used later in the pipeline.
+    gate_open_positions = list(open_positions)
 
     gate_passed = []
     gate_preflight_option_quote_lookup: dict[str, OptionQuote] = {}
@@ -3089,7 +3171,7 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
             sig,
             bars,
             risk_state,
-            open_positions,
+            gate_open_positions,
             options_policy=options_policy,
             asset_class=gate_asset_class,
             candidate_option_exposure=candidate_option_exposure,
@@ -3117,6 +3199,10 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                     },
                 )
             )
+            if bool(sig.fingerprint and sig.fingerprint.get("is_reversal_trade")):
+                # Step 4 must treat earlier same-cycle reversal approvals as open
+                # for later candidates, even before Step 10 exact-size checks run.
+                gate_open_positions.append(_build_gate_open_position_from_signal(sig))
         else:
             logger.info(f"  BLOCK: {sig.ticker} — {result.checks_failed}")
             gate_blocked_items = scan_summary["gate_blocked"]
