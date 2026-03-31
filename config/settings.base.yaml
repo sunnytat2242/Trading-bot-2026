@@ -305,6 +305,18 @@ freshness_gate:
   call_first_bar_strong_break_distance_min: 0.019 # only very strong first-bar CALL breakouts may use the relaxed path
   call_first_bar_relaxed_volume_ratio_min: 0.4 # relaxed RV floor for those extreme-break CALL setups
 
+# ---- Optional Macro Momentum Thesis Path ----
+# Disabled by default. When enabled, only these allowlisted names may bypass
+# Minervini ambiguity and enter the shared options pipeline as macro momentum
+# setups. This keeps the feature easy to remove and harmless when off.
+macro_momentum:
+  enabled: false
+  tickers: ["SPY", "QQQ", "TSLA", "NVDA"]
+  min_intraday_move_pct: 0.0125
+  min_time_adjusted_relative_volume: 0.75
+  min_price_vs_sma20_pct: 0.0
+  max_candidates_per_cycle: 3
+
 # ---- Whale Engine ----
 # Master switch for all optional whale-flow runtime behavior.
 whale_engine:
@@ -316,6 +328,7 @@ whale_engine:
   alert_flow_limit: 5
   alert_min_total_premium: 250000.0
   alert_min_score: 50
+  alert_max_age_minutes: 60.0
   index_volume_alert_recent_bars: 5
   index_volume_alert_baseline_bars: 30
   index_volume_alert_min_ratio: 3.0

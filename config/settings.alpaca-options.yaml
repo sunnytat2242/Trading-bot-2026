@@ -1,2 +1,13 @@
 broker: alpaca
 trade_mode: options
+
+macro_momentum:
+  tickers:
+    - SPY
+    - QQQ
+    - TSLA
+    - NVDA
+  min_intraday_move_pct: 0.01
+  min_time_adjusted_relative_volume: 0.75
+  min_price_vs_sma20_pct: 0.0
+  max_candidates_per_cycle: 2

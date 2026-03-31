@@ -17,6 +17,7 @@ from config.settings import (
     FreshnessGateConfig,
     IBKRConfig,
     IntradaySessionRegimeConfig,
+    MacroMomentumConfig,
     OptionEVConfig,
     OptionExitExecutionConfig,
     OptionsConfig,
@@ -166,6 +167,22 @@ class TestIntradaySessionRegimeConfigValidation:
             IntradaySessionRegimeConfig(breadth_balance_threshold=1.5)
 
 
+class TestMacroMomentumConfigValidation:
+    def test_valid_defaults(self):
+        config = MacroMomentumConfig()
+        assert config.enabled is False
+        assert "SPY" in config.tickers
+        assert config.min_intraday_move_pct > 0.0
+
+    def test_tickers_are_normalized(self):
+        config = MacroMomentumConfig(tickers=(" spy ", "tsla", "SPY"))
+        assert config.tickers == ("SPY", "TSLA")
+
+    def test_invalid_max_candidates_rejected(self):
+        with pytest.raises(ValidationError):
+            MacroMomentumConfig(max_candidates_per_cycle=0)
+
+
 class TestWhaleFilterConfigValidation:
     def test_valid_defaults(self):
         config = WhaleFilterConfig()
@@ -284,6 +301,7 @@ class TestSettingsSingleton:
         assert config.alert_flow_limit >= 1
         assert config.alert_min_total_premium > 0.0
         assert 0 <= config.alert_min_score <= 100
+        assert config.alert_max_age_minutes >= 0.0
         assert config.index_volume_alert_recent_bars >= 1
         assert config.index_volume_alert_baseline_bars >= 5
         assert config.index_volume_alert_min_ratio > 1.0

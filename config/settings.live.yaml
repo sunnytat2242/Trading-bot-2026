@@ -3,3 +3,6 @@ mode: live
 paper_test_ignore_fomc: false
 paper_test_ignore_kill_switch: false
 paper_test_ignore_close_window: false
+
+macro_momentum:
+  enabled: false

@@ -28,6 +28,6 @@ overrides:
     index_alerts_enabled: true
     watchlist_alerts_enabled: true
     index_volume_alerts_enabled: true
-    alert_min_total_premium: 10000000.0
+    alert_min_total_premium: 3000000.0
     reversal_enabled: true
     reversal_stock_volume_enabled: true

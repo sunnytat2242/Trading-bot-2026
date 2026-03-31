@@ -18,14 +18,27 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 from config.settings import settings
 from core.models import Bar, Timeframe
-from db.connection import db
 from data.normalizer import normalizer
+from db.connection import db
 
 logger = logging.getLogger(__name__)
+
+
+def _coerce_yfinance_row_float(row_data, column: str) -> float | None:
+    """Read a numeric value from a yfinance row, handling Series-shaped cells."""
+    raw_value = row_data[column]
+    if hasattr(raw_value, "iloc"):
+        if len(raw_value) == 0:
+            return None
+        raw_value = raw_value.iloc[0]
+    try:
+        return float(raw_value)
+    except (TypeError, ValueError):
+        return None
 
 
 class HistoricalBackfill:
@@ -52,7 +65,7 @@ class HistoricalBackfill:
                     stored = await normalizer.store_bars(bars)
                     logger.info(f"Backfilled {stored} daily bars for {ticker}")
                     return 1, stored, 0
-                except asyncio.TimeoutError:
+                except TimeoutError:
                     logger.error(
                         "Failed to backfill %s: timed out after %ss",
                         ticker,
@@ -65,7 +78,7 @@ class HistoricalBackfill:
 
         batch_size = max(1, concurrency)
         for start in range(0, len(tickers), batch_size):
-            batch = tickers[start:start + batch_size]
+            batch = tickers[start : start + batch_size]
             results = await asyncio.gather(*(_backfill_one(ticker) for ticker in batch))
             for tickers_done, bars_done, errors_done in results:
                 stats["tickers"] += tickers_done
@@ -100,13 +113,11 @@ class HistoricalBackfill:
         import yfinance as yf
 
         years = settings.data.historical_daily_years
-        end = datetime.now(timezone.utc)
+        end = datetime.now(UTC)
         start = end - timedelta(days=years * 365)
 
         # Look up instrument_id
-        row = await db.fetchrow(
-            "SELECT instrument_id FROM instruments WHERE ticker = $1", ticker
-        )
+        row = await db.fetchrow("SELECT instrument_id FROM instruments WHERE ticker = $1", ticker)
         if not row:
             logger.warning(f"Ticker {ticker} not in instruments table")
             return []
@@ -125,25 +136,31 @@ class HistoricalBackfill:
 
         bars = []
         for idx, row_data in df.iterrows():
-            open_price = float(row_data["Open"])
-            high_price = float(row_data["High"])
-            low_price = float(row_data["Low"])
-            close_price = float(row_data["Close"])
-            volume = float(row_data["Volume"])
-            if not all(math.isfinite(v) for v in (open_price, high_price, low_price, close_price, volume)):
+            open_price = _coerce_yfinance_row_float(row_data, "Open")
+            high_price = _coerce_yfinance_row_float(row_data, "High")
+            low_price = _coerce_yfinance_row_float(row_data, "Low")
+            close_price = _coerce_yfinance_row_float(row_data, "Close")
+            volume = _coerce_yfinance_row_float(row_data, "Volume")
+            if any(v is None for v in (open_price, high_price, low_price, close_price, volume)):
                 continue
-            bars.append(Bar(
-                instrument_id=instrument_id,
-                ticker=ticker,
-                timeframe=Timeframe.D1,
-                bar_time=idx.to_pydatetime().replace(tzinfo=timezone.utc),
-                open=open_price,
-                high=high_price,
-                low=low_price,
-                close=close_price,
-                volume=int(volume),
-                source="yfinance",
-            ))
+            if not all(
+                math.isfinite(v) for v in (open_price, high_price, low_price, close_price, volume)
+            ):
+                continue
+            bars.append(
+                Bar(
+                    instrument_id=instrument_id,
+                    ticker=ticker,
+                    timeframe=Timeframe.D1,
+                    bar_time=idx.to_pydatetime().replace(tzinfo=UTC),
+                    open=open_price,
+                    high=high_price,
+                    low=low_price,
+                    close=close_price,
+                    volume=int(volume),
+                    source="yfinance",
+                )
+            )
         return bars
 
     async def run_data_quality_checks(self, tickers: list[str]) -> dict:
@@ -168,9 +185,7 @@ async def main():
     await db.init()
 
     # Get watchlist tickers
-    rows = await db.fetch(
-        "SELECT ticker FROM instruments WHERE in_watchlist = true"
-    )
+    rows = await db.fetch("SELECT ticker FROM instruments WHERE in_watchlist = true")
     tickers = [r["ticker"] for r in rows]
 
     if not tickers:
@@ -189,7 +204,7 @@ async def main():
     logger.info(f"Intraday backfill: {intraday_stats}")
 
     # IV surface for top tickers
-    iv_tickers = tickers[:settings.data.iv_surface_tickers]
+    iv_tickers = tickers[: settings.data.iv_surface_tickers]
     iv_stats = await backfill.backfill_iv_surface(iv_tickers)
     logger.info(f"IV surface backfill: {iv_stats}")
 

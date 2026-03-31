@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from statistics import median
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -138,6 +138,10 @@ def _format_et_timestamp(value: Any) -> str:
     if parsed is None:
         return "unknown"
     return parsed.astimezone(ET).strftime("%Y-%m-%d %H:%M:%S ET")
+
+
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
 
 
 def _market_session_label(session_code: Any) -> str:
@@ -374,6 +378,23 @@ class WhaleEngine:
             None,
         )
         return _format_et_timestamp(raw_value)
+
+    def _resolve_alert_placed_at_dt(self, row: dict[str, Any]) -> datetime | None:
+        raw_value = next(
+            (
+                row.get(key)
+                for key in (
+                    "timestamp",
+                    "occurred_at",
+                    "created_at",
+                    "executed_at",
+                    "trade_time",
+                )
+                if row.get(key) not in {None, ""}
+            ),
+            None,
+        )
+        return _parse_alert_timestamp(raw_value)
 
     def _score_unusual_trade_alert(self, row: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         total_premium = _coerce_float(row.get("total_premium")) or 0.0
@@ -638,10 +659,17 @@ class WhaleEngine:
         per_ticker_limit = int(settings.whale_engine.alert_flow_limit)
         global_limit = min(200, max(per_ticker_limit, per_ticker_limit * len(all_targets)))
         min_premium = float(settings.whale_engine.alert_min_total_premium)
+        max_age_minutes = float(settings.whale_engine.alert_max_age_minutes)
+        max_alert_age = timedelta(minutes=max_age_minutes) if max_age_minutes > 0 else None
+        now = _utc_now()
+        newer_than = None
+        if max_alert_age is not None:
+            newer_than = (now - max_alert_age).isoformat().replace("+00:00", "Z")
         rows = await unusual_whales.get_flow_alerts(
             None,
             limit=global_limit,
             min_premium=min_premium,
+            newer_than=newer_than,
         )
         alerts: list[WhaleTradeAlert] = []
         min_score = int(settings.whale_engine.alert_min_score)
@@ -649,13 +677,32 @@ class WhaleEngine:
             return []
 
         grouped_rows: dict[str, list[dict[str, Any]]] = {}
+        stale_rows_filtered = 0
+        undated_rows_filtered = 0
         for row in rows:
             if not isinstance(row, dict):
                 continue
             ticker = str(row.get("ticker") or row.get("ticker_symbol") or "").strip().upper()
             if not ticker or ticker not in all_targets:
                 continue
+            if max_alert_age is not None:
+                placed_at_dt = self._resolve_alert_placed_at_dt(row)
+                if placed_at_dt is None:
+                    undated_rows_filtered += 1
+                    continue
+                if now - placed_at_dt > max_alert_age:
+                    stale_rows_filtered += 1
+                    continue
             grouped_rows.setdefault(ticker, []).append(row)
+
+        if stale_rows_filtered or undated_rows_filtered:
+            logger.info(
+                "UW unusual flow recency filter dropped %s stale and %s undated rows "
+                "(max_age=%sm)",
+                stale_rows_filtered,
+                undated_rows_filtered,
+                int(round(max_age_minutes)),
+            )
 
         for ticker, ticker_rows in grouped_rows.items():
             category = "index" if ticker in index_targets else "watchlist"

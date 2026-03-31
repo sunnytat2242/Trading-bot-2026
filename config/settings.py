@@ -408,6 +408,7 @@ class WhaleEngineConfig(BaseModel):
     alert_flow_limit: int = Field(default=5, ge=1, le=50)
     alert_min_total_premium: float = Field(default=250_000.0, gt=0.0)
     alert_min_score: int = Field(default=50, ge=0, le=100)
+    alert_max_age_minutes: float = Field(default=60.0, ge=0.0, le=1440.0)
     index_volume_alert_recent_bars: int = Field(default=5, ge=1, le=30)
     index_volume_alert_baseline_bars: int = Field(default=30, ge=5, le=2500)
     index_volume_alert_min_ratio: float = Field(default=3.0, gt=1.0, le=50.0)
@@ -554,6 +555,36 @@ class FreshnessGateConfig(BaseModel):
     call_first_bar_relaxed_volume_ratio_min: float = Field(default=0.4, gt=0.0, le=10.0)
 
     model_config = {"frozen": False}
+
+
+class MacroMomentumConfig(BaseModel):
+    """Optional macro/high-beta momentum thesis path for options scans.
+
+    Disabled by default so the canonical Minervini flow remains unchanged until
+    explicitly enabled. When enabled, only allowlisted tickers are eligible and
+    they still rejoin the normal freshness → whale → AI → sizing pipeline.
+    """
+
+    enabled: bool = False
+    tickers: tuple[str, ...] = ("SPY", "QQQ", "TSLA", "NVDA")
+    min_intraday_move_pct: float = Field(default=0.0125, ge=0.0, le=0.10)
+    min_time_adjusted_relative_volume: float = Field(default=0.75, ge=0.0, le=10.0)
+    min_price_vs_sma20_pct: float = Field(default=0.0, ge=0.0, le=0.10)
+    max_candidates_per_cycle: int = Field(default=3, ge=1, le=20)
+
+    model_config = {"frozen": False}
+
+    @model_validator(mode="after")
+    def normalize_tickers(self):
+        normalized = tuple(
+            dict.fromkeys(
+                str(ticker or "").strip().upper()
+                for ticker in self.tickers
+                if str(ticker or "").strip()
+            )
+        )
+        self.tickers = normalized
+        return self
 
 
 class WhaleFilterConfig(BaseModel):
@@ -779,6 +810,7 @@ class Settings:
         self.profit_taking = ProfitTakingConfig(**raw.get("profit_taking", {}))
         self.reversal = ReversalConfig(**raw.get("reversal", {}))
         self.freshness_gate = FreshnessGateConfig(**raw.get("freshness_gate", {}))
+        self.macro_momentum = MacroMomentumConfig(**raw.get("macro_momentum", {}))
         self.whale_filter = WhaleFilterConfig(**raw.get("whale_filter", {}))
         self.intraday_session_regime = IntradaySessionRegimeConfig(
             **raw.get("intraday_session_regime", {})
@@ -827,6 +859,7 @@ class Settings:
             ("profit_taking", self.profit_taking),
             ("reversal", self.reversal),
             ("freshness_gate", self.freshness_gate),
+            ("macro_momentum", self.macro_momentum),
             ("whale_filter", self.whale_filter),
             ("intraday_session_regime", self.intraday_session_regime),
             ("sizing_cascade", self.sizing_cascade),

@@ -61,7 +61,8 @@ class AIVerdictResult:
 
 _SYSTEM_PROMPT = (
     "You are a risk manager at a prop trading desk. "
-    "The system has already run mechanical filters: Minervini stage analysis, "
+    "The system has already run mechanical filters: Minervini stage analysis "
+    "or an explicitly configured macro-momentum setup analysis, "
     "ATR-based sizing, a 9-check signal gate, and a macro regime check. "
     "Your job is a final sanity check — VETO trades with a clear flaw, not "
     "find reasons to approve marginally valid ones. "
@@ -267,9 +268,15 @@ def _format_setup_context(trade_context: dict[str, Any] | None) -> str:
 
     setup = trade_context.get("setup", "")
     if setup:
-        lines.append(
-            f"  Setup Type: {'Minervini Stage 2 (bullish)' if setup == 'stage2' else 'Minervini Stage 4 (bearish)'}"
-        )
+        if setup == "stage2":
+            setup_label = "Minervini Stage 2 (bullish)"
+        elif setup == "stage4":
+            setup_label = "Minervini Stage 4 (bearish)"
+        elif setup == "macro_momentum":
+            setup_label = "Macro momentum"
+        else:
+            setup_label = str(setup).replace("_", " ").title()
+        lines.append(f"  Setup Type: {setup_label}")
 
     confirming = trade_context.get("confirming_indicators", [])
     if confirming:

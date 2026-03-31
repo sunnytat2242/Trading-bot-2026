@@ -60,6 +60,32 @@ async def test_unusual_whales_client_returns_none_when_disabled(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_unusual_whales_client_passes_flow_alert_recency_params(monkeypatch):
+    client = UnusualWhalesClient()
+    request_mock = AsyncMock(return_value={"data": []})
+    monkeypatch.setattr(client, "_rate_limited_get", request_mock)
+
+    await client.get_flow_alerts(
+        "TSLA",
+        limit=10,
+        min_premium=1_000_000.0,
+        newer_than="2026-03-30T18:30:00Z",
+        older_than="2026-03-30T19:00:00Z",
+    )
+
+    request_mock.assert_awaited_once_with(
+        "/option-trades/flow-alerts",
+        {
+            "limit": 10,
+            "ticker_symbol": "TSLA",
+            "min_premium": 1_000_000.0,
+            "newer_than": "2026-03-30T18:30:00Z",
+            "older_than": "2026-03-30T19:00:00Z",
+        },
+    )
+
+
+@pytest.mark.asyncio
 async def test_unusual_whales_client_derives_whale_fields(monkeypatch):
     import services.unusual_whales_client as uw
 

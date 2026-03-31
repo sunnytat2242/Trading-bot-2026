@@ -376,6 +376,8 @@ class UnusualWhalesClient:
         *,
         limit: int = 25,
         min_premium: float | None = None,
+        newer_than: str | None = None,
+        older_than: str | None = None,
     ) -> list[dict[str, Any]]:
         params: dict[str, Any] = {
             "limit": max(1, min(limit, 200)),
@@ -384,6 +386,10 @@ class UnusualWhalesClient:
             params["ticker_symbol"] = ticker
         if min_premium is not None and min_premium > 0:
             params["min_premium"] = min_premium
+        if newer_than:
+            params["newer_than"] = str(newer_than)
+        if older_than:
+            params["older_than"] = str(older_than)
 
         payload = await self._rate_limited_get(
             "/option-trades/flow-alerts",

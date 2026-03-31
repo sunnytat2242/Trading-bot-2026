@@ -661,12 +661,65 @@ async def test_whale_engine_alert_message_uses_trade_timestamp(monkeypatch):
         alert_flow_limit=3,
         alert_min_total_premium=10_000_000.0,
         alert_min_score=0,
+        alert_max_age_minutes=0.0,
     ):
         alerts = await whale_engine.collect_unusual_trade_alerts(watchlist_tickers=["AAPL"])
 
     assert len(alerts) == 1
     assert alerts[0].placed_at == "2026-03-29 09:31:45 ET"
     assert "Placed: 2026-03-29 09:31:45 ET" in alerts[0].message
+
+
+@pytest.mark.asyncio
+async def test_whale_engine_filters_stale_trade_alerts_before_grouping(monkeypatch):
+    monkeypatch.setattr(settings.unusual_whales, "enabled", True)
+    flow_mock = AsyncMock(
+        return_value=[
+            {
+                "ticker": "TSLA",
+                "type": "call",
+                "timestamp": "2026-03-06T17:50:47Z",
+                "total_premium": 10_452_190.0,
+                "total_ask_side_prem": 10_452_190.0,
+                "total_bid_side_prem": 0.0,
+                "volume_oi_ratio": 7.6,
+                "all_opening_trades": False,
+            },
+            {
+                "ticker": "TSLA",
+                "type": "call",
+                "timestamp": "2026-03-30T18:50:47Z",
+                "total_premium": 10_200_000.0,
+                "total_ask_side_prem": 10_200_000.0,
+                "total_bid_side_prem": 0.0,
+                "volume_oi_ratio": 2.0,
+                "all_opening_trades": True,
+            },
+        ]
+    )
+    monkeypatch.setattr("engine.whale_engine.unusual_whales.get_flow_alerts", flow_mock)
+    monkeypatch.setattr(
+        "engine.whale_engine._utc_now",
+        lambda: datetime(2026, 3, 30, 19, 34, 35, tzinfo=UTC),
+    )
+
+    with _temporary_whale_reversal_settings(
+        enabled=True,
+        alerts_enabled=True,
+        index_alerts_enabled=False,
+        watchlist_alerts_enabled=True,
+        alert_flow_limit=3,
+        alert_min_total_premium=10_000_000.0,
+        alert_min_score=0,
+        alert_max_age_minutes=60.0,
+    ):
+        alerts = await whale_engine.collect_unusual_trade_alerts(watchlist_tickers=["TSLA"])
+
+    assert len(alerts) == 1
+    assert alerts[0].ticker == "TSLA"
+    assert alerts[0].total_premium == 10_200_000.0
+    assert alerts[0].placed_at == "2026-03-30 14:50:47 ET"
+    assert "Opening: yes" in alerts[0].message
 
 
 @pytest.mark.asyncio
@@ -694,6 +747,7 @@ async def test_whale_engine_uses_single_marketwide_call_for_index_and_watchlist_
             {
                 "ticker": "SPY",
                 "type": "call",
+                "timestamp": "2026-03-30T18:20:00Z",
                 "total_premium": 12_000_000.0,
                 "total_ask_side_prem": 11_000_000.0,
                 "total_bid_side_prem": 1_000_000.0,
@@ -703,6 +757,7 @@ async def test_whale_engine_uses_single_marketwide_call_for_index_and_watchlist_
             {
                 "ticker": "NVDA",
                 "type": "put",
+                "timestamp": "2026-03-30T18:25:00Z",
                 "total_premium": 14_000_000.0,
                 "total_ask_side_prem": 13_000_000.0,
                 "total_bid_side_prem": 1_000_000.0,
@@ -712,6 +767,10 @@ async def test_whale_engine_uses_single_marketwide_call_for_index_and_watchlist_
         ]
     )
     monkeypatch.setattr("engine.whale_engine.unusual_whales.get_flow_alerts", flow_mock)
+    monkeypatch.setattr(
+        "engine.whale_engine._utc_now",
+        lambda: datetime(2026, 3, 30, 18, 30, 0, tzinfo=UTC),
+    )
 
     with _temporary_whale_reversal_settings(
         enabled=True,
@@ -731,6 +790,7 @@ async def test_whale_engine_uses_single_marketwide_call_for_index_and_watchlist_
     _, kwargs = flow_mock.await_args
     assert kwargs["limit"] == 25
     assert kwargs["min_premium"] == 10_000_000.0
+    assert kwargs["newer_than"] == "2026-03-30T17:30:00Z"
 
 
 @pytest.mark.asyncio
@@ -741,6 +801,7 @@ async def test_whale_engine_groups_marketwide_rows_by_ticker_before_alerting(mon
             {
                 "ticker": "META",
                 "type": "call",
+                "timestamp": "2026-03-30T18:20:00Z",
                 "total_premium": 11_000_000.0,
                 "total_ask_side_prem": 10_000_000.0,
                 "total_bid_side_prem": 1_000_000.0,
@@ -748,6 +809,7 @@ async def test_whale_engine_groups_marketwide_rows_by_ticker_before_alerting(mon
             {
                 "ticker": "META",
                 "type": "call",
+                "timestamp": "2026-03-30T18:22:00Z",
                 "total_premium": 16_000_000.0,
                 "total_ask_side_prem": 15_000_000.0,
                 "total_bid_side_prem": 1_000_000.0,
@@ -755,6 +817,7 @@ async def test_whale_engine_groups_marketwide_rows_by_ticker_before_alerting(mon
             {
                 "ticker": "QQQ",
                 "type": "put",
+                "timestamp": "2026-03-30T18:24:00Z",
                 "total_premium": 13_000_000.0,
                 "total_ask_side_prem": 12_000_000.0,
                 "total_bid_side_prem": 1_000_000.0,
@@ -762,6 +825,10 @@ async def test_whale_engine_groups_marketwide_rows_by_ticker_before_alerting(mon
         ]
     )
     monkeypatch.setattr("engine.whale_engine.unusual_whales.get_flow_alerts", flow_mock)
+    monkeypatch.setattr(
+        "engine.whale_engine._utc_now",
+        lambda: datetime(2026, 3, 30, 18, 30, 0, tzinfo=UTC),
+    )
 
     with _temporary_whale_reversal_settings(
         enabled=True,

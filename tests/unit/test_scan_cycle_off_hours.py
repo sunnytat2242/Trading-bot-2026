@@ -9,10 +9,11 @@ from unittest.mock import AsyncMock, Mock, patch
 import pytest
 
 from config.settings import settings
-from core.models import Direction, OptionType, Regime, RiskState, Signal
+from core.models import Bar, Direction, OptionType, Regime, RiskState, Signal, Timeframe
 from engine.scan_cycle import (
     ScanCycleDependencies,
     _apply_freshness_live_data_overrides,
+    _evaluate_macro_momentum_thesis,
     _format_reversal_status_line,
     _record_mega_cap_same_bar_override_pass_if_needed,
     run_full_scan_cycle,
@@ -121,6 +122,27 @@ def _make_option_quote(**overrides) -> SimpleNamespace:
     return SimpleNamespace(**defaults)
 
 
+def _make_macro_bars(ticker: str = "SPY", count: int = 40) -> list[Bar]:
+    start = datetime.now(UTC) - timedelta(days=count)
+    bars: list[Bar] = []
+    for index in range(count):
+        close = 100.0 + index
+        bars.append(
+            Bar(
+                instrument_id=1,
+                ticker=ticker,
+                timeframe=Timeframe.D1,
+                bar_time=start + timedelta(days=index),
+                open=close - 1.0,
+                high=close + 1.0,
+                low=close - 2.0,
+                close=close,
+                volume=1_000_000,
+            )
+        )
+    return bars
+
+
 def test_record_mega_cap_same_bar_override_pass_if_needed(monkeypatch):
     captured: dict = {}
 
@@ -150,6 +172,101 @@ def test_record_mega_cap_same_bar_override_pass_if_needed(monkeypatch):
     assert captured["setup_type"] == "impulse"
     assert captured["adjusted_relative_volume"] == pytest.approx(1.95)
     assert captured["break_distance_actual"] == pytest.approx(0.025)
+
+
+def test_evaluate_macro_momentum_thesis_matches_bullish_call_setup():
+    original_enabled = settings.macro_momentum.enabled
+    original_tickers = settings.macro_momentum.tickers
+    try:
+        settings.macro_momentum.enabled = True
+        settings.macro_momentum.tickers = ("SPY",)
+        result = _evaluate_macro_momentum_thesis(
+            ticker="SPY",
+            bars=_make_macro_bars("SPY"),
+            snap={"last": 140.5, "volume": 1_200_000},
+            now_et=datetime(2026, 3, 30, 12, 30, tzinfo=UTC),
+        )
+    finally:
+        settings.macro_momentum.enabled = original_enabled
+        settings.macro_momentum.tickers = original_tickers
+
+    assert result is not None
+    assert result["matched"] is True
+    assert result["option_type"] == OptionType.CALL
+    assert result["thesis_direction"] == Direction.LONG
+
+
+def test_evaluate_macro_momentum_thesis_reports_low_relative_volume_rejection():
+    original_enabled = settings.macro_momentum.enabled
+    original_tickers = settings.macro_momentum.tickers
+    try:
+        settings.macro_momentum.enabled = True
+        settings.macro_momentum.tickers = ("SPY",)
+        result = _evaluate_macro_momentum_thesis(
+            ticker="SPY",
+            bars=_make_macro_bars("SPY"),
+            snap={"last": 140.5, "volume": 100_000},
+            now_et=None,
+        )
+    finally:
+        settings.macro_momentum.enabled = original_enabled
+        settings.macro_momentum.tickers = original_tickers
+
+    assert result is not None
+    assert result["matched"] is False
+    assert result["primary_reason"] == "low_relative_volume"
+    assert "rv=" in str(result["reason"])
+
+
+def test_evaluate_macro_momentum_thesis_uses_snapshot_prev_close_for_intraday_move():
+    original_enabled = settings.macro_momentum.enabled
+    original_tickers = settings.macro_momentum.tickers
+    try:
+        settings.macro_momentum.enabled = True
+        settings.macro_momentum.tickers = ("TSLA",)
+        bars = _make_macro_bars("TSLA")
+        bars[-1].close = 140.50
+        bars[-1].volume = 250_000
+        result = _evaluate_macro_momentum_thesis(
+            ticker="TSLA",
+            bars=bars,
+            snap={"last": 140.50, "prev_close": 138.00, "volume": 1_200_000},
+            now_et=datetime(2026, 3, 30, 12, 30, tzinfo=UTC),
+        )
+    finally:
+        settings.macro_momentum.enabled = original_enabled
+        settings.macro_momentum.tickers = original_tickers
+
+    assert result is not None
+    assert result["matched"] is True
+    assert result["intraday_chg"] == pytest.approx((140.50 / 138.00) - 1.0)
+    assert result["option_type"] == OptionType.CALL
+
+
+def test_evaluate_macro_momentum_thesis_excludes_in_progress_daily_bar_from_baseline():
+    original_enabled = settings.macro_momentum.enabled
+    original_tickers = settings.macro_momentum.tickers
+    try:
+        settings.macro_momentum.enabled = True
+        settings.macro_momentum.tickers = ("TSLA",)
+        bars = _make_macro_bars("TSLA")
+        bars[-1].bar_time = datetime(2026, 3, 30, 4, 0, tzinfo=UTC)
+        bars[-1].close = 140.50
+        bars[-1].volume = 100_000
+        result = _evaluate_macro_momentum_thesis(
+            ticker="TSLA",
+            bars=bars,
+            snap={"last": 140.50, "volume": 1_200_000},
+            now_et=datetime(2026, 3, 30, 12, 30, tzinfo=UTC),
+        )
+    finally:
+        settings.macro_momentum.enabled = original_enabled
+        settings.macro_momentum.tickers = original_tickers
+
+    assert result is not None
+    assert result["matched"] is True
+    assert result["intraday_chg"] == pytest.approx((140.50 / 138.00) - 1.0)
+    assert result["option_type"] == OptionType.CALL
 
 
 @pytest.mark.asyncio
