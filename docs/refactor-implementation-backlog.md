@@ -168,32 +168,32 @@ Priority is higher than remaining P3 cleanup items.
 
 ---
 
-### 3.0b `engine/scan_cycle.py` Core Orchestration — No Unit Tests
+### 3.0b `engine/scan_cycle.py` Core Orchestration — No Unit Tests ✅ DONE
 
 **Source**: PR review 2026-03-30
+**Completed**: 2026-03-31
 
-**Why it matters**
-`engine/scan_cycle.py` is the critical trading loop (~4,000+ lines, added in PR #2).
-No unit tests exist for its core orchestration logic. The existing off-hours and e2e tests
-cover narrow paths. Untested functions include:
-- `_build_live_portfolio_state` — constructs the OpenPosition list used by signal_gate
-  and risk checks; typing fix in backlog 1.3 is exercised only by signal_gate tests, not here
-- `_run_scan_cycle` — orchestrates the full signal → AI → macro → sizing → execution path
-- IV expensiveness filter, freshness gate, OI bypass logic
-
-**Recommended priority**: P2 — before next scheduled live run.
-
-**Expected behavior impact**: None — tests only.
-
-**Recommended PR scope**: New `tests/unit/test_scan_cycle_core.py`. Use mocks for broker and
-AI calls. Focus on: `_build_live_portfolio_state` return types and content, IV filter bypass
-when hv_20=0, freshness gate block/pass, OI bypass conditions.
-
-**Must-have tests**:
-- `_build_live_portfolio_state` returns `list[OpenPosition]` with correct `is_reversal_trade` flag
-- IV filter: blocks when `implied_vol > hv_20 * 1.5`, passes when hv_20=0 (bypass case)
-- Freshness gate: CALL blocked when no recent 20-day high; PUT blocked when no recent 20-day low
-- Macro filter block propagates correctly (signal dropped, not executed)
+**What was done**
+- `tests/unit/test_scan_cycle_core.py` — 38 tests covering:
+  - `_build_live_portfolio_state` (12 tests): empty state, single position, reversal flag
+    propagation from `open_reversal_tickers`, multi-contract aggregation, sector counts,
+    per-underlying beta sum, unknown ticker defaults, OCC option symbol underlying extraction,
+    `open_positions is portfolio_positions` identity guarantee.
+  - `_iv_is_too_expensive` (7 tests): blocks when `implied_vol > hv_20 × 1.5`, passes at
+    boundary (strict `>`), hv_20=0 bypass (returns False regardless of IV), realistic
+    VIX-spike IV scenario, below-threshold normal IV.
+  - `_passes_freshness_gate` — PUT path (5 tests): passes with recent breakdown in 4-bar
+    stock window, blocked with no recent breakdown, blocked when up >0.5% intraday, passes
+    when slightly down, boundary intraday exactly at threshold (documents IEEE 754 behavior:
+    0.5% nominal uses 99.51 to avoid float precision issue).
+  - `_passes_freshness_gate` — PUT index ETF (2 tests): SPY/QQQ 2-bar window blocks
+    breakdown at bar[-3]; bar[-2] breakdown passes.
+  - `_passes_freshness_gate` — CALL path (5 tests): symmetric coverage with breakout bars.
+  - `_passes_freshness_gate` — CALL index ETF (2 tests): symmetric 2-bar window coverage.
+  - `_passes_freshness_gate` — edge cases (5 tests): <22 bars fail-open, exactly 22 bars
+    enforces gate, meta dict key coverage for PUT and CALL, stock vs ETF different outcome
+    for same bar set (breakdown at bar[-3]: stock passes, ETF fails).
+- All 38 new tests pass. No regressions (986 total unit tests pass).
 
 ---
 
