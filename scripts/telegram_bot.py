@@ -25,7 +25,7 @@ import csv
 import logging
 import math
 import sys
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 from telegram import Update
@@ -76,6 +76,7 @@ ALLOWED_CHAT_ID = int(settings.telegram.chat_id) if settings.telegram.chat_id el
 # Helpers
 # ================================================================
 
+
 async def load_bars(instrument_id: int, ticker: str) -> list[Bar]:
     """Load daily bars from DB, skipping NaN rows."""
     rows = await db.fetch(
@@ -90,15 +91,29 @@ async def load_bars(instrument_id: int, ticker: str) -> list[Bar]:
     bars = []
     for row in rows:
         try:
-            o, h, l, c = float(row["open"]), float(row["high"]), float(row["low"]), float(row["close"])
-            if any(math.isnan(x) for x in (o, h, l, c)):
+            o, h, lo, c = (
+                float(row["open"]),
+                float(row["high"]),
+                float(row["low"]),
+                float(row["close"]),
+            )
+            if any(math.isnan(x) for x in (o, h, lo, c)):
                 continue
             v = row["volume"]
             vol = int(v) if v is not None and not math.isnan(v) else 0
-            bars.append(Bar(
-                instrument_id=instrument_id, ticker=ticker, timeframe=Timeframe.D1,
-                bar_time=row["bar_time"], open=o, high=h, low=l, close=c, volume=vol,
-            ))
+            bars.append(
+                Bar(
+                    instrument_id=instrument_id,
+                    ticker=ticker,
+                    timeframe=Timeframe.D1,
+                    bar_time=row["bar_time"],
+                    open=o,
+                    high=h,
+                    low=lo,
+                    close=c,
+                    volume=vol,
+                )
+            )
         except (ValueError, TypeError):
             continue
     return bars
@@ -121,19 +136,35 @@ def fetch_bars_yfinance(ticker: str) -> list[Bar]:
     for dt, row in df.iterrows():
         try:
             # yfinance returns MultiIndex columns with ticker
-            o = float(row[("Open", ticker)] if isinstance(row.index, pd.MultiIndex) else row["Open"])
-            h = float(row[("High", ticker)] if isinstance(row.index, pd.MultiIndex) else row["High"])
-            l = float(row[("Low", ticker)] if isinstance(row.index, pd.MultiIndex) else row["Low"])
-            c = float(row[("Close", ticker)] if isinstance(row.index, pd.MultiIndex) else row["Close"])
-            v_raw = row[("Volume", ticker)] if isinstance(row.index, pd.MultiIndex) else row["Volume"]
+            o = float(
+                row[("Open", ticker)] if isinstance(row.index, pd.MultiIndex) else row["Open"]
+            )
+            h = float(
+                row[("High", ticker)] if isinstance(row.index, pd.MultiIndex) else row["High"]
+            )
+            lo = float(row[("Low", ticker)] if isinstance(row.index, pd.MultiIndex) else row["Low"])
+            c = float(
+                row[("Close", ticker)] if isinstance(row.index, pd.MultiIndex) else row["Close"]
+            )
+            v_raw = (
+                row[("Volume", ticker)] if isinstance(row.index, pd.MultiIndex) else row["Volume"]
+            )
             v = int(v_raw) if not math.isnan(v_raw) else 0
-            if any(math.isnan(x) for x in (o, h, l, c)):
+            if any(math.isnan(x) for x in (o, h, lo, c)):
                 continue
-            bars.append(Bar(
-                instrument_id=0, ticker=ticker, timeframe=Timeframe.D1,
-                bar_time=dt.to_pydatetime().replace(tzinfo=timezone.utc),
-                open=o, high=h, low=l, close=c, volume=v,
-            ))
+            bars.append(
+                Bar(
+                    instrument_id=0,
+                    ticker=ticker,
+                    timeframe=Timeframe.D1,
+                    bar_time=dt.to_pydatetime().replace(tzinfo=UTC),
+                    open=o,
+                    high=h,
+                    low=lo,
+                    close=c,
+                    volume=v,
+                )
+            )
         except (ValueError, TypeError, KeyError):
             continue
     return bars
@@ -150,7 +181,7 @@ def esc(text: str) -> str:
 
 # Pricing per 1M tokens (USD) — updated March 2026
 # AI cost tracking — shared module
-from core.ai_budget import MODEL_PRICING, compute_cost, get_daily_cost, check_daily_budget, log_api_usage
+from core.ai_budget import check_daily_budget, get_daily_cost, log_api_usage
 
 
 def fetch_fundamentals(ticker: str) -> dict:
@@ -206,17 +237,23 @@ async def ai_analyze(
             if v is not None:
                 if isinstance(v, float) and abs(v) < 1:
                     fund_lines.append(f"  {k}: {v:.2%}")
-                elif isinstance(v, (int, float)):
+                elif isinstance(v, int | float):
                     fund_lines.append(f"  {k}: {v:,.2f}")
                 else:
                     fund_lines.append(f"  {k}: {v}")
         fund_text = "\n".join(fund_lines) if fund_lines else "  No fundamentals available"
 
-        news_text = "\n".join(f"  - {h}" for h in news_headlines[:5]) if news_headlines else "  No recent news"
+        news_text = (
+            "\n".join(f"  - {h}" for h in news_headlines[:5])
+            if news_headlines
+            else "  No recent news"
+        )
 
         sentiment_label = (
-            "Bullish" if sentiment_score > 0.3
-            else "Bearish" if sentiment_score < -0.3
+            "Bullish"
+            if sentiment_score > 0.3
+            else "Bearish"
+            if sentiment_score < -0.3
             else "Neutral"
         )
 
@@ -225,12 +262,22 @@ async def ai_analyze(
         if analyst_consensus and any(v for v in analyst_consensus.values()):
             a = analyst_consensus
             analyst_lines = []
-            total_recs = a.get("strong_buy", 0) + a.get("buy", 0) + a.get("hold", 0) + a.get("sell", 0) + a.get("strong_sell", 0)
+            total_recs = (
+                a.get("strong_buy", 0)
+                + a.get("buy", 0)
+                + a.get("hold", 0)
+                + a.get("sell", 0)
+                + a.get("strong_sell", 0)
+            )
             if total_recs > 0:
-                analyst_lines.append(f"  Ratings ({total_recs} analysts): Strong Buy {a.get('strong_buy', 0)} | Buy {a.get('buy', 0)} | Hold {a.get('hold', 0)} | Sell {a.get('sell', 0)} | Strong Sell {a.get('strong_sell', 0)}")
+                analyst_lines.append(
+                    f"  Ratings ({total_recs} analysts): Strong Buy {a.get('strong_buy', 0)} | Buy {a.get('buy', 0)} | Hold {a.get('hold', 0)} | Sell {a.get('sell', 0)} | Strong Sell {a.get('strong_sell', 0)}"
+                )
             if a.get("target_mean", 0) > 0:
                 upside = ((a["target_mean"] - price) / price) * 100
-                analyst_lines.append(f"  Price Target: ${a['target_low']:.0f} — ${a['target_mean']:.0f} — ${a['target_high']:.0f} (upside: {upside:+.1f}%)")
+                analyst_lines.append(
+                    f"  Price Target: ${a['target_low']:.0f} — ${a['target_mean']:.0f} — ${a['target_high']:.0f} (upside: {upside:+.1f}%)"
+                )
             analyst_text = "\n".join(analyst_lines) if analyst_lines else analyst_text
 
         # Build earnings section
@@ -238,7 +285,11 @@ async def ai_analyze(
         if earnings_calendar:
             earn_lines = []
             for e in earnings_calendar[:3]:
-                est = f"EPS est: ${e['eps_estimate']:.2f}" if e.get("eps_estimate") else "EPS est: N/A"
+                est = (
+                    f"EPS est: ${e['eps_estimate']:.2f}"
+                    if e.get("eps_estimate")
+                    else "EPS est: N/A"
+                )
                 earn_lines.append(f"  {e.get('date', '?')} ({e.get('quarter', '?')}) — {est}")
             earnings_text = "\n".join(earn_lines)
 
@@ -247,7 +298,13 @@ async def ai_analyze(
         if company_profile and company_profile.get("name"):
             p = company_profile
             mcap = p.get("market_cap", 0)
-            mcap_str = f"${mcap / 1e9:.1f}B" if mcap >= 1e9 else f"${mcap / 1e6:.0f}M" if mcap >= 1e6 else "N/A"
+            mcap_str = (
+                f"${mcap / 1e9:.1f}B"
+                if mcap >= 1e9
+                else f"${mcap / 1e6:.0f}M"
+                if mcap >= 1e6
+                else "N/A"
+            )
             profile_text = f"\nCOMPANY: {p.get('name', ticker)} | Sector: {p.get('sector', 'N/A')} | Market Cap: {mcap_str} | Exchange: {p.get('exchange', 'N/A')}\n"
 
         prompt = f"""You are a senior equity/options analyst. Analyze {ticker} at ${price:.2f} using ALL the data below.
@@ -323,8 +380,15 @@ async def log_bot_message(
                 ai_model, input_tokens, output_tokens, cost_usd,
                 polygon_data, finnhub_data, technical_data)
                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)""",
-            chat_id, command, ticker, direction, message_text[:10000],
-            ai_model, input_tokens, output_tokens, cost_usd,
+            chat_id,
+            command,
+            ticker,
+            direction,
+            message_text[:10000],
+            ai_model,
+            input_tokens,
+            output_tokens,
+            cost_usd,
             _json.dumps(polygon_data) if polygon_data else None,
             _json.dumps(finnhub_data) if finnhub_data else None,
             _json.dumps(technical_data) if technical_data else None,
@@ -362,6 +426,7 @@ def auth_check(update: Update) -> bool:
 # Command handlers
 # ================================================================
 
+
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not auth_check(update):
         return
@@ -387,8 +452,12 @@ async def _load_current_regime() -> tuple[Regime, float]:
     vix_values: list[float] = []
 
     if vix_path.exists():
-        with open(vix_path) as f:
-            vix_values = [float(r["close"]) for r in csv.DictReader(f) if r.get("close")]
+
+        def _read_vix() -> list[float]:
+            with open(vix_path) as f:
+                return [float(r["close"]) for r in csv.DictReader(f) if r.get("close")]
+
+        vix_values = await asyncio.to_thread(_read_vix)
 
     vix_current = vix_values[-1] if vix_values else 20.0
 
@@ -460,7 +529,11 @@ async def _enrich_trade_candidate(ticker: str, price: float) -> dict:
             return_exceptions=True,
         )
 
-        headlines = [a.get("title", "") for a in news if isinstance(a, dict)] if not isinstance(news, Exception) else []
+        headlines = (
+            [a.get("title", "") for a in news if isinstance(a, dict)]
+            if not isinstance(news, Exception)
+            else []
+        )
         return {
             "ticker": ticker,
             "price": price,
@@ -484,36 +557,68 @@ async def _enrich_trade_candidate(ticker: str, price: float) -> dict:
 async def _evaluate_trade_request(ticker: str) -> dict:
     """Run the full trading pipeline for one ticker and optionally execute it."""
     if settings.trade_mode != "stocks":
-        return {"ok": False, "stage": "mode", "reason": f"/trade currently supports stocks mode only (trade_mode={settings.trade_mode})"}
+        return {
+            "ok": False,
+            "stage": "mode",
+            "reason": f"/trade currently supports stocks mode only (trade_mode={settings.trade_mode})",
+        }
 
     if settings.mode != "paper":
-        return {"ok": False, "stage": "mode", "reason": f"/trade is blocked outside paper mode (mode={settings.mode})"}
+        return {
+            "ok": False,
+            "stage": "mode",
+            "reason": f"/trade is blocked outside paper mode (mode={settings.mode})",
+        }
 
     if not market_clock.is_tradeable():
-        return {"ok": False, "stage": "clock", "reason": "Market is not in a tradeable window right now"}
+        return {
+            "ok": False,
+            "stage": "clock",
+            "reason": "Market is not in a tradeable window right now",
+        }
 
     inst = await get_instrument(ticker)
     if not inst:
-        return {"ok": False, "stage": "universe", "reason": f"{ticker} is not in the DB universe yet. Use /add {ticker} first."}
+        return {
+            "ok": False,
+            "stage": "universe",
+            "reason": f"{ticker} is not in the DB universe yet. Use /add {ticker} first.",
+        }
 
     if not active_broker.is_connected:
         connected = await active_broker.connect()
         if not connected:
-            return {"ok": False, "stage": "broker", "reason": f"Could not connect to broker ({active_broker.__class__.__name__})"}
+            return {
+                "ok": False,
+                "stage": "broker",
+                "reason": f"Could not connect to broker ({active_broker.__class__.__name__})",
+            }
 
     bars = await load_bars(inst["instrument_id"], ticker)
     if len(bars) < 252:
-        return {"ok": False, "stage": "bars", "reason": f"{ticker} only has {len(bars)} bars in DB (need 252+)"}
+        return {
+            "ok": False,
+            "stage": "bars",
+            "reason": f"{ticker} only has {len(bars)} bars in DB (need 252+)",
+        }
 
     snapshots = await active_broker.get_snapshots([ticker])
     snapshot = snapshots.get(ticker)
     price = snapshot.last if snapshot and snapshot.last and snapshot.last > 0 else bars[-1].close
     if not price or price <= 0:
-        return {"ok": False, "stage": "price", "reason": f"Could not get a usable live price for {ticker}"}
+        return {
+            "ok": False,
+            "stage": "price",
+            "reason": f"Could not get a usable live price for {ticker}",
+        }
 
     features = compute_technical_features(bars)
     if not features:
-        return {"ok": False, "stage": "features", "reason": f"Could not compute technical features for {ticker}"}
+        return {
+            "ok": False,
+            "stage": "features",
+            "reason": f"Could not compute technical features for {ticker}",
+        }
 
     stage2_pass, stage2_fail = check_stage2(bars)
     stage4_pass, stage4_fail = check_stage4(bars)
@@ -524,7 +629,9 @@ async def _evaluate_trade_request(ticker: str) -> dict:
         direction = Direction.SHORT
         option_type = OptionType.PUT
     else:
-        fail_reason = "; ".join((stage2_fail[:1] + stage4_fail[:1])) or "failed Minervini Stage 2 and Stage 4"
+        fail_reason = (
+            "; ".join(stage2_fail[:1] + stage4_fail[:1]) or "failed Minervini Stage 2 and Stage 4"
+        )
         return {"ok": False, "stage": "minervini", "reason": fail_reason}
 
     current_regime, vix = await _load_current_regime()
@@ -534,17 +641,24 @@ async def _evaluate_trade_request(ticker: str) -> dict:
     _sector_rows = await db.fetch("SELECT ticker, gics_sector FROM instruments")
     _sector_map = {r["ticker"]: (r["gics_sector"] or "") for r in _sector_rows}
     broker_positions = await active_broker.get_positions()
-    open_positions = [{"ticker": p.symbol, "sector": _sector_map.get(p.symbol, "")} for p in broker_positions]
-    portfolio_constructor.update_held_tickers({p.symbol for p in broker_positions})
-    portfolio_risk.update_positions([
+    open_positions = [
         OpenPosition(
-            ticker=p.symbol,
-            gics_sector=_sector_map.get(p.symbol, ""),
-            beta=1.0,
-            contracts=1,
+            ticker=p.symbol, gics_sector=_sector_map.get(p.symbol, ""), beta=1.0, contracts=1
         )
         for p in broker_positions
-    ])
+    ]
+    portfolio_constructor.update_held_tickers({p.symbol for p in broker_positions})
+    portfolio_risk.update_positions(
+        [
+            OpenPosition(
+                ticker=p.symbol,
+                gics_sector=_sector_map.get(p.symbol, ""),
+                beta=1.0,
+                contracts=1,
+            )
+            for p in broker_positions
+        ]
+    )
 
     sig = Signal(
         instrument_id=inst["instrument_id"],
@@ -556,7 +670,8 @@ async def _evaluate_trade_request(ticker: str) -> dict:
         dte=21,
         ml_confidence=0.65,
         confirming_indicators=[
-            k for k, v in features.items()
+            k
+            for k, v in features.items()
             if k in ("rsi_14", "macd_histogram", "adx_14", "volume_surge") and v is not None
         ],
         expected_return=features.get("atr_14", 0.0) * 2 if features.get("atr_14") else None,
@@ -570,7 +685,7 @@ async def _evaluate_trade_request(ticker: str) -> dict:
             "gics_sector": _sector_map.get(ticker, ""),
             "beta": 1.0,
         },
-        signal_time=datetime.now(timezone.utc),
+        signal_time=datetime.now(UTC),
     )
 
     gate_result = await signal_gate.evaluate(sig, bars, risk_state, open_positions)
@@ -611,21 +726,35 @@ async def _evaluate_trade_request(ticker: str) -> dict:
     account_value = (await active_broker.get_account()).equity
     allocations = await portfolio_constructor.construct([(sig, verdict)], risk_state, account_value)
     if not allocations:
-        return {"ok": False, "stage": "allocation", "reason": f"{ticker} passed checks but did not receive a portfolio allocation"}
+        return {
+            "ok": False,
+            "stage": "allocation",
+            "reason": f"{ticker} passed checks but did not receive a portfolio allocation",
+        }
 
     allocation = allocations[0]
     risk_budget = allocation.allocated_risk_budget * macro_result.size_multiplier
     if risk_budget <= 0:
-        return {"ok": False, "stage": "allocation", "reason": f"{ticker} risk budget became zero after macro sizing"}
+        return {
+            "ok": False,
+            "stage": "allocation",
+            "reason": f"{ticker} risk budget became zero after macro sizing",
+        }
 
     stop_distance = price * 0.05
     shares = max(1, int(risk_budget / stop_distance))
     max_shares = int((account_value * 0.10) / price)
     shares = min(shares, max_shares)
     if shares <= 0:
-        return {"ok": False, "stage": "sizing", "reason": f"{ticker} position sizing resolved to 0 shares"}
+        return {
+            "ok": False,
+            "stage": "sizing",
+            "reason": f"{ticker} position sizing resolved to 0 shares",
+        }
 
-    order_result = await order_manager.execute_stock_entry(signal=sig, shares=shares, current_price=price)
+    order_result = await order_manager.execute_stock_entry(
+        signal=sig, shares=shares, current_price=price
+    )
     if not order_result.success:
         return {
             "ok": False,
@@ -662,7 +791,9 @@ async def cmd_analyze(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(f"Analyzing {ticker}...")
 
     # Log incoming command
-    await log_bot_message(chat_id, f"/analyze {ticker}", command="/analyze", ticker=ticker, direction="incoming")
+    await log_bot_message(
+        chat_id, f"/analyze {ticker}", command="/analyze", ticker=ticker, direction="incoming"
+    )
 
     # Try DB first, fall back to yfinance for any ticker
     live_fetch = False
@@ -673,7 +804,9 @@ async def cmd_analyze(update: Update, context: ContextTypes.DEFAULT_TYPE):
         bars = []
 
     if len(bars) < 252:
-        await update.message.reply_text(f"{ticker} not in DB or insufficient data. Fetching from yfinance...")
+        await update.message.reply_text(
+            f"{ticker} not in DB or insufficient data. Fetching from yfinance..."
+        )
         bars = fetch_bars_yfinance(ticker)
         live_fetch = True
         if len(bars) < 252:
@@ -726,7 +859,9 @@ async def cmd_analyze(update: Update, context: ContextTypes.DEFAULT_TYPE):
             lines.append(f"  RSI(14): {rsi:.1f}")
             lines.append(f"  MACD: {macd:.3f} ({'above' if macd > macd_sig else 'below'} signal)")
             lines.append(f"  ADX(14): {adx:.1f} ({'trending' if adx > 25 else 'no trend'})")
-            lines.append(f"  Hurst: {hurst:.3f} ({'trending' if hurst > 0.55 else 'mean-rev' if hurst < 0.45 else 'random'})")
+            lines.append(
+                f"  Hurst: {hurst:.3f} ({'trending' if hurst > 0.55 else 'mean-rev' if hurst < 0.45 else 'random'})"
+            )
             lines.append(f"  BB %B: {bb_pct:.2f}")
             lines.append(f"  Vol surge: {vol_surge:.1f}x")
             lines.append(f"  EMA alignment: {ema_align:.2f}")
@@ -738,12 +873,12 @@ async def cmd_analyze(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 lines.append("<b>Suggestion: CALL candidate</b>")
                 atm = round(price / 5) * 5
                 lines.append(f"  Strikes: ATM {atm} | OTM {atm + 5}")
-                lines.append(f"  DTE: 14-30 days")
+                lines.append("  DTE: 14-30 days")
             elif s4_pass and macd < macd_sig and rsi > 30:
                 lines.append("<b>Suggestion: PUT candidate</b>")
                 atm = round(price / 5) * 5
                 lines.append(f"  Strikes: ATM {atm} | OTM {atm - 5}")
-                lines.append(f"  DTE: 14-30 days")
+                lines.append("  DTE: 14-30 days")
             else:
                 lines.append("<b>No clear setup — watch only</b>")
 
@@ -754,7 +889,10 @@ async def cmd_analyze(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         # Log technical analysis reply
         await log_bot_message(
-            chat_id, technical_msg, command="/analyze", ticker=ticker,
+            chat_id,
+            technical_msg,
+            command="/analyze",
+            ticker=ticker,
             technical_data=features if features else None,
         )
 
@@ -766,7 +904,9 @@ async def cmd_analyze(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     f"⚠️ Daily AI budget reached (${spent:.2f}/${limit:.2f}). Resets at midnight."
                 )
             else:
-                await update.message.reply_text(f"🤖 Running AI analysis... (${spent:.2f}/${limit:.2f} today)")
+                await update.message.reply_text(
+                    f"🤖 Running AI analysis... (${spent:.2f}/${limit:.2f} today)"
+                )
 
                 # Gather all data in parallel
                 technical_summary = "\n".join(lines[1:])  # skip title line
@@ -830,7 +970,10 @@ async def cmd_analyze(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
                 # Log AI analysis with all enrichment data
                 await log_bot_message(
-                    chat_id, ai_msg_text, command="/analyze_ai", ticker=ticker,
+                    chat_id,
+                    ai_msg_text,
+                    command="/analyze_ai",
+                    ticker=ticker,
                     ai_model=settings.anthropic.model,
                     polygon_data={
                         "news_headlines": news_headlines,
@@ -856,7 +999,9 @@ async def cmd_trade(update: Update, context: ContextTypes.DEFAULT_TYPE):
     ticker = context.args[0].upper()
     chat_id = update.effective_chat.id
     await update.message.reply_text(f"Running full trade check for {ticker}...")
-    await log_bot_message(chat_id, f"/trade {ticker}", command="/trade", ticker=ticker, direction="incoming")
+    await log_bot_message(
+        chat_id, f"/trade {ticker}", command="/trade", ticker=ticker, direction="incoming"
+    )
 
     try:
         result = await _evaluate_trade_request(ticker)
@@ -930,7 +1075,9 @@ async def cmd_deep(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
     # Log incoming command
-    await log_bot_message(chat_id, f"/deep {ticker}", command="/deep", ticker=ticker, direction="incoming")
+    await log_bot_message(
+        chat_id, f"/deep {ticker}", command="/deep", ticker=ticker, direction="incoming"
+    )
 
     try:
         from scripts.deep_agent import run_deep_agent
@@ -947,18 +1094,14 @@ async def cmd_deep(update: Update, context: ContextTypes.DEFAULT_TYPE):
             except Exception:
                 pass
 
-        result = await asyncio.to_thread(
-            run_deep_agent, ticker, progress_callback, loop
-        )
+        result = await asyncio.to_thread(run_deep_agent, ticker, progress_callback, loop)
 
         # Send the result, splitting if needed
         chunks = split_message(result)
         for i, chunk in enumerate(chunks):
             header = f"<b>🔬 Deep Research: {esc(ticker)}</b>\n\n" if i == 0 else ""
             try:
-                await update.message.reply_text(
-                    f"{header}{esc(chunk)}", parse_mode="HTML"
-                )
+                await update.message.reply_text(f"{header}{esc(chunk)}", parse_mode="HTML")
             except Exception:
                 await update.message.reply_text(
                     f"{'Deep Research: ' + ticker + chr(10) + chr(10) if i == 0 else ''}{chunk}"
@@ -966,7 +1109,10 @@ async def cmd_deep(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         # Log deep analysis result
         await log_bot_message(
-            chat_id, result, command="/deep", ticker=ticker,
+            chat_id,
+            result,
+            command="/deep",
+            ticker=ticker,
             ai_model=settings.anthropic.model,
         )
 
@@ -982,9 +1128,7 @@ async def cmd_scan(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     await update.message.reply_text("🔍 Running full scan...")
 
-    instruments = await db.fetch(
-        "SELECT instrument_id, ticker FROM instruments ORDER BY ticker"
-    )
+    instruments = await db.fetch("SELECT instrument_id, ticker FROM instruments ORDER BY ticker")
 
     bullish, bearish = [], []
 
@@ -1007,20 +1151,24 @@ async def cmd_scan(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
             s2, _ = check_stage2(bars)
             if s2:
-                score = sum([
-                    1 if 50 < rsi < 70 else 0,
-                    1 if macd > macd_sig else 0,
-                    1 if adx > 25 else 0,
-                ])
+                score = sum(
+                    [
+                        1 if 50 < rsi < 70 else 0,
+                        1 if macd > macd_sig else 0,
+                        1 if adx > 25 else 0,
+                    ]
+                )
                 bullish.append((ticker, price, score))
 
             s4, _ = check_stage4(bars)
             if s4:
-                score = sum([
-                    1 if 30 < rsi < 50 else 0,
-                    1 if macd < macd_sig else 0,
-                    1 if adx > 25 else 0,
-                ])
+                score = sum(
+                    [
+                        1 if 30 < rsi < 50 else 0,
+                        1 if macd < macd_sig else 0,
+                        1 if adx > 25 else 0,
+                    ]
+                )
                 bearish.append((ticker, price, score))
         except Exception:
             continue
@@ -1028,7 +1176,7 @@ async def cmd_scan(update: Update, context: ContextTypes.DEFAULT_TYPE):
     bullish.sort(key=lambda x: x[2], reverse=True)
     bearish.sort(key=lambda x: x[2], reverse=True)
 
-    lines = [f"<b>📊 Scan Results</b>", ""]
+    lines = ["<b>📊 Scan Results</b>", ""]
 
     if bullish:
         lines.append(f"<b>🟢 BULLISH ({len(bullish)}):</b>")
@@ -1055,13 +1203,18 @@ async def cmd_regime(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     import csv
+
     vix_path = Path(__file__).parent.parent / "data" / "vix_history.csv"
 
     vix_current = "N/A"
     vix_percentile = "N/A"
     if vix_path.exists():
-        with open(vix_path) as f:
-            rows = list(csv.DictReader(f))
+
+        def _read_vix_rows() -> list[dict]:
+            with open(vix_path) as f:
+                return list(csv.DictReader(f))
+
+        rows = await asyncio.to_thread(_read_vix_rows)
         if rows:
             values = [float(r["close"]) for r in rows if r.get("close")]
             vix_current = f"{values[-1]:.2f}"
@@ -1082,19 +1235,29 @@ async def cmd_regime(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
             # Classify
             from strategy.regime_classifier import regime_classifier
+
             if vix_current != "N/A":
                 vix_path_obj = Path(__file__).parent.parent / "data" / "vix_history.csv"
-                with open(vix_path_obj) as f:
-                    vix_values = [float(r["close"]) for r in csv.DictReader(f) if r.get("close")]
+
+                def _read_vix_for_regime() -> list[float]:
+                    with open(vix_path_obj) as f:
+                        return [float(r["close"]) for r in csv.DictReader(f) if r.get("close")]
+
+                vix_values = await asyncio.to_thread(_read_vix_for_regime)
                 regime_classifier.seed_vix_history(vix_values[-252:])
 
                 adx = features.get("adx_14", 0)
                 hurst = features.get("hurst", 0.5)
                 closes = [b.close for b in bars[-6:]]
-                returns = [(closes[i] - closes[i-1]) / closes[i-1] for i in range(1, len(closes))]
+                returns = [
+                    (closes[i] - closes[i - 1]) / closes[i - 1] for i in range(1, len(closes))
+                ]
 
                 result = await regime_classifier.classify(
-                    adx=adx, hurst=hurst, vix=float(vix_current), spy_daily_returns=returns,
+                    adx=adx,
+                    hurst=hurst,
+                    vix=float(vix_current),
+                    spy_daily_returns=returns,
                 )
                 regime = result.value.upper()
 
@@ -1134,7 +1297,9 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
     latest_bar = await db.fetchrow(
         "SELECT MAX(bar_time) as latest FROM bars WHERE timeframe = '1d'"
     )
-    latest = latest_bar["latest"].strftime("%Y-%m-%d") if latest_bar and latest_bar["latest"] else "N/A"
+    latest = (
+        latest_bar["latest"].strftime("%Y-%m-%d") if latest_bar and latest_bar["latest"] else "N/A"
+    )
 
     lines = [
         "<b>🤖 System Status</b>",
@@ -1143,10 +1308,10 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"Total bars: {bar_count:,}",
         f"Feature vectors: {feature_count}",
         f"Latest bar date: {latest}",
-        f"IBKR: ❌ Waiting for Pro activation",
-        f"Mode: Paper trading",
+        "IBKR: ❌ Waiting for Pro activation",
+        "Mode: Paper trading",
         "",
-        f"<i>Updated: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}</i>",
+        f"<i>Updated: {datetime.now(UTC).strftime('%Y-%m-%d %H:%M UTC')}</i>",
     ]
     await update.message.reply_text("\n".join(lines), parse_mode="HTML")
 
@@ -1158,9 +1323,7 @@ async def cmd_watchlist(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     await update.message.reply_text("📋 Building watchlist...")
 
-    instruments = await db.fetch(
-        "SELECT instrument_id, ticker FROM instruments ORDER BY ticker"
-    )
+    instruments = await db.fetch("SELECT instrument_id, ticker FROM instruments ORDER BY ticker")
 
     stage2_list, stage4_list = [], []
 
@@ -1222,7 +1385,8 @@ async def cmd_add(update: Update, context: ContextTypes.DEFAULT_TYPE):
             VALUES ($1, $2, 'Unknown', 'Unknown')
             ON CONFLICT (ticker) DO NOTHING
             """,
-            ticker, ticker,
+            ticker,
+            ticker,
         )
 
         # Get instrument_id
@@ -1244,8 +1408,14 @@ async def cmd_add(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     VALUES ($1, $2, '1d', $3, $4, $5, $6, $7, $8)
                     ON CONFLICT (instrument_id, timeframe, bar_time) DO NOTHING
                     """,
-                    iid, ticker, bar.bar_time,
-                    bar.open, bar.high, bar.low, bar.close, bar.volume,
+                    iid,
+                    ticker,
+                    bar.bar_time,
+                    bar.open,
+                    bar.high,
+                    bar.low,
+                    bar.close,
+                    bar.volume,
                 )
                 inserted += 1
             except Exception:
@@ -1257,6 +1427,7 @@ async def cmd_add(update: Update, context: ContextTypes.DEFAULT_TYPE):
             features = compute_technical_features(db_bars)
             if features:
                 import json
+
                 await db.execute(
                     """
                     INSERT INTO feature_vectors (instrument_id, timeframe, feature_time, features)
@@ -1264,7 +1435,8 @@ async def cmd_add(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     ON CONFLICT (instrument_id, timeframe, feature_time) DO UPDATE
                     SET features = $2
                     """,
-                    iid, json.dumps(features),
+                    iid,
+                    json.dumps(features),
                 )
 
         await update.message.reply_text(
@@ -1295,7 +1467,7 @@ async def cmd_spend(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
     lines = [
-        f"<b>💰 AI Spend Today</b>",
+        "<b>💰 AI Spend Today</b>",
         "",
         f"Spent: ${spent:.4f} / ${limit:.2f} ({pct:.1f}%)",
         f"Remaining: ${max(0, limit - spent):.2f}",
@@ -1333,14 +1505,14 @@ async def plain_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
     await update.message.reply_text(
-        f"Chat ID: {chat_id} ✅\n"
-        "I respond to commands only. Try /help"
+        f"Chat ID: {chat_id} ✅\n" "I respond to commands only. Try /help"
     )
 
 
 # ================================================================
 # Main
 # ================================================================
+
 
 async def post_init(app: Application):
     """Initialize DB after bot starts."""
@@ -1363,11 +1535,7 @@ def main():
     logger.info("Starting Telegram command bot...")
 
     app = (
-        Application.builder()
-        .token(token)
-        .post_init(post_init)
-        .post_shutdown(post_shutdown)
-        .build()
+        Application.builder().token(token).post_init(post_init).post_shutdown(post_shutdown).build()
     )
 
     # Register command handlers

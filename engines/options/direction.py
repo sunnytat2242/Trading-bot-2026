@@ -4,6 +4,7 @@ from datetime import UTC, datetime, timedelta
 
 from config.settings import settings
 from data.brokers.base import BrokerBar, BrokerBase, BrokerSnapshot
+from features.technical import wilder_rsi14
 
 from .models import DirectionDecision, MarketBias, ReversalInfo
 
@@ -404,29 +405,8 @@ class DirectionEngine:
 
     @staticmethod
     def _rsi14(closes: list[float]) -> float:
-        """Wilder-smoothed 14-period RSI.
-
-        Uses the standard Wilder (1978) method: seed avg_gain/avg_loss with the
-        simple average of the first 14 deltas, then apply EMA smoothing
-        (multiplier = 1/14) over all remaining deltas.
-
-        Requires ≥ 29 closes so that closes[:-1] (used for 2-bar check) also
-        has enough data. Returns 50.0 (neutral) when data is insufficient.
-        """
-        if len(closes) < 29:
-            return 50.0
-        deltas = [closes[i] - closes[i - 1] for i in range(1, len(closes))]
-        # Seed: SMA of first 14 deltas
-        avg_gain = sum(max(0.0, d) for d in deltas[:14]) / 14
-        avg_loss = sum(max(0.0, -d) for d in deltas[:14]) / 14
-        # Wilder's smoothing over all remaining deltas
-        for d in deltas[14:]:
-            avg_gain = (avg_gain * 13 + max(0.0, d)) / 14
-            avg_loss = (avg_loss * 13 + max(0.0, -d)) / 14
-        if avg_loss == 0:
-            return 100.0
-        rs = avg_gain / avg_loss
-        return 100.0 - (100.0 / (1.0 + rs))
+        """Wilder RSI-14. Delegates to features.technical.wilder_rsi14 (single source of truth)."""
+        return wilder_rsi14(closes)
 
     async def _load_market_bars(
         self,

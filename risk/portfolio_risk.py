@@ -25,24 +25,10 @@ import numpy as np
 
 from config.settings import settings
 from core.models import OptionExposure, PortfolioGreekSnapshot
-from strategy.options_policy import is_aggressive_paper_options_mode, resolve_options_policy
+from risk.limits import resolve_active_portfolio_limits  # single source of truth
+from strategy.options_policy import is_aggressive_paper_options_mode
 
 logger = logging.getLogger(__name__)
-
-
-def resolve_active_portfolio_limits() -> tuple[int, int, float]:
-    """Return the portfolio caps for the active trade mode."""
-    max_open = settings.risk.max_open_positions
-    max_sector = settings.risk.max_per_sector
-    beta_cap = settings.risk.portfolio_beta_cap
-
-    if settings.trade_mode == "options":
-        policy = resolve_options_policy(settings_obj=settings)
-        max_open = policy.max_open_positions
-        max_sector = policy.max_per_sector
-        beta_cap = policy.portfolio_beta_cap
-
-    return max_open, max_sector, beta_cap
 
 
 def required_option_greek_fields() -> tuple[str, ...]:
@@ -160,6 +146,11 @@ class OpenPosition:
     option_exposures: list[OptionExposure] = field(default_factory=list)
     option_greeks_complete: bool = True
     option_greeks_missing_symbols: list[str] = field(default_factory=list)
+    # True when this position was opened as a reversal trade (bounce/fade).
+    # Used by signal_gate._check_reversal_constraints to enforce max-concurrent
+    # reversal cap.  Always False for positions sourced from the live broker
+    # (they carry no reversal metadata); set True by _build_new_option_position.
+    is_reversal_trade: bool = False
 
 
 @dataclass

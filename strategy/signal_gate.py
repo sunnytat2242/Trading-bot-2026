@@ -28,6 +28,7 @@ from config.settings import settings
 from core.clock import market_clock
 from core.events import EventType, event_bus
 from core.models import Bar, OptionExposure, OptionType, Regime, RiskState, Signal
+from risk.portfolio_risk import OpenPosition
 
 if TYPE_CHECKING:
     from strategy.options_policy import OptionsModePolicy
@@ -58,7 +59,7 @@ class SignalGate:
         signal: Signal,
         bars: list[Bar],
         risk_state: RiskState,
-        open_positions: list[dict],
+        open_positions: list[OpenPosition],
         daily_returns: list[float] | None = None,
         options_policy: OptionsModePolicy | None = None,
         *,
@@ -90,8 +91,13 @@ class SignalGate:
         # 1. Minervini trend template (skipped for reversal trades — they are by
         #    definition counter-trend and will always fail Minervini checks)
         is_reversal = bool(signal.fingerprint and signal.fingerprint.get("is_reversal_trade"))
-        if not is_reversal:
+        bypass_minervini = bool(
+            signal.fingerprint and signal.fingerprint.get("bypass_minervini_gate")
+        )
+        if not is_reversal and not bypass_minervini:
             self._check_minervini(signal, bars, passed, failed)
+        elif bypass_minervini:
+            passed.append("minervini_skipped (macro momentum setup)")
         else:
             passed.append("minervini_skipped (reversal trade)")
 
@@ -412,7 +418,7 @@ class SignalGate:
     def _check_reversal_constraints(
         self,
         signal: Signal,
-        open_positions: list[dict],
+        open_positions: list[OpenPosition],
         options_policy: OptionsModePolicy | None,
         passed: list[str],
         failed: list[str],
@@ -453,11 +459,7 @@ class SignalGate:
 
         # Guard: max 1 concurrent reversal trade.
         max_reversal = options_policy.reversal_max_concurrent if options_policy else 1
-        open_reversal_count = sum(
-            1
-            for pos in open_positions
-            if pos.get("fingerprint", {}).get("is_reversal_trade") or pos.get("is_reversal_trade")
-        )
+        open_reversal_count = sum(1 for pos in open_positions if pos.is_reversal_trade)
         if open_reversal_count >= max_reversal:
             failed.append(
                 f"reversal_max_concurrent: {open_reversal_count} reversal(s) already open "

@@ -4,7 +4,6 @@ import pytest
 
 from risk.position_sizer import (
     calculate_position_size,
-    cap_contracts_to_premium,
     max_premium_check,
 )
 
@@ -334,6 +333,93 @@ class TestPyramiding:
         assert result.risk_budget == pytest.approx(2000.0)
 
 
+class TestStreakWasApplied:
+    """streak_was_applied must reflect which branch of the combined-multiplier logic ran.
+
+    Rule 7: when drawdown_multiplier < 1.0, streak is silently ignored. Without this
+    flag, a postmortem shows streak_multiplier=1.3 even though it contributed nothing.
+    """
+
+    _BASE = dict(
+        account_value=100_000,
+        entry_price=5.00,
+        stop_price=3.00,
+        spread_cost=0.10,
+        regime_multiplier=1.0,
+    )
+
+    def test_streak_only_no_drawdown(self):
+        """drawdown=1.0 (no drawdown) → streak is used → True."""
+        result = calculate_position_size(
+            **self._BASE,
+            streak_multiplier=1.3,
+            drawdown_multiplier=1.0,
+        )
+        assert result.streak_was_applied is True
+
+    def test_drawdown_active_streak_not_applied(self):
+        """drawdown<1.0 → streak is ignored → False, even with a large streak."""
+        result = calculate_position_size(
+            **self._BASE,
+            streak_multiplier=1.3,
+            drawdown_multiplier=0.7,
+        )
+        assert result.streak_was_applied is False
+        # Combined uses drawdown, not streak
+        assert result.combined_multiplier == pytest.approx(0.7)
+
+    def test_trading_paused_streak_not_applied(self):
+        """drawdown=0.0 (paused) → streak is ignored → False."""
+        result = calculate_position_size(
+            **self._BASE,
+            streak_multiplier=1.3,
+            drawdown_multiplier=0.0,
+        )
+        assert result.streak_was_applied is False
+        assert result.contracts == 0
+
+    def test_neither_streak_nor_drawdown_applied(self):
+        """Flat market: drawdown=1.0, streak=1.0 → streak is 'applied' but neutral."""
+        result = calculate_position_size(
+            **self._BASE,
+            streak_multiplier=1.0,
+            drawdown_multiplier=1.0,
+        )
+        # Streak path is taken (True), even though the multiplier is 1.0 (neutral)
+        assert result.streak_was_applied is True
+
+    def test_boundary_drawdown_exactly_one_uses_streak(self):
+        """drawdown=1.0 is the boundary — streak is used, not drawdown path."""
+        result = calculate_position_size(
+            **self._BASE,
+            streak_multiplier=0.8,
+            drawdown_multiplier=1.0,
+        )
+        assert result.streak_was_applied is True
+        assert result.combined_multiplier == pytest.approx(0.8)
+
+    def test_boundary_drawdown_below_one_skips_streak(self):
+        """drawdown=0.999 is below the boundary — streak is skipped."""
+        result = calculate_position_size(
+            **self._BASE,
+            streak_multiplier=1.5,
+            drawdown_multiplier=0.999,
+        )
+        assert result.streak_was_applied is False
+        assert result.combined_multiplier == pytest.approx(0.999)
+
+    def test_no_ghost_value_streak_multiplier_preserved_but_flagged(self):
+        """streak_multiplier field still stores the input; streak_was_applied=False
+        makes clear it was NOT used — both facts are visible in the result."""
+        result = calculate_position_size(
+            **self._BASE,
+            streak_multiplier=1.4,
+            drawdown_multiplier=0.6,
+        )
+        assert result.streak_multiplier == pytest.approx(1.4)  # raw input preserved
+        assert result.streak_was_applied is False  # but did NOT contribute
+
+
 class TestMaxPremiumCheck:
     def test_within_limit(self):
         ok, reason = max_premium_check(
@@ -353,36 +439,3 @@ class TestMaxPremiumCheck:
         # 50 * 20 * 100 = $100,000 > $8,000 limit
         assert not ok
         assert "exceeds" in reason
-
-
-class TestPremiumCapContractResize:
-    def test_keeps_contracts_when_within_premium_cap(self):
-        contracts, reason = cap_contracts_to_premium(
-            contracts=10,
-            entry_price=5.00,
-            account_value=100_000,
-        )
-
-        assert contracts == 10
-        assert reason == "ok"
-
-    def test_reduces_contracts_to_fit_premium_cap(self):
-        # 15% cap: $95,446 × 15% = $14,316. 50 × $3.38 × 100 = $16,900 → capped to 42.
-        contracts, reason = cap_contracts_to_premium(
-            contracts=50,
-            entry_price=3.38,
-            account_value=95_446.15,
-        )
-
-        assert contracts == 42
-        assert "capped from 50 to 42" in reason
-
-    def test_returns_zero_when_one_contract_exceeds_premium_cap(self):
-        contracts, reason = cap_contracts_to_premium(
-            contracts=3,
-            entry_price=100.00,
-            account_value=10_000,
-        )
-
-        assert contracts == 0
-        assert "too small for 1 contract" in reason

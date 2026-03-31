@@ -16,7 +16,8 @@ from dataclasses import dataclass
 
 from config.settings import settings
 from core.models import Direction, RiskState, Signal
-from strategy.options_policy import is_aggressive_paper_options_mode, resolve_options_policy
+from risk.limits import resolve_active_portfolio_limits  # single source of truth
+from strategy.options_policy import is_aggressive_paper_options_mode
 
 logger = logging.getLogger(__name__)
 
@@ -30,8 +31,15 @@ class AllocationResult:
     ai_conviction: int  # 0-100 from AI verdict
     allocated_risk_budget: float  # USD risk allocated
     rank_score: float  # composite ranking score
-    size_multiplier: float  # from regime/drawdown
+    size_multiplier: float  # product of portfolio_size_multiplier × macro_size_multiplier
     reason: str  # why selected
+    # --- size multiplier components (observability) ---
+    portfolio_size_multiplier: float = (
+        1.0  # from risk_state.effective_size_multiplier (drawdown/kill-switch)
+    )
+    macro_size_multiplier: float = (
+        1.0  # from signal.fingerprint["macro_size_multiplier"] (macro filter)
+    )
 
 
 class PortfolioConstructor:
@@ -230,6 +238,8 @@ class PortfolioConstructor:
                     f"rank={rank_score:.4f} conviction={conviction} "
                     f"sector={sector}({sector_count + 1}/{max_sector})"
                 ),
+                portfolio_size_multiplier=size_mult,
+                macro_size_multiplier=signal_size_mult,
             )
             results.append(allocation)
 
@@ -253,21 +263,6 @@ class PortfolioConstructor:
 
 # ---- Singleton ----
 portfolio_constructor = PortfolioConstructor()
-
-
-def resolve_active_portfolio_limits() -> tuple[int, int, float]:
-    """Return the portfolio caps for the active trade mode."""
-    max_open = settings.risk.max_open_positions
-    max_sector = settings.risk.max_per_sector
-    beta_cap = settings.risk.portfolio_beta_cap
-
-    if settings.trade_mode == "options":
-        policy = resolve_options_policy(settings_obj=settings)
-        max_open = policy.max_open_positions
-        max_sector = policy.max_per_sector
-        beta_cap = policy.portfolio_beta_cap
-
-    return max_open, max_sector, beta_cap
 
 
 def _interleave_by_thesis_direction(

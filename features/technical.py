@@ -162,6 +162,24 @@ def _ema_series(data: np.ndarray, period: int) -> np.ndarray:
     return result
 
 
+def wilder_rsi14(closes: list[float] | np.ndarray) -> float:
+    """Wilder RSI-14 — public single source of truth for the trading engine.
+
+    Applies the canonical 29-bar guard: returns 50.0 (neutral) when fewer than
+    29 closes are supplied.  The 29-bar minimum ensures that closes[:-1] (used
+    by the 2-bar RSI check in the direction engine) also has enough data.
+
+    Accepts either a plain list[float] or a numpy array.
+
+    Usage:
+        from features.technical import wilder_rsi14
+    """
+    if len(closes) < 29:
+        return 50.0
+    arr = np.asarray(closes, dtype=float)
+    return _rsi(arr, 14)
+
+
 def _rsi(closes: np.ndarray, period: int = 14) -> float:
     """
     Relative Strength Index using Wilder's exponential smoothing.

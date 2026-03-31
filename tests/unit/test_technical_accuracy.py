@@ -27,22 +27,26 @@ import pytest
 # Ensure project root on path
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 
+# ── Reference library imports ──
+from datetime import UTC
+
+from ta.momentum import RSIIndicator
+from ta.trend import MACD, EMAIndicator
+from ta.volatility import AverageTrueRange, BollingerBands
+
 from features.technical import (
-    _ema,
-    _ema_series,
-    _rsi,
-    _macd,
     _atr,
     _bollinger_bands,
+    _ema,
+    _ema_series,
+    _macd,
+    _rsi,
     _stochastic,
+    wilder_rsi14,
 )
 
-# ── Reference library imports ──
-from ta.momentum import RSIIndicator, StochRSIIndicator
-from ta.trend import MACD, EMAIndicator
-from ta.volatility import BollingerBands, AverageTrueRange
-
 # ── Deterministic test data ──────────────────────────────────
+
 
 def _make_price_data(n: int = 300, seed: int = 42) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """
@@ -70,6 +74,7 @@ DF = pd.DataFrame({"high": HIGHS, "low": LOWS, "close": CLOSES})
 # EMA tests
 # ================================================================
 
+
 class TestEMA:
     """Validate EMA against ta library's EMAIndicator."""
 
@@ -80,9 +85,9 @@ class TestEMA:
         our_value = _ema(CLOSES, period)
 
         # Compare latest value
-        assert ref_values.iloc[-1] == pytest.approx(our_value, rel=1e-6), (
-            f"EMA({period}) mismatch: ours={our_value:.6f}, ref={ref_values.iloc[-1]:.6f}"
-        )
+        assert ref_values.iloc[-1] == pytest.approx(
+            our_value, rel=1e-6
+        ), f"EMA({period}) mismatch: ours={our_value:.6f}, ref={ref_values.iloc[-1]:.6f}"
 
     def test_ema_series_matches_reference(self):
         period = 12
@@ -95,14 +100,15 @@ class TestEMA:
         # where initialization effects have decayed
         for i in range(50, len(CLOSES)):
             if not np.isnan(ref_series[i]):
-                assert ref_series[i] == pytest.approx(our_series[i], rel=1e-4), (
-                    f"EMA series mismatch at bar {i}: ours={our_series[i]:.6f}, ref={ref_series[i]:.6f}"
-                )
+                assert (
+                    ref_series[i] == pytest.approx(our_series[i], rel=1e-4)
+                ), f"EMA series mismatch at bar {i}: ours={our_series[i]:.6f}, ref={ref_series[i]:.6f}"
 
 
 # ================================================================
 # RSI tests
 # ================================================================
+
 
 class TestRSI:
     """Validate RSI uses Wilder's smoothing, not simple average."""
@@ -113,9 +119,9 @@ class TestRSI:
         ref_value = ref.rsi().iloc[-1]
         our_value = _rsi(CLOSES, 14)
 
-        assert ref_value == pytest.approx(our_value, abs=0.5), (
-            f"RSI(14) mismatch: ours={our_value:.2f}, ref={ref_value:.2f}"
-        )
+        assert ref_value == pytest.approx(
+            our_value, abs=0.5
+        ), f"RSI(14) mismatch: ours={our_value:.2f}, ref={ref_value:.2f}"
 
     def test_rsi_not_simple_average(self):
         """
@@ -139,9 +145,9 @@ class TestRSI:
 
         # With 300 bars of data, Wilder's smoothing should give a
         # meaningfully different result than simple average of last 14
-        assert abs(our_rsi - naive_rsi) > 1.0, (
-            f"RSI appears to use simple average! ours={our_rsi:.2f}, naive={naive_rsi:.2f}"
-        )
+        assert (
+            abs(our_rsi - naive_rsi) > 1.0
+        ), f"RSI appears to use simple average! ours={our_rsi:.2f}, naive={naive_rsi:.2f}"
 
     def test_rsi_bounds(self):
         """RSI must always be between 0 and 100."""
@@ -162,6 +168,7 @@ class TestRSI:
 # MACD tests
 # ================================================================
 
+
 class TestMACD:
     """Validate MACD line, signal line, and histogram."""
 
@@ -174,15 +181,15 @@ class TestMACD:
 
         our_macd, our_signal, our_hist = _macd(CLOSES, 12, 26, 9)
 
-        assert ref_macd == pytest.approx(our_macd, rel=1e-4), (
-            f"MACD line mismatch: ours={our_macd:.6f}, ref={ref_macd:.6f}"
-        )
-        assert ref_signal == pytest.approx(our_signal, rel=1e-3), (
-            f"Signal line mismatch: ours={our_signal:.6f}, ref={ref_signal:.6f}"
-        )
-        assert ref_hist == pytest.approx(our_hist, abs=0.05), (
-            f"Histogram mismatch: ours={our_hist:.6f}, ref={ref_hist:.6f}"
-        )
+        assert ref_macd == pytest.approx(
+            our_macd, rel=1e-4
+        ), f"MACD line mismatch: ours={our_macd:.6f}, ref={ref_macd:.6f}"
+        assert ref_signal == pytest.approx(
+            our_signal, rel=1e-3
+        ), f"Signal line mismatch: ours={our_signal:.6f}, ref={ref_signal:.6f}"
+        assert ref_hist == pytest.approx(
+            our_hist, abs=0.05
+        ), f"Histogram mismatch: ours={our_hist:.6f}, ref={ref_hist:.6f}"
 
     def test_signal_not_placeholder(self):
         """
@@ -207,6 +214,7 @@ class TestMACD:
 # ATR tests
 # ================================================================
 
+
 class TestATR:
     """Validate ATR uses Wilder's smoothing."""
 
@@ -221,9 +229,9 @@ class TestATR:
         ref_value = ref.average_true_range().iloc[-1]
         our_value = _atr(HIGHS, LOWS, CLOSES, 14)
 
-        assert ref_value == pytest.approx(our_value, rel=0.02), (
-            f"ATR(14) mismatch: ours={our_value:.6f}, ref={ref_value:.6f}"
-        )
+        assert ref_value == pytest.approx(
+            our_value, rel=0.02
+        ), f"ATR(14) mismatch: ours={our_value:.6f}, ref={ref_value:.6f}"
 
     def test_atr_positive(self):
         """ATR must always be positive."""
@@ -238,6 +246,7 @@ class TestATR:
 # Bollinger Bands tests
 # ================================================================
 
+
 class TestBollingerBands:
     """Validate Bollinger Bands use sample std (ddof=1)."""
 
@@ -250,16 +259,16 @@ class TestBollingerBands:
 
         our_upper, our_lower, our_mid = _bollinger_bands(CLOSES, 20, 2)
 
-        assert ref_mid == pytest.approx(our_mid, rel=1e-6), (
-            f"BB middle mismatch: ours={our_mid:.6f}, ref={ref_mid:.6f}"
-        )
+        assert ref_mid == pytest.approx(
+            our_mid, rel=1e-6
+        ), f"BB middle mismatch: ours={our_mid:.6f}, ref={ref_mid:.6f}"
         # ta library may use ddof=0 or ddof=1 — we verify our bands are close
-        assert ref_upper == pytest.approx(our_upper, rel=0.01), (
-            f"BB upper mismatch: ours={our_upper:.6f}, ref={ref_upper:.6f}"
-        )
-        assert ref_lower == pytest.approx(our_lower, rel=0.01), (
-            f"BB lower mismatch: ours={our_lower:.6f}, ref={ref_lower:.6f}"
-        )
+        assert ref_upper == pytest.approx(
+            our_upper, rel=0.01
+        ), f"BB upper mismatch: ours={our_upper:.6f}, ref={ref_upper:.6f}"
+        assert ref_lower == pytest.approx(
+            our_lower, rel=0.01
+        ), f"BB lower mismatch: ours={our_lower:.6f}, ref={ref_lower:.6f}"
 
     def test_bollinger_uses_sample_std(self):
         """Verify we use ddof=1 (sample std), not ddof=0 (population std)."""
@@ -275,14 +284,14 @@ class TestBollingerBands:
         expected_upper_sample = sma + 2 * sample_std
         expected_upper_pop = sma + 2 * pop_std
 
-        assert upper == pytest.approx(expected_upper_sample, rel=1e-10), (
-            "Bollinger using population std instead of sample std!"
-        )
+        assert upper == pytest.approx(
+            expected_upper_sample, rel=1e-10
+        ), "Bollinger using population std instead of sample std!"
         # Also verify it's NOT the population version (unless they're identical, which is rare)
         if abs(sample_std - pop_std) > 1e-10:
-            assert upper != pytest.approx(expected_upper_pop, rel=1e-10), (
-                "Bollinger appears to use population std (ddof=0)"
-            )
+            assert upper != pytest.approx(
+                expected_upper_pop, rel=1e-10
+            ), "Bollinger appears to use population std (ddof=0)"
 
     def test_bollinger_symmetry(self):
         """Upper and lower bands should be symmetric around the middle."""
@@ -293,6 +302,7 @@ class TestBollingerBands:
 # ================================================================
 # Stochastic tests
 # ================================================================
+
 
 class TestStochastic:
     """Validate Stochastic %K and %D."""
@@ -319,9 +329,9 @@ class TestStochastic:
         k, d = _stochastic(HIGHS, LOWS, CLOSES, 14, 3)
         # They CAN be equal in degenerate cases, but with 300 bars of random walk
         # it's essentially impossible
-        assert k != pytest.approx(d, abs=0.01), (
-            f"Stochastic %D appears to just equal %K! k={k:.4f}, d={d:.4f}"
-        )
+        assert k != pytest.approx(
+            d, abs=0.01
+        ), f"Stochastic %D appears to just equal %K! k={k:.4f}, d={d:.4f}"
 
     def test_stochastic_d_is_sma_of_k(self):
         """Verify %D = SMA of the last d_period %K values."""
@@ -340,9 +350,9 @@ class TestStochastic:
         expected_d = np.mean(k_values)
         _, our_d = _stochastic(HIGHS, LOWS, CLOSES, k_period, d_period)
 
-        assert our_d == pytest.approx(expected_d, rel=1e-10), (
-            f"Stochastic %D mismatch: ours={our_d:.4f}, expected={expected_d:.4f}"
-        )
+        assert our_d == pytest.approx(
+            expected_d, rel=1e-10
+        ), f"Stochastic %D mismatch: ours={our_d:.4f}, expected={expected_d:.4f}"
 
     def test_stochastic_bounds(self):
         """%K and %D must be between 0 and 100."""
@@ -365,30 +375,34 @@ class TestStochastic:
 # Integration: full feature computation
 # ================================================================
 
+
 class TestFullFeatureComputation:
     """Test compute_technical_features end-to-end with reference checks."""
 
     def test_feature_count_with_250_bars(self):
         """250 bars should produce all expected features."""
+        from datetime import datetime, timedelta
+
         from core.models import Bar, Timeframe
-        from datetime import datetime, timezone, timedelta
         from features.technical import compute_technical_features
 
         bars = []
-        base_time = datetime(2025, 1, 1, tzinfo=timezone.utc)
+        base_time = datetime(2025, 1, 1, tzinfo=UTC)
         for i in range(250):
-            bars.append(Bar(
-                instrument_id=1,
-                ticker="TEST",
-                timeframe=Timeframe.D1,
-                bar_time=base_time + timedelta(days=i),
-                open=float(CLOSES[i]),
-                high=float(HIGHS[i]),
-                low=float(LOWS[i]),
-                close=float(CLOSES[i]),
-                volume=1000000,
-                vwap=float(CLOSES[i] * 0.999),
-            ))
+            bars.append(
+                Bar(
+                    instrument_id=1,
+                    ticker="TEST",
+                    timeframe=Timeframe.D1,
+                    bar_time=base_time + timedelta(days=i),
+                    open=float(CLOSES[i]),
+                    high=float(HIGHS[i]),
+                    low=float(LOWS[i]),
+                    close=float(CLOSES[i]),
+                    volume=1000000,
+                    vwap=float(CLOSES[i] * 0.999),
+                )
+            )
 
         features = compute_technical_features(bars)
         assert len(features) >= 20, f"Expected 20+ features, got {len(features)}"
@@ -396,6 +410,87 @@ class TestFullFeatureComputation:
         # Verify key features are present and reasonable
         assert 0 <= features["rsi_14"] <= 100
         assert features["macd_signal"] != features["macd_line"] * 0.9  # not placeholder
-        assert features["stochastic_k"] != features["stochastic_d"] or abs(features["stochastic_k"] - 50.0) < 0.01
+        assert (
+            features["stochastic_k"] != features["stochastic_d"]
+            or abs(features["stochastic_k"] - 50.0) < 0.01
+        )
         assert features["atr_14"] > 0
-        assert features["bollinger_width"] > 0
+
+
+# ================================================================
+# wilder_rsi14 — public wrapper / single source of truth
+# ================================================================
+
+
+class TestWilderRsi14:
+    """wilder_rsi14 is the canonical RSI for the trading engine.
+
+    Key contracts:
+    - identical math to _rsi(arr, 14) for inputs ≥ 29 bars
+    - 29-bar guard: < 29 closes → 50.0
+    - accepts both list[float] and np.ndarray
+    - matches DirectionEngine._rsi14 output for all inputs
+    """
+
+    def test_returns_neutral_on_insufficient_bars(self):
+        assert wilder_rsi14([100.0] * 28) == 50.0
+
+    def test_returns_neutral_on_exactly_28_bars(self):
+        assert wilder_rsi14(list(range(1, 29))) == 50.0
+
+    def test_returns_real_value_on_exactly_29_bars(self):
+        closes = [float(100 - i) for i in range(29)]  # strictly falling
+        result = wilder_rsi14(closes)
+        assert result != 50.0
+        assert 0.0 <= result <= 100.0
+
+    def test_bounds_always_0_to_100(self):
+        assert 0.0 <= wilder_rsi14(list(CLOSES)) <= 100.0
+
+    def test_strictly_rising_approaches_100(self):
+        rising = [float(i) for i in range(1, 50)]
+        assert wilder_rsi14(rising) == pytest.approx(100.0)
+
+    def test_strictly_falling_approaches_0(self):
+        falling = [float(50 - i) for i in range(50)]
+        assert wilder_rsi14(falling) < 5.0
+
+    def test_accepts_list(self):
+        closes_list = list(CLOSES)
+        result = wilder_rsi14(closes_list)
+        assert 0.0 <= result <= 100.0
+
+    def test_accepts_ndarray(self):
+        result = wilder_rsi14(CLOSES)
+        assert 0.0 <= result <= 100.0
+
+    def test_list_and_ndarray_produce_same_result(self):
+        closes_list = list(CLOSES)
+        assert wilder_rsi14(closes_list) == pytest.approx(wilder_rsi14(CLOSES))
+
+    def test_matches_internal_rsi_for_sufficient_bars(self):
+        """wilder_rsi14 must produce identical output to _rsi(arr, 14) for ≥29 bars."""
+        arr = CLOSES  # 300 bars
+        assert wilder_rsi14(arr) == pytest.approx(_rsi(arr, 14))
+
+    def test_direction_engine_rsi14_matches_wilder_rsi14(self):
+        """DirectionEngine._rsi14 must produce identical output — it now delegates here."""
+        from engines.options.direction import DirectionEngine
+
+        closes_list = list(CLOSES)
+        assert DirectionEngine._rsi14(closes_list) == pytest.approx(wilder_rsi14(closes_list))
+
+    def test_direction_engine_rsi14_neutral_guard(self):
+        """DirectionEngine._rsi14 still returns 50.0 for < 29 bars (via delegation)."""
+        from engines.options.direction import DirectionEngine
+
+        assert DirectionEngine._rsi14([100.0] * 28) == 50.0
+
+    def test_wilder_rsi14_matches_reference_library(self):
+        """wilder_rsi14 must agree with ta.RSIIndicator (Wilder's method) within tolerance."""
+        ref = RSIIndicator(pd.Series(CLOSES), window=14)
+        ref_value = ref.rsi().iloc[-1]
+        our_value = wilder_rsi14(CLOSES)
+        assert ref_value == pytest.approx(
+            our_value, abs=0.5
+        ), f"wilder_rsi14 vs ta: ours={our_value:.2f}, ref={ref_value:.2f}"

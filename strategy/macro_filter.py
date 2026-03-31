@@ -7,6 +7,7 @@ This runs AFTER regime classification and BEFORE signal evaluation.
 Hard blocks (size_multiplier = 0.0):
     - Regime is CRISIS
     - FOMC meeting day
+    - FOMC date coverage missing for the current year (stale calendar guard)
     - Ticker reports earnings today
     - Circuit breaker triggered (SPY down > 7% intraday)
 
@@ -19,6 +20,16 @@ Usage:
     result = await macro_filter.check(regime, vix, "AAPL")
     if not result.allowed:
         logger.info(f"Blocked: {result.reason}")
+
+FOMC calendar maintenance
+-------------------------
+_FOMC_DATES contains all configured FOMC statement release dates (second day of each
+two-day meeting).  Source: Federal Reserve Board — announced well in advance.
+
+When the current year is not represented in _FOMC_DATES, every call returns
+allowed=False with reason="fomc_dates_stale: no FOMC dates configured for <year>".
+This is deliberate: silence would be more dangerous than a hard block.
+Update _FOMC_DATES each year by adding the new year's dates before trading begins.
 """
 
 from __future__ import annotations
@@ -34,12 +45,22 @@ from data.finnhub_client import finnhub
 logger = logging.getLogger(__name__)
 
 
-# ---- FOMC meeting dates for 2026 ----
+# ---- FOMC statement release dates (second day of each two-day meeting) ----
 # Source: Federal Reserve Board — announced well in advance.
-# Each entry is the *second* day of a two-day meeting (statement release day).
-# Update annually or load from a calendar API.
+#
+# HOW TO MAINTAIN THIS LIST
+# Add the next calendar year's dates before the year begins.  Each entry is the
+# *second* (statement-release) day of the two-day meeting.
+#
+# STALENESS GUARD
+# If today's year is not present in this set, macro_filter.check() hard-blocks
+# all trades with reason "fomc_dates_stale: no FOMC dates configured for <year>".
+# That is intentional — silent pass-through is more dangerous than a hard block.
+# The guard fires on the first trade attempt of any uncovered year, making the
+# missing-update immediately visible in logs and Telegram alerts.
 
-_FOMC_DATES_2026: set[date] = {
+_FOMC_DATES: set[date] = {
+    # 2026
     date(2026, 1, 28),
     date(2026, 3, 18),
     date(2026, 4, 29),
@@ -53,6 +74,16 @@ _FOMC_DATES_2026: set[date] = {
 # Circuit breaker threshold — SPY intraday drop that triggers a hard block.
 # NYSE Level 1 halt is 7%; we use the same threshold.
 _CIRCUIT_BREAKER_PCT = -0.07
+
+
+def _fomc_covered_years() -> frozenset[int]:
+    """Return the set of calendar years that have at least one entry in _FOMC_DATES."""
+    return frozenset(d.year for d in _FOMC_DATES)
+
+
+def _fomc_year_is_covered(year: int) -> bool:
+    """Return True when at least one FOMC date is configured for *year*."""
+    return year in _fomc_covered_years()
 
 
 @dataclass
@@ -125,7 +156,25 @@ class MacroFilter:
                 checks=checks,
             )
 
-        # ---- Hard block 2: FOMC meeting day ----
+        # ---- Hard block 2a: FOMC calendar staleness guard ----
+        # If no dates are configured for today's year the calendar is out of date.
+        # We hard-block rather than silently treating every day as FOMC-free.
+        if not _fomc_year_is_covered(today.year):
+            covered = sorted(_fomc_covered_years())
+            reason_stale = (
+                f"fomc_dates_stale: no FOMC dates configured for {today.year} "
+                f"(covered years: {covered}) — update _FOMC_DATES in macro_filter.py"
+            )
+            logger.error("Macro filter BLOCKED %s: %s", ticker, reason_stale)
+            checks["fomc_clear"] = False
+            return MacroFilterResult(
+                allowed=False,
+                size_multiplier=0.0,
+                reason=reason_stale,
+                checks=checks,
+            )
+
+        # ---- Hard block 2b: FOMC meeting day ----
         is_fomc = self._is_fomc_day(today)
         checks["fomc_clear"] = not is_fomc
 
@@ -205,8 +254,8 @@ class MacroFilter:
     # ================================================================
 
     def _is_fomc_day(self, today: date) -> bool:
-        """Check if today is an FOMC meeting day (statement release day)."""
-        return today in _FOMC_DATES_2026
+        """Return True when *today* is a configured FOMC statement release day."""
+        return today in _FOMC_DATES
 
     async def _find_upcoming_earnings(self, ticker: str, today: date) -> date | None:
         """
@@ -262,11 +311,14 @@ class MacroFilter:
     def get_status(self) -> dict:
         """Return current filter status for dashboard/monitoring."""
         today = datetime.now(UTC).date()
+        covered = sorted(_fomc_covered_years())
         return {
             "fomc_today": self._is_fomc_day(today),
+            "fomc_year_covered": _fomc_year_is_covered(today.year),
+            "fomc_covered_years": covered,
             "earnings_cache_size": len(self._earnings_cache),
             "circuit_breaker_threshold": f"{_CIRCUIT_BREAKER_PCT:.0%}",
-            "fomc_dates_loaded": len(_FOMC_DATES_2026),
+            "fomc_dates_loaded": len(_FOMC_DATES),
         }
 
 

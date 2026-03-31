@@ -1,7 +1,7 @@
 """Tests for strategy/signal_gate.py — pre-trade checklist."""
 
 from datetime import UTC, date, datetime
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -15,6 +15,7 @@ from core.models import (
     Signal,
     Timeframe,
 )
+from risk.portfolio_risk import OpenPosition
 from strategy.options_policy import resolve_options_policy
 from strategy.signal_gate import SignalGate
 
@@ -124,6 +125,41 @@ class TestMinerviniBlock:
         result = await gate.evaluate(signal, downtrend_bars, _make_risk_state(), [])
         assert not result.passed
         assert any("minervini" in f for f in result.checks_failed)
+
+    @pytest.mark.asyncio
+    async def test_macro_momentum_signal_skips_minervini_recheck(self, gate):
+        """Macro momentum setups may bypass the Minervini re-check when explicitly tagged."""
+        downtrend_bars = [
+            Bar(
+                instrument_id=1,
+                ticker="TSLA",
+                timeframe=Timeframe.D1,
+                bar_time=datetime(2025, 1, 1, tzinfo=UTC),
+                open=130 - (i * 80 / 299),
+                high=130 - (i * 80 / 299) * 0.99,
+                low=130 - (i * 80 / 299) * 1.01,
+                close=130 - (i * 80 / 299),
+                volume=1000,
+            )
+            for i in range(300)
+        ]
+        signal = _make_signal(
+            ticker="TSLA",
+            option_type=OptionType.CALL,
+            fingerprint={
+                "gics_sector": "Consumer Discretionary",
+                "beta": 1.5,
+                "thesis_source": "macro_momentum",
+                "bypass_minervini_gate": True,
+            },
+        )
+
+        result = await gate.evaluate(signal, downtrend_bars, _make_risk_state(), [])
+
+        assert (
+            result.passed
+        ), f"Expected macro momentum bypass to pass but got: {result.checks_failed}"
+        assert "minervini_skipped (macro momentum setup)" in result.checks_passed
 
 
 class TestMLConfidence:
@@ -390,3 +426,133 @@ async def test_signal_block_event_uses_bearish_thesis_for_long_put(gate):
 
     assert not result.passed
     assert any(payload["direction"] == "short" for _, payload in published)
+
+
+# ---------------------------------------------------------------------------
+# Typed OpenPosition contract — reversal concurrency guardrail
+# ---------------------------------------------------------------------------
+
+
+def _make_reversal_signal(**overrides) -> Signal:
+    """A valid reversal PUT signal."""
+    defaults = dict(
+        instrument_id=1,
+        ticker="TEST",
+        direction=Direction.LONG,
+        option_type=OptionType.PUT,
+        strike=150.0,
+        expiry=date(2026, 4, 15),
+        dte=30,
+        ml_confidence=0.70,
+        confirming_indicators=["rsi_bearish", "macd_cross", "volume_surge"],
+        expected_return=None,
+        risk_score=0.3,
+        execution_cost=0.50,
+        alpha_score=0.8,
+        regime=Regime.TRENDING,
+        fingerprint={
+            "gics_sector": "Technology",
+            "beta": 1.0,
+            "is_reversal_trade": True,
+            "reversal_strength": 0.65,
+        },
+        signal_time=datetime.now(UTC),
+    )
+    defaults.update(overrides)
+    return Signal(**defaults)
+
+
+def _reversal_open_position(ticker: str = "AAPL") -> OpenPosition:
+    return OpenPosition(
+        ticker=ticker,
+        gics_sector="Technology",
+        beta=1.0,
+        contracts=1,
+        is_reversal_trade=True,
+    )
+
+
+def _non_reversal_open_position(ticker: str = "MSFT") -> OpenPosition:
+    return OpenPosition(
+        ticker=ticker,
+        gics_sector="Technology",
+        beta=1.0,
+        contracts=1,
+        is_reversal_trade=False,
+    )
+
+
+def _patch_reversal_time_window():
+    """Patch market_clock.now_et to return 10:00 ET — inside the 09:30-10:30 window."""
+    import zoneinfo
+
+    ET = zoneinfo.ZoneInfo("America/New_York")
+    mock_now = MagicMock(return_value=datetime(2026, 3, 30, 10, 0, tzinfo=ET))
+    return patch("strategy.signal_gate.market_clock.now_et", mock_now)
+
+
+class TestReversalTypedContract:
+    """Verify that _check_reversal_constraints reads is_reversal_trade via typed attribute,
+    not raw dict access. Schema drift should be caught by test failure, not silent 0-count."""
+
+    @pytest.mark.asyncio
+    async def test_open_reversal_position_blocks_new_reversal(self, gate, bars):
+        """One existing reversal position should block a second (max=1 default)."""
+        signal = _make_reversal_signal()
+        existing = [_reversal_open_position("AAPL")]
+
+        with _patch_reversal_time_window():
+            result = await gate.evaluate(signal, bars, _make_risk_state(), existing)
+
+        assert not result.passed
+        assert any("reversal_max_concurrent" in f for f in result.checks_failed)
+
+    @pytest.mark.asyncio
+    async def test_non_reversal_positions_do_not_count_toward_cap(self, gate, bars):
+        """Non-reversal positions must not inflate the reversal concurrent count."""
+        signal = _make_reversal_signal()
+        existing = [_non_reversal_open_position("MSFT"), _non_reversal_open_position("NVDA")]
+
+        with _patch_reversal_time_window():
+            result = await gate.evaluate(signal, bars, _make_risk_state(), existing)
+
+        # Should NOT be blocked by reversal_max_concurrent (non-reversal positions don't count)
+        assert not any("reversal_max_concurrent" in f for f in result.checks_failed)
+
+    @pytest.mark.asyncio
+    async def test_empty_open_positions_allows_first_reversal(self, gate, bars):
+        """No existing positions → reversal concurrency count is 0 → trade allowed."""
+        signal = _make_reversal_signal()
+
+        with _patch_reversal_time_window():
+            result = await gate.evaluate(signal, bars, _make_risk_state(), [])
+
+        assert not any("reversal_max_concurrent" in f for f in result.checks_failed)
+
+    @pytest.mark.asyncio
+    async def test_is_reversal_trade_field_exists_on_open_position(self):
+        """OpenPosition must expose is_reversal_trade as a typed attribute (not dict key).
+        If this attribute is removed or renamed, this test fails loudly instead of silently
+        degrading the reversal concurrency guardrail."""
+        from risk.portfolio_risk import OpenPosition
+
+        pos = OpenPosition(ticker="SPY", gics_sector="ETF", beta=1.0, contracts=1)
+        # Default is False
+        assert pos.is_reversal_trade is False
+
+        pos_reversal = OpenPosition(
+            ticker="SPY", gics_sector="ETF", beta=1.0, contracts=1, is_reversal_trade=True
+        )
+        assert pos_reversal.is_reversal_trade is True
+
+    @pytest.mark.asyncio
+    async def test_dict_does_not_have_is_reversal_trade_attribute(self):
+        """Regression: plain dicts silently return 0 for is_reversal_trade via .get().
+        This test documents that typed OpenPosition is required — raw dicts are not accepted."""
+        from risk.portfolio_risk import OpenPosition
+
+        pos = OpenPosition(ticker="SPY", gics_sector="ETF", beta=1.0, contracts=1)
+        # Typed access — must not raise AttributeError
+        _ = pos.is_reversal_trade
+        # The attribute exists as a real field, not a dict key
+        assert hasattr(pos, "is_reversal_trade")

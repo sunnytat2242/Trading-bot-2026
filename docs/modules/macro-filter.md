@@ -41,8 +41,8 @@ Populated per call; cleared by `clear_cache()` at the start of each trading day.
 
 ### Settings consumed
 - `settings.earnings.entry_blackout_days_before` — how many calendar days before earnings to block
-- `settings.is_paper` + `settings.paper_test_ignore_fomc` — paper-mode FOMC override
-- `_FOMC_DATES_2026` — hardcoded module-level set of 8 FOMC statement release dates
+- `settings.is_paper` + `settings.paper_test_ignore_fomc` — paper-mode FOMC day override (does NOT bypass staleness guard)
+- `_FOMC_DATES` — hardcoded module-level set of FOMC statement release dates (currently 8 dates for 2026)
 
 ---
 
@@ -69,7 +69,7 @@ class MacroFilterResult:
 
 ### Complete check sequence
 
-The four hard blocks execute in fixed order. The first block encountered returns
+The five hard blocks execute in fixed order. The first block encountered returns
 immediately — later checks are NOT evaluated after a block.
 
 ```
@@ -77,8 +77,15 @@ immediately — later checks are NOT evaluated after a block.
    └── regime == Regime.CRISIS → BLOCK "Regime is CRISIS (VIX=X)"
        checks["regime_crisis"] = False
 
-2. FOMC day
-   ├── today in _FOMC_DATES_2026?
+2a. FOMC calendar staleness guard
+    ├── _fomc_year_is_covered(today.year) is False?
+    │   └── BLOCK "fomc_dates_stale: no FOMC dates configured for <year>
+    │          (covered years: [...]) — update _FOMC_DATES in macro_filter.py"
+    │       checks["fomc_clear"] = False
+    └── covered → proceed to 2b
+
+2b. FOMC meeting day
+   ├── today in _FOMC_DATES?
    │   ├── settings.is_paper AND paper_test_ignore_fomc → LOG override, continue
    │   └── otherwise → BLOCK "FOMC meeting day (YYYY-MM-DD)"
    └── checks["fomc_clear"] = not is_fomc
@@ -103,14 +110,24 @@ Size reduction (not a block):
 → MacroFilterResult(allowed=True, ...)
 ```
 
-### FOMC dates are hardcoded to 2026
+### FOMC calendar and staleness guard
 
-`_FOMC_DATES_2026` is a module-level set of 8 dates — statement release days (the
-second day of each two-day meeting). This must be manually updated each calendar year.
-There is no dynamic calendar API fetch.
+`_FOMC_DATES` is a module-level set containing statement release days (the second day
+of each two-day meeting). Currently covers 2026 (8 dates). Must be manually extended
+each calendar year before trading begins. There is no dynamic calendar API fetch.
 
-Paper override: `settings.paper_test_ignore_fomc = True` causes FOMC to log a warning
-but not block. This only applies when `settings.is_paper` is also True.
+When `today.year` has no entries in `_FOMC_DATES`, hard block 2a fires immediately with
+reason `fomc_dates_stale: no FOMC dates configured for <year> (covered years: [...]) —
+update _FOMC_DATES in macro_filter.py`. This turns a silent regression into an
+observable, logged block. The block fires before earnings and circuit-breaker checks.
+
+Helper functions:
+- `_fomc_covered_years() -> frozenset[int]` — set of years with at least one entry
+- `_fomc_year_is_covered(year: int) -> bool` — True when year is represented
+
+Paper override: `settings.paper_test_ignore_fomc = True` causes FOMC day (2b) to log a
+warning but not block. This only applies when `settings.is_paper` is also True. The
+staleness guard (2a) is NOT bypassed by the paper override.
 
 ### Earnings blackout window
 
@@ -147,7 +164,7 @@ When regime is `Regime.HIGH_VOL` and all hard blocks pass, `size_multiplier` is 
   evaluated in signal_gate before this filter runs
 - **Per-trade risk sizing** — the `size_multiplier` is returned for the caller to apply;
   this module does not modify position size directly
-- **FOMC calendar sourcing** — the 2026 dates are hardcoded; no external calendar fetch
+- **FOMC calendar sourcing** — `_FOMC_DATES` is hardcoded; no external calendar fetch; must be extended annually
 - **Earnings data sourcing** — delegates to `finnhub.get_earnings_calendar`; does not compute
   or cache earnings estimates
 
@@ -190,11 +207,12 @@ the scan cycle's pre-market phase.
 
 ## 8. Risk Notes
 
-### FOMC dates are 2026-only and hardcoded
+### FOMC dates require annual maintenance
 
-`_FOMC_DATES_2026` has 8 dates. If the bot runs in 2027 without updating this set, the
-FOMC check silently stops blocking — `today in _FOMC_DATES_2026` will always return
-`False`. There is no expiry guard or year-rollover warning.
+`_FOMC_DATES` currently covers 2026 (8 dates). If the bot runs in 2027 without adding
+that year's dates, the staleness guard (hard block 2a) fires on the first trade attempt
+and blocks all trading until the set is updated. This is observable in logs at ERROR
+level and in Telegram alerts. Silent pass-through is prevented by design.
 
 ### Earnings check is fail-open on API errors
 
@@ -227,8 +245,10 @@ is called (typically only at day start).
 
 ## 9. Candidate Cleanup Notes
 
-- `_FOMC_DATES_2026` should be loaded from an external calendar source or at minimum
-  detect the year and warn loudly when the hardcoded set is stale
+- `_FOMC_DATES` must be extended each year before trading begins; the staleness guard
+  (hard block 2a) provides an observable failure when this is missed — but it blocks
+  all trading rather than gracefully degrading; loading from an external calendar source
+  would eliminate the annual maintenance burden entirely
 - The `paper_test_ignore_fomc` attribute is accessed via `getattr(settings, ..., False)`,
   which means it is not validated by Pydantic and has no schema guarantee — it should be
   a proper field on the settings model

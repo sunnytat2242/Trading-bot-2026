@@ -5,7 +5,8 @@ import pytest
 
 from config.settings import settings
 from core.models import Direction, OptionType, Regime, RiskState, Signal
-from strategy.portfolio_constructor import portfolio_constructor, resolve_active_portfolio_limits
+from risk.limits import resolve_active_portfolio_limits
+from strategy.portfolio_constructor import portfolio_constructor
 
 
 def _make_signal(
@@ -87,6 +88,53 @@ async def test_portfolio_constructor_applies_signal_macro_size_multiplier():
     assert len(results) == 1
     assert results[0].allocated_risk_budget == pytest.approx(1000.0)
     assert results[0].size_multiplier == pytest.approx(0.5)
+    # Component fields: macro factor = 0.5, portfolio factor = 1.0 (no drawdown)
+    assert results[0].macro_size_multiplier == pytest.approx(0.5)
+    assert results[0].portfolio_size_multiplier == pytest.approx(1.0)
+
+
+@pytest.mark.asyncio
+async def test_allocation_result_size_multiplier_components_are_correct_product():
+    """size_multiplier must equal portfolio_size_multiplier × macro_size_multiplier."""
+    from core.models import RiskState
+
+    portfolio_constructor.update_held_tickers(set())
+    signal = _make_signal()
+    signal.fingerprint["macro_size_multiplier"] = 0.75
+    # effective_size_multiplier defaults to 1.0 with no drawdown
+    risk_state = RiskState(account_value=100_000, account_peak=100_000)
+
+    results = await portfolio_constructor.construct(
+        [(signal, type("Verdict", (), {"conviction": 70})())],
+        risk_state,
+        account_value=100_000,
+        max_risk_pct=0.02,
+    )
+
+    assert len(results) == 1
+    r = results[0]
+    assert r.size_multiplier == pytest.approx(r.portfolio_size_multiplier * r.macro_size_multiplier)
+
+
+@pytest.mark.asyncio
+async def test_allocation_result_components_default_to_one_when_no_macro_adjustment():
+    """Without a macro_size_multiplier fingerprint key, both components should be 1.0."""
+    portfolio_constructor.update_held_tickers(set())
+    risk_state = RiskState(account_value=100_000, account_peak=100_000)
+    signal = _make_signal()  # no macro_size_multiplier in fingerprint
+
+    results = await portfolio_constructor.construct(
+        [(signal, type("Verdict", (), {"conviction": 70})())],
+        risk_state,
+        account_value=100_000,
+        max_risk_pct=0.02,
+    )
+
+    assert len(results) == 1
+    r = results[0]
+    assert r.portfolio_size_multiplier == pytest.approx(1.0)
+    assert r.macro_size_multiplier == pytest.approx(1.0)
+    assert r.size_multiplier == pytest.approx(1.0)
 
 
 def test_resolve_active_portfolio_limits_uses_aggressive_option_overrides():

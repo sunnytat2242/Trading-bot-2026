@@ -7,12 +7,12 @@ import numpy as np
 import pytest
 
 from config.settings import settings
+from risk.limits import resolve_active_portfolio_limits
 from risk.portfolio_risk import (
     OpenPosition,
     PortfolioRisk,
     _ewma_correlation,
     build_option_exposure,
-    resolve_active_portfolio_limits,
 )
 
 
@@ -280,6 +280,37 @@ def test_resolve_active_portfolio_limits_uses_aggressive_option_overrides():
         limits = resolve_active_portfolio_limits()
 
     assert limits == (8, 2, 5.0)
+
+
+# ---------------------------------------------------------------------------
+# Single-source-of-truth: verify both callers receive identical outputs
+# ---------------------------------------------------------------------------
+
+
+def test_portfolio_risk_and_constructor_receive_same_limits_options_mode():
+    """Both callers import from risk.limits — verify they see the same values."""
+    import risk.portfolio_risk as pr_module
+    import strategy.portfolio_constructor as pc_module
+
+    # Both modules should re-export the same function object
+    assert pr_module.resolve_active_portfolio_limits is pc_module.resolve_active_portfolio_limits
+
+    with _temporary_trade_settings(trade_mode="options", options_mode="aggressive"):
+        pr_limits = pr_module.resolve_active_portfolio_limits()
+        pc_limits = pc_module.resolve_active_portfolio_limits()
+
+    assert pr_limits == pc_limits
+
+
+def test_portfolio_risk_and_constructor_receive_same_limits_stock_mode():
+    import risk.portfolio_risk as pr_module
+    import strategy.portfolio_constructor as pc_module
+
+    with _temporary_trade_settings(trade_mode="stocks", options_mode="stable"):
+        pr_limits = pr_module.resolve_active_portfolio_limits()
+        pc_limits = pc_module.resolve_active_portfolio_limits()
+
+    assert pr_limits == pc_limits
 
 
 class TestPositionManagement:

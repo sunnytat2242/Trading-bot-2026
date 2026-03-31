@@ -53,6 +53,9 @@ class PositionSizeResult:
     confirmation_multiplier: float = 1.0  # 0.5/0.75 based on bars_since_event
     session_regime_multiplier: float = 1.0  # intraday session regime overlay
     reason: str | None = None  # set when contracts=0
+    streak_was_applied: bool = False  # True only when drawdown_multiplier >= 1.0 (streak is used);
+    # False when drawdown is active (<1.0) or trading is paused (<=0) — in those cases
+    # streak_multiplier stores the input value but contributed nothing to contract count.
 
 
 def calculate_position_size(
@@ -148,10 +151,13 @@ def calculate_position_size(
     # independent risk dimensions (vol regime and timing confirmation).
     if drawdown_multiplier <= 0:
         combined = 0.0  # paused or stopped
+        streak_applied = False
     elif drawdown_multiplier < 1.0:
         combined = drawdown_multiplier * regime_multiplier  # drawdown active, ignore streak
+        streak_applied = False
     else:
         combined = streak_multiplier * regime_multiplier
+        streak_applied = True
     combined *= mode_multiplier
     combined *= vix_multiplier
     combined *= confirmation_multiplier
@@ -175,6 +181,7 @@ def calculate_position_size(
         vix_multiplier=vix_multiplier,
         confirmation_multiplier=confirmation_multiplier,
         session_regime_multiplier=session_regime_multiplier,
+        streak_was_applied=streak_applied,
     )
 
     if final_contracts == 0 and combined > 0:
@@ -200,6 +207,16 @@ def max_premium_check(
     Verify total premium at risk doesn't exceed max_premium_at_risk_pct.
 
     Returns (passes, reason).
+
+    Production premium-cap ownership
+    ---------------------------------
+    This function is the per-trade premium gate used by scan_cycle immediately
+    after sizing. It checks whether the *single trade* fits within the cap.
+
+    Cycle-level headroom (preventing the sum of all trades in one scan from
+    exceeding the cap) is enforced inline in scan_cycle via
+    ``cycle_option_premium_reserved``. That counter is separate from this check
+    and is not the responsibility of position_sizer.
     """
     total_premium = contracts * entry_price * OPTIONS_MULTIPLIER
     max_allowed = account_value * settings.risk.max_premium_at_risk_pct
@@ -210,39 +227,3 @@ def max_premium_check(
             f"{settings.risk.max_premium_at_risk_pct:.0%} cap (${max_allowed:.0f})"
         )
     return True, "ok"
-
-
-def cap_contracts_to_premium(
-    contracts: int,
-    entry_price: float,
-    account_value: float,
-) -> tuple[int, str]:
-    """
-    Reduce contracts to the largest size that still fits the premium cap.
-
-    Returns (capped_contracts, reason). If no cap was needed, the original
-    contract count is returned with reason="ok".
-    """
-    if contracts <= 0:
-        return 0, "contracts <= 0"
-    if entry_price <= 0:
-        return 0, "entry_price <= 0"
-    if account_value <= 0:
-        return 0, "account_value <= 0"
-
-    max_allowed = account_value * settings.risk.max_premium_at_risk_pct
-    max_contracts = math.floor(max_allowed / (entry_price * OPTIONS_MULTIPLIER))
-
-    if max_contracts <= 0:
-        return 0, (
-            f"premium cap ${max_allowed:.0f} is too small for 1 contract "
-            f"at ${entry_price * OPTIONS_MULTIPLIER:.0f}"
-        )
-
-    if contracts <= max_contracts:
-        return contracts, "ok"
-
-    return max_contracts, (
-        f"capped from {contracts} to {max_contracts} contracts to satisfy "
-        f"{settings.risk.max_premium_at_risk_pct:.0%} premium cap"
-    )

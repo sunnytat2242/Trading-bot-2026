@@ -62,7 +62,7 @@ from risk.portfolio_risk import (
     portfolio_risk,
     required_option_greek_fields,
 )
-from risk.position_sizer import calculate_position_size, max_premium_check
+from risk.position_sizer import OPTIONS_MULTIPLIER, calculate_position_size, max_premium_check
 from services.unusual_whales_client import unusual_whales
 from strategy.ai_verdict import AIVerdictResult, ai_verdict, is_ai_trade_approved
 from strategy.macro_filter import macro_filter
@@ -162,6 +162,171 @@ def _use_mechanical_paper_aggressive_approval(
     # Haiku cost is negligible (~$0.002/call) and the AI gate catches news/earnings
     # risks the mechanical filters miss.
     return False
+
+
+def _evaluate_macro_momentum_thesis(
+    *,
+    ticker: str,
+    bars: list[Bar],
+    snap: dict,
+    now_et: datetime | None,
+) -> dict[str, object] | None:
+    """Return an optional macro-momentum thesis for configured high-beta names.
+
+    This path is intentionally narrow and opt-in. It only activates when the
+    feature is enabled and the ticker is explicitly allowlisted, so the default
+    Minervini flow remains untouched.
+    """
+    cfg = settings.macro_momentum
+    if not cfg.enabled or ticker not in cfg.tickers:
+        return None
+    if len(bars) < 20:
+        return {
+            "matched": False,
+            "primary_reason": "insufficient_bars",
+            "reason": f"insufficient bars: {len(bars)} < 20",
+        }
+
+    snap_last = float(snap.get("last") or 0.0)
+    snap_volume = float(snap.get("volume") or 0.0)
+    snapshot_prev_close = float(snap.get("prev_close") or 0.0)
+    closes = [b.close for b in bars]
+    volumes = [b.volume for b in bars]
+    baseline_closes = closes
+    baseline_volumes = volumes
+
+    # Alpaca daily bars can include today's in-progress session. Use the
+    # snapshot's explicit prev_close when available, and keep rolling baselines
+    # anchored to completed sessions only.
+    if now_et is not None and len(bars) >= 2:
+        try:
+            last_bar_et = bars[-1].bar_time.astimezone(now_et.tzinfo)
+            if last_bar_et.date() == now_et.date():
+                baseline_closes = closes[:-1]
+                baseline_volumes = volumes[:-1]
+        except Exception:
+            baseline_closes = closes
+            baseline_volumes = volumes
+
+    prev_close = snapshot_prev_close or (baseline_closes[-1] if baseline_closes else 0.0)
+    sma20 = sum(baseline_closes[-20:]) / 20.0 if len(baseline_closes) >= 20 else 0.0
+    avg_vol20 = sum(baseline_volumes[-20:]) / 20.0 if len(baseline_volumes) >= 20 else 0.0
+    if snap_last <= 0 or prev_close <= 0 or sma20 <= 0 or avg_vol20 <= 0:
+        return {
+            "matched": False,
+            "primary_reason": "invalid_snapshot_or_history",
+            "reason": (
+                f"invalid data (last={snap_last:.2f}, prev_close={prev_close:.2f}, "
+                f"sma20={sma20:.2f}, avg_vol20={avg_vol20:.0f})"
+            ),
+        }
+
+    intraday_chg = (snap_last / prev_close) - 1.0
+    price_vs_sma20_pct = (snap_last / sma20) - 1.0
+    volume_ratio, expected_volume_now, volume_curve_fraction = _time_adjusted_relative_volume(
+        avg_daily_volume=avg_vol20,
+        intraday_volume=snap_volume,
+        now_et=now_et,
+    )
+
+    direction: Direction | None = None
+    thesis_direction: Direction | None = None
+    option_type: OptionType | None = None
+    if (
+        intraday_chg >= cfg.min_intraday_move_pct
+        and volume_ratio >= cfg.min_time_adjusted_relative_volume
+        and price_vs_sma20_pct >= cfg.min_price_vs_sma20_pct
+    ):
+        direction = Direction.LONG
+        thesis_direction = Direction.LONG
+        option_type = OptionType.CALL
+    elif (
+        intraday_chg <= -cfg.min_intraday_move_pct
+        and volume_ratio >= cfg.min_time_adjusted_relative_volume
+        and price_vs_sma20_pct <= -cfg.min_price_vs_sma20_pct
+    ):
+        direction = Direction.LONG
+        thesis_direction = Direction.SHORT
+        option_type = OptionType.PUT
+
+    if option_type is None or thesis_direction is None or direction is None:
+        details: list[str] = []
+        primary_reason = "weak_intraday_move"
+        if abs(intraday_chg) < cfg.min_intraday_move_pct:
+            details.append(
+                f"intraday={intraday_chg:+.2%} inside +/-{cfg.min_intraday_move_pct:.2%} trigger"
+            )
+        else:
+            if volume_ratio < cfg.min_time_adjusted_relative_volume:
+                primary_reason = "low_relative_volume"
+                details.append(
+                    f"rv={volume_ratio:.2f}x < {cfg.min_time_adjusted_relative_volume:.2f}x"
+                )
+            if intraday_chg > 0 and price_vs_sma20_pct < cfg.min_price_vs_sma20_pct:
+                if primary_reason == "weak_intraday_move":
+                    primary_reason = "price_not_aligned"
+                details.append(
+                    f"bullish move below sma20 ({price_vs_sma20_pct:+.2%} < "
+                    f"{cfg.min_price_vs_sma20_pct:+.2%})"
+                )
+            elif intraday_chg < 0 and price_vs_sma20_pct > -cfg.min_price_vs_sma20_pct:
+                if primary_reason == "weak_intraday_move":
+                    primary_reason = "price_not_aligned"
+                details.append(
+                    f"bearish move above sma20 ({price_vs_sma20_pct:+.2%} > "
+                    f"{-cfg.min_price_vs_sma20_pct:+.2%})"
+                )
+            if not details:
+                details.append("criteria not met")
+        return {
+            "matched": False,
+            "primary_reason": primary_reason,
+            "reason": "; ".join(details),
+            "intraday_chg": intraday_chg,
+            "volume_ratio": volume_ratio,
+            "price_vs_sma20_pct": price_vs_sma20_pct,
+            "expected_volume_now": expected_volume_now,
+            "volume_curve_fraction": volume_curve_fraction,
+        }
+
+    return {
+        "matched": True,
+        "direction": direction,
+        "thesis_direction": thesis_direction,
+        "option_type": option_type,
+        "intraday_chg": intraday_chg,
+        "volume_ratio": volume_ratio,
+        "price_vs_sma20_pct": price_vs_sma20_pct,
+        "expected_volume_now": expected_volume_now,
+        "volume_curve_fraction": volume_curve_fraction,
+        "reason": (
+            f"{ticker} {option_type.value.upper()} macro momentum "
+            f"(intraday={intraday_chg:+.2%}, rv={volume_ratio:.2f}x, "
+            f"price_vs_sma20={price_vs_sma20_pct:+.2%})"
+        ),
+    }
+
+
+def _describe_signal_setup(signal: Signal) -> str:
+    fingerprint = signal.fingerprint or {}
+    if fingerprint.get("thesis_source") == "macro_momentum":
+        return "Macro momentum"
+    if fingerprint.get("stage2"):
+        return "Stage 2"
+    if fingerprint.get("stage4"):
+        return "Stage 4"
+    return "Directional setup"
+
+
+def _resolve_ai_setup_code(signal: Signal) -> str:
+    fingerprint = signal.fingerprint or {}
+    if fingerprint.get("thesis_source") == "macro_momentum":
+        return "macro_momentum"
+    if fingerprint.get("stage2"):
+        return "stage2"
+    if fingerprint.get("stage4"):
+        return "stage4"
+    return "directional"
 
 
 def _ensure_scan_counter_container(
@@ -1374,8 +1539,20 @@ def _classify_local_readiness(
 def _build_live_portfolio_state(
     live_broker_positions: list,
     instrument_map: dict[str, dict],
-) -> tuple[set[str], list[dict], list[OpenPosition], dict[str, int], float]:
-    """Normalize live broker positions into underlying-level portfolio state."""
+) -> tuple[set[str], list[OpenPosition], list[OpenPosition], dict[str, int], float]:
+    """Normalize live broker positions into underlying-level portfolio state.
+
+    Returns:
+        held_tickers:          set of ticker strings currently held
+        open_positions:        typed OpenPosition list for signal_gate (reversal cap check)
+        portfolio_positions:   same list, also used by portfolio_risk (Greek/sector checks)
+        sector_counts:         sector → position count mapping
+        portfolio_beta:        sum of absolute betas across underlyings
+
+    Both open_positions and portfolio_positions reference the same list object.
+    Broker-sourced positions always have is_reversal_trade=False (no reversal metadata
+    is available from the broker feed; the flag is set by _build_new_option_position).
+    """
     holdings: dict[str, dict[str, float | str | int]] = {}
 
     for position in live_broker_positions:
@@ -1399,15 +1576,14 @@ def _build_live_portfolio_state(
         holding["contracts"] = int(holding.get("contracts", 0) or 0) + contracts
 
     sector_counts = Counter(str(item["sector"]) for item in holdings.values())
-    open_positions = [
-        {"ticker": str(item["ticker"]), "sector": str(item["sector"])} for item in holdings.values()
-    ]
     portfolio_positions = [
         OpenPosition(
             ticker=str(item["ticker"]),
             gics_sector=str(item["sector"]),
             beta=float(item["beta"]),
             contracts=int(item.get("contracts", 1) or 1),
+            # is_reversal_trade intentionally left False — broker positions carry no
+            # reversal metadata; the flag is only set by _build_new_option_position.
         )
         for item in holdings.values()
     ]
@@ -1417,7 +1593,7 @@ def _build_live_portfolio_state(
     portfolio_beta = sum(abs(float(item["beta"])) for item in holdings.values())
     return (
         set(holdings.keys()),
-        open_positions,
+        portfolio_positions,  # open_positions — typed, replaces former list[dict]
         portfolio_positions,
         dict(sector_counts),
         portfolio_beta,
@@ -1668,6 +1844,7 @@ def _open_position_from_option_exposure(
             if exposure.missing_fields
             else []
         ),
+        is_reversal_trade=bool(fingerprint.get("is_reversal_trade", False)),
     )
 
 
@@ -1825,7 +2002,7 @@ def _estimate_live_option_premium(position: object) -> float:
     except (TypeError, ValueError):
         avg_entry_price = 0.0
     if qty > 0 and avg_entry_price > 0:
-        return qty * avg_entry_price * 100.0
+        return qty * avg_entry_price * OPTIONS_MULTIPLIER
     return 0.0
 
 
@@ -1879,6 +2056,9 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
         "inline_backfill_errors": 0,
         "inline_backfill_deferred": 0,
         "minervini_passed": 0,
+        "macro_momentum_passed_count": 0,
+        "macro_momentum_rejected_count": 0,
+        "macro_momentum_reject_reasons": {},
         "minervini_ambiguous_count": 0,
         "freshness_passed_count": 0,
         "freshness_blocked": 0,
@@ -2361,6 +2541,10 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
 
         s2_pass, s2_fails = check_stage2(bar_list)
         s4_pass, s4_fails = check_stage4(bar_list)
+        thesis_source = "minervini"
+        bypass_minervini_gate = False
+        macro_momentum_meta: dict[str, float | str] = {}
+        macro_momentum_match = None
 
         if settings.trade_mode == "options":
             # Options mode: require at least one Minervini stage to fire for a clear
@@ -2368,14 +2552,74 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
             # (Previously fell through to an MA20 fallback which produced wrong direction
             # in correcting markets, e.g. QQQ/NVDA PUTs during a broad-market rally.)
             if not s2_pass and not s4_pass:
-                scan_summary["minervini_ambiguous_count"] = (
-                    int(scan_summary.get("minervini_ambiguous_count", 0) or 0) + 1
+                macro_momentum_match = _evaluate_macro_momentum_thesis(
+                    ticker=ticker,
+                    bars=bar_list,
+                    snap=snap,
+                    now_et=market_clock.now_et(),
+                )
+                if macro_momentum_match is None:
+                    scan_summary["minervini_ambiguous_count"] = (
+                        int(scan_summary.get("minervini_ambiguous_count", 0) or 0) + 1
+                    )
+                    logger.info(
+                        f"  {ticker}: Minervini ambiguous — neither S2 nor S4 met "
+                        f"(S2: {s2_fails[:2]}, S4: {s4_fails[:2]}) — skipping"
+                    )
+                    continue
+                if not bool(macro_momentum_match.get("matched")):
+                    scan_summary["minervini_ambiguous_count"] = (
+                        int(scan_summary.get("minervini_ambiguous_count", 0) or 0) + 1
+                    )
+                    scan_summary["macro_momentum_rejected_count"] = (
+                        int(scan_summary.get("macro_momentum_rejected_count", 0) or 0) + 1
+                    )
+                    macro_reject_reasons = scan_summary.get("macro_momentum_reject_reasons", {})
+                    if not isinstance(macro_reject_reasons, dict):
+                        macro_reject_reasons = {}
+                        scan_summary["macro_momentum_reject_reasons"] = macro_reject_reasons
+                    primary_reason = str(
+                        macro_momentum_match.get("primary_reason") or "criteria_not_met"
+                    )
+                    macro_reject_reasons[primary_reason] = (
+                        int(macro_reject_reasons.get(primary_reason, 0) or 0) + 1
+                    )
+                    logger.info(
+                        f"  {ticker}: Minervini ambiguous — neither S2 nor S4 met "
+                        f"(S2: {s2_fails[:2]}, S4: {s4_fails[:2]}) — skipping"
+                    )
+                    logger.info(
+                        "  %s: macro momentum rejected — %s",
+                        ticker,
+                        str(macro_momentum_match.get("reason") or "criteria not met"),
+                    )
+                    continue
+                if int(scan_summary.get("macro_momentum_passed_count", 0) or 0) >= int(
+                    settings.macro_momentum.max_candidates_per_cycle
+                ):
+                    logger.info(
+                        "  %s: macro momentum matched but cycle cap %s reached — skipping",
+                        ticker,
+                        settings.macro_momentum.max_candidates_per_cycle,
+                    )
+                    continue
+                thesis_source = "macro_momentum"
+                bypass_minervini_gate = True
+                macro_momentum_meta = {
+                    "intraday_chg": float(macro_momentum_match["intraday_chg"]),
+                    "volume_ratio": float(macro_momentum_match["volume_ratio"]),
+                    "price_vs_sma20_pct": float(macro_momentum_match["price_vs_sma20_pct"]),
+                    "expected_volume_now": float(macro_momentum_match["expected_volume_now"]),
+                    "volume_curve_fraction": float(macro_momentum_match["volume_curve_fraction"]),
+                }
+                scan_summary["macro_momentum_passed_count"] = (
+                    int(scan_summary.get("macro_momentum_passed_count", 0) or 0) + 1
                 )
                 logger.info(
-                    f"  {ticker}: Minervini ambiguous — neither S2 nor S4 met "
-                    f"(S2: {s2_fails[:2]}, S4: {s4_fails[:2]}) — skipping"
+                    "  %s: macro momentum thesis accepted — %s",
+                    ticker,
+                    macro_momentum_match["reason"],
                 )
-                continue
         else:
             if not s2_pass and not s4_pass:
                 scan_summary["minervini_ambiguous_count"] = (
@@ -2384,7 +2628,8 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                 logger.info(f"  {ticker}: Minervini fail — S2: {s2_fails[:2]}, S4: {s4_fails[:2]}")
                 continue
 
-        scan_summary["minervini_passed"] = int(scan_summary.get("minervini_passed", 0) or 0) + 1
+        if thesis_source == "minervini":
+            scan_summary["minervini_passed"] = int(scan_summary.get("minervini_passed", 0) or 0) + 1
 
         try:
             features = compute_technical_features(bar_list)
@@ -2412,6 +2657,10 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                     else OptionType.PUT
                 )
                 _is_reversal_trade = True
+            elif thesis_source == "macro_momentum" and macro_momentum_match is not None:
+                option_type = macro_momentum_match["option_type"]
+                thesis_direction = macro_momentum_match["thesis_direction"]
+                _is_reversal_trade = False
             elif s2_pass:
                 # Direction is derived purely from Minervini: S2 → CALL, S4 → PUT.
                 # Both-fail tickers are already skipped above so we always have at least one.
@@ -2506,11 +2755,18 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                 "snapshot_volume": int(snap.get("volume", 0) or 0),
                 "snapshot_price": float(snap.get("last", 0.0) or 0.0),
                 "avg_dollar_volume_20": avg_dollar_volume_20,
+                "thesis_source": thesis_source,
+                "bypass_minervini_gate": bypass_minervini_gate,
                 "is_reversal_trade": _is_reversal_trade,
                 "freshness_meta": _fresh_meta,
                 "htf_bias_aligned": _htf_bias_aligned,
                 "sma_50": _sma50,
                 "price_vs_sma50_pct": _price_vs_sma50_pct,
+                "macro_momentum_intraday_chg": macro_momentum_meta.get("intraday_chg", 0.0),
+                "macro_momentum_volume_ratio": macro_momentum_meta.get("volume_ratio", 0.0),
+                "macro_momentum_price_vs_sma20_pct": macro_momentum_meta.get(
+                    "price_vs_sma20_pct", 0.0
+                ),
             }
         )
         scan_summary["freshness_passed_count"] = (
@@ -2552,10 +2808,23 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
     )
     scan_summary["freshness_passed_count"] = len(qualified)
     logger.info(
-        "Step 2 thesis: %s clear Minervini directional theses, %s ambiguous",
+        "Step 2 thesis: %s clear Minervini directional theses, %s macro momentum theses, %s ambiguous",
         int(scan_summary["minervini_passed"]),
+        int(scan_summary.get("macro_momentum_passed_count", 0) or 0),
         int(scan_summary.get("minervini_ambiguous_count", 0) or 0),
     )
+    if settings.trade_mode == "options" and settings.macro_momentum.enabled:
+        logger.info(
+            "Step 2 macro momentum: %s passed, %s rejected",
+            int(scan_summary.get("macro_momentum_passed_count", 0) or 0),
+            int(scan_summary.get("macro_momentum_rejected_count", 0) or 0),
+        )
+        macro_reject_reasons = scan_summary.get("macro_momentum_reject_reasons", {})
+        if isinstance(macro_reject_reasons, dict) and macro_reject_reasons:
+            logger.info(
+                "Step 2 macro momentum blockers: %s",
+                _format_top_reason_counts(macro_reject_reasons),
+            )
     if settings.trade_mode == "options":
         logger.info(
             "Step 2 freshness: %s passed, %s blocked",
@@ -2578,13 +2847,25 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
     logger.info("Step 2: %s candidates qualified for signal building", len(qualified))
 
     if not qualified:
-        if int(scan_summary.get("minervini_passed", 0) or 0) == 0:
-            no_cand_msg = "No candidates had a clear Minervini directional thesis (S2 or S4)."
+        total_thesis_count = int(scan_summary.get("minervini_passed", 0) or 0) + int(
+            scan_summary.get("macro_momentum_passed_count", 0) or 0
+        )
+        if total_thesis_count == 0:
+            if settings.macro_momentum.enabled:
+                no_cand_msg = (
+                    "No candidates had a clear directional thesis "
+                    "(Minervini S2/S4 or macro momentum)."
+                )
+            else:
+                no_cand_msg = "No candidates had a clear Minervini directional thesis (S2 or S4)."
         elif (
             settings.trade_mode == "options"
             and int(scan_summary.get("freshness_blocked_count", 0) or 0) > 0
         ):
-            no_cand_msg = "No clear Minervini candidates survived the freshness gate."
+            if settings.macro_momentum.enabled:
+                no_cand_msg = "No clear directional candidates survived the freshness gate."
+            else:
+                no_cand_msg = "No clear Minervini candidates survived the freshness gate."
         else:
             no_cand_msg = "No candidates qualified for signal building."
         logger.info(no_cand_msg)
@@ -2592,7 +2873,10 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
         await send_scan_summary(no_cand_msg)
         return
 
-    logger.info("Step 3: Building signals for all Minervini-qualified candidates...")
+    if settings.macro_momentum.enabled:
+        logger.info("Step 3: Building signals for all qualified directional candidates...")
+    else:
+        logger.info("Step 3: Building signals for all Minervini-qualified candidates...")
     risk_state = await deps.build_risk_state()
     current_regime = regime_classifier.current_regime or Regime.UNKNOWN
     options_policy = _resolve_active_options_policy()
@@ -2683,6 +2967,8 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                 "snapshot_volume": candidate.get("snapshot_volume", 0),
                 "snapshot_price": candidate.get("snapshot_price", 0.0),
                 "avg_dollar_volume_20": candidate.get("avg_dollar_volume_20", 0.0),
+                "thesis_source": candidate.get("thesis_source", "minervini"),
+                "bypass_minervini_gate": candidate.get("bypass_minervini_gate", False),
                 "is_reversal_trade": candidate.get("is_reversal_trade", False),
                 "reversal_strength": (
                     _direction_decision.reversal_info.strength
@@ -2722,6 +3008,11 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                 "htf_bias_aligned": candidate.get("htf_bias_aligned", True),
                 "sma_50": candidate.get("sma_50"),
                 "price_vs_sma50_pct": candidate.get("price_vs_sma50_pct", 0.0),
+                "macro_momentum_intraday_chg": candidate.get("macro_momentum_intraday_chg", 0.0),
+                "macro_momentum_volume_ratio": candidate.get("macro_momentum_volume_ratio", 0.0),
+                "macro_momentum_price_vs_sma20_pct": candidate.get(
+                    "macro_momentum_price_vs_sma20_pct", 0.0
+                ),
             },
             signal_time=datetime.now(ET),
         )
@@ -2815,7 +3106,7 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                 (check for check in result.checks_passed if check.startswith("rr_ratio")),
                 "",
             )
-            setup_label = "Stage 2" if sig.fingerprint.get("stage2") else "Stage 4"
+            setup_label = _describe_signal_setup(sig)
             gate_passed_items.append(
                 _build_learning_signal_item(
                     sig,
@@ -3096,7 +3387,7 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                         "thesis_direction": sig.resolved_thesis_direction.value,
                         "position_side": sig.direction.value,
                         "option_type": sig.option_type.value if sig.option_type is not None else "",
-                        "setup": "stage2" if sig.fingerprint.get("stage2") else "stage4",
+                        "setup": _resolve_ai_setup_code(sig),
                         "rationale": (
                             "bullish long premium call swing"
                             if sig.option_type == OptionType.CALL
@@ -3653,10 +3944,10 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                     )
                     continue
                 contracts_for_execution = size_result.contracts
-                proposed_premium = contracts_for_execution * option_quote.ask * 100.0
+                proposed_premium = contracts_for_execution * option_quote.ask * OPTIONS_MULTIPLIER
                 if proposed_premium > premium_headroom:
                     contracts_for_execution = max(
-                        0, math.floor(premium_headroom / (option_quote.ask * 100.0))
+                        0, math.floor(premium_headroom / (option_quote.ask * OPTIONS_MULTIPLIER))
                     )
                     if contracts_for_execution <= 0:
                         logger.info(
@@ -3681,7 +3972,9 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                         contracts_for_execution,
                         premium_headroom,
                     )
-                    proposed_premium = contracts_for_execution * option_quote.ask * 100.0
+                    proposed_premium = (
+                        contracts_for_execution * option_quote.ask * OPTIONS_MULTIPLIER
+                    )
 
                 _sig_features_now = _features_lookup.get(sig.ticker, {}) or {}
                 option_economics = _compute_option_economics_metrics(
@@ -3789,7 +4082,7 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                         0.0,
                         float(order_result.contracts or 0)
                         * float(order_result.fill_price or 0.0)
-                        * 100.0,
+                        * OPTIONS_MULTIPLIER,
                     )
                     if order_result.contracts > 0:
                         filled_exposure = build_option_exposure(
