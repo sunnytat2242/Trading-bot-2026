@@ -3156,13 +3156,13 @@ async def test_scan_cycle_marks_invalid_bars_as_unavailable():
             return [
                 {
                     "instrument_id": 1,
-                    "ticker": "BROKEN",
+                    "ticker": "BAD",
                     "gics_sector": "Tech",
                     "beta_to_spy": 1.0,
                 }
             ]
         if query == "SELECT ticker, gics_sector FROM instruments":
-            return [{"ticker": "BROKEN", "gics_sector": "Tech"}]
+            return [{"ticker": "BAD", "gics_sector": "Tech"}]
         if "SELECT * FROM bars WHERE instrument_id = $1 AND timeframe = '1d'" in query:
             rows = _make_bar_rows(args[0], 252)
             rows[0]["close"] = float("nan")
@@ -3195,7 +3195,7 @@ async def test_scan_cycle_marks_invalid_bars_as_unavailable():
                     "stage0_scanner_discovery_details",
                     AsyncMock(
                         return_value={
-                            "tickers": ["BROKEN"],
+                            "tickers": ["BAD"],
                             "source_bucket_counts": {"top_perc_gain": 1},
                         }
                     ),
@@ -3205,9 +3205,7 @@ async def test_scan_cycle_marks_invalid_bars_as_unavailable():
                 patch.object(
                     sc.market_data_provider,
                     "stage1_snapshot_scan",
-                    AsyncMock(
-                        return_value=[{"ticker": "BROKEN", "last": 120.0, "volume": 500_000}]
-                    ),
+                    AsyncMock(return_value=[{"ticker": "BAD", "last": 120.0, "volume": 500_000}]),
                 )
             )
             stack.enter_context(

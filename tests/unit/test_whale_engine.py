@@ -623,6 +623,7 @@ async def test_whale_engine_collects_watchlist_unusual_trade_alerts(monkeypatch)
         alert_flow_limit=3,
         alert_min_total_premium=250_000.0,
         alert_min_score=50,
+        alert_max_age_minutes=0.0,  # disable age filter — row has no timestamp
     ):
         alerts = await whale_engine.collect_unusual_trade_alerts(watchlist_tickers=["AAPL"])
 

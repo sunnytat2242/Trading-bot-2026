@@ -15,25 +15,45 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from datetime import datetime, date, timezone, timedelta
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 
-import pytest
 import asyncpg
+import pytest
 
 # Ensure project root and tests dir are on sys.path
 sys.path.insert(0, str(Path(__file__).parent.parent))
 sys.path.insert(0, str(Path(__file__).parent))
 
-from core.events import EventBus, EventType
-from core.clock import MarketClock
-from core.models import Timeframe
 from fixtures.synthetic_data import (
+    TEST_INSTRUMENTS,
     generate_bars,
     generate_option_quotes,
-    generate_fill_event,
-    TEST_INSTRUMENTS,
 )
+
+from config.settings import settings
+from core.events import EventBus
+
+# ── Cross-test isolation ──────────────────────────────────────
+
+
+@pytest.fixture(autouse=True)
+def _force_alpaca_freshness_volume_source():
+    """Force freshness_gate.live_volume_source to "alpaca" for all tests.
+
+    Why: local settings.yaml may set live_volume_source=unusual_whales, which
+    causes _apply_freshness_live_data_overrides (called inside run_full_scan_cycle)
+    to call unusual_whales.get_stock_ohlc. That creates an aiohttp session bound
+    to the current asyncio event loop. pytest-asyncio creates a new event loop per
+    test, so subsequent tests inherit a stale session → "Event loop is closed".
+
+    "alpaca" is the base default and takes the early-return path, making no
+    external calls. Tests that explicitly test the unusual_whales path override
+    this setting themselves (and mock get_stock_ohlc).
+    """
+    original = settings.freshness_gate.live_volume_source
+    settings.freshness_gate.live_volume_source = "alpaca"
+    yield
+    settings.freshness_gate.live_volume_source = original
 
 
 # ── Database fixtures ─────────────────────────────────────────
@@ -41,12 +61,14 @@ from fixtures.synthetic_data import (
 REPO_ROOT = Path(__file__).parent.parent
 TEST_COMPOSE_FILE = REPO_ROOT / "docker-compose.test.yml"
 
+
 def _load_test_db_password() -> str:
     """Read the test DB password from environment, falling back to a safe local default."""
     pw = os.environ.get("TEST_DB_PASSWORD")
     if pw:
         return pw
     return "testpassword"
+
 
 TEST_DB_CONFIG = {
     "host": os.environ.get("TEST_DB_HOST", "127.0.0.1"),
@@ -181,6 +203,7 @@ async def db_with_bars(seeded_db):
 
 # ── Event bus fixture ─────────────────────────────────────────
 
+
 @pytest.fixture
 def fresh_event_bus():
     """A clean EventBus instance for each test (not the global singleton)."""
@@ -188,6 +211,7 @@ def fresh_event_bus():
 
 
 # ── Data fixtures ─────────────────────────────────────────────
+
 
 @pytest.fixture
 def sample_bars():
@@ -203,6 +227,7 @@ def sample_options():
 
 # ── Mock fixtures ─────────────────────────────────────────────
 
+
 @pytest.fixture
 def mock_ibkr():
     """Mock IBKR connector that returns canned data."""
@@ -210,10 +235,12 @@ def mock_ibkr():
     mock.connect = AsyncMock(return_value=True)
     mock.disconnect = AsyncMock()
     mock.get_account_value = AsyncMock(return_value=40_000.0)
-    mock.get_account_summary = AsyncMock(return_value={
-        "NetLiquidation": "40000.00",
-        "TotalCashValue": "35000.00",
-    })
+    mock.get_account_summary = AsyncMock(
+        return_value={
+            "NetLiquidation": "40000.00",
+            "TotalCashValue": "35000.00",
+        }
+    )
     mock.ib = MagicMock()
     mock.ib.isConnected = MagicMock(return_value=True)
     mock.state = MagicMock()
