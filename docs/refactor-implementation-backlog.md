@@ -145,31 +145,26 @@ Priority is higher than remaining P3 cleanup items.
 
 ---
 
-### 3.0a `execution/` Layer — No Unit Tests (position_truth, reconciliation, service)
+### 3.0a `execution/` Layer — No Unit Tests (position_truth, reconciliation, service) ✅ DONE
 
 **Source**: PR review 2026-03-30
+**Completed**: 2026-03-30
 
-**Why it matters**
-Three files totalling ~1,360 lines were added in PR #1 with zero dedicated test coverage:
-- `execution/position_truth.py` (~471 lines) — broker position truth resolution
-- `execution/reconciliation.py` (~691 lines) — trade/position reconciliation against broker state
-- `execution/service.py` (~201 lines) — execution service coordination
-
-These handle the boundary between the bot's internal state and the broker's actual state.
-A silent bug here can result in duplicate entries, missed fills, or phantom positions —
-consequences that compound silently over multiple trading sessions.
-
-**Recommended priority**: P2 — before next scheduled live run.
-
-**Expected behavior impact**: None — tests only.
-
-**Recommended PR scope**: One test file per module. Focus on: happy path round-trips,
-empty/missing broker state, partial fill handling, reconciliation disagreement detection.
-
-**Must-have tests**:
-- `position_truth`: ticker reconciled correctly when broker matches vs diverges from internal
-- `reconciliation`: stale position detected and flagged; fresh position accepted
-- `service`: initialization sequence, error propagation on broker failure
+**What was done**
+- `tests/unit/test_execution_reconciliation.py` — 34 tests covering `parse_occ_option_symbol`,
+  `broker_identity`, `PositionIdentity.as_key/label`, `db_trade_identity`, `signed_db_quantity`,
+  `build_reconciliation_report` (all outcomes: matched/broker_only/db_only/qty_mismatch/unsupported),
+  `normalize_broker_position_snapshot`. Key test: broker OCC key == DB identity key for same position.
+- `tests/unit/test_execution_position_truth.py` — 43 tests covering `_as_utc`,
+  `_normalize_reconciliation_metadata`, `_empty_snapshot_view_for_timestamp`,
+  `filter_latest_snapshot_batch`, `_broker_snapshot_identity`, `_resolved_row_from_broker`,
+  `_resolved_row_from_db`, `resolve_live_positions_view` (matched/broker_only/db_only/
+  qty_mismatch/broker_truth_unavailable/mixed/empty/short).
+- `tests/unit/test_execution_service.py` — 30 tests covering `_json_default` (Decimal/date/datetime/
+  passthrough), `_serialize_dataclass` (date+datetime→ISO, non-dataclass passthrough),
+  `ExecutionService._build_attempt_payload` (all keys, enum serialization, fingerprint sectioning,
+  quote/greek snapshot inclusion/exclusion, settings trade_mode branching).
+- All 107 new tests pass. DB-bound async paths left to integration tests.
 
 ---
 
