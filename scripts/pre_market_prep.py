@@ -55,6 +55,70 @@ ET = ZoneInfo("US/Eastern")
 PROJECT_ROOT = Path(__file__).parent.parent
 _READINESS_MAX_BAR_AGE_DAYS = 10
 
+# ── Ticker → company name fragments for headline relevance filtering ──────────
+# Polygon's news API sometimes returns tangentially-related articles that are
+# not actually about the queried company. We clear a headline when neither the
+# ticker symbol nor any of these known aliases appears in the headline text.
+# Short tickers (≤ 2 chars like BA, V, C) are excluded from the symbol check
+# because they match too many incidental words; only aliases are used for those.
+_TICKER_COMPANY_ALIASES: dict[str, list[str]] = {
+    "AAPL": ["apple"],
+    "MSFT": ["microsoft"],
+    "GOOGL": ["google", "alphabet"],
+    "GOOG": ["google", "alphabet"],
+    "AMZN": ["amazon"],
+    "NVDA": ["nvidia"],
+    "META": ["meta", "facebook", "instagram", "whatsapp"],
+    "TSLA": ["tesla"],
+    "AVGO": ["broadcom"],
+    "ORCL": ["oracle"],
+    "CRM": ["salesforce"],
+    "JPM": ["jpmorgan", "jp morgan", "chase"],
+    "BAC": ["bank of america", "bofa", "merrill"],
+    "GS": ["goldman sachs", "goldman"],
+    "MS": ["morgan stanley"],
+    "BLK": ["blackrock"],
+    "WFC": ["wells fargo"],
+    "AXP": ["american express", "amex"],
+    "JNJ": ["johnson & johnson", "johnson and johnson", "j&j"],
+    "UNH": ["unitedhealth", "united health"],
+    "LLY": ["eli lilly", "lilly"],
+    "ABBV": ["abbvie"],
+    "MRK": ["merck"],
+    "PFE": ["pfizer"],
+    "TMO": ["thermo fisher"],
+    "ABT": ["abbott"],
+    "AMGN": ["amgen"],
+    "BMY": ["bristol", "bristol-myers"],
+    "HD": ["home depot"],
+    "COST": ["costco"],
+    "WMT": ["walmart"],
+    "MCD": ["mcdonald"],
+    "NKE": ["nike"],
+    "DIS": ["disney"],
+    "BA": ["boeing"],
+    "CAT": ["caterpillar"],
+    "HON": ["honeywell"],
+    "XOM": ["exxon"],
+    "CVX": ["chevron"],
+    "COP": ["conocophillips", "conoco"],
+    "SLB": ["schlumberger", "slb"],
+    "AMD": ["advanced micro", "amd"],
+    "NFLX": ["netflix"],
+    "PYPL": ["paypal"],
+    "COIN": ["coinbase"],
+    "V": ["visa"],
+    "MA": ["mastercard"],
+    "C": ["citigroup", "citi"],
+    "GE": ["general electric"],
+    "SPY": ["s&p 500", "s&p500", "spdr"],
+    "QQQ": ["nasdaq", "invesco qqq"],
+    "IWM": ["russell 2000", "ishares"],
+}
+
+# Tickers too short to match safely against headline words (BA matches "debate", etc.)
+_SHORT_TICKER_ALIAS_ONLY: frozenset[str] = frozenset({"BA", "V", "C", "MS", "GS"})
+
 # ── Expanded universe for Top 10 scanning ─────────────────────────
 # When watchlist is small, we scan these major tickers for trending signals.
 SCAN_UNIVERSE = [
@@ -522,28 +586,40 @@ async def _phase_overnight_news(scan_tickers: list[str]) -> list[dict]:
         except Exception as e:
             logger.warning(f"Phase 4 — news failed for {ticker}: {e}")
 
-    # Deduplicate: same headline appearing across multiple tickers means Polygon
-    # returned a tangential article (e.g. an ASML article attributed to AMZN/AVGO/GOOG).
-    # Keep the headline only for the ticker that appears in the headline text.
-    # All tickers keep their sentiment score (ticker-specific API call), only the
-    # displayed headline is cleared for tickers where it doesn't belong.
+    # Pass 1 — relevance filter: clear headlines that don't mention the company.
+    # Polygon's /v2/reference/news endpoint is ticker-tagged but not always on-topic
+    # (e.g. a query for "BA" may return "Evolve Founder Shayla King…" or a query
+    # for "BAC" may return an Avis Budget Group story).  We clear the displayed
+    # headline when neither the ticker symbol nor any known company alias appears
+    # in the headline text. Sentiment scores are kept — they come from a separate
+    # ticker-specific Polygon ML call and remain valid regardless of headline relevance.
+    for item in news_results:
+        h = item["top_headline"].lower().strip()
+        if not h:
+            continue
+        ticker = item["ticker"]
+        aliases = _TICKER_COMPANY_ALIASES.get(ticker, [])
+        # For very short tickers (BA, V, C…) only check aliases to avoid false
+        # positives — "ba" appears in "debate", "v" appears almost everywhere.
+        use_ticker_match = ticker not in _SHORT_TICKER_ALIAS_ONLY
+        ticker_found = use_ticker_match and ticker.lower() in h
+        alias_found = any(alias in h for alias in aliases)
+        if not ticker_found and not alias_found:
+            item["top_headline"] = ""
+            item["headline_count"] = max(0, item["headline_count"] - 1)
+
+    # Pass 2 — deduplication: same headline appearing across multiple tickers means
+    # Polygon returned the same article for different queries. Keep it only for the
+    # first (highest-ranked) ticker; clear for subsequent ones.
     seen_headlines: set[str] = set()
     for item in news_results:
         h = item["top_headline"].lower().strip()
         if not h:
             continue
         if h in seen_headlines:
-            # Duplicate: clear the headline so it doesn't mislead in the briefing
             item["top_headline"] = ""
             item["headline_count"] = max(0, item["headline_count"] - 1)
         else:
-            # Check basic relevance: headline should mention the ticker or be kept anyway
-            # (company names don't always match ticker, so this is best-effort only)
-            ticker_in_headline = item["ticker"].lower() in h
-            if not ticker_in_headline:
-                # Article may still be valid (e.g. "Nvidia" for NVDA) — record it
-                # but mark as first-seen so duplicates downstream are dropped
-                pass
             seen_headlines.add(h)
 
     return news_results
@@ -1683,9 +1759,10 @@ async def format_briefing(briefing: dict) -> str:
 
     # ── Overnight News (compact) ──
     news = briefing.get("news", [])
-    if news:
+    news_with_headline = [n for n in news if n.get("top_headline", "").strip()]
+    if news_with_headline:
         lines.append("<b>NEWS SENTIMENT</b>")
-        for n in news[:8]:
+        for n in news_with_headline[:8]:
             sign = "+" if n["sentiment"] >= 0 else ""
             emoji = "🟢" if n["sentiment"] > 0.1 else ("🔴" if n["sentiment"] < -0.1 else "⚪")
             headline = n.get("top_headline", "")[:60]
