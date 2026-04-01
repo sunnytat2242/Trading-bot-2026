@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -389,6 +390,31 @@ def test_runtime_runs_only_one_snapshot_per_premarket_window(tmp_path: Path):
     assert runtime._should_run_premarket_snapshot(second_window) is False
 
 
+def test_runtime_runs_only_one_snapshot_per_intraday_window(tmp_path: Path):
+    cfg = IndexReactionConfig(
+        symbols=("SPY",),
+        snapshot_directory=str(tmp_path),
+        intraday_snapshot_times=("11:00", "13:30"),
+    )
+    runtime = IndexReactionRuntime(
+        config=cfg,
+        broker=AsyncMock(),
+        uw_client=AsyncMock(),
+    )
+    first_window = datetime(2026, 3, 31, 16, 5, tzinfo=UTC)  # 11:05 ET
+    second_window = datetime(2026, 3, 31, 17, 0, tzinfo=UTC)  # 13:00 ET
+    third_window = datetime(2026, 3, 31, 17, 35, tzinfo=UTC)  # 13:35 ET
+
+    assert runtime._should_run_intraday_snapshot(first_window) is True
+
+    runtime._completed_intraday_snapshot_slots.add("2026-03-31:11:00")
+    assert runtime._should_run_intraday_snapshot(second_window) is False
+    assert runtime._should_run_intraday_snapshot(third_window) is True
+
+    runtime._completed_intraday_snapshot_slots.add("2026-03-31:13:30")
+    assert runtime._should_run_intraday_snapshot(third_window) is False
+
+
 def test_runtime_overlays_shared_intraday_alert_rows(tmp_path: Path):
     cfg = IndexReactionConfig(
         symbols=("SPY",),
@@ -430,6 +456,77 @@ def test_runtime_overlays_shared_intraday_alert_rows(tmp_path: Path):
 
     assert merged.source_flow_count > base.source_flow_count
     assert any(zone.level >= 514.5 for zone in merged.resistance_zones)
+
+
+@pytest.mark.asyncio
+async def test_runtime_rebuilds_snapshot_in_intraday_window(tmp_path: Path):
+    cfg = IndexReactionConfig(
+        symbols=("SPY",),
+        snapshot_directory=str(tmp_path),
+        intraday_snapshot_times=("11:00", "13:30"),
+        entry_start_time="09:30",
+        entry_end_time="15:30",
+    )
+    runtime = IndexReactionRuntime(
+        config=cfg,
+        broker=AsyncMock(),
+        uw_client=AsyncMock(),
+        gamma_provider=_StaticGammaProvider(None),
+        candidate_selector=AsyncMock(return_value=None),
+        shared_flow_hydrator=AsyncMock(return_value=0),
+    )
+    persisted_snapshot = replace(
+        _make_snapshot(),
+        created_at=datetime(2026, 3, 31, 13, 30, tzinfo=UTC),
+        valid_until=datetime(2026, 4, 1, 7, 30, tzinfo=UTC),
+    )
+    path = Path(cfg.snapshot_directory) / "session_snapshot_20260331.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        '{\n  "generated_at": "2026-03-31T13:30:00+00:00",\n  "snapshots": {\n'
+        '    "SPY": {\n'
+        '      "symbol": "SPY",\n'
+        '      "created_at": "2026-03-31T13:30:00+00:00",\n'
+        '      "valid_until": "2026-04-01T07:30:00+00:00",\n'
+        '      "state": "bullish_pressure",\n'
+        '      "confidence": 0.8,\n'
+        '      "pressure_score": 6.0,\n'
+        '      "bullish_flow_score": 8.0,\n'
+        '      "bearish_flow_score": 2.0,\n'
+        '      "support_zones": [],\n'
+        '      "resistance_zones": [],\n'
+        '      "market_tide_bias": "unavailable",\n'
+        '      "expiration_profile": {},\n'
+        '      "source_flow_count": 1,\n'
+        '      "source_rows_considered": 1,\n'
+        '      "invalidation_reason": ""\n'
+        "    }\n"
+        "  }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    rebuilt_snapshot = replace(
+        persisted_snapshot,
+        created_at=datetime(2026, 3, 31, 16, 5, tzinfo=UTC),
+        source_flow_count=4,
+    )
+    runtime.build_and_persist_snapshots = AsyncMock(return_value={"SPY": rebuilt_snapshot})  # type: ignore[method-assign]
+    runtime._broker.get_snapshots = AsyncMock(
+        return_value={
+            "SPY": BrokerSnapshot(symbol="SPY", last=510.6, bid=510.5, ask=510.7, volume=1_500_000)
+        }
+    )
+    runtime._broker.get_bars = AsyncMock(
+        return_value=[
+            _make_bar_at(datetime(2026, 3, 31, 16, 5, tzinfo=UTC), 509.7, 1000, 3),
+            _make_bar_at(datetime(2026, 3, 31, 16, 5, tzinfo=UTC), 509.8, 1200, 2),
+        ]
+    )
+
+    await runtime.run_cycle(now=datetime(2026, 3, 31, 16, 5, tzinfo=UTC), dry_run=True)
+
+    runtime.build_and_persist_snapshots.assert_awaited_once()
+    assert "2026-03-31:11:00" in runtime._completed_intraday_snapshot_slots
 
 
 def test_runtime_resets_daily_trade_state_on_new_trading_day(tmp_path: Path):

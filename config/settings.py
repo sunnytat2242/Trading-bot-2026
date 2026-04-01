@@ -535,6 +535,7 @@ class IndexReactionConfig(BaseModel):
     runtime_enabled: bool = False
     symbols: tuple[str, ...] = ("SPY", "QQQ")
     premarket_snapshot_times: tuple[str, ...] = ("08:00", "09:20")
+    intraday_snapshot_times: tuple[str, ...] = ("11:00", "13:30")
     snapshot_lookback_hours: int = Field(default=18, ge=1, le=48)
     snapshot_ttl_hours: int = Field(default=18, ge=1, le=48)
     snapshot_directory: str = "data/research/index_reaction"
@@ -603,6 +604,27 @@ class IndexReactionConfig(BaseModel):
                 normalized.append(normalized_time)
         return tuple(normalized) or ("08:00", "09:20")
 
+    @field_validator("intraday_snapshot_times", mode="before")
+    @classmethod
+    def _normalize_intraday_snapshot_times(cls, value: Any) -> tuple[str, ...]:
+        if value is None:
+            return ("11:00", "13:30")
+        if value == "":
+            return ()
+        raw_values = [value] if isinstance(value, str) else list(value)
+        normalized: list[str] = []
+        for item in raw_values:
+            text = str(item or "").strip()
+            if not text:
+                continue
+            hour_str, minute_str = text.split(":", 1)
+            hour = int(hour_str)
+            minute = int(minute_str)
+            normalized_time = f"{hour:02d}:{minute:02d}"
+            if normalized_time not in normalized:
+                normalized.append(normalized_time)
+        return tuple(normalized)
+
     @model_validator(mode="after")
     def validate_thresholds(self):
         if self.strong_flow_premium < self.min_flow_premium:
@@ -619,6 +641,17 @@ class IndexReactionConfig(BaseModel):
                 raise ValueError("premarket_snapshot_times must fall within 08:00-09:29 ET")
             if prior_minutes is not None and total_minutes <= prior_minutes:
                 raise ValueError("premarket_snapshot_times must be strictly increasing")
+            prior_minutes = total_minutes
+        prior_minutes = None
+        for value in self.intraday_snapshot_times:
+            hour_str, minute_str = value.split(":", 1)
+            hour = int(hour_str)
+            minute = int(minute_str)
+            total_minutes = hour * 60 + minute
+            if total_minutes < (10 * 60) or total_minutes >= (15 * 60 + 30):
+                raise ValueError("intraday_snapshot_times must fall within 10:00-15:29 ET")
+            if prior_minutes is not None and total_minutes <= prior_minutes:
+                raise ValueError("intraday_snapshot_times must be strictly increasing")
             prior_minutes = total_minutes
         return self
 

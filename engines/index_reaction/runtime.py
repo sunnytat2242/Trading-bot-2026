@@ -162,6 +162,7 @@ class IndexReactionRuntime:
         self._entered_trade_count = 0
         self._state_trading_day: date | None = None
         self._completed_premarket_snapshot_slots: set[str] = set()
+        self._completed_intraday_snapshot_slots: set[str] = set()
         self._last_intraday_alert_at: dict[str, datetime] = {}
 
     async def close(self) -> None:
@@ -189,6 +190,7 @@ class IndexReactionRuntime:
         self._entered_symbols.clear()
         self._entered_trade_count = 0
         self._completed_premarket_snapshot_slots.clear()
+        self._completed_intraday_snapshot_slots.clear()
         self._last_intraday_alert_at.clear()
 
     def _is_entry_window(self, now_et: datetime) -> bool:
@@ -337,6 +339,33 @@ class IndexReactionRuntime:
         if slot_key is None:
             return False
         return slot_key not in self._completed_premarket_snapshot_slots
+
+    def _active_intraday_snapshot_slot(self, now_et: datetime) -> str | None:
+        if not market_clock.is_market_open(now_et):
+            return None
+        if market_clock.is_last_n_minutes(now_et):
+            return None
+        if not self.config.intraday_snapshot_times:
+            return None
+
+        window_starts = [
+            time(*_parse_time_string(value)) for value in self.config.intraday_snapshot_times
+        ]
+        current_time = now_et.time()
+        cutoff_time = time(*_parse_time_string(self.config.entry_end_time))
+
+        for index, start_time in enumerate(window_starts):
+            end_time = window_starts[index + 1] if index + 1 < len(window_starts) else cutoff_time
+            if start_time <= current_time < end_time:
+                return f"{now_et.date().isoformat()}:{start_time.strftime('%H:%M')}"
+        return None
+
+    def _should_run_intraday_snapshot(self, now_utc: datetime) -> bool:
+        now_et = market_clock.to_et(now_utc)
+        slot_key = self._active_intraday_snapshot_slot(now_et)
+        if slot_key is None:
+            return False
+        return slot_key not in self._completed_intraday_snapshot_slots
 
     async def build_and_persist_snapshots(
         self,
@@ -619,10 +648,19 @@ class IndexReactionRuntime:
         if not self._is_entry_window(now_et):
             return []
 
-        positioning_map = self.load_snapshots(now=now_utc)
-        expected_symbols = {symbol.upper() for symbol in self.symbols}
-        if not positioning_map or any(symbol not in positioning_map for symbol in expected_symbols):
+        positioning_map: dict[str, SessionPositioningSnapshot]
+        if self._should_run_intraday_snapshot(now_utc):
             positioning_map = await self.build_and_persist_snapshots(now=now_utc)
+            slot_key = self._active_intraday_snapshot_slot(now_et)
+            if slot_key is not None and positioning_map:
+                self._completed_intraday_snapshot_slots.add(slot_key)
+        else:
+            positioning_map = self.load_snapshots(now=now_utc)
+            expected_symbols = {symbol.upper() for symbol in self.symbols}
+            if not positioning_map or any(
+                symbol not in positioning_map for symbol in expected_symbols
+            ):
+                positioning_map = await self.build_and_persist_snapshots(now=now_utc)
 
         stock_snapshots = await self._broker.get_snapshots(list(self.symbols))
         decisions: list[IndexEntryDecision] = []

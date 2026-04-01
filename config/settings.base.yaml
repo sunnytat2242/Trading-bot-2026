@@ -267,6 +267,7 @@ index_reaction:
   runtime_enabled: false
   symbols: ["SPY", "QQQ"]
   premarket_snapshot_times: ["08:00", "09:20"]
+  intraday_snapshot_times: ["11:00", "13:30"]
   snapshot_lookback_hours: 18
   snapshot_ttl_hours: 18
   snapshot_directory: "data/research/index_reaction"

@@ -340,6 +340,7 @@ class TestSettingsSingleton:
         assert config.runtime_enabled is False
         assert config.symbols == ("SPY", "QQQ")
         assert config.premarket_snapshot_times == ("08:00", "09:20")
+        assert config.intraday_snapshot_times == ("11:00", "13:30")
         assert config.snapshot_ttl_hours >= 1
         assert config.zone_top_n >= 1
         assert config.strong_flow_premium >= config.min_flow_premium
@@ -349,6 +350,10 @@ class TestSettingsSingleton:
     def test_index_reaction_invalid_premarket_snapshot_times_rejected(self):
         with pytest.raises(ValidationError):
             IndexReactionConfig(premarket_snapshot_times=("09:20", "08:00"))
+
+    def test_index_reaction_invalid_intraday_snapshot_times_rejected(self):
+        with pytest.raises(ValidationError):
+            IndexReactionConfig(intraday_snapshot_times=("13:30", "11:00"))
 
     def test_dsn_property(self):
         config = DatabaseConfig(host="localhost", port=5432, name="test", user="u", password="p")
