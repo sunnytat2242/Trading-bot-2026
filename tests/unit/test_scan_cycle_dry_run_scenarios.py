@@ -158,6 +158,16 @@ async def _run_uw_primary_cycle(
         size_multiplier=1.0,
     )
     allocations = [object()] if expected_trades_allocated else []
+    snapshot_rows = [{"ticker": "PFE", "last": 120.0, "volume": 2_000_000}]
+    if extra_setting_overrides and extra_setting_overrides.get("regime__enable_recovery_regime"):
+        snapshot_rows[0] = {
+            "ticker": "PFE",
+            "last": 120.0,
+            "day_open": 118.0,
+            "prev_close": 117.0,
+            "vwap": 119.0,
+            "volume": 2_000_000,
+        }
 
     try:
         with ExitStack() as stack:
@@ -195,7 +205,7 @@ async def _run_uw_primary_cycle(
                 patch.object(
                     sc.market_data_provider,
                     "stage1_snapshot_scan",
-                    AsyncMock(return_value=[{"ticker": "PFE", "last": 120.0, "volume": 2_000_000}]),
+                    AsyncMock(return_value=snapshot_rows),
                 )
             )
             stack.enter_context(
@@ -350,6 +360,7 @@ async def _run_uw_primary_cycle(
         mock_ai_evaluate=mock_ai_evaluate,
         mock_get_flow_alerts=mock_get_flow_alerts,
         mock_get_market_tide=mock_get_market_tide,
+        mock_finish_cycle=mock_finish_cycle,
         mock_send_summary=mock_send_summary,
     )
 
@@ -820,6 +831,11 @@ async def test_strong_uw_flow_can_create_signal_when_minervini_is_ambiguous():
     assert gated_signal.fingerprint["bypass_minervini_gate"] is True
     assert gated_signal.fingerprint["flow_primary_reason_code"] == "flow_override_minervini"
     result.mock_ai_evaluate.assert_awaited_once()
+    scan_summary = result.mock_finish_cycle.await_args.args[1]
+    assert scan_summary["freshness_passed_clean_count"] == 1
+    assert scan_summary["freshness_passed_override_count"] == 0
+    assert scan_summary["freshness_passed_stacked_recovery_count"] == 0
+    assert scan_summary["step2_qualified_count"] == 1
 
 
 @pytest.mark.asyncio
@@ -841,7 +857,7 @@ async def test_weak_uw_flow_does_not_increase_trade_count():
         ],
         freshness_result=(True, "mocked", {}),
         ai_conviction=72,
-        expected_reason="No candidates had a clear Minervini directional thesis (S2 or S4).",
+        expected_reason="No candidates had a clear directional thesis (Minervini S2/S4 or UW flow).",
         expected_trades_allocated=0,
     )
 
@@ -899,7 +915,7 @@ async def test_uw_flow_freshness_override_only_applies_when_enabled():
         flow_rows=flow_rows,
         freshness_result=(False, "stale CALL", freshness_meta),
         ai_conviction=72,
-        expected_reason="No clear Minervini candidates survived the freshness gate.",
+        expected_reason="No clear Minervini or UW flow candidates survived the freshness gate.",
         expected_trades_allocated=0,
         stage2_result=(True, []),
         stage4_result=(False, ["not bearish"]),
@@ -946,7 +962,7 @@ async def test_uw_recovery_probe_can_stack_minervini_and_freshness_override():
 
     allowed = await _run_uw_primary_cycle(
         enable_primary=True,
-        enable_override=True,
+        enable_override=False,
         flow_rows=flow_rows,
         freshness_result=(False, "stale CALL", freshness_meta),
         ai_conviction=72,
@@ -968,6 +984,36 @@ async def test_uw_recovery_probe_can_stack_minervini_and_freshness_override():
     assert gated_signal.fingerprint["flow_primary_reason_code"] == "flow_override_stacked_recovery"
     assert gated_signal.fingerprint["recovery_probe_active"] is True
     assert gated_signal.fingerprint["recovery_probe_size_multiplier"] == pytest.approx(0.33)
+    scan_summary = allowed.mock_finish_cycle.await_args.args[1]
+    assert scan_summary["freshness_passed_clean_count"] == 0
+    assert scan_summary["freshness_passed_override_count"] == 0
+    assert scan_summary["freshness_passed_stacked_recovery_count"] == 1
+    assert scan_summary["step2_qualified_count"] == 1
+    diagnostics = scan_summary["recovery_regime_diagnostics"]
+    assert diagnostics["feature_enabled"] is True
+    assert diagnostics["vix_bucket"] == "RECOVERY"
+    assert diagnostics["intraday_session_label"] == "trend_up"
+    assert diagnostics["recovery_regime_active"] is True
+    assert diagnostics["activation_reason"] == "high_vol_recovery_conditions_met"
+
+
+@pytest.mark.asyncio
+async def test_recovery_diagnostics_are_populated_when_inactive():
+    result = await _run_uw_primary_cycle(
+        enable_primary=True,
+        enable_override=False,
+        flow_rows=None,
+        freshness_result=(True, "mocked", {}),
+        ai_conviction=72,
+        expected_reason="No candidates had a clear directional thesis (Minervini S2/S4 or UW flow).",
+        expected_trades_allocated=0,
+    )
+
+    scan_summary = result.mock_finish_cycle.await_args.args[1]
+    diagnostics = scan_summary["recovery_regime_diagnostics"]
+    assert diagnostics["feature_enabled"] is False
+    assert diagnostics["recovery_regime_active"] is False
+    assert diagnostics["inactive_reason"] == "feature_disabled"
 
 
 @pytest.mark.asyncio
@@ -993,16 +1039,100 @@ async def test_uw_recovery_probe_does_not_rescue_puts():
 
     blocked = await _run_uw_primary_cycle(
         enable_primary=True,
-        enable_override=True,
+        enable_override=False,
         flow_rows=flow_rows,
         freshness_result=(False, "stale PUT", freshness_meta),
         ai_conviction=72,
-        expected_reason="No clear Minervini candidates survived the freshness gate.",
+        expected_reason="No clear Minervini or UW flow candidates survived the freshness gate.",
         expected_trades_allocated=0,
         stage2_result=(False, ["not bullish"]),
         stage4_result=(False, ["not bearish"]),
         extra_setting_overrides={
             "uw__enable_recovery_probe_override": True,
+            "regime__enable_recovery_regime": True,
+        },
+    )
+
+    blocked.mock_signal_gate.assert_not_awaited()
+    blocked.mock_ai_evaluate.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_uw_recovery_probe_requires_recovery_regime():
+    flow_rows = [
+        {
+            "ticker": "PFE",
+            "type": "call",
+            "side": "ask",
+            "total_premium": 1_500_000.0,
+            "volume": 2_500,
+            "open_interest": 1_000,
+            "expiry": _uw_test_expiry(),
+            "strike": 121.0,
+        }
+    ]
+    freshness_meta = {
+        "intraday_chg": 0.02,
+        "break_distance_pct": 0.015,
+        "live_break_distance_pct": 0.015,
+        "volume_ratio": 1.5,
+    }
+
+    blocked = await _run_uw_primary_cycle(
+        enable_primary=True,
+        enable_override=False,
+        flow_rows=flow_rows,
+        freshness_result=(False, "stale CALL", freshness_meta),
+        ai_conviction=72,
+        expected_reason="No clear Minervini or UW flow candidates survived the freshness gate.",
+        expected_trades_allocated=0,
+        stage2_result=(False, ["not bullish"]),
+        stage4_result=(False, ["not bearish"]),
+        extra_setting_overrides={
+            "uw__enable_recovery_probe_override": True,
+            "uw__recovery_probe_min_confidence": 0.80,
+        },
+    )
+
+    blocked.mock_signal_gate.assert_not_awaited()
+    blocked.mock_ai_evaluate.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_uw_recovery_probe_requires_continuation_confirmation():
+    flow_rows = [
+        {
+            "ticker": "PFE",
+            "type": "call",
+            "side": "ask",
+            "total_premium": 1_500_000.0,
+            "volume": 2_500,
+            "open_interest": 1_000,
+            "expiry": _uw_test_expiry(),
+            "strike": 121.0,
+        }
+    ]
+    freshness_meta = {
+        "intraday_chg": 0.002,
+        "break_distance_pct": 0.015,
+        "live_break_distance_pct": 0.008,
+        "volume_ratio": 1.1,
+    }
+
+    blocked = await _run_uw_primary_cycle(
+        enable_primary=True,
+        enable_override=False,
+        flow_rows=flow_rows,
+        freshness_result=(False, "late_after_breakout", freshness_meta),
+        ai_conviction=72,
+        expected_reason="No clear Minervini or UW flow candidates survived the freshness gate.",
+        expected_trades_allocated=0,
+        stage2_result=(False, ["not bullish"]),
+        stage4_result=(False, ["not bearish"]),
+        extra_setting_overrides={
+            "uw__enable_recovery_probe_override": True,
+            "uw__recovery_probe_min_confidence": 0.80,
+            "uw__recovery_probe_size_multiplier": 0.33,
             "regime__enable_recovery_regime": True,
         },
     )
@@ -1034,7 +1164,7 @@ async def test_uw_phase2_priority_does_not_rescue_freshness_rejects():
             flow_rows=flow_rows,
             freshness_result=(False, "stale CALL", freshness_meta),
             ai_conviction=72,
-            expected_reason="No clear Minervini candidates survived the freshness gate.",
+            expected_reason="No clear Minervini or UW flow candidates survived the freshness gate.",
             expected_trades_allocated=0,
             stage2_result=(True, []),
             stage4_result=(False, ["not bearish"]),

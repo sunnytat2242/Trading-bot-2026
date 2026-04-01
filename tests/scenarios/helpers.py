@@ -522,13 +522,20 @@ async def run_scan_cycle_scenario(config: ScenarioConfig) -> ScenarioRunResult:
         assert ticker is not None
         return bar_rows_by_ticker[ticker]
 
-    def _freshness_side_effect(ticker: str, option_type, bars, snap, now_et):
+    def _freshness_side_effect(
+        ticker: str,
+        option_type,
+        bars,
+        snap,
+        now_et,
+        **kwargs,
+    ):
         ticker_cfg = ticker_configs[ticker]
         if ticker_cfg.freshness_override is not None:
             passed, reason, meta = ticker_cfg.freshness_override
         else:
             passed, reason, meta = original_freshness(
-                ticker, option_type, bars, snap, now_et=now_et
+                ticker, option_type, bars, snap, now_et=now_et, **kwargs
             )
         traces[ticker].freshness_passed = passed
         traces[ticker].freshness_reason = reason

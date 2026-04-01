@@ -137,6 +137,97 @@ def _should_use_uw_flow_primary_mode() -> bool:
     )
 
 
+def _resolve_signal_thesis_source(signal: Signal) -> str:
+    fingerprint = signal.fingerprint or {}
+    if bool(fingerprint.get("is_reversal_trade")):
+        return "reversal"
+    thesis_source = str(fingerprint.get("thesis_source") or "").strip().lower()
+    return thesis_source or "minervini"
+
+
+def _build_recovery_regime_diagnostics(session_regime=None) -> dict[str, object]:
+    diagnostics: dict[str, object] = {
+        "feature_enabled": bool(settings.regime.enable_recovery_regime),
+        "current_regime": (
+            regime_classifier.current_regime.value
+            if regime_classifier.current_regime
+            else "unknown"
+        ),
+        "vix_bucket": "",
+        "intraday_session_label": getattr(session_regime, "label", "") if session_regime else "",
+        "proxy_change_pct": (
+            float(getattr(session_regime, "proxy_change_pct", 0.0) or 0.0)
+            if session_regime is not None
+            else None
+        ),
+        "breadth_balance": (
+            float(getattr(session_regime, "breadth_balance", 0.0) or 0.0)
+            if session_regime is not None
+            and getattr(session_regime, "breadth_balance", None) is not None
+            else None
+        ),
+        "recovery_regime_active": False,
+        "activation_reason": "",
+        "inactive_reason": "",
+    }
+    status = regime_classifier.get_status()
+    vix_bucket = str(status.get("vix_bucket") or "").upper()
+    diagnostics["vix_bucket"] = vix_bucket
+
+    if not bool(settings.regime.enable_recovery_regime):
+        diagnostics["inactive_reason"] = "feature_disabled"
+        return diagnostics
+    if regime_classifier.current_regime != Regime.HIGH_VOL:
+        diagnostics["inactive_reason"] = "top_level_regime_not_high_vol"
+        return diagnostics
+    if vix_bucket not in {"RECOVERY", "STRESSED"}:
+        diagnostics["inactive_reason"] = "vix_bucket_not_recovery_or_stressed"
+        return diagnostics
+    if session_regime is None:
+        if vix_bucket == "RECOVERY":
+            diagnostics["recovery_regime_active"] = True
+            diagnostics["activation_reason"] = "recovery_bucket_without_session_context"
+        else:
+            diagnostics["inactive_reason"] = "session_context_required_for_stressed_bucket"
+        return diagnostics
+    if getattr(session_regime, "label", "") != "trend_up":
+        diagnostics["inactive_reason"] = "session_label_not_trend_up"
+        return diagnostics
+    if float(getattr(session_regime, "proxy_change_pct", 0.0) or 0.0) <= 0.0:
+        diagnostics["inactive_reason"] = "proxy_move_not_positive"
+        return diagnostics
+    if float(getattr(session_regime, "breadth_balance", 0.0) or 0.0) <= 0.0:
+        diagnostics["inactive_reason"] = "breadth_not_positive"
+        return diagnostics
+
+    diagnostics["recovery_regime_active"] = True
+    diagnostics["activation_reason"] = "high_vol_recovery_conditions_met"
+    return diagnostics
+
+
+def _sync_scan_summary_stage_counts(scan_summary: dict[str, object]) -> None:
+    freshness_clean = int(scan_summary.get("freshness_passed_clean_count", 0) or 0)
+    freshness_override = int(scan_summary.get("freshness_passed_override_count", 0) or 0)
+    freshness_stacked = int(scan_summary.get("freshness_passed_stacked_recovery_count", 0) or 0)
+    scan_summary["freshness_passed_count"] = (
+        freshness_clean + freshness_override + freshness_stacked
+    )
+    funnel_counts = scan_summary.get("funnel_counts", {})
+    if isinstance(funnel_counts, dict):
+        scan_summary["passed_normalized_option_gate_count"] = int(
+            funnel_counts.get("passed_signal_gate", 0) or 0
+        )
+        scan_summary["passed_contract_preflight_count"] = int(
+            funnel_counts.get("passed_contract_filter", 0) or 0
+        )
+        scan_summary["passed_exact_size_portfolio_risk_count"] = int(
+            funnel_counts.get("passed_portfolio_risk", 0) or 0
+        )
+        scan_summary["executable_trade_candidates_count"] = int(
+            funnel_counts.get("passed_portfolio_risk", 0) or 0
+        )
+
+
 async def _load_uw_flow_primary_context(
     *,
     candidate_count: int,
@@ -196,13 +287,9 @@ def _has_intraday_confirmation_for_flow(
     return intraday_chg < 0.0 and break_distance > 0.0
 
 
-def _is_recovery_regime_active() -> bool:
-    if not settings.regime.enable_recovery_regime:
-        return False
-    if regime_classifier.current_regime != Regime.HIGH_VOL:
-        return False
-    status = regime_classifier.get_status()
-    return str(status.get("vix_bucket") or "").upper() == "RECOVERY"
+def _is_recovery_regime_active(session_regime=None) -> bool:
+    diagnostics = _build_recovery_regime_diagnostics(session_regime)
+    return bool(diagnostics.get("recovery_regime_active", False))
 
 
 def _has_recovery_probe_continuation(*, option_type: OptionType, freshness_meta: dict) -> bool:
@@ -588,9 +675,14 @@ def _evaluate_macro_momentum_thesis(
 
 
 def _describe_signal_setup(signal: Signal) -> str:
-    fingerprint = signal.fingerprint or {}
-    if fingerprint.get("thesis_source") == "macro_momentum":
+    thesis_source = _resolve_signal_thesis_source(signal)
+    if thesis_source == "reversal":
+        return "Reversal"
+    if thesis_source == "uw_flow":
+        return "UW flow"
+    if thesis_source == "macro_momentum":
         return "Macro momentum"
+    fingerprint = signal.fingerprint or {}
     if fingerprint.get("stage2"):
         return "Stage 2"
     if fingerprint.get("stage4"):
@@ -2623,9 +2715,13 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
         "macro_momentum_reject_reasons": {},
         "minervini_ambiguous_count": 0,
         "freshness_passed_count": 0,
+        "freshness_passed_clean_count": 0,
+        "freshness_passed_override_count": 0,
+        "freshness_passed_stacked_recovery_count": 0,
         "freshness_blocked": 0,
         "freshness_blocked_count": 0,
         "freshness_block_reasons": {},
+        "step2_qualified_count": 0,
         "approval_mode": "ai",
         "ai_queue_count": 0,
         "ai_queue_cap": settings.ai_verdict.max_calls_per_cycle,
@@ -2633,6 +2729,10 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
         "top_candidates_count": 0,
         "enriched_count": 0,
         "signals_built_count": 0,
+        "passed_normalized_option_gate_count": 0,
+        "passed_contract_preflight_count": 0,
+        "passed_exact_size_portfolio_risk_count": 0,
+        "executable_trade_candidates_count": 0,
         "gate_passed": [],
         "gate_blocked": [],
         "ai_approved": [],
@@ -2653,6 +2753,7 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
         "whale_trade_alerts_sent": 0,
         "reversal_trades_executed": 0,
         "intraday_session_regime": {},
+        "recovery_regime_diagnostics": {},
         "freshness_live_volume_source": settings.freshness_gate.live_volume_source,
         "freshness_live_volume_override_applied_count": 0,
         "freshness_live_volume_missing_count": 0,
@@ -2681,6 +2782,7 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
     )
 
     async def finalize_cycle(skipped_reason: str | None = None) -> None:
+        _sync_scan_summary_stage_counts(scan_summary)
         scan_summary["scan_duration_ms"] = int((time.perf_counter() - cycle_started_at) * 1000)
         uw_usage_after = unusual_whales.get_usage_snapshot(now_et=market_clock.now_et())
         uw_usage_cycle = _diff_usage_snapshots(uw_usage_before, uw_usage_after)
@@ -2707,6 +2809,7 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                 "funnel_counts": scan_summary.get("funnel_counts", {}),
                 "hard_block_audit": scan_summary.get("hard_block_audit", {}),
                 "intraday_session_regime": scan_summary.get("intraday_session_regime", {}),
+                "recovery_regime_diagnostics": scan_summary.get("recovery_regime_diagnostics", {}),
                 "contract_blocked": scan_summary.get("contract_blocked", []),
                 "ev_veto_blocked": scan_summary.get("ev_veto_blocked", []),
                 "reversal_whale": {
@@ -3063,6 +3166,42 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
             len(uw_flow_rows_by_ticker),
             len(uw_market_tide_rows),
         )
+    recovery_session_regime = classify_intraday_session_regime(
+        snapshot_rows=list(snap_prices.values()),
+        qualified_candidates=[],
+    )
+    recovery_diagnostics = _build_recovery_regime_diagnostics(recovery_session_regime)
+    recovery_regime_active = bool(recovery_diagnostics.get("recovery_regime_active", False))
+    scan_summary["recovery_regime_detected"] = recovery_regime_active
+    scan_summary["recovery_regime_diagnostics"] = recovery_diagnostics
+    logger.info(
+        "Recovery diagnostics: enabled=%s regime=%s vix_bucket=%s session=%s proxy=%.2f%% breadth=%s active=%s reason=%s",
+        recovery_diagnostics.get("feature_enabled", False),
+        recovery_diagnostics.get("current_regime", "unknown"),
+        recovery_diagnostics.get("vix_bucket", ""),
+        recovery_diagnostics.get("intraday_session_label", ""),
+        float(recovery_diagnostics.get("proxy_change_pct", 0.0) or 0.0) * 100.0,
+        (
+            f"{float(recovery_diagnostics['breadth_balance']):.2f}"
+            if recovery_diagnostics.get("breadth_balance") is not None
+            else "n/a"
+        ),
+        recovery_regime_active,
+        recovery_diagnostics.get("activation_reason")
+        or recovery_diagnostics.get("inactive_reason", ""),
+    )
+    if recovery_regime_active:
+        logger.info(
+            "Recovery regime active: proxy=%s move=%.2f%% breadth=%s score=%s",
+            recovery_session_regime.market_proxy or "none",
+            (recovery_session_regime.proxy_change_pct or 0.0) * 100.0,
+            (
+                f"{recovery_session_regime.breadth_balance:.2f}"
+                if recovery_session_regime.breadth_balance is not None
+                else "n/a"
+            ),
+            recovery_session_regime.score,
+        )
 
     for ticker, snap in snap_prices.items():
         price = snap.get("last", 0.0)
@@ -3395,7 +3534,6 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
             liquid_adv_threshold = float(
                 getattr(near_miss_options_policy, "min_underlying_adv20", 0.0) or 0.0
             )
-            recovery_regime_active = _is_recovery_regime_active()
             recovery_probe_active = False
             freshness_snap = snap
             if not _is_reversal_trade:
@@ -3435,46 +3573,44 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                 if not _fresh:
                     can_use_flow_freshness_override = False
                     flow_freshness_reason_code = ""
-                    if bool(settings.uw.enable_flow_override) and flow_primary_result.qualifies:
-                        allows_stacked_recovery_override = (
-                            bool(settings.uw.enable_recovery_probe_override)
-                            and recovery_regime_active
-                            and flow_override_used == "minervini"
-                            and option_type == OptionType.CALL
-                            and flow_primary_result.direction == "bullish"
-                            and flow_primary_result.strong_premium
-                            and flow_primary_result.confidence
-                            >= settings.uw.recovery_probe_min_confidence
-                            and _has_intraday_confirmation_for_flow(
-                                option_type=option_type,
-                                freshness_meta=_fresh_meta,
-                            )
-                            and _has_recovery_probe_continuation(
-                                option_type=option_type,
-                                freshness_meta=_fresh_meta,
-                            )
-                        )
-                        if flow_override_used != "none" and not allows_stacked_recovery_override:
-                            flow_freshness_reason_code = "flow_override_multiple_required_blocked"
-                        elif not flow_primary_result.strong_premium:
-                            flow_freshness_reason_code = "flow_override_insufficient_premium"
-                        elif not _has_intraday_confirmation_for_flow(
+                    intraday_confirmation_ok = _has_intraday_confirmation_for_flow(
+                        option_type=option_type,
+                        freshness_meta=_fresh_meta,
+                    )
+                    allows_bullish_stacked_override = (
+                        flow_override_used == "minervini"
+                        and option_type == OptionType.CALL
+                        and flow_primary_result.direction == "bullish"
+                        and flow_primary_result.strong_premium
+                        and flow_primary_result.confidence
+                        >= settings.uw.recovery_probe_min_confidence
+                        and intraday_confirmation_ok
+                    )
+                    allows_stacked_recovery_override = (
+                        bool(settings.uw.enable_recovery_probe_override)
+                        and recovery_regime_active
+                        and allows_bullish_stacked_override
+                        and _has_recovery_probe_continuation(
                             option_type=option_type,
                             freshness_meta=_fresh_meta,
-                        ):
+                        )
+                    )
+                    if flow_primary_result.qualifies and (
+                        bool(settings.uw.enable_flow_override)
+                        or bool(settings.uw.enable_recovery_probe_override)
+                    ):
+                        if not flow_primary_result.strong_premium:
+                            flow_freshness_reason_code = "flow_override_insufficient_premium"
+                        elif not intraday_confirmation_ok:
                             flow_freshness_reason_code = (
                                 "flow_override_missing_intraday_confirmation"
                             )
                         elif (
                             flow_override_used == "minervini"
-                            and not allows_stacked_recovery_override
                             and bool(settings.uw.enable_recovery_probe_override)
+                            and not allows_bullish_stacked_override
                         ):
-                            if not recovery_regime_active:
-                                flow_freshness_reason_code = (
-                                    "flow_override_recovery_regime_required"
-                                )
-                            elif (
+                            if (
                                 option_type != OptionType.CALL
                                 or flow_primary_result.direction != "bullish"
                             ):
@@ -3486,14 +3622,26 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                                 flow_freshness_reason_code = (
                                     "flow_override_recovery_confidence_too_low"
                                 )
-                            elif not _has_recovery_probe_continuation(
-                                option_type=option_type,
-                                freshness_meta=_fresh_meta,
-                            ):
-                                flow_freshness_reason_code = "flow_override_recovery_weak_bounce"
-                        else:
+                        elif flow_override_used == "minervini":
+                            if allows_stacked_recovery_override:
+                                can_use_flow_freshness_override = True
+                                recovery_probe_active = True
+                            elif bool(settings.uw.enable_recovery_probe_override):
+                                if not recovery_regime_active:
+                                    flow_freshness_reason_code = (
+                                        "flow_override_recovery_regime_required"
+                                    )
+                                elif not _has_recovery_probe_continuation(
+                                    option_type=option_type,
+                                    freshness_meta=_fresh_meta,
+                                ):
+                                    flow_freshness_reason_code = (
+                                        "flow_override_recovery_weak_bounce"
+                                    )
+                        elif bool(settings.uw.enable_flow_override):
                             can_use_flow_freshness_override = True
-                            recovery_probe_active = allows_stacked_recovery_override
+                        elif flow_override_used != "none":
+                            flow_freshness_reason_code = "flow_override_multiple_required_blocked"
 
                     if can_use_flow_freshness_override:
                         if recovery_probe_active:
@@ -3506,6 +3654,21 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                             int(scan_summary.get("uw_flow_override_freshness_count", 0) or 0) + 1
                         )
                         if recovery_probe_active:
+                            scan_summary["uw_stacked_override_used_count"] = (
+                                int(scan_summary.get("uw_stacked_override_used_count", 0) or 0) + 1
+                            )
+                            scan_summary["bullish_recovery_freshness_exception_used_count"] = (
+                                int(
+                                    scan_summary.get(
+                                        "bullish_recovery_freshness_exception_used_count", 0
+                                    )
+                                    or 0
+                                )
+                                + 1
+                            )
+                            scan_summary["recovery_advanced_count"] = (
+                                int(scan_summary.get("recovery_advanced_count", 0) or 0) + 1
+                            )
                             scan_summary["uw_flow_override_stacked_recovery_count"] = (
                                 int(
                                     scan_summary.get("uw_flow_override_stacked_recovery_count", 0)
@@ -3589,9 +3752,18 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                 "flow_primary_rank_score": flow_primary_rank_score,
             }
         )
-        scan_summary["freshness_passed_count"] = (
-            int(scan_summary.get("freshness_passed_count", 0) or 0) + 1
-        )
+        if flow_override_used == "minervini+freshness":
+            scan_summary["freshness_passed_stacked_recovery_count"] = (
+                int(scan_summary.get("freshness_passed_stacked_recovery_count", 0) or 0) + 1
+            )
+        elif flow_override_used == "freshness":
+            scan_summary["freshness_passed_override_count"] = (
+                int(scan_summary.get("freshness_passed_override_count", 0) or 0) + 1
+            )
+        else:
+            scan_summary["freshness_passed_clean_count"] = (
+                int(scan_summary.get("freshness_passed_clean_count", 0) or 0) + 1
+            )
 
     session_regime = classify_intraday_session_regime(
         snapshot_rows=list(snap_prices.values()),
@@ -3626,10 +3798,11 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
         f"{int(scan_summary['warming_count'])} warming, "
         f"{int(scan_summary['unavailable_count'])} unavailable"
     )
-    scan_summary["freshness_passed_count"] = len(qualified)
+    scan_summary["step2_qualified_count"] = len(qualified)
+    _sync_scan_summary_stage_counts(scan_summary)
     logger.info(
-        "Step 2 thesis: %s clear Minervini directional theses, %s macro momentum theses, "
-        "%s UW flow theses, %s ambiguous",
+        "Step 2 thesis: %s clear Minervini directional theses, %s macro momentum bypass theses, "
+        "%s UW flow-created theses, %s ambiguous",
         int(scan_summary["minervini_passed"]),
         int(scan_summary.get("macro_momentum_passed_count", 0) or 0),
         int(scan_summary.get("uw_flow_primary_created_count", 0) or 0),
@@ -3649,8 +3822,11 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
             )
     if settings.trade_mode == "options":
         logger.info(
-            "Step 2 freshness: %s passed, %s blocked",
+            "Step 2 freshness: %s passed (%s clean, %s override, %s stacked recovery), %s blocked",
             int(scan_summary.get("freshness_passed_count", 0) or 0),
+            int(scan_summary.get("freshness_passed_clean_count", 0) or 0),
+            int(scan_summary.get("freshness_passed_override_count", 0) or 0),
+            int(scan_summary.get("freshness_passed_stacked_recovery_count", 0) or 0),
             int(scan_summary.get("freshness_blocked_count", 0) or 0),
         )
         freshness_block_reasons = scan_summary.get("freshness_block_reasons", {})
@@ -3668,12 +3844,17 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
             )
         if _should_use_uw_flow_primary_mode():
             logger.info(
-                "Step 2 UW flow: primary_created=%s minervini_overrides=%s freshness_overrides=%s",
+                "Step 2 UW flow: primary_created=%s minervini_overrides=%s freshness_overrides=%s stacked_overrides=%s recovery_exceptions=%s",
                 int(scan_summary.get("uw_flow_primary_created_count", 0) or 0),
                 int(scan_summary.get("uw_flow_override_minervini_count", 0) or 0),
                 int(scan_summary.get("uw_flow_override_freshness_count", 0) or 0),
+                int(scan_summary.get("uw_stacked_override_used_count", 0) or 0),
+                int(scan_summary.get("bullish_recovery_freshness_exception_used_count", 0) or 0),
             )
-    logger.info("Step 2: %s candidates qualified for signal building", len(qualified))
+    logger.info(
+        "Step 2: %s candidates qualified for signal building",
+        int(scan_summary.get("step2_qualified_count", 0) or 0),
+    )
 
     if not qualified:
         total_thesis_count = (
@@ -3682,7 +3863,16 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
             + int(scan_summary.get("uw_flow_primary_created_count", 0) or 0)
         )
         if total_thesis_count == 0:
-            if settings.macro_momentum.enabled:
+            if settings.macro_momentum.enabled and _should_use_uw_flow_primary_mode():
+                no_cand_msg = (
+                    "No candidates had a clear directional thesis "
+                    "(Minervini S2/S4, macro momentum bypass, or UW flow)."
+                )
+            elif _should_use_uw_flow_primary_mode():
+                no_cand_msg = (
+                    "No candidates had a clear directional thesis " "(Minervini S2/S4 or UW flow)."
+                )
+            elif settings.macro_momentum.enabled:
                 no_cand_msg = (
                     "No candidates had a clear directional thesis "
                     "(Minervini S2/S4 or macro momentum)."
@@ -3693,7 +3883,16 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
             settings.trade_mode == "options"
             and int(scan_summary.get("freshness_blocked_count", 0) or 0) > 0
         ):
-            if settings.macro_momentum.enabled:
+            if settings.macro_momentum.enabled and _should_use_uw_flow_primary_mode():
+                no_cand_msg = (
+                    "No directional candidates from Minervini, macro momentum, or UW flow "
+                    "survived the freshness gate."
+                )
+            elif _should_use_uw_flow_primary_mode():
+                no_cand_msg = (
+                    "No clear Minervini or UW flow candidates survived the freshness gate."
+                )
+            elif settings.macro_momentum.enabled:
                 no_cand_msg = "No clear directional candidates survived the freshness gate."
             else:
                 no_cand_msg = "No clear Minervini candidates survived the freshness gate."
@@ -4272,10 +4471,12 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                         "options_mode": options_policy.mode_name
                         if options_policy is not None
                         else None,
+                        "thesis_source": _resolve_signal_thesis_source(sig),
                         "thesis_direction": sig.resolved_thesis_direction.value,
                         "position_side": sig.direction.value,
                         "option_type": sig.option_type.value if sig.option_type is not None else "",
                         "setup": _resolve_ai_setup_code(sig),
+                        "setup_provenance": _describe_signal_setup(sig),
                         "rationale": (
                             "bullish long premium call swing"
                             if sig.option_type == OptionType.CALL
@@ -4297,6 +4498,9 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                             "flow_primary_override_used", "none"
                         ),
                         "flow_primary_direction": sig.fingerprint.get("flow_primary_direction", ""),
+                        "recovery_probe_active": sig.fingerprint.get(
+                            "recovery_probe_active", False
+                        ),
                         "vix": _resolve_live_vix_value(
                             features=features,
                             direction_decision=_direction_decision,

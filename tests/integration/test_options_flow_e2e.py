@@ -2166,7 +2166,15 @@ class TestMinerviniGateBehavior:
                         sc.market_data_provider,
                         "stage1_snapshot_scan",
                         AsyncMock(
-                            return_value=[{"ticker": ticker, "last": 228.0, "volume": 5_000_000}]
+                            return_value=[
+                                {
+                                    "ticker": ticker,
+                                    "last": 228.0,
+                                    "prev_close": 225.0,
+                                    "day_open": 226.0,
+                                    "volume": 5_000_000,
+                                }
+                            ]
                         ),
                     )
                 )
@@ -2193,6 +2201,9 @@ class TestMinerviniGateBehavior:
                 stack.enter_context(patch.object(sc.signal_gate, "evaluate", mock_gate))
                 stack.enter_context(
                     patch.object(sc.unusual_whales, "get_stock_ohlc", AsyncMock(return_value=[]))
+                )
+                stack.enter_context(
+                    patch.object(sc.execution_broker, "get_bars", AsyncMock(return_value=[]))
                 )
                 stack.enter_context(
                     patch.object(sc.execution_broker, "get_positions", AsyncMock(return_value=[]))

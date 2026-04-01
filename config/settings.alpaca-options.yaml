@@ -4,6 +4,7 @@ trade_mode: options
 regime:
   use_absolute_vix_thresholds: true
   crisis_policy: restricted
+  enable_recovery_regime: true
 
 ai_verdict:
   paper_aggressive_mechanical_approval_enabled: true
@@ -21,3 +22,4 @@ macro_momentum:
 
 uw:
   enable_flow_primary_mode: true
+  enable_recovery_probe_override: true

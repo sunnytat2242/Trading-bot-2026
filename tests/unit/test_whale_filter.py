@@ -332,6 +332,26 @@ def test_primary_flow_signal_blocks_conflicting_directions():
     assert result.reason_code == "flow_conflict_blocked"
 
 
+def test_primary_flow_signal_remains_strict_side_only_when_require_ask_side_disabled(
+    monkeypatch, caplog
+):
+    import strategy.whale_filter as wf
+
+    monkeypatch.setattr(wf, "_STRICT_PRIMARY_FLOW_SIDE_WARNING_EMITTED", False)
+
+    with caplog.at_level("WARNING", logger="strategy.whale_filter"):
+        result = evaluate_primary_flow_signal(
+            [_primary_flow_row(side="bid")],
+            underlying_price=185.0,
+            current_date=date(2026, 3, 31),
+            require_ask_side=False,
+        )
+
+    assert result.qualifies is False
+    assert result.reason_code == "flow_rejected_low_quality"
+    assert any("strict-side-only" in rec.message for rec in caplog.records)
+
+
 def test_market_tide_bias_is_context_only_and_supportive():
     bias, reason = classify_market_tide_bias(
         [

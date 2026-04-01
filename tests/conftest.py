@@ -67,11 +67,56 @@ def _reset_regime_settings_for_tests():
     """
     orig_abs = settings.regime.use_absolute_vix_thresholds
     orig_downgrade = settings.regime.vix_trend_downgrade_enabled
+    orig_recovery = settings.regime.enable_recovery_regime
     settings.regime.use_absolute_vix_thresholds = False
     settings.regime.vix_trend_downgrade_enabled = False
+    settings.regime.enable_recovery_regime = False
     yield
     settings.regime.use_absolute_vix_thresholds = orig_abs
     settings.regime.vix_trend_downgrade_enabled = orig_downgrade
+    settings.regime.enable_recovery_regime = orig_recovery
+
+
+@pytest.fixture(autouse=True)
+def _reset_ai_mode_settings_for_tests():
+    """Reset approval-mode settings overridden by active local profiles."""
+    orig_mech = settings.ai_verdict.paper_aggressive_mechanical_approval_enabled
+    settings.ai_verdict.paper_aggressive_mechanical_approval_enabled = False
+    yield
+    settings.ai_verdict.paper_aggressive_mechanical_approval_enabled = orig_mech
+
+
+@pytest.fixture(autouse=True)
+def _reset_uw_settings_for_tests():
+    """Reset UW feature flags that local paper profiles may enable."""
+    orig_primary = settings.uw.enable_flow_primary_mode
+    orig_override = settings.uw.enable_flow_override
+    orig_recovery_probe = settings.uw.enable_recovery_probe_override
+    settings.uw.enable_flow_primary_mode = False
+    settings.uw.enable_flow_override = False
+    settings.uw.enable_recovery_probe_override = False
+    yield
+    settings.uw.enable_flow_primary_mode = orig_primary
+    settings.uw.enable_flow_override = orig_override
+    settings.uw.enable_recovery_probe_override = orig_recovery_probe
+
+
+@pytest.fixture(autouse=True)
+def _reset_unusual_whales_client_for_tests():
+    """Reset loop-bound UW client state between tests to avoid cross-loop leakage."""
+    from services.unusual_whales_client import unusual_whales
+
+    if unusual_whales._session is not None and not unusual_whales._session.closed:
+        asyncio.run(unusual_whales.close())
+    unusual_whales._session = None
+    unusual_whales._rate_lock = asyncio.Lock()
+    unusual_whales._last_call_time = 0.0
+    yield
+    if unusual_whales._session is not None and not unusual_whales._session.closed:
+        asyncio.run(unusual_whales.close())
+    unusual_whales._session = None
+    unusual_whales._rate_lock = asyncio.Lock()
+    unusual_whales._last_call_time = 0.0
 
 
 # ── Database fixtures ─────────────────────────────────────────

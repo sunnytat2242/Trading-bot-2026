@@ -36,6 +36,16 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def _resolve_minervini_bypass_label(signal: Signal) -> str:
+    fingerprint = signal.fingerprint or {}
+    thesis_source = str(fingerprint.get("thesis_source") or "").strip().lower()
+    if thesis_source == "macro_momentum":
+        return "minervini_skipped (macro momentum setup)"
+    if thesis_source == "uw_flow":
+        return "minervini_skipped (uw flow setup)"
+    return "minervini_skipped (bypass setup)"
+
+
 @dataclass
 class GateResult:
     """Result of signal gate evaluation."""
@@ -97,7 +107,7 @@ class SignalGate:
         if not is_reversal and not bypass_minervini:
             self._check_minervini(signal, bars, passed, failed)
         elif bypass_minervini:
-            passed.append("minervini_skipped (macro momentum setup)")
+            passed.append(_resolve_minervini_bypass_label(signal))
         else:
             passed.append("minervini_skipped (reversal trade)")
 

@@ -161,6 +161,38 @@ class TestMinerviniBlock:
         ), f"Expected macro momentum bypass to pass but got: {result.checks_failed}"
         assert "minervini_skipped (macro momentum setup)" in result.checks_passed
 
+    @pytest.mark.asyncio
+    async def test_uw_flow_signal_skips_minervini_recheck_with_correct_label(self, gate):
+        downtrend_bars = [
+            Bar(
+                instrument_id=1,
+                ticker="TSLA",
+                timeframe=Timeframe.D1,
+                bar_time=datetime(2025, 1, 1, tzinfo=UTC),
+                open=130 - (i * 80 / 299),
+                high=130 - (i * 80 / 299) * 0.99,
+                low=130 - (i * 80 / 299) * 1.01,
+                close=130 - (i * 80 / 299),
+                volume=1000,
+            )
+            for i in range(300)
+        ]
+        signal = _make_signal(
+            ticker="TSLA",
+            option_type=OptionType.CALL,
+            fingerprint={
+                "gics_sector": "Consumer Discretionary",
+                "beta": 1.5,
+                "thesis_source": "uw_flow",
+                "bypass_minervini_gate": True,
+            },
+        )
+
+        result = await gate.evaluate(signal, downtrend_bars, _make_risk_state(), [])
+
+        assert result.passed, f"Expected UW flow bypass to pass but got: {result.checks_failed}"
+        assert "minervini_skipped (uw flow setup)" in result.checks_passed
+
 
 class TestMLConfidence:
     @pytest.mark.asyncio

@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from typing import Any
 
 from core.models import OptionType
+
+logger = logging.getLogger(__name__)
+_STRICT_PRIMARY_FLOW_SIDE_WARNING_EMITTED = False
 
 
 @dataclass(slots=True)
@@ -113,6 +117,15 @@ def _resolve_primary_flow_direction(
     *,
     require_ask_side: bool,
 ) -> str:
+    """Return the strict primary-flow direction classification.
+
+    Safety note:
+    Primary-flow qualification intentionally remains strict-side-only today:
+    CALLs require ask-side aggression and PUTs require bid-side aggression.
+    The ``require_ask_side`` flag is preserved for config compatibility, but
+    does not currently broaden qualification when disabled.
+    """
+    _ = require_ask_side
     if option_type == OptionType.CALL:
         if side == "ask":
             return "bullish"
@@ -203,12 +216,20 @@ def evaluate_primary_flow_signal(
     flow_fail_closed_on_missing: bool = True,
     max_otm_pct: float = 0.10,
 ) -> PrimaryFlowSignalResult:
+    global _STRICT_PRIMARY_FLOW_SIDE_WARNING_EMITTED
     if not flow_rows:
         return PrimaryFlowSignalResult(
             qualifies=False,
             reason_code="flow_not_present",
             flow_detected=False,
         )
+
+    if not require_ask_side and not _STRICT_PRIMARY_FLOW_SIDE_WARNING_EMITTED:
+        logger.warning(
+            "Primary flow classifier remains strict-side-only for safety; "
+            "flow_require_ask_side=false does not broaden CALL/PUT direction qualification."
+        )
+        _STRICT_PRIMARY_FLOW_SIDE_WARNING_EMITTED = True
 
     as_of_date = current_date or datetime.now(UTC).date()
     qualified_rows: list[PrimaryFlowSignalResult] = []
