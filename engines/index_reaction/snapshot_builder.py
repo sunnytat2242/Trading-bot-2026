@@ -40,8 +40,8 @@ def _resolve_expiration_bucket(row: dict[str, Any], *, as_of: datetime) -> str:
 
 def _score_normalized_flow(
     normalized: dict[str, Any],
-    raw_row: dict[str, Any],
     *,
+    strike: float | None,
     underlying_price: float,
     cfg: IndexReactionConfig,
 ) -> float:
@@ -68,7 +68,6 @@ def _score_normalized_flow(
     if bool(normalized.get("stale_flow_flag")):
         score -= 1.5
 
-    strike = resolve_strike(raw_row)
     if strike is not None and underlying_price > 0:
         distance_pct = abs(strike - underlying_price) / underlying_price
         if distance_pct <= cfg.near_atm_pct:
@@ -162,6 +161,20 @@ def _compute_confidence(*, bullish_score: float, bearish_score: float, zone_coun
     return round(min(confidence, 1.0), 4)
 
 
+def _normalize_context_strike(
+    *,
+    target_symbol: str,
+    source_symbol: str,
+    strike: float | None,
+    cfg: IndexReactionConfig,
+) -> float | None:
+    if strike is None:
+        return None
+    if target_symbol.upper() == "SPY" and source_symbol.upper() in set(cfg.spy_context_symbols):
+        return round(strike / 10.0, 4)
+    return strike
+
+
 def build_session_positioning_snapshot(
     *,
     symbol: str,
@@ -191,7 +204,12 @@ def build_session_positioning_snapshot(
             continue
         symbol_rows.append(row)
 
-        strike = resolve_strike(row)
+        strike = _normalize_context_strike(
+            target_symbol=symbol,
+            source_symbol=row_symbol,
+            strike=resolve_strike(row),
+            cfg=cfg,
+        )
         if strike is None or strike <= 0.0:
             continue
 
@@ -203,7 +221,7 @@ def build_session_positioning_snapshot(
         )
         score = _score_normalized_flow(
             normalized,
-            row,
+            strike=strike,
             underlying_price=underlying_price,
             cfg=cfg,
         )

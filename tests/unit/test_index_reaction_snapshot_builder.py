@@ -162,7 +162,7 @@ def test_build_session_positioning_snapshot_can_use_spx_context_for_spy():
             _flow_row(
                 ticker="SPX",
                 option_type="put",
-                strike=505,
+                strike=5050,
                 premium=20_000_000.0,
                 side="ask",
                 volume=2400,
@@ -176,3 +176,5 @@ def test_build_session_positioning_snapshot_can_use_spx_context_for_spy():
     assert snapshot.source_flow_count == 1
     assert snapshot.bearish_flow_score > 0
     assert snapshot.support_zones
+    assert any(abs(zone.level - 505.0) < 0.25 for zone in snapshot.support_zones)
+    assert all(zone.level < 1000 for zone in snapshot.support_zones)

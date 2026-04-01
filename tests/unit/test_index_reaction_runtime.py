@@ -200,7 +200,7 @@ async def test_runtime_builds_spy_snapshot_from_spx_context_rows(tmp_path: Path)
             {
                 "ticker": "SPX",
                 "type": "put",
-                "strike": 505.0,
+                "strike": 5050.0,
                 "total_premium": 25_000_000.0,
                 "side": "ask",
                 "volume": 2200,
@@ -217,6 +217,7 @@ async def test_runtime_builds_spy_snapshot_from_spx_context_rows(tmp_path: Path)
     assert "SPY" in built
     assert built["SPY"].source_flow_count == 1
     assert built["SPY"].bearish_flow_score > 0
+    assert any(abs(zone.level - 505.0) < 0.25 for zone in built["SPY"].support_zones)
 
 
 @pytest.mark.asyncio
