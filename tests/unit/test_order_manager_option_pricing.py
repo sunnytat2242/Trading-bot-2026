@@ -279,6 +279,7 @@ async def test_execute_option_entry_uses_market_order_for_aggressive_paper(monke
     assert captured["right"] == "P"
     assert captured["order_type"] == "market"
     assert captured["limit_price"] is None
+    assert captured["position_intent"] == "buy_to_open"
     assert any(
         payload["order_type"] == "market" and payload["limit_price"] is None
         for _, payload in published_events
@@ -628,6 +629,7 @@ async def test_execute_option_exit_urgent_uses_immediate_market_path(monkeypatch
     assert result.success is True
     assert placements[0]["order_type"] == "market"
     assert placements[0]["limit_price"] is None
+    assert placements[0]["position_intent"] == "sell_to_close"
     assert result.action_taken == "market"
     assert finalizations[-1]["payload_extra"]["exit_mode"] == "urgent_risk_exit"
     assert finalizations[-1]["payload_extra"]["final_execution_path"] == "market"

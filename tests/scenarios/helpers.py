@@ -2,13 +2,13 @@ from __future__ import annotations
 
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, PropertyMock, patch
 from zoneinfo import ZoneInfo
 
 from config.settings import settings
-from core.models import Bar, PortfolioGreekSnapshot, Regime, RiskState
+from core.models import Bar, OptionQuote, OptionType, PortfolioGreekSnapshot, Regime, RiskState
 from engine.scan_cycle import ScanCycleDependencies, run_full_scan_cycle
 from engine.whale_engine import WhaleReversalResult
 from engines.options.models import DirectionDecision, MarketBias, ReversalInfo
@@ -34,6 +34,9 @@ class ScenarioTickerConfig:
     freshness_override: tuple[bool, str, dict] | None = None
     portfolio_check_result: PortfolioCheckResult | None = None
     use_real_portfolio_check: bool = False
+    use_real_stage_checks: bool = False
+    use_real_features: bool = False
+    use_real_late_contract_check: bool = False
 
 
 @dataclass(frozen=True)
@@ -72,6 +75,8 @@ class ScenarioTickerTrace:
     macro_result: object | None = None
     macro_block_reason: str | None = None
     whale_result: object | None = None
+    pre_execute_allowed: bool | None = None
+    pre_execute_reason: str | None = None
     allocated: bool = False
     executed: bool = False
     execution_result: object | None = None
@@ -192,6 +197,12 @@ def make_macro_result(
 
 def make_option_quote(
     *,
+    ticker: str = "TEST",
+    instrument_id: int = 1,
+    option_type: OptionType = OptionType.CALL,
+    snapshot_time: datetime | None = None,
+    expiry: date | None = None,
+    strike: float | None = None,
     underlying_price: float = 120.0,
     ask: float = 5.0,
     bid: float = 4.9,
@@ -203,23 +214,30 @@ def make_option_quote(
     theta: float | None = -0.04,
     vega: float | None = 0.11,
     available_greeks: tuple[str, ...] = ("delta", "gamma", "theta", "vega"),
-) -> object:
-    return SimpleNamespace(
-        ask=ask,
+) -> OptionQuote:
+    snapshot_ts = snapshot_time or datetime(2026, 3, 30, 14, 0, tzinfo=UTC)
+    expiry_date = expiry or (snapshot_ts.date() + timedelta(days=21))
+    return OptionQuote(
+        instrument_id=instrument_id,
+        ticker=ticker,
+        snapshot_time=snapshot_ts,
+        expiry=expiry_date,
+        strike=float(strike if strike is not None else round(underlying_price)),
+        option_type=option_type,
         bid=bid,
+        ask=ask,
         mid=(ask + bid) / 2.0,
+        last=(ask + bid) / 2.0,
         volume=volume,
         open_interest=open_interest,
-        spread_pct=(ask - bid) / ((ask + bid) / 2.0),
-        dte=21,
         implied_vol=implied_vol,
-        expiry=datetime(2026, 4, 17, tzinfo=UTC).date(),
-        delta=delta,
-        gamma=gamma,
-        theta=theta,
-        vega=vega,
+        delta=float(delta or 0.0),
+        gamma=float(gamma or 0.0),
+        theta=float(theta or 0.0),
+        vega=float(vega or 0.0),
         underlying_price=underlying_price,
         available_greeks=available_greeks,
+        source="scenario",
     )
 
 
@@ -308,6 +326,82 @@ def make_put_continuation_bar_rows(
     return rows
 
 
+def make_stage2_breakout_bar_rows(
+    ticker: str,
+    *,
+    instrument_id: int = 1,
+) -> list[dict]:
+    start = datetime.now(UTC) - timedelta(days=260)
+    closes: list[float] = []
+    close = 100.0
+    for index in range(260):
+        if index < 210:
+            close += 0.22
+        elif index < 240:
+            close += 0.10
+        elif index < 255:
+            close += 0.35
+        else:
+            close += 0.90
+        closes.append(round(close, 2))
+
+    rows: list[dict] = []
+    for index, close in enumerate(closes):
+        volume = 1_000_000 if index < 255 else (1_600_000 if index < 259 else 2_600_000)
+        rows.append(
+            {
+                "instrument_id": instrument_id,
+                "ticker": ticker,
+                "bar_time": start + timedelta(days=index),
+                "open": close - 0.6,
+                "high": close + 0.7,
+                "low": close - 0.9,
+                "close": close,
+                "volume": volume,
+            }
+        )
+    rows.reverse()
+    return rows
+
+
+def make_stage4_breakdown_bar_rows(
+    ticker: str,
+    *,
+    instrument_id: int = 1,
+) -> list[dict]:
+    start = datetime.now(UTC) - timedelta(days=260)
+    closes: list[float] = []
+    close = 240.0
+    for index in range(260):
+        if index < 210:
+            close -= 0.30
+        elif index < 240:
+            close -= 0.12
+        elif index < 255:
+            close -= 0.45
+        else:
+            close -= 1.00
+        closes.append(round(close, 2))
+
+    rows: list[dict] = []
+    for index, close in enumerate(closes):
+        volume = 1_000_000 if index < 255 else (1_700_000 if index < 259 else 2_800_000)
+        rows.append(
+            {
+                "instrument_id": instrument_id,
+                "ticker": ticker,
+                "bar_time": start + timedelta(days=index),
+                "open": close + 0.6,
+                "high": close + 0.9,
+                "low": close - 0.7,
+                "close": close,
+                "volume": volume,
+            }
+        )
+    rows.reverse()
+    return rows
+
+
 @contextmanager
 def _temporary_trade_settings(*, trade_mode: str, options_mode: str):
     original_trade_mode = settings.trade_mode
@@ -326,6 +420,7 @@ def _temporary_trade_settings(*, trade_mode: str, options_mode: str):
 
 async def run_scan_cycle_scenario(config: ScenarioConfig) -> ScenarioRunResult:
     import engine.scan_cycle as sc
+    import scripts.run_paper as run_paper
     import strategy.minervini_filter as minervini_filter
     from risk.drawdown_tracker import drawdown_tracker
     from risk.kill_switch import kill_switch
@@ -363,6 +458,9 @@ async def run_scan_cycle_scenario(config: ScenarioConfig) -> ScenarioRunResult:
 
     zero_snapshot = PortfolioGreekSnapshot()
     original_regime = regime_classifier._current_regime
+    original_features = sc.compute_technical_features
+    original_stage2_func = sc.check_stage2
+    original_stage4_func = sc.check_stage4
     original_gate = signal_gate.evaluate
     original_freshness = sc._passes_freshness_gate
     original_whale_evaluate = sc.whale_engine.evaluate_signal
@@ -376,7 +474,13 @@ async def run_scan_cycle_scenario(config: ScenarioConfig) -> ScenarioRunResult:
         ticker_cfg = ticker_configs[signal.ticker]
         if ticker_cfg.option_quote is not None:
             return ticker_cfg.option_quote
-        return make_option_quote(underlying_price=snapshot_price)
+        return make_option_quote(
+            ticker=signal.ticker,
+            instrument_id=signal.instrument_id,
+            option_type=signal.option_type,
+            snapshot_time=config.now_et.astimezone(UTC),
+            underlying_price=snapshot_price,
+        )
 
     async def enrich_candidate(ticker: str, price: float):
         ticker_cfg = ticker_configs[ticker]
@@ -394,16 +498,22 @@ async def run_scan_cycle_scenario(config: ScenarioConfig) -> ScenarioRunResult:
     def _stage2_side_effect(bars: list[Bar]):
         ticker = bars[0].ticker
         ticker_cfg = ticker_configs[ticker]
+        if ticker_cfg.use_real_stage_checks:
+            return original_stage2_func(bars)
         return ticker_cfg.stage2_pass, ([] if ticker_cfg.stage2_pass else ["stage2_blocked"])
 
     def _stage4_side_effect(bars: list[Bar]):
         ticker = bars[0].ticker
         ticker_cfg = ticker_configs[ticker]
+        if ticker_cfg.use_real_stage_checks:
+            return original_stage4_func(bars)
         return ticker_cfg.stage4_pass, ([] if ticker_cfg.stage4_pass else ["stage4_blocked"])
 
     def _feature_side_effect(bars: list[Bar]):
         ticker = bars[0].ticker
         ticker_cfg = ticker_configs.get(ticker)
+        if ticker_cfg is not None and ticker_cfg.use_real_features:
+            return original_features(bars)
         if ticker_cfg is not None and ticker_cfg.features:
             return dict(ticker_cfg.features)
         return dict(bullish_features())
@@ -481,6 +591,84 @@ async def run_scan_cycle_scenario(config: ScenarioConfig) -> ScenarioRunResult:
         for allocation in allocations:
             traces[allocation.ticker].allocated = True
         return allocations
+
+    def _late_contract_check(signal, option_quote) -> tuple[bool, str]:
+        if option_quote is None:
+            return False, "quote unusable: missing option quote"
+
+        bid = float(getattr(option_quote, "bid", 0.0) or 0.0)
+        ask = float(getattr(option_quote, "ask", 0.0) or 0.0)
+        mid = float(getattr(option_quote, "mid", 0.0) or 0.0)
+        if bid <= 0.0 or ask <= 0.0 or ask < bid or mid <= 0.0:
+            return False, "quote unusable: invalid bid/ask"
+
+        target_delta, min_dte, max_dte, _preferred_min, _preferred_max = (
+            run_paper._resolve_signal_option_window(signal)
+        )
+        spread_pct = float(getattr(option_quote, "spread_pct", 0.0) or 0.0)
+        spread_abs = ask - bid
+        effective_max_spread_abs = max(
+            float(policy_override.max_spread_abs_floor),
+            mid * float(policy_override.max_spread_abs_mid_multiplier),
+        )
+        if (
+            spread_pct > float(policy_override.max_spread_pct)
+            or spread_abs > effective_max_spread_abs
+        ):
+            return (
+                False,
+                (
+                    f"wide spread: {spread_pct:.1%} / ${spread_abs:.2f} exceeds "
+                    f"{policy_override.max_spread_pct:.1%} / ${effective_max_spread_abs:.2f}"
+                ),
+            )
+
+        open_interest = int(getattr(option_quote, "open_interest", 0) or 0)
+        if open_interest < int(policy_override.min_open_interest):
+            return (
+                False,
+                f"open interest too low: {open_interest} < {policy_override.min_open_interest}",
+            )
+
+        volume = int(getattr(option_quote, "volume", 0) or 0)
+        if volume < int(policy_override.min_daily_volume):
+            return (
+                False,
+                f"option volume too low: {volume} < {policy_override.min_daily_volume}",
+            )
+
+        abs_delta = abs(float(getattr(option_quote, "delta", 0.0) or 0.0))
+        if abs_delta < float(policy_override.delta_min) or abs_delta > float(
+            policy_override.delta_max
+        ):
+            return (
+                False,
+                (
+                    f"delta out of range: {abs_delta:.2f} not in "
+                    f"[{policy_override.delta_min:.2f}, {policy_override.delta_max:.2f}] "
+                    f"(target {target_delta:.2f})"
+                ),
+            )
+
+        dte = int(getattr(option_quote, "dte", 0) or 0)
+        if dte < min_dte or dte > max_dte:
+            return False, f"DTE out of range: {dte} not in [{min_dte}, {max_dte}]"
+
+        return True, "contract ok"
+
+    async def _pre_execute_side_effect(signal, option_quote):
+        ticker = signal.ticker
+        ticker_cfg = ticker_configs[ticker]
+        if ticker_cfg.use_real_late_contract_check:
+            allowed, reason = _late_contract_check(signal, option_quote)
+        else:
+            allowed, reason = True, ""
+        traces[ticker].pre_execute_allowed = allowed
+        traces[ticker].pre_execute_reason = reason
+        if not allowed:
+            traces[ticker].final_stage = "pre_execute_hook"
+            traces[ticker].final_rejection_reason = str(reason)
+        return allowed, reason
 
     async def _execute_side_effect(intent):
         nonlocal execution_counter
@@ -568,6 +756,7 @@ async def run_scan_cycle_scenario(config: ScenarioConfig) -> ScenarioRunResult:
         logger=logger,
         et=UTC,
         allow_execution=config.allow_execution,
+        pre_execute_signal=AsyncMock(side_effect=_pre_execute_side_effect),
     )
 
     try:

@@ -56,6 +56,24 @@ def _force_alpaca_freshness_volume_source():
     settings.freshness_gate.live_volume_source = original
 
 
+@pytest.fixture(autouse=True)
+def _reset_regime_settings_for_tests():
+    """Reset regime settings that active profiles (paper, alpaca-options) override.
+
+    Why: alpaca-options sets use_absolute_vix_thresholds=True. Existing tests
+    assume legacy percentile mode with downgrade off. Tests that need absolute
+    mode or downgrade enable them explicitly via
+    _temporary_absolute_vix_settings.
+    """
+    orig_abs = settings.regime.use_absolute_vix_thresholds
+    orig_downgrade = settings.regime.vix_trend_downgrade_enabled
+    settings.regime.use_absolute_vix_thresholds = False
+    settings.regime.vix_trend_downgrade_enabled = False
+    yield
+    settings.regime.use_absolute_vix_thresholds = orig_abs
+    settings.regime.vix_trend_downgrade_enabled = orig_downgrade
+
+
 # ── Database fixtures ─────────────────────────────────────────
 
 REPO_ROOT = Path(__file__).parent.parent

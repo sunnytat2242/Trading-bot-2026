@@ -47,6 +47,8 @@ from monitoring.reporting import (
     render_startup_message,
 )
 from monitoring.service_health import monitoring_state
+from services.unusual_whales_client import unusual_whales
+from services.uw_normalization import filter_latest_relevant_uw_rows, group_related_uw_flows
 
 logger = logging.getLogger(__name__)
 
@@ -81,11 +83,13 @@ class TelegramAlerter:
         self._health_task: asyncio.Task | None = None
         self._position_task: asyncio.Task | None = None
         self._eod_task: asyncio.Task | None = None
+        self._uw_hourly_task: asyncio.Task | None = None
         self._last_alert_times: dict[str, datetime] = {}
         self._running: bool = False
         self._ai_cycle_history: deque[dict[str, int]] = deque(maxlen=20)
         self._last_ai_approval_at: datetime | None = None
         self._last_known_regime: str | None = None  # suppress restart spam
+        self._last_uw_hourly_report_at: datetime | None = None
 
     # ── Lifecycle ─────────────────────────────────────────────────
 
@@ -129,6 +133,8 @@ class TelegramAlerter:
             self._health_task = asyncio.create_task(self._health_check_loop())
             self._position_task = asyncio.create_task(self._position_heartbeat_loop())
             self._eod_task = asyncio.create_task(self._eod_summary_loop())
+            if settings.whale_engine.hourly_telegram_alerts_enabled:
+                self._uw_hourly_task = asyncio.create_task(self._uw_hourly_flow_digest_loop())
 
             logger.info("Telegram alerter started")
             return True
@@ -160,6 +166,13 @@ class TelegramAlerter:
             self._eod_task.cancel()
             try:
                 await self._eod_task
+            except asyncio.CancelledError:
+                pass
+
+        if self._uw_hourly_task and not self._uw_hourly_task.done():
+            self._uw_hourly_task.cancel()
+            try:
+                await self._uw_hourly_task
             except asyncio.CancelledError:
                 pass
 
@@ -764,6 +777,294 @@ class TelegramAlerter:
                 await asyncio.sleep(60)
 
         logger.info("Position heartbeat loop stopped")
+
+    def _parse_uw_timestamp(self, value: Any) -> datetime | None:
+        if not value:
+            return None
+        try:
+            parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=ET)
+
+    def _coerce_uw_bool(self, value: Any) -> bool | None:
+        if isinstance(value, bool):
+            return value
+        if value is None:
+            return None
+        normalized = str(value).strip().lower()
+        if normalized in {"true", "1", "yes", "y"}:
+            return True
+        if normalized in {"false", "0", "no", "n"}:
+            return False
+        return None
+
+    def _resolve_uw_opening_signal(self, row: dict[str, Any]) -> bool:
+        explicit = self._coerce_uw_bool(row.get("all_opening_trades"))
+        if explicit is not None:
+            return explicit
+        native_votes = [
+            vote
+            for vote in (
+                self._coerce_uw_bool(row.get("vol_greater_oi")),
+                self._coerce_uw_bool(row.get("size_greater_oi")),
+            )
+            if vote is not None
+        ]
+        if native_votes:
+            return any(native_votes)
+        volume_oi_ratio = float(row.get("volume_oi_ratio") or 0.0)
+        if volume_oi_ratio > 0.0:
+            return volume_oi_ratio > 1.2
+        volume = float(row.get("volume") or 0.0)
+        open_interest = float(row.get("open_interest") or 0.0)
+        if volume <= 0.0 or open_interest <= 0.0:
+            return False
+        return volume > open_interest * 1.2
+
+    def _resolve_uw_direction_hint(self, row: dict[str, Any], side: str) -> str:
+        option_type = str(row.get("type") or "").strip().lower()
+        if option_type == "call":
+            if side == "ask":
+                return "bullish"
+            if side == "bid":
+                return "bearish"
+        elif option_type == "put":
+            if side == "ask":
+                return "bearish"
+            if side == "bid":
+                return "bullish"
+        return "mixed"
+
+    def _resolve_uw_conviction_label(
+        self,
+        *,
+        premium: float,
+        side: str,
+        volume_oi_ratio: float,
+        opening_signal: bool,
+        is_multileg: bool,
+    ) -> str:
+        score = 0
+        if premium >= max(
+            float(settings.whale_engine.hourly_telegram_min_total_premium) * 2.0, 20_000_000.0
+        ):
+            score += 2
+        else:
+            score += 1
+        if side == "ask":
+            score += 2
+        elif side == "mid":
+            score += 1
+        if opening_signal:
+            score += 2
+        if volume_oi_ratio >= 2.0:
+            score += 2
+        elif volume_oi_ratio >= 1.2:
+            score += 1
+        if is_multileg:
+            score -= 3
+        if score >= 6:
+            return "high"
+        if score >= 3:
+            return "medium"
+        return "low"
+
+    def _format_uw_trader_read(
+        self,
+        *,
+        direction: str,
+        side: str,
+        opening_signal: bool,
+        volume_oi_ratio: float,
+        is_multileg: bool,
+    ) -> tuple[str, str]:
+        if direction == "bullish":
+            setup = "Bullish flow supports upside continuation only if spot confirms."
+        elif direction == "bearish":
+            setup = "Bearish flow supports downside continuation only if spot confirms."
+        else:
+            setup = "Mixed flow; treat as context, not a clean directional read."
+
+        cautions: list[str] = []
+        if not opening_signal:
+            cautions.append("flow may be closing or hedge-related")
+        if side == "mid":
+            cautions.append("mid execution lowers directional confidence")
+        elif side == "bid":
+            cautions.append("bid-side execution often signals less aggressive intent")
+        if volume_oi_ratio <= 1.2:
+            cautions.append("volume not clearly above OI")
+        if is_multileg:
+            cautions.append("multi-leg structure can mask the true thesis")
+
+        caution_text = (
+            "; ".join(cautions) if cautions else "wait for price confirmation before acting"
+        )
+        return setup, caution_text
+
+    def _format_uw_hourly_digest_message(
+        self,
+        *,
+        contexts: list[dict[str, Any]],
+        window_start: datetime,
+        window_end: datetime,
+    ) -> str:
+        window_start_et = window_start.astimezone(ET)
+        window_end_et = window_end.astimezone(ET)
+        market_label = "OPEN" if market_clock.is_market_open() else "CLOSED"
+        render_mode = "live_window" if market_label == "OPEN" else "recap"
+        lines = [
+            "<b>UW Hourly Flow Digest</b>",
+            "",
+            f"Report Window: <code>{window_start_et.strftime('%H:%M')}–{window_end_et.strftime('%H:%M ET')}</code>",
+            f"Render Time: <code>{window_end_et.strftime('%H:%M ET')}</code> | Market: <code>{market_label}</code> | Mode: <code>{render_mode}</code>",
+            (
+                f"Filter: <code>premium >= "
+                f"${settings.whale_engine.hourly_telegram_min_total_premium:,.0f}</code>"
+            ),
+            "",
+        ]
+        if market_label == "CLOSED":
+            lines.append(
+                "Note: market is closed; this is a recap and may include earlier regular-session prints."
+            )
+            lines.append("")
+        for context in contexts:
+            ticker = str(context.get("symbol") or "?")
+            option_type = str(context.get("top_contract_type") or "?").upper()
+            strike = str(context.get("top_contract_strike") or "?")
+            expiry = str(context.get("top_contract_expiry") or "?")
+            premium = float(context.get("premium_total") or 0.0)
+            trade_time = self._parse_uw_timestamp(context.get("trade_time_et"))
+            trade_label = (
+                trade_time.astimezone(ET).strftime("%H:%M ET") if trade_time else "unknown"
+            )
+            age = context.get("age_minutes_at_render")
+            age_label = f"{int(round(float(age)))}m" if age is not None else "unknown"
+            reasons = ", ".join((context.get("reasons") or [])[:3]) or "context only"
+            caution_text = (
+                "; ".join((context.get("caution_flags") or [])[:4]) or "wait for price confirmation"
+            )
+            lines.extend(
+                [
+                    f"<b>{ticker}</b> <code>{option_type}</code> <code>{expiry}</code> <code>{strike}</code>",
+                    (
+                        f"Trade: <code>{trade_label}</code> | Age: <code>{age_label}</code> | "
+                        f"Session: <code>{context.get('session_label', 'unknown')}</code>"
+                    ),
+                    (
+                        f"Bias: <code>{context.get('bullish_bearish_bias', 'mixed')}</code> | "
+                        f"Confidence: <code>{context.get('directional_confidence', 'context_only')}</code> | "
+                        f"Usage: <code>{context.get('usage_mode', 'display_only')}</code>"
+                    ),
+                    (
+                        f"Execution: <code>{context.get('execution_quality', 'mixed')}</code> | "
+                        f"Opening: <code>{context.get('opening_confidence', 'unclear')}</code> | "
+                        f"Vol/OI: <code>{context.get('vol_oi_quality_label', 'unknown')}</code>"
+                    ),
+                    (
+                        f"Premium: <code>${premium:,.0f}</code> | Structure: <code>{context.get('structure_confidence', 'unknown')}</code> | "
+                        f"In Window: <code>{'yes' if context.get('in_claimed_window') is True else 'no' if context.get('in_claimed_window') is False else '?'}</code>"
+                    ),
+                    f"Reason: {reasons}",
+                    f"Caution: {caution_text}",
+                    "",
+                ]
+            )
+        return "\n".join(lines).rstrip()
+
+    async def _send_uw_hourly_flow_digest(self) -> bool:
+        if (
+            not self._enabled
+            or not settings.whale_engine.hourly_telegram_alerts_enabled
+            or not settings.unusual_whales.enabled
+            or not settings.unusual_whales.api_key
+        ):
+            return False
+
+        now_utc = datetime.now(ZoneInfo("UTC"))
+        interval_seconds = int(settings.whale_engine.hourly_telegram_interval_sec)
+        window_start = self._last_uw_hourly_report_at or (
+            now_utc - timedelta(seconds=interval_seconds)
+        )
+        newer_than = window_start.isoformat().replace("+00:00", "Z")
+        older_than = now_utc.isoformat().replace("+00:00", "Z")
+        rows = await unusual_whales.get_flow_alerts(
+            None,
+            limit=max(10, int(settings.whale_engine.hourly_telegram_max_alerts) * 5),
+            min_premium=float(settings.whale_engine.hourly_telegram_min_total_premium),
+            newer_than=newer_than,
+            older_than=older_than,
+        )
+        self._last_uw_hourly_report_at = now_utc
+        if not isinstance(rows, list) or not rows:
+            return False
+
+        min_premium = float(settings.whale_engine.hourly_telegram_min_total_premium)
+        max_age_minutes = float(settings.whale_engine.alert_max_age_minutes or 0.0)
+        rows, _stats = filter_latest_relevant_uw_rows(
+            rows,
+            render_time=now_utc,
+            max_age_minutes=max_age_minutes,
+            require_in_window=True,
+            report_window_start=window_start,
+            report_window_end=now_utc,
+        )
+        qualifying: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            row_id = str(row.get("id") or "")
+            if row_id and row_id in seen_ids:
+                continue
+            premium = float(row.get("total_premium") or 0.0)
+            if premium < min_premium:
+                continue
+            if row_id:
+                seen_ids.add(row_id)
+            qualifying.append(row)
+        if not qualifying:
+            return False
+
+        contexts = group_related_uw_flows(
+            qualifying,
+            render_time=now_utc,
+            report_window_start=window_start,
+            report_window_end=now_utc,
+        )
+        if not contexts:
+            return False
+        limited = contexts[: int(settings.whale_engine.hourly_telegram_max_alerts)]
+        msg = self._format_uw_hourly_digest_message(
+            contexts=limited,
+            window_start=window_start,
+            window_end=now_utc,
+        )
+        alert_bucket = now_utc.astimezone(ET).strftime("%Y%m%d%H")
+        return await self.send_message(msg[:4000], f"uw_hourly_flow_{alert_bucket}")
+
+    async def _uw_hourly_flow_digest_loop(self):
+        logger.info("UW hourly flow digest loop started")
+
+        interval_seconds = int(settings.whale_engine.hourly_telegram_interval_sec)
+        while self._running:
+            try:
+                await asyncio.sleep(interval_seconds)
+
+                if not self._running:
+                    break
+
+                await self._send_uw_hourly_flow_digest()
+
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                logger.error(f"UW hourly flow digest error: {e}", exc_info=True)
+                await asyncio.sleep(60)
+
+        logger.info("UW hourly flow digest loop stopped")
 
     # ── EOD summary loop ──────────────────────────────────────────
 

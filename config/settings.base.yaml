@@ -117,13 +117,34 @@ regime:
   adx_mean_rev_threshold: 20
   hurst_trending_threshold: 0.55
   hurst_mean_rev_threshold: 0.45
+  use_absolute_vix_thresholds: false
   vix_crisis_percentile: 90
   vix_high_vol_percentile: 70
   vix_low_vol_percentile: 20
+  vix_calm_threshold: 15.0
+  vix_normal_threshold: 20.0
+  vix_elevated_threshold: 25.0
+  vix_crisis_threshold: 35.0
+  vix_extreme_crisis_threshold: 50.0
   realized_vol_high_ratio: 1.5
   spy_direction_change_choppy: 3
   update_interval_min: 15
   hurst_lookback_days: 60
+  crisis_policy: block_all
+  crisis_position_size_multiplier: 0.33
+  crisis_require_large_cap_or_liquid: true
+  crisis_large_cap_tickers: []
+  crisis_min_underlying_adv20: 100000000.0
+  crisis_block_overbought_breakout_longs: true
+  crisis_fail_closed_on_missing_metadata: true
+  crisis_allowed_ai_recommendations: ["buy", "strong_buy", "mechanical_buy"]
+  crisis_allowed_setup_types: ["continuation"]
+  crisis_reduced_time_stop_days: 5
+  enable_recovery_regime: false
+  vix_trend_downgrade_enabled: false
+  vix_trend_downgrade_min_decline_pct: 5.0
+  vix_trend_downgrade_max_percentile: 95.0
+  vix_trend_downgrade_lookback: 3
 
 # ---- Market Hours ----
 market_hours:
@@ -219,6 +240,27 @@ unusual_whales:
   base_url: "https://api.unusualwhales.com/api"
   rate_limit_per_min: 30
 
+# ---- UW Flow Primary Mode ----
+# Additive early-stage UW flow support. Disabled by default so the canonical
+# Minervini/freshness pipeline remains unchanged until explicitly enabled.
+uw:
+  enable_flow_primary_mode: false
+  enable_flow_override: false
+  next_session_prep_enabled: false
+  next_session_snapshot_enabled: false
+  next_session_rank_influence_enabled: false
+  next_session_ai_budget_priority_enabled: false
+  next_session_enrichment_priority_enabled: false
+  flow_min_premium: 500000.0
+  flow_strong_premium: 1000000.0
+  flow_require_ask_side: true
+  flow_require_volume_gt_oi: true
+  flow_max_dte_days: 60
+  flow_fail_closed_on_missing: true
+  enable_recovery_probe_override: false
+  recovery_probe_min_confidence: 0.80
+  recovery_probe_size_multiplier: 0.33
+
 # ---- Earnings ----
 earnings:
   force_exit_stocks_days_before: 1
@@ -233,6 +275,7 @@ ai_verdict:
   max_parallel_calls: 3
   max_latency_ms: 7000
   ai_unavailable_policy: reject
+  paper_aggressive_mechanical_approval_enabled: false
 
 # ---- Alpaca ----
 alpaca:
@@ -304,6 +347,9 @@ freshness_gate:
   mega_cap_min_bars_since_event: 1          # mega-caps require at least one full follow-through bar
   call_first_bar_strong_break_distance_min: 0.019 # only very strong first-bar CALL breakouts may use the relaxed path
   call_first_bar_relaxed_volume_ratio_min: 0.4 # relaxed RV floor for those extreme-break CALL setups
+  call_continuation_break_distance_min: 0.010 # allow stale CALLs only when live price >=1.0% above 20-day high
+  call_continuation_volume_ratio_min: 1.2     # CALL continuation still requires elevated time-adjusted RV
+  call_continuation_intraday_follow_through_min: 0.0075 # require at least +0.75% live upside follow-through
 
 # ---- Optional Macro Momentum Thesis Path ----
 # Disabled by default. When enabled, only these allowlisted names may bypass
@@ -329,6 +375,10 @@ whale_engine:
   alert_min_total_premium: 250000.0
   alert_min_score: 50
   alert_max_age_minutes: 60.0
+  hourly_telegram_alerts_enabled: false
+  hourly_telegram_interval_sec: 3600
+  hourly_telegram_min_total_premium: 10000000.0
+  hourly_telegram_max_alerts: 3
   index_volume_alert_recent_bars: 5
   index_volume_alert_baseline_bars: 30
   index_volume_alert_min_ratio: 3.0

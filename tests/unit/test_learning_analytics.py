@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 
 import pytest
 
@@ -11,6 +11,7 @@ from services.trade_feedback.learning_analytics import (
     enrich_closed_trade_excursion_rows,
     enrich_rejected_candidate_rows,
     flatten_rejected_candidate_rows,
+    load_rejected_candidate_learning_summary,
     summarize_rejected_candidate_rows,
     summarize_trade_excursion_rows,
 )
@@ -128,6 +129,7 @@ def test_build_learning_signal_item_carries_gate_metrics():
 
     assert item["ticker"] == "META"
     assert item["reason"] == "rr_ratio too low"
+    assert item["reason_code"] == "rr_ratio"
     assert item["direction"] == "SHORT"
     assert item["gate_ev_proxy_ratio"] == pytest.approx(0.092)
     assert item["conviction"] == 0
@@ -144,6 +146,7 @@ def test_flatten_rejected_candidate_rows_collects_learning_fields():
                         "ticker": "META",
                         "stage": "signal_gate",
                         "reason": "rr_ratio too low",
+                        "reason_code": "rr_ratio",
                         "direction": "SHORT",
                         "option_type": "PUT",
                         "setup_type": "impulse",
@@ -156,6 +159,7 @@ def test_flatten_rejected_candidate_rows_collects_learning_fields():
                         "ticker": "MSFT",
                         "stage": "contract_filter",
                         "reason": "no tradable live option contract/quote",
+                        "reason_code": "contract_unavailable",
                         "direction": "SHORT",
                         "snapshot_price": 358.8,
                     }
@@ -169,6 +173,7 @@ def test_flatten_rejected_candidate_rows_collects_learning_fields():
     assert len(rows) == 2
     assert rows[0]["cycle_id"] == 11
     assert rows[0]["ticker"] == "META"
+    assert rows[0]["reason_code"] == "rr_ratio"
     assert rows[0]["gate_ev_proxy_ratio"] == pytest.approx(0.092)
     assert rows[1]["stage"] == "contract_filter"
 
@@ -208,15 +213,52 @@ async def test_enrich_rejected_candidate_rows_appends_forward_returns():
 def test_summarize_rejected_candidate_rows_groups_by_stage():
     summary = summarize_rejected_candidate_rows(
         [
-            {"stage": "signal_gate", "reason": "rr_ratio", "fwd_15m_return": "-0.02"},
-            {"stage": "signal_gate", "reason": "rr_ratio", "fwd_30m_return": "-0.03"},
-            {"stage": "contract_filter", "reason": "no quote", "fwd_15m_return": "0.01"},
+            {
+                "stage": "signal_gate",
+                "reason": "rr_ratio",
+                "reason_code": "rr_ratio",
+                "fwd_15m_return": "-0.02",
+            },
+            {
+                "stage": "signal_gate",
+                "reason": "rr_ratio",
+                "reason_code": "rr_ratio",
+                "fwd_30m_return": "-0.03",
+            },
+            {
+                "stage": "contract_filter",
+                "reason": "no quote",
+                "reason_code": "contract_unavailable",
+                "fwd_15m_return": "0.01",
+            },
         ]
     )
 
     assert summary["total_rows"] == 3
     assert summary["by_stage"]["signal_gate"] == 2
     assert summary["top_reasons"]["rr_ratio"] == 2
+    assert summary["top_reason_codes"]["rr_ratio"] == 2
+
+
+def test_load_rejected_candidate_learning_summary_filters_recent_rows(tmp_path):
+    report_path = tmp_path / "rejected_candidates_learning.csv"
+    recent_ts = datetime.now(UTC)
+    stale_ts = recent_ts - timedelta(days=30)
+    report_path.write_text(
+        "\n".join(
+            [
+                "timestamp,stage,reason,reason_code,fwd_15m_return,fwd_30m_return",
+                f"{recent_ts.isoformat()},signal_gate,rr_ratio,rr_ratio,-0.02,-0.03",
+                f"{stale_ts.isoformat()},contract_filter,no quote,contract_unavailable,0.01,0.02",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    summary = load_rejected_candidate_learning_summary(report_path=report_path, days=10)
+
+    assert summary["total_rows"] == 1
+    assert summary["top_reason_codes"]["rr_ratio"] == 1
 
 
 def test_build_trade_excursion_rows_extracts_learning_fields():

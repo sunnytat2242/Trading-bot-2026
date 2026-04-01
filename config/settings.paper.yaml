@@ -6,3 +6,7 @@ paper_test_ignore_close_window: false
 
 macro_momentum:
   enabled: true
+
+uw:
+  next_session_prep_enabled: true
+  next_session_snapshot_enabled: true

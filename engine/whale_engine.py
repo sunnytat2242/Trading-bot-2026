@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 from config.settings import settings
 from engines.options.models import INDEX_ETF_TICKERS, DirectionDecision, MarketBias
 from services.unusual_whales_client import unusual_whales
+from services.uw_normalization import filter_latest_relevant_uw_rows
 from strategy.whale_filter import WhaleFilterResult, evaluate_whale_filter, infer_opening_signal
 
 logger = logging.getLogger(__name__)
@@ -676,33 +677,19 @@ class WhaleEngine:
         if not isinstance(rows, list) or not rows:
             return []
 
+        rows, _stats = filter_latest_relevant_uw_rows(
+            rows,
+            render_time=now,
+            max_age_minutes=max_age_minutes,
+        )
         grouped_rows: dict[str, list[dict[str, Any]]] = {}
-        stale_rows_filtered = 0
-        undated_rows_filtered = 0
         for row in rows:
             if not isinstance(row, dict):
                 continue
             ticker = str(row.get("ticker") or row.get("ticker_symbol") or "").strip().upper()
             if not ticker or ticker not in all_targets:
                 continue
-            if max_alert_age is not None:
-                placed_at_dt = self._resolve_alert_placed_at_dt(row)
-                if placed_at_dt is None:
-                    undated_rows_filtered += 1
-                    continue
-                if now - placed_at_dt > max_alert_age:
-                    stale_rows_filtered += 1
-                    continue
             grouped_rows.setdefault(ticker, []).append(row)
-
-        if stale_rows_filtered or undated_rows_filtered:
-            logger.info(
-                "UW unusual flow recency filter dropped %s stale and %s undated rows "
-                "(max_age=%sm)",
-                stale_rows_filtered,
-                undated_rows_filtered,
-                int(round(max_age_minutes)),
-            )
 
         for ticker, ticker_rows in grouped_rows.items():
             category = "index" if ticker in index_targets else "watchlist"

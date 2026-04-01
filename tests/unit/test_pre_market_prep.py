@@ -99,3 +99,49 @@ async def test_phase_prepare_scan_readiness_defers_backfill_when_budget_exhauste
     assert result["backfill_deferred"] == 2
     assert result["ready_after"] == 1
     assert result["warming_after"] == 2
+
+
+@pytest.mark.asyncio
+async def test_format_briefing_includes_uw_next_session_board():
+    import scripts.pre_market_prep as pmp
+
+    briefing = {
+        "date": "Tuesday Mar 31, 2026",
+        "health": {"db": "ok", "ibkr": "ok", "polygon": "ok", "finnhub": "ok"},
+        "macro": {"vix": 20.0, "vix_stale": False, "futures": {}, "etf_context": {}},
+        "earnings": [],
+        "gaps": [],
+        "uw_next_session_prep": {
+            "enabled": True,
+            "context_only": True,
+            "message": "ok",
+            "snapshot_path": "/tmp/uw_next_session_prep_20260331.json",
+            "board": [
+                {
+                    "symbol": "AAPL",
+                    "uw_trust_tier": "A",
+                    "uw_prep_score": 72,
+                    "dominant_side": "ask",
+                    "session_label": "regular_confirmed",
+                    "notes": ["regular-hours flow present", "tide aligned"],
+                }
+            ],
+        },
+        "top10": [],
+        "news": [],
+        "analysts": [],
+        "readiness": {"total": 0, "ready": 0, "stale": [], "insufficient": [], "bar_counts": {}},
+        "scan_prep": {
+            "ready_after": 0,
+            "total": 0,
+            "instrument_created": 0,
+            "backfilled_tickers": 0,
+            "backfill_requested": 0,
+        },
+    }
+
+    text = await pmp.format_briefing(briefing)
+
+    assert "UW NEXT-SESSION PREP BOARD (CONTEXT ONLY)" in text
+    assert "AAPL" in text
+    assert "Snapshot persisted for later review" in text

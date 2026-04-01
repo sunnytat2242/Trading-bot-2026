@@ -7,8 +7,10 @@ import pytest
 
 from strategy.ai_verdict import (
     AIVerdict,
+    AIVerdictResult,
     _format_options_semantics,
     _format_trade_expression,
+    _parse_verdict_json,
     is_ai_trade_approved,
     is_approving_recommendation,
 )
@@ -301,6 +303,38 @@ def test_is_ai_trade_approved_requires_conviction_and_buy_label():
     assert (
         is_ai_trade_approved(
             SimpleNamespace(conviction=72, recommendation="avoid"),
+            35,
+        )
+        is False
+    )
+
+
+def test_parse_verdict_json_marks_conviction_only_fallback():
+    parsed = _parse_verdict_json("conviction: 72")
+
+    assert parsed["conviction"] == 72
+    assert parsed["parse_fallback"] == "conviction_only"
+
+
+def test_is_ai_trade_approved_allows_conviction_only_fallback_above_threshold():
+    assert (
+        is_ai_trade_approved(
+            AIVerdictResult(
+                conviction=72,
+                recommendation="neutral",
+                parse_fallback="conviction_only",
+            ),
+            35,
+        )
+        is True
+    )
+    assert (
+        is_ai_trade_approved(
+            AIVerdictResult(
+                conviction=34,
+                recommendation="neutral",
+                parse_fallback="conviction_only",
+            ),
             35,
         )
         is False

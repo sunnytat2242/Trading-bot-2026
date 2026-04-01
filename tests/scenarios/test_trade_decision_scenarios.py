@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
@@ -20,6 +20,8 @@ from tests.scenarios.helpers import (
     make_macro_result,
     make_option_quote,
     make_put_continuation_bar_rows,
+    make_stage2_breakout_bar_rows,
+    make_stage4_breakdown_bar_rows,
     run_scan_cycle_scenario,
 )
 
@@ -37,6 +39,51 @@ def _contradictory_bearish_whale_data() -> dict[str, object]:
             "is_multileg": False,
         }
     }
+
+
+async def _run_late_contract_failure_scenario(
+    *,
+    name: str,
+    ticker: str,
+    option_quote,
+):
+    if option_quote is not None and hasattr(option_quote, "implied_vol"):
+        option_quote.implied_vol = 0.0
+    return await run_scan_cycle_scenario(
+        ScenarioConfig(
+            name=name,
+            allow_execution=True,
+            direction_decision=make_direction_decision(bias=MarketBias.NEUTRAL),
+            tickers=(
+                ScenarioTickerConfig(
+                    ticker=ticker,
+                    stage2_pass=True,
+                    stage4_pass=False,
+                    features=bullish_features(),
+                    ai_verdict=make_ai_verdict(),
+                    macro_result=make_macro_result(),
+                    freshness_override=(True, "mocked freshness pass", {"bars_since_event": 1}),
+                    option_quote=option_quote,
+                    use_real_late_contract_check=True,
+                ),
+            ),
+        )
+    )
+
+
+def _assert_late_contract_failure(trace, *, reason: str):
+    assert trace.option_type == "CALL"
+    assert trace.gate_result is not None and trace.gate_result.passed
+    assert trace.macro_result is not None and trace.macro_result.allowed
+    assert trace.macro_block_reason is None
+    assert trace.whale_result is not None and trace.whale_result.reason == "no_whale_data"
+    assert trace.whale_filter_blocked is False
+    assert trace.allocated is True
+    assert trace.executed is False
+    assert trace.pre_execute_allowed is False
+    assert trace.pre_execute_reason == reason
+    assert trace.final_stage == "pre_execute_hook"
+    assert trace.final_rejection_reason == reason
 
 
 @pytest.mark.asyncio
@@ -105,6 +152,111 @@ async def test_stock_bullish_market_bearish_strong_stage2_still_takes_call():
     assert trace.whale_result is not None and trace.whale_result.reason == "no_whale_data"
     assert trace.allocated is True
     assert trace.sizing_path == "normal"
+    assert trace.ai_trade_context is not None
+    assert trace.ai_trade_context["option_type"] == "call"
+    assert trace.ai_trade_context["thesis_direction"] == "long"
+
+
+@pytest.mark.asyncio
+async def test_real_bar_stage4_setup_still_routes_to_put_in_bullish_market_context():
+    bars_rows = make_stage4_breakdown_bar_rows("SLB")
+    latest_close = float(bars_rows[0]["close"])
+    result = await run_scan_cycle_scenario(
+        ScenarioConfig(
+            name="real_bar_stage4_vs_bullish_market",
+            direction_decision=make_direction_decision(bias=MarketBias.BULLISH),
+            tickers=(
+                ScenarioTickerConfig(
+                    ticker="SLB",
+                    stage2_pass=False,
+                    stage4_pass=False,
+                    snapshot_price=round(latest_close * 0.99, 2),
+                    snapshot_volume=2_900_000,
+                    bars_rows=bars_rows,
+                    ai_verdict=make_ai_verdict(),
+                    macro_result=make_macro_result(),
+                    use_real_stage_checks=True,
+                    use_real_features=True,
+                ),
+            ),
+        )
+    )
+
+    trace = result.trace("SLB")
+
+    assert trace.option_type == "PUT"
+    assert trace.is_reversal_trade is False
+    assert trace.signal is not None
+    assert trace.signal.fingerprint["stage2"] is False
+    assert trace.signal.fingerprint["stage4"] is True
+    assert set(trace.signal.confirming_indicators) >= {
+        "rsi_bearish",
+        "macd_bearish",
+        "adx_trending",
+        "volume_surge",
+    }
+    assert trace.freshness_passed is True
+    assert trace.freshness_reason is not None
+    assert "fresh PUT breakdown confirmed" in trace.freshness_reason
+    assert trace.gate_result is not None and trace.gate_result.passed
+    assert trace.macro_result is not None and trace.macro_result.allowed
+    assert trace.whale_result is not None and trace.whale_result.reason == "no_whale_data"
+    assert trace.allocated is True
+    assert trace.ai_trade_context is not None
+    assert trace.ai_trade_context["option_type"] == "put"
+    assert trace.ai_trade_context["thesis_direction"] == "short"
+
+
+@pytest.mark.asyncio
+async def test_real_bar_stage2_setup_still_routes_to_call_in_bearish_market_context():
+    bars_rows = make_stage2_breakout_bar_rows("ANET")
+    latest_close = float(bars_rows[0]["close"])
+    stronger_breakout_close = round(latest_close * 1.02, 2)
+    bars_rows[0]["close"] = stronger_breakout_close
+    bars_rows[0]["open"] = stronger_breakout_close - 0.6
+    bars_rows[0]["high"] = stronger_breakout_close + 0.7
+    bars_rows[0]["low"] = stronger_breakout_close - 0.9
+    result = await run_scan_cycle_scenario(
+        ScenarioConfig(
+            name="real_bar_stage2_vs_bearish_market",
+            direction_decision=make_direction_decision(bias=MarketBias.BEARISH),
+            tickers=(
+                ScenarioTickerConfig(
+                    ticker="ANET",
+                    stage2_pass=False,
+                    stage4_pass=False,
+                    snapshot_price=round(stronger_breakout_close * 1.01, 2),
+                    snapshot_volume=3_400_000,
+                    bars_rows=bars_rows,
+                    ai_verdict=make_ai_verdict(),
+                    macro_result=make_macro_result(),
+                    use_real_stage_checks=True,
+                    use_real_features=True,
+                ),
+            ),
+        )
+    )
+
+    trace = result.trace("ANET")
+
+    assert trace.option_type == "CALL"
+    assert trace.is_reversal_trade is False
+    assert trace.signal is not None
+    assert trace.signal.fingerprint["stage2"] is True
+    assert trace.signal.fingerprint["stage4"] is False
+    assert set(trace.signal.confirming_indicators) >= {
+        "rsi_bullish",
+        "macd_bullish",
+        "adx_trending",
+        "volume_surge",
+    }
+    assert trace.freshness_passed is True
+    assert trace.freshness_reason is not None
+    assert "fresh CALL breakout confirmed" in trace.freshness_reason
+    assert trace.gate_result is not None and trace.gate_result.passed
+    assert trace.macro_result is not None and trace.macro_result.allowed
+    assert trace.whale_result is not None and trace.whale_result.reason == "no_whale_data"
+    assert trace.allocated is True
     assert trace.ai_trade_context is not None
     assert trace.ai_trade_context["option_type"] == "call"
     assert trace.ai_trade_context["thesis_direction"] == "long"
@@ -457,6 +609,153 @@ async def test_macro_approved_signal_can_fail_late_contract_quality_without_macr
     assert "IV too expensive" in trace.final_rejection_reason
     assert trace.macro_block_reason is None
     assert trace.sizing_path == "normal"
+
+
+@pytest.mark.asyncio
+async def test_wide_spread_contract_is_rejected_late_with_explicit_reason():
+    result = await _run_late_contract_failure_scenario(
+        name="late_wide_spread_reject",
+        ticker="CRM",
+        option_quote=make_option_quote(
+            ticker="CRM",
+            underlying_price=120.0,
+            bid=4.40,
+            ask=5.60,
+            volume=300,
+            open_interest=1_200,
+            delta=0.45,
+        ),
+    )
+
+    trace = result.trace("CRM")
+
+    _assert_late_contract_failure(
+        trace,
+        reason="wide spread: 24.0% / $1.20 exceeds 10.0% / $0.40",
+    )
+
+
+@pytest.mark.asyncio
+async def test_low_open_interest_contract_is_rejected_late_with_explicit_reason():
+    result = await _run_late_contract_failure_scenario(
+        name="late_low_open_interest_reject",
+        ticker="ADBE",
+        option_quote=make_option_quote(
+            ticker="ADBE",
+            underlying_price=120.0,
+            bid=4.95,
+            ask=5.05,
+            volume=300,
+            open_interest=100,
+            delta=0.45,
+        ),
+    )
+
+    trace = result.trace("ADBE")
+
+    _assert_late_contract_failure(
+        trace,
+        reason="open interest too low: 100 < 250",
+    )
+
+
+@pytest.mark.asyncio
+async def test_low_volume_contract_is_rejected_late_with_explicit_reason():
+    result = await _run_late_contract_failure_scenario(
+        name="late_low_volume_reject",
+        ticker="INTU",
+        option_quote=make_option_quote(
+            ticker="INTU",
+            underlying_price=120.0,
+            bid=4.95,
+            ask=5.05,
+            volume=10,
+            open_interest=1_200,
+            delta=0.45,
+        ),
+    )
+
+    trace = result.trace("INTU")
+
+    _assert_late_contract_failure(
+        trace,
+        reason="option volume too low: 10 < 50",
+    )
+
+
+@pytest.mark.asyncio
+async def test_unusable_quote_is_rejected_late_with_explicit_reason():
+    result = await _run_late_contract_failure_scenario(
+        name="late_unusable_quote_reject",
+        ticker="PANW",
+        option_quote=make_option_quote(
+            ticker="PANW",
+            underlying_price=120.0,
+            bid=0.0,
+            ask=5.00,
+            volume=300,
+            open_interest=1_200,
+            delta=0.45,
+        ),
+    )
+
+    trace = result.trace("PANW")
+
+    _assert_late_contract_failure(
+        trace,
+        reason="quote unusable: invalid bid/ask",
+    )
+
+
+@pytest.mark.asyncio
+async def test_bad_delta_band_contract_is_rejected_late_with_explicit_reason():
+    result = await _run_late_contract_failure_scenario(
+        name="late_bad_delta_reject",
+        ticker="ORCL",
+        option_quote=make_option_quote(
+            ticker="ORCL",
+            underlying_price=120.0,
+            bid=4.95,
+            ask=5.05,
+            volume=300,
+            open_interest=1_200,
+            delta=0.15,
+        ),
+    )
+
+    trace = result.trace("ORCL")
+
+    _assert_late_contract_failure(
+        trace,
+        reason="delta out of range: 0.15 not in [0.25, 0.70] (target 0.45)",
+    )
+
+
+@pytest.mark.asyncio
+async def test_awkward_dte_contract_is_rejected_late_with_explicit_reason():
+    quote_time = datetime(2026, 3, 30, 14, 0, tzinfo=UTC)
+    result = await _run_late_contract_failure_scenario(
+        name="late_bad_dte_reject",
+        ticker="ZS",
+        option_quote=make_option_quote(
+            ticker="ZS",
+            snapshot_time=quote_time,
+            expiry=(quote_time + timedelta(days=7)).date(),
+            underlying_price=120.0,
+            bid=4.95,
+            ask=5.05,
+            volume=300,
+            open_interest=1_200,
+            delta=0.45,
+        ),
+    )
+
+    trace = result.trace("ZS")
+
+    _assert_late_contract_failure(
+        trace,
+        reason="DTE out of range: 7 not in [14, 45]",
+    )
 
 
 @pytest.mark.asyncio

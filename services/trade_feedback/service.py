@@ -2,7 +2,9 @@ from __future__ import annotations
 
 from typing import Any
 
+from engine.near_miss import load_near_miss_summary
 from services.trade_feedback.anomalies import detect_anomalies
+from services.trade_feedback.learning_analytics import load_rejected_candidate_learning_summary
 from services.trade_feedback.metrics import build_feedback_snapshot
 from services.trade_feedback.persistence import TradeFeedbackPersistence
 from services.trade_feedback.queries import TradeFeedbackQueries
@@ -32,6 +34,8 @@ class TradeFeedbackService:
         option_exit_attempts = (
             await option_exit_attempts_fn(days=days) if callable(option_exit_attempts_fn) else []
         )
+        rejected_candidate_learning = load_rejected_candidate_learning_summary(days=days)
+        near_miss_learning = load_near_miss_summary(days=days)
 
         return build_feedback_snapshot(
             trades=trades,
@@ -42,6 +46,8 @@ class TradeFeedbackService:
             open_positions=open_positions,
             closed_option_trades=closed_option_trades,
             option_exit_attempts=option_exit_attempts,
+            rejected_candidate_learning=rejected_candidate_learning,
+            near_miss_learning=near_miss_learning,
         )
 
     async def build_report(self, days: int = 7) -> str:

@@ -132,6 +132,8 @@ def build_feedback_snapshot(
     open_positions: list[dict[str, Any]],
     closed_option_trades: list[dict[str, Any]] | None = None,
     option_exit_attempts: list[dict[str, Any]] | None = None,
+    rejected_candidate_learning: dict[str, Any] | None = None,
+    near_miss_learning: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     closed_option_trades = closed_option_trades or []
     option_exit_attempts = option_exit_attempts or []
@@ -143,6 +145,8 @@ def build_feedback_snapshot(
         "trade_funnel": summarize_trade_funnel(scan_cycles),
         "exit_quality": summarize_option_exit_quality(option_exit_attempts),
         "hard_block_audit": summarize_hard_block_audit(scan_cycles),
+        "rejected_candidate_learning": rejected_candidate_learning or {},
+        "near_miss_learning": near_miss_learning or {},
         "service_error_count": len(service_errors),
         "open_positions": open_positions,
         "raw_counts": {

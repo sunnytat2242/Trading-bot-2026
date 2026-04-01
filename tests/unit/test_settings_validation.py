@@ -26,6 +26,7 @@ from config.settings import (
     Settings,
     SizingCascadeConfig,
     UnusualWhalesConfig,
+    UWFlowConfig,
     WhaleEngineConfig,
     WhaleFilterConfig,
 )
@@ -322,6 +323,15 @@ class TestSettingsSingleton:
         assert config.paper_size_boost_enabled is False
         assert 0 <= config.paper_size_boost_min_score <= 100
         assert config.paper_size_boost_aggressiveness >= 0.0
+
+    def test_uw_flow_config_defaults(self):
+        config = UWFlowConfig()
+        assert config.enable_flow_primary_mode is False
+        assert config.enable_flow_override is False
+        assert config.flow_min_premium > 0.0
+        assert config.flow_strong_premium >= config.flow_min_premium
+        assert config.flow_max_dte_days > 0
+        assert config.flow_fail_closed_on_missing is True
 
     def test_dsn_property(self):
         config = DatabaseConfig(host="localhost", port=5432, name="test", user="u", password="p")

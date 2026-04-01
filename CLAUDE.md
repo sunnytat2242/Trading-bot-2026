@@ -184,6 +184,28 @@ enforce the check. The check is silently bypassed if `hv_20 == 0` (insufficient 
 `FilterThresholds().max_iv_over_hv` — change the threshold in `engines/options/models.py`
 only. `implied_vol` is read via `getattr(..., 0.0)` to stay safe with partial mock objects.
 
+### VIX trend downgrade: CRISIS → HIGH_VOL when VIX is declining
+**Paper-only feature flag** (`settings.regime.vix_trend_downgrade_enabled`).
+
+A VIX reading at the 90th percentile is treated as CRISIS (size_multiplier=0.0, full stop).
+But VIX=28.6 and *declining from 33* is fundamentally different from VIX=28.6 and *rising*.
+The former signals fear unwinding (bullish); the latter signals stress building (bearish).
+
+When enabled, the classifier checks whether VIX has declined ≥ `min_decline_pct` (default 5%)
+from the peak of the last `lookback` daily closes (default 3). If so, and the percentile is
+below `max_percentile` (default 95th), CRISIS is downgraded to HIGH_VOL (size_multiplier=0.5).
+
+**Implementation details:**
+- Uses `_vix_seed_tail` (last 10 daily closes from `seed_vix_history()`) — NOT the percentile
+  deque — because intraday `classify()` calls append duplicates that corrupt the deque's tail.
+- Applies to both legacy percentile path and absolute hybrid path (VIX > 35 bucket).
+- Extreme crisis (VIX > 50 or ≥ 95th percentile) is never downgraded.
+- Config: `settings.regime.vix_trend_downgrade_*` fields.
+
+**Lesson from 2026-03-31:** VIX=28.6 at 94th percentile triggered CRISIS from 10:31–13:30,
+blocking all trades during a strong market bounce. The afternoon reclassification to HIGH_VOL
+(via absolute thresholds) came too late to capture the move.
+
 ### OI bypass when broker returns no OI data
 If Alpaca chain returns `open_interest=None` for all contracts, the `min_open_interest=500`
 filter is bypassed entirely. Fix: require `min_volume * 5` (500) instead of `min_volume`

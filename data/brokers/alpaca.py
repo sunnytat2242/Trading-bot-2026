@@ -596,6 +596,7 @@ class AlpacaBroker(BrokerBase):
         side: str,
         order_type: str = "limit",
         limit_price: float | None = None,
+        position_intent: str | None = None,
     ) -> BrokerOrder:
         """
         POST /v2/orders with option fields.   [Alpaca beta]
@@ -617,6 +618,8 @@ class AlpacaBroker(BrokerBase):
         }
         if order_type == "limit" and limit_price:
             payload["limit_price"] = str(round(limit_price, 2))
+        if position_intent:
+            payload["position_intent"] = position_intent
 
         try:
             client = await self._alpaca.api_client()
