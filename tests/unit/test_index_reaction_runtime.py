@@ -430,3 +430,28 @@ def test_runtime_overlays_shared_intraday_alert_rows(tmp_path: Path):
 
     assert merged.source_flow_count > base.source_flow_count
     assert any(zone.level >= 514.5 for zone in merged.resistance_zones)
+
+
+def test_runtime_resets_daily_trade_state_on_new_trading_day(tmp_path: Path):
+    cfg = IndexReactionConfig(
+        symbols=("SPY", "QQQ"),
+        snapshot_directory=str(tmp_path),
+    )
+    runtime = IndexReactionRuntime(
+        config=cfg,
+        broker=AsyncMock(),
+        uw_client=AsyncMock(),
+    )
+    runtime._entered_symbols.update({"SPY", "QQQ"})
+    runtime._entered_trade_count = 2
+    runtime._completed_premarket_snapshot_slots.add("2026-03-31:08:00")
+    runtime._last_intraday_alert_at["SPY"] = datetime(2026, 3, 31, 14, 0, tzinfo=UTC)
+    runtime._state_trading_day = date(2026, 3, 31)
+
+    runtime._reset_daily_state_if_needed(datetime(2026, 4, 1, 13, 30, tzinfo=UTC))
+
+    assert runtime._state_trading_day == date(2026, 4, 1)
+    assert runtime._entered_symbols == set()
+    assert runtime._entered_trade_count == 0
+    assert runtime._completed_premarket_snapshot_slots == set()
+    assert runtime._last_intraday_alert_at == {}

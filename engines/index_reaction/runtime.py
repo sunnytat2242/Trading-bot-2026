@@ -159,6 +159,8 @@ class IndexReactionRuntime:
             shared_flow_hydrator or whale_engine.hydrate_index_flow_artifact
         )
         self._entered_symbols: set[str] = set()
+        self._entered_trade_count = 0
+        self._state_trading_day: date | None = None
         self._completed_premarket_snapshot_slots: set[str] = set()
         self._last_intraday_alert_at: dict[str, datetime] = {}
 
@@ -178,6 +180,16 @@ class IndexReactionRuntime:
     @property
     def symbols(self) -> tuple[str, ...]:
         return self.config.symbols
+
+    def _reset_daily_state_if_needed(self, now_utc: datetime) -> None:
+        trading_day = market_clock.to_et(now_utc).date()
+        if self._state_trading_day == trading_day:
+            return
+        self._state_trading_day = trading_day
+        self._entered_symbols.clear()
+        self._entered_trade_count = 0
+        self._completed_premarket_snapshot_slots.clear()
+        self._last_intraday_alert_at.clear()
 
     def _is_entry_window(self, now_et: datetime) -> bool:
         if not market_clock.is_market_open(now_et):
@@ -468,7 +480,9 @@ class IndexReactionRuntime:
         now: datetime | None = None,
         dry_run: bool | None = None,
     ) -> bool:
-        if len(self._entered_symbols) >= self.config.max_trades_per_day:
+        current_time = now or datetime.now(UTC)
+        self._reset_daily_state_if_needed(current_time)
+        if self._entered_trade_count >= self.config.max_trades_per_day:
             return False
         if decision.symbol in self._entered_symbols:
             return False
@@ -565,6 +579,7 @@ class IndexReactionRuntime:
         is_dry_run = self.config.dry_run if dry_run is None else dry_run
         if is_dry_run:
             self._entered_symbols.add(decision.symbol)
+            self._entered_trade_count += 1
             logger.info(
                 "[index_reaction] DRY RUN entry %s %s %sx %s %.2f exp=%s",
                 decision.symbol,
@@ -589,6 +604,7 @@ class IndexReactionRuntime:
         result = await self._execution_service.execute(intent)
         if result.success:
             self._entered_symbols.add(decision.symbol)
+            self._entered_trade_count += 1
         return result.success
 
     async def run_cycle(
@@ -598,6 +614,7 @@ class IndexReactionRuntime:
         dry_run: bool | None = None,
     ) -> list[IndexEntryDecision]:
         now_utc = now or datetime.now(UTC)
+        self._reset_daily_state_if_needed(now_utc)
         now_et = market_clock.to_et(now_utc)
         if not self._is_entry_window(now_et):
             return []
@@ -650,6 +667,7 @@ class IndexReactionRuntime:
     async def run_forever(self, *, dry_run: bool | None = None) -> None:
         while True:
             now_utc = datetime.now(UTC)
+            self._reset_daily_state_if_needed(now_utc)
             now_et = market_clock.to_et(now_utc)
             if not market_clock.is_market_open(now_et):
                 if market_clock.is_pre_market(now_et):

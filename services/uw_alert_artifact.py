@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import fcntl
 import json
+import os
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -44,6 +46,21 @@ _ALERT_ROW_KEYS = (
 def _artifact_path(config: IndexReactionConfig | None = None) -> Path:
     cfg = config or settings.index_reaction
     return Path(cfg.snapshot_directory) / _ARTIFACT_FILENAME
+
+
+def _lock_path(config: IndexReactionConfig | None = None) -> Path:
+    return _artifact_path(config).with_suffix(".lock")
+
+
+def _read_records(path: Path) -> list[dict[str, Any]]:
+    if not path.exists():
+        return []
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+    records = payload.get("records")
+    return records if isinstance(records, list) else []
 
 
 def _record_key(row: dict[str, Any]) -> str:
@@ -95,15 +112,7 @@ def load_index_flow_records(
     newer_than: datetime | None = None,
 ) -> list[dict[str, Any]]:
     path = _artifact_path(config)
-    if not path.exists():
-        return []
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
-        return []
-    records = payload.get("records")
-    if not isinstance(records, list):
-        return []
+    records = _read_records(path)
 
     allowed = {symbol.upper() for symbol in (symbols or ())}
     loaded: list[dict[str, Any]] = []
@@ -114,7 +123,9 @@ def load_index_flow_records(
         if allowed and ticker not in allowed:
             continue
         timestamp = _row_timestamp(record)
-        if newer_than is not None and timestamp is not None and timestamp <= newer_than:
+        if timestamp is None:
+            continue
+        if newer_than is not None and timestamp <= newer_than:
             continue
         loaded.append(record)
     return loaded
@@ -176,29 +187,49 @@ def persist_index_flow_records(
     normalized_new = [
         record
         for record in records
-        if isinstance(record, dict) and extract_ticker(record) in allowed
+        if isinstance(record, dict)
+        and extract_ticker(record) in allowed
+        and _row_timestamp(record) is not None
     ]
     if not normalized_new:
         return 0
 
-    existing = load_index_flow_records(config=cfg)
-    deduped: dict[str, dict[str, Any]] = {}
-    for record in [*existing, *normalized_new]:
-        deduped[_record_key(record)] = record
-
-    ordered = sorted(
-        deduped.values(),
-        key=lambda row: _row_timestamp(row) or datetime.min.replace(tzinfo=UTC),
-        reverse=True,
-    )[:_MAX_RECORDS]
-
     path = _artifact_path(cfg)
     path.parent.mkdir(parents=True, exist_ok=True)
-    payload = {
-        "updated_at": (now or datetime.now(UTC)).isoformat(),
-        "records": ordered,
-    }
-    path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    lock_path = _lock_path(cfg)
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+", encoding="utf-8") as lock_file:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        try:
+            existing = [
+                record
+                for record in _read_records(path)
+                if isinstance(record, dict)
+                and extract_ticker(record) in allowed
+                and _row_timestamp(record) is not None
+            ]
+            deduped: dict[str, dict[str, Any]] = {}
+            for record in [*existing, *normalized_new]:
+                deduped[_record_key(record)] = record
+
+            ordered = sorted(
+                deduped.values(),
+                key=lambda row: _row_timestamp(row) or datetime.min.replace(tzinfo=UTC),
+                reverse=True,
+            )[:_MAX_RECORDS]
+
+            payload = {
+                "updated_at": (now or datetime.now(UTC)).isoformat(),
+                "records": ordered,
+            }
+            temp_path = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+            temp_path.write_text(
+                json.dumps(payload, indent=2, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+            os.replace(temp_path, path)
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
     return len(normalized_new)
 
 

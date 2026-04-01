@@ -21,13 +21,13 @@ overrides:
   freshness_gate:
     live_volume_source: unusual_whales
   index_reaction:
-    enabled: true
-    runtime_enabled: true
+    enabled: false
+    runtime_enabled: false
     gamma_provider: file
     gamma_snapshot_path: "data/research/index_reaction/gamma_snapshot_active.json"
     premarket_snapshot_times: ["08:00", "09:20"]
     poll_interval_sec: 120
-    dry_run: false
+    dry_run: true
     allow_trading_without_gamma: false
   unusual_whales:
     enabled: true
