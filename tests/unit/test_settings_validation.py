@@ -16,6 +16,7 @@ from config.settings import (
     DatabaseConfig,
     FreshnessGateConfig,
     IBKRConfig,
+    IndexReactionConfig,
     IntradaySessionRegimeConfig,
     MacroMomentumConfig,
     OptionEVConfig,
@@ -332,6 +333,22 @@ class TestSettingsSingleton:
         assert config.flow_strong_premium >= config.flow_min_premium
         assert config.flow_max_dte_days > 0
         assert config.flow_fail_closed_on_missing is True
+
+    def test_index_reaction_config_defaults(self):
+        config = IndexReactionConfig()
+        assert config.enabled is False
+        assert config.runtime_enabled is False
+        assert config.symbols == ("SPY", "QQQ")
+        assert config.premarket_snapshot_times == ("08:00", "09:20")
+        assert config.snapshot_ttl_hours >= 1
+        assert config.zone_top_n >= 1
+        assert config.strong_flow_premium >= config.min_flow_premium
+        assert config.gamma_provider in {"none", "file"}
+        assert config.volume_confirm_multiple > 1.0
+
+    def test_index_reaction_invalid_premarket_snapshot_times_rejected(self):
+        with pytest.raises(ValidationError):
+            IndexReactionConfig(premarket_snapshot_times=("09:20", "08:00"))
 
     def test_dsn_property(self):
         config = DatabaseConfig(host="localhost", port=5432, name="test", user="u", password="p")

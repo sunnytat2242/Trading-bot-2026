@@ -7,6 +7,21 @@ from zoneinfo import ZoneInfo
 
 from config.settings import settings
 from engines.options.models import INDEX_ETF_TICKERS
+from services.uw_parsers import (
+    coerce_bool as _coerce_bool,
+)
+from services.uw_parsers import (
+    coerce_float as _coerce_float,
+)
+from services.uw_parsers import (
+    extract_ticker,
+)
+from services.uw_parsers import (
+    normalize_text as _normalize_text,
+)
+from services.uw_parsers import (
+    parse_timestamp as _parse_timestamp,
+)
 from strategy.whale_filter import infer_opening_signal
 
 logger = logging.getLogger(__name__)
@@ -20,55 +35,12 @@ _GROUP_WINDOW_MINUTES = 3.0
 _INDEX_MACRO_PROXY_TICKERS = frozenset({"SPX", "SPXW", "SPY", "QQQ"}) | frozenset(INDEX_ETF_TICKERS)
 
 
-def _coerce_float(value: Any) -> float | None:
-    if value in {None, ""}:
-        return None
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return None
-
-
-def _normalize_text(value: Any) -> str:
-    if value is None:
-        return ""
-    return str(value).strip().lower()
-
-
-def _coerce_bool(value: Any) -> bool | None:
-    if isinstance(value, bool):
-        return value
-    if value is None:
-        return None
-    normalized = str(value).strip().lower()
-    if normalized in {"true", "1", "yes", "y"}:
-        return True
-    if normalized in {"false", "0", "no", "n"}:
-        return False
-    return None
-
-
-def _parse_timestamp(value: Any) -> datetime | None:
-    if isinstance(value, datetime):
-        return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
-    text = str(value or "").strip()
-    if not text:
-        return None
-    if text.endswith("Z"):
-        text = f"{text[:-1]}+00:00"
-    try:
-        parsed = datetime.fromisoformat(text)
-    except ValueError:
-        return None
-    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
-
-
 def _resolve_trade_time(row: dict[str, Any]) -> datetime | None:
     for field in ("created_at", "trade_time", "executed_at", "updated_at", "timestamp"):
         parsed = _parse_timestamp(row.get(field))
         if parsed is not None:
             return parsed
-    logger.info("[UW_NORMALIZE] Missing usable trade timestamp for %s", row.get("ticker") or "?")
+    logger.info("[UW_NORMALIZE] Missing usable trade timestamp for %s", extract_ticker(row) or "?")
     return None
 
 
@@ -202,7 +174,7 @@ def normalize_uw_trade(
     report_window_start: datetime | None = None,
     report_window_end: datetime | None = None,
 ) -> dict[str, Any]:
-    symbol = str(row.get("ticker") or row.get("ticker_symbol") or "").strip().upper()
+    symbol = extract_ticker(row)
     trade_time = _resolve_trade_time(row)
     trade_time_et = trade_time.astimezone(ET) if trade_time is not None else None
     age_minutes: float | None = None
@@ -444,7 +416,7 @@ def _cluster_rows(rows: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
     current_symbol = ""
     current_time: datetime | None = None
     for row in rows:
-        row_symbol = str(row.get("symbol") or row.get("ticker") or "").strip().upper()
+        row_symbol = extract_ticker(row, include_symbol_field=True)
         trade_time = (
             _parse_timestamp(row.get("trade_time_et")) if row.get("trade_time_et") else None
         )

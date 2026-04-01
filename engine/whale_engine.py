@@ -11,7 +11,25 @@ from zoneinfo import ZoneInfo
 from config.settings import settings
 from engines.options.models import INDEX_ETF_TICKERS, DirectionDecision, MarketBias
 from services.unusual_whales_client import unusual_whales
+from services.uw_alert_artifact import (
+    build_index_alert_record,
+    build_index_flow_record,
+    persist_index_flow_records,
+)
 from services.uw_normalization import filter_latest_relevant_uw_rows
+from services.uw_parsers import (
+    coerce_bool as _shared_coerce_bool,
+)
+from services.uw_parsers import (
+    coerce_float as _shared_coerce_float,
+)
+from services.uw_parsers import (
+    extract_ticker,
+    parse_timestamp,
+)
+from services.uw_parsers import (
+    normalize_text as _shared_normalize_text,
+)
 from strategy.whale_filter import WhaleFilterResult, evaluate_whale_filter, infer_opening_signal
 
 logger = logging.getLogger(__name__)
@@ -54,6 +72,7 @@ class WhaleTradeAlert:
     volume_oi_ratio: float
     message: str
     alert_type: str
+    source_record: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -72,12 +91,7 @@ class WhaleIndexVolumeAlert:
 
 
 def _coerce_float(value: Any) -> float | None:
-    if value in {None, ""}:
-        return None
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return None
+    return _shared_coerce_float(value)
 
 
 def _sign_to_direction(value: float) -> str:
@@ -89,29 +103,19 @@ def _sign_to_direction(value: float) -> str:
 
 
 def _coerce_bool(value: Any) -> bool:
-    if isinstance(value, bool):
-        return value
-    normalized = _normalize_text(value)
-    if normalized in {"true", "1", "yes", "y"}:
-        return True
-    if normalized in {"false", "0", "no", "n", ""}:
+    coerced = _shared_coerce_bool(value)
+    if coerced is not None:
+        return coerced
+    if _normalize_text(value) == "":
         return False
     return bool(value)
 
 
 def _normalize_text(value: Any) -> str:
-    if value is None:
-        return ""
-    if hasattr(value, "value"):
-        value = value.value
-    if hasattr(value, "name") and not isinstance(value, str):
-        value = value.name
-    return str(value).strip().lower()
+    return _shared_normalize_text(value)
 
 
 def _parse_alert_timestamp(value: Any) -> datetime | None:
-    if isinstance(value, datetime):
-        return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
     if isinstance(value, int | float):
         timestamp = float(value)
         if timestamp > 1e12:
@@ -120,18 +124,7 @@ def _parse_alert_timestamp(value: Any) -> datetime | None:
             return datetime.fromtimestamp(timestamp, tz=UTC)
         except (OverflowError, OSError, ValueError):
             return None
-
-    text = str(value or "").strip()
-    if not text:
-        return None
-    if text.endswith("Z"):
-        text = f"{text[:-1]}+00:00"
-
-    try:
-        parsed = datetime.fromisoformat(text)
-    except ValueError:
-        return None
-    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
+    return parse_timestamp(value)
 
 
 def _format_et_timestamp(value: Any) -> str:
@@ -673,6 +666,7 @@ class WhaleEngine:
             newer_than=newer_than,
         )
         alerts: list[WhaleTradeAlert] = []
+        artifact_records: list[dict[str, Any]] = []
         min_score = int(settings.whale_engine.alert_min_score)
         if not isinstance(rows, list) or not rows:
             return []
@@ -686,13 +680,15 @@ class WhaleEngine:
         for row in rows:
             if not isinstance(row, dict):
                 continue
-            ticker = str(row.get("ticker") or row.get("ticker_symbol") or "").strip().upper()
+            ticker = extract_ticker(row)
             if not ticker or ticker not in all_targets:
                 continue
             grouped_rows.setdefault(ticker, []).append(row)
 
         for ticker, ticker_rows in grouped_rows.items():
             category = "index" if ticker in index_targets else "watchlist"
+            if category == "index" and ticker in settings.index_reaction.symbols:
+                artifact_records.extend(build_index_flow_record(row) for row in ticker_rows)
             representative = max(
                 ticker_rows,
                 key=lambda row: _coerce_float(row.get("total_premium")) or 0.0,
@@ -735,11 +731,63 @@ class WhaleEngine:
                     volume_oi_ratio=volume_oi_ratio,
                     message=message,
                     alert_type=f"uw_unusual_{ticker.lower()}",
+                    source_record=build_index_alert_record(
+                        representative,
+                        score=score,
+                        category=category,
+                        direction_hint=direction_hint,
+                        option_type=option_label,
+                        side=side,
+                    ),
                 )
             )
-
         alerts.sort(key=lambda alert: (alert.score, alert.total_premium), reverse=True)
+        if artifact_records:
+            persist_index_flow_records(artifact_records)
         return alerts
+
+    async def hydrate_index_flow_artifact(self) -> int:
+        if not bool(settings.unusual_whales.enabled):
+            return 0
+
+        now = _utc_now()
+        newer_than = (
+            (now - timedelta(hours=max(int(settings.index_reaction.snapshot_lookback_hours), 1)))
+            .isoformat()
+            .replace("+00:00", "Z")
+        )
+        rows = await unusual_whales.get_flow_alerts(
+            None,
+            limit=max(50, len(settings.index_reaction.symbols) * 25),
+            min_premium=min(
+                float(settings.index_reaction.min_flow_premium),
+                float(settings.whale_engine.alert_min_total_premium),
+            ),
+            newer_than=newer_than,
+        )
+        if not isinstance(rows, list) or not rows:
+            return 0
+
+        filtered_rows, _stats = filter_latest_relevant_uw_rows(
+            rows,
+            render_time=now,
+            # Intentionally disable age filtering here: the bootstrap hydrate
+            # already bounds rows by `newer_than` over the configured lookback.
+            max_age_minutes=0.0,
+        )
+        index_records = [
+            build_index_flow_record(row)
+            for row in filtered_rows
+            if extract_ticker(row) in settings.index_reaction.symbols
+        ]
+        if not index_records:
+            return 0
+        written = persist_index_flow_records(index_records, config=settings.index_reaction, now=now)
+        logger.info(
+            "[whale_engine] Hydrated shared index UW flow artifact with %s row(s)",
+            written,
+        )
+        return written
 
     def extract_whale_data(self, enrichment: object) -> dict[str, object] | None:
         if not isinstance(enrichment, dict):

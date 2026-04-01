@@ -261,6 +261,43 @@ uw:
   recovery_probe_min_confidence: 0.80
   recovery_probe_size_multiplier: 0.33
 
+# ---- Index Reaction Engine ----
+index_reaction:
+  enabled: false
+  runtime_enabled: false
+  symbols: ["SPY", "QQQ"]
+  premarket_snapshot_times: ["08:00", "09:20"]
+  snapshot_lookback_hours: 18
+  snapshot_ttl_hours: 18
+  snapshot_directory: "data/research/index_reaction"
+  zone_top_n: 3
+  zone_cluster_width_pct: 0.003
+  min_flow_premium: 5000000.0
+  strong_flow_premium: 10000000.0
+  max_dte_days: 14
+  near_atm_pct: 0.01
+  min_zone_score: 2.5
+  material_update_premium: 10000000.0
+  material_zone_change_pct: 0.20
+  gamma_provider: none
+  gamma_snapshot_path: ""
+  allow_trading_without_gamma: false
+  gamma_near_flip_pct: 0.003
+  gamma_near_wall_pct: 0.003
+  poll_interval_sec: 120
+  bar_timeframe: "1Min"
+  bar_lookback_minutes: 20
+  confirmation_bars: 2
+  volume_lookback_bars: 10
+  volume_confirm_multiple: 1.5
+  breakout_max_distance_pct: 0.005
+  late_entry_block_pct: 0.015
+  entry_start_time: "09:35"
+  entry_end_time: "15:30"
+  max_trades_per_day: 2
+  after_2pm_size_mult: 0.50
+  dry_run: true
+
 # ---- Earnings ----
 earnings:
   force_exit_stocks_days_before: 1

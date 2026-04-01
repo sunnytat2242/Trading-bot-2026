@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 logger = logging.getLogger(__name__)
 
@@ -528,6 +528,101 @@ class UWFlowConfig(BaseModel):
         return self
 
 
+class IndexReactionConfig(BaseModel):
+    """Config for the standalone SPY/QQQ index reaction engine."""
+
+    enabled: bool = False
+    runtime_enabled: bool = False
+    symbols: tuple[str, ...] = ("SPY", "QQQ")
+    premarket_snapshot_times: tuple[str, ...] = ("08:00", "09:20")
+    snapshot_lookback_hours: int = Field(default=18, ge=1, le=48)
+    snapshot_ttl_hours: int = Field(default=18, ge=1, le=48)
+    snapshot_directory: str = "data/research/index_reaction"
+    zone_top_n: int = Field(default=3, ge=1, le=10)
+    zone_cluster_width_pct: float = Field(default=0.003, gt=0.0, le=0.05)
+    min_flow_premium: float = Field(default=5_000_000.0, gt=0.0)
+    strong_flow_premium: float = Field(default=10_000_000.0, gt=0.0)
+    max_dte_days: int = Field(default=14, ge=1, le=90)
+    near_atm_pct: float = Field(default=0.01, gt=0.0, le=0.10)
+    min_zone_score: float = Field(default=2.5, gt=0.0, le=50.0)
+    material_update_premium: float = Field(default=10_000_000.0, gt=0.0)
+    material_zone_change_pct: float = Field(default=0.20, gt=0.0, le=1.0)
+    gamma_provider: Literal["none", "file"] = "none"
+    gamma_snapshot_path: str = ""
+    allow_trading_without_gamma: bool = False
+    gamma_near_flip_pct: float = Field(default=0.003, gt=0.0, le=0.05)
+    gamma_near_wall_pct: float = Field(default=0.003, gt=0.0, le=0.05)
+    poll_interval_sec: int = Field(default=120, ge=1, le=300)
+    bar_timeframe: str = "1Min"
+    bar_lookback_minutes: int = Field(default=20, ge=3, le=240)
+    confirmation_bars: int = Field(default=2, ge=1, le=5)
+    volume_lookback_bars: int = Field(default=10, ge=3, le=50)
+    volume_confirm_multiple: float = Field(default=1.5, gt=1.0, le=10.0)
+    breakout_max_distance_pct: float = Field(default=0.005, gt=0.0, le=0.05)
+    late_entry_block_pct: float = Field(default=0.015, gt=0.0, le=0.10)
+    entry_start_time: str = "09:35"
+    entry_end_time: str = "15:30"
+    max_trades_per_day: int = Field(default=2, ge=1, le=10)
+    after_2pm_size_mult: float = Field(default=0.5, gt=0.0, le=1.0)
+    dry_run: bool = True
+
+    model_config = {"frozen": False}
+
+    @field_validator("symbols", mode="before")
+    @classmethod
+    def _normalize_symbols(cls, value: Any) -> tuple[str, ...]:
+        if value is None or value == "":
+            return ("SPY", "QQQ")
+        if isinstance(value, str):
+            raw_values = [value]
+        else:
+            raw_values = list(value)
+        normalized: list[str] = []
+        for item in raw_values:
+            symbol = str(item or "").strip().upper()
+            if symbol and symbol not in normalized:
+                normalized.append(symbol)
+        return tuple(normalized) or ("SPY", "QQQ")
+
+    @field_validator("premarket_snapshot_times", mode="before")
+    @classmethod
+    def _normalize_premarket_snapshot_times(cls, value: Any) -> tuple[str, ...]:
+        if value is None or value == "":
+            return ("08:00", "09:20")
+        raw_values = [value] if isinstance(value, str) else list(value)
+        normalized: list[str] = []
+        for item in raw_values:
+            text = str(item or "").strip()
+            if not text:
+                continue
+            hour_str, minute_str = text.split(":", 1)
+            hour = int(hour_str)
+            minute = int(minute_str)
+            normalized_time = f"{hour:02d}:{minute:02d}"
+            if normalized_time not in normalized:
+                normalized.append(normalized_time)
+        return tuple(normalized) or ("08:00", "09:20")
+
+    @model_validator(mode="after")
+    def validate_thresholds(self):
+        if self.strong_flow_premium < self.min_flow_premium:
+            raise ValueError(
+                "strong_flow_premium must be greater than or equal to min_flow_premium"
+            )
+        prior_minutes: int | None = None
+        for value in self.premarket_snapshot_times:
+            hour_str, minute_str = value.split(":", 1)
+            hour = int(hour_str)
+            minute = int(minute_str)
+            total_minutes = hour * 60 + minute
+            if total_minutes < (8 * 60) or total_minutes >= (9 * 60 + 30):
+                raise ValueError("premarket_snapshot_times must fall within 08:00-09:29 ET")
+            if prior_minutes is not None and total_minutes <= prior_minutes:
+                raise ValueError("premarket_snapshot_times must be strictly increasing")
+            prior_minutes = total_minutes
+        return self
+
+
 class EarningsConfig(BaseModel):
     force_exit_stocks_days_before: int = Field(default=1, ge=0)
     force_exit_options_days_before: int = Field(default=1, ge=0)
@@ -890,6 +985,7 @@ class Settings:
         self.whale_engine = WhaleEngineConfig(**raw.get("whale_engine", {}))
         self.unusual_whales = UnusualWhalesConfig(**raw.get("unusual_whales", {}))
         self.uw = UWFlowConfig(**raw.get("uw", {}))
+        self.index_reaction = IndexReactionConfig(**raw.get("index_reaction", {}))
         self.earnings = EarningsConfig(**raw.get("earnings", {}))
         self.ai_verdict = AIVerdictConfig(**raw.get("ai_verdict", {}))
         self.alpaca = AlpacaConfig(**raw.get("alpaca", {}))
@@ -940,6 +1036,7 @@ class Settings:
             ("whale_engine", self.whale_engine),
             ("unusual_whales", self.unusual_whales),
             ("uw", self.uw),
+            ("index_reaction", self.index_reaction),
             ("earnings", self.earnings),
             ("ai_verdict", self.ai_verdict),
             ("alpaca", self.alpaca),

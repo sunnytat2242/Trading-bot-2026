@@ -1,0 +1,19 @@
+{
+  "generated_at": "2026-03-31T13:25:00Z",
+  "snapshots": {
+    "SPY": {
+      "as_of": "2026-03-31T13:25:00Z",
+      "flip_level": 509.0,
+      "gex_sign": "negative",
+      "gex_magnitude": 4.6,
+      "nearest_wall": 520.0
+    },
+    "QQQ": {
+      "as_of": "2026-03-31T13:25:00Z",
+      "flip_level": 438.5,
+      "gex_sign": "positive",
+      "gex_magnitude": 3.1,
+      "nearest_wall": 441.0
+    }
+  }
+}
