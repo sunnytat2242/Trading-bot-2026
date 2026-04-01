@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import csv
 from collections import Counter, defaultdict
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
@@ -57,6 +58,23 @@ def _mean(values: list[float]) -> float | None:
     return (sum(values) / len(values)) if values else None
 
 
+def _filter_rows_by_timestamp(
+    rows: list[dict[str, Any]],
+    *,
+    timestamp_key: str,
+    days: int | None = None,
+) -> list[dict[str, Any]]:
+    if days is None or days <= 0:
+        return rows
+    cutoff = datetime.now(UTC) - timedelta(days=days)
+    filtered: list[dict[str, Any]] = []
+    for row in rows:
+        ts = _to_datetime(row.get(timestamp_key))
+        if ts is not None and ts >= cutoff:
+            filtered.append(row)
+    return filtered
+
+
 def flatten_rejected_candidate_rows(scan_cycles: list[dict[str, Any]]) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     for cycle in scan_cycles:
@@ -80,6 +98,7 @@ def flatten_rejected_candidate_rows(scan_cycles: list[dict[str, Any]]) -> list[d
                         "direction": item.get("direction"),
                         "option_type": item.get("option_type"),
                         "reason": item.get("reason"),
+                        "reason_code": item.get("reason_code"),
                         "setup_type": item.get("setup_type"),
                         "bars_since_event": item.get("bars_since_event"),
                         "spot_price_actual": item.get("snapshot_price"),
@@ -155,6 +174,7 @@ async def enrich_rejected_candidate_rows(
 def summarize_rejected_candidate_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
     by_stage: Counter[str] = Counter()
     by_reason: Counter[str] = Counter()
+    by_reason_code: Counter[str] = Counter()
     by_stage_avg_15m: defaultdict[str, list[float]] = defaultdict(list)
     by_stage_avg_30m: defaultdict[str, list[float]] = defaultdict(list)
     all_15m: list[float] = []
@@ -163,8 +183,10 @@ def summarize_rejected_candidate_rows(rows: list[dict[str, Any]]) -> dict[str, A
     for row in rows:
         stage = str(row.get("stage") or "unknown")
         reason = str(row.get("reason") or "unknown")
+        reason_code = str(row.get("reason_code") or "unknown")
         by_stage[stage] += 1
         by_reason[reason] += 1
+        by_reason_code[reason_code] += 1
         ret_15 = _safe_float(row.get("fwd_15m_return"))
         ret_30 = _safe_float(row.get("fwd_30m_return"))
         if ret_15 is not None:
@@ -180,6 +202,7 @@ def summarize_rejected_candidate_rows(rows: list[dict[str, Any]]) -> dict[str, A
         "avg_fwd_30m_return": _mean(all_30m),
         "by_stage": dict(by_stage.most_common()),
         "top_reasons": dict(by_reason.most_common(10)),
+        "top_reason_codes": dict(by_reason_code.most_common(10)),
         "by_stage_avg_15m_return": {
             stage: _mean(values) for stage, values in by_stage_avg_15m.items()
         },
@@ -211,7 +234,29 @@ def render_rejected_candidate_summary(summary: dict[str, Any]) -> str:
         lines.append("Top reasons:")
         for reason, count in summary["top_reasons"].items():
             lines.append(f"  {count}x {reason}")
+    if summary.get("top_reason_codes"):
+        lines.append("Top reason codes:")
+        for reason_code, count in summary["top_reason_codes"].items():
+            lines.append(f"  {count}x {reason_code}")
     return "\n".join(lines)
+
+
+def load_rejected_candidate_learning_summary(
+    *,
+    report_path: Path | None = None,
+    days: int | None = None,
+) -> dict[str, Any]:
+    path = report_path or REJECTED_CANDIDATE_REPORT_PATH
+    if not path.exists():
+        return {}
+    with path.open("r", newline="", encoding="utf-8") as handle:
+        rows = list(csv.DictReader(handle))
+    if not rows:
+        return {}
+    filtered = _filter_rows_by_timestamp(rows, timestamp_key="timestamp", days=days)
+    if not filtered:
+        return {}
+    return summarize_rejected_candidate_rows(filtered)
 
 
 def _resolve_trade_base_price(row: dict[str, Any]) -> float | None:

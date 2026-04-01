@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import math
 import re
@@ -9,6 +10,7 @@ from collections import Counter, defaultdict
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 from config.settings import settings
 from core.clock import market_clock
@@ -32,7 +34,7 @@ from engine.intraday_session_regime import (
     resolve_intraday_session_regime_size_multiplier,
 )
 from engine.mega_cap_override_tracker import persist_mega_cap_same_bar_override_pass
-from engine.near_miss import persist_same_bar_bearish_near_miss
+from engine.near_miss import persist_same_bar_bearish_near_miss, persist_stale_call_near_miss
 from engine.whale_engine import whale_engine
 from engines.options.direction import DirectionEngine
 from engines.options.models import INDEX_ETF_TICKERS, MEGA_CAP_TICKERS, FilterThresholds, MarketBias
@@ -74,6 +76,7 @@ from strategy.options_policy import (
 from strategy.portfolio_constructor import portfolio_constructor
 from strategy.regime_classifier import regime_classifier
 from strategy.signal_gate import signal_gate
+from strategy.whale_filter import classify_market_tide_bias, evaluate_primary_flow_signal
 
 _scan_cycle_lock = asyncio.Lock()
 _READINESS_MAX_BAR_AGE_DAYS = 10
@@ -81,6 +84,10 @@ _LIVE_SCAN_WARMUP_BUDGET_SEC = 20
 _LIVE_SCAN_WARMUP_CONCURRENCY = 4
 _LIVE_SCAN_ELIGIBLE_TICKER_RE = re.compile(r"^[A-Z]{1,5}(?:\.[A-Z])?$")
 _NON_OPTIONABLE_FIVE_CHAR_SUFFIXES = frozenset({"R", "U", "W"})
+_UW_PHASE2_PREP_DIR = (
+    Path(__file__).resolve().parent.parent / "data" / "research" / "uw_next_session_prep"
+)
+_UW_PHASE2_EARLY_SESSION_MAX_MIN = 120
 logger = logging.getLogger(__name__)
 _FUNNEL_STAGE_KEYS = (
     "candidates_found",
@@ -121,6 +128,277 @@ def _resolve_active_ai_conviction_threshold(
     return (options_policy or _resolve_active_options_policy()).min_ai_conviction
 
 
+def _should_use_uw_flow_primary_mode() -> bool:
+    return (
+        settings.trade_mode == "options"
+        and bool(settings.unusual_whales.enabled)
+        and bool(settings.unusual_whales.api_key)
+        and (bool(settings.uw.enable_flow_primary_mode) or bool(settings.uw.enable_flow_override))
+    )
+
+
+async def _load_uw_flow_primary_context(
+    *,
+    candidate_count: int,
+) -> tuple[dict[str, list[dict]], list[dict]]:
+    if not _should_use_uw_flow_primary_mode():
+        return {}, []
+
+    max_age_minutes = float(getattr(settings.whale_engine, "alert_max_age_minutes", 60.0) or 60.0)
+    newer_than = None
+    if max_age_minutes > 0:
+        newer_than = (
+            (datetime.now(UTC) - timedelta(minutes=max_age_minutes))
+            .isoformat()
+            .replace("+00:00", "Z")
+        )
+
+    flow_limit = max(25, min(200, max(candidate_count, 1) * 3))
+    flow_rows_raw, market_tide_raw = await asyncio.gather(
+        unusual_whales.get_flow_alerts(
+            None,
+            limit=flow_limit,
+            min_premium=float(settings.uw.flow_min_premium),
+            newer_than=newer_than,
+        ),
+        unusual_whales.get_market_tide(interval_5m=True),
+        return_exceptions=True,
+    )
+
+    flow_rows = flow_rows_raw if isinstance(flow_rows_raw, list) else []
+    market_tide = market_tide_raw if isinstance(market_tide_raw, list) else []
+    grouped_rows: dict[str, list[dict]] = defaultdict(list)
+    for row in flow_rows:
+        if not isinstance(row, dict):
+            continue
+        ticker = str(row.get("ticker") or row.get("ticker_symbol") or "").strip().upper()
+        if not ticker:
+            continue
+        grouped_rows[ticker].append(row)
+    return dict(grouped_rows), market_tide
+
+
+def _has_intraday_confirmation_for_flow(
+    *,
+    option_type: OptionType,
+    freshness_meta: dict,
+) -> bool:
+    intraday_chg = float(freshness_meta.get("intraday_chg", 0.0) or 0.0)
+    break_distance = float(
+        freshness_meta.get(
+            "live_break_distance_pct",
+            freshness_meta.get("break_distance_pct", 0.0),
+        )
+        or 0.0
+    )
+    if option_type == OptionType.CALL:
+        return intraday_chg > 0.0 and break_distance > 0.0
+    return intraday_chg < 0.0 and break_distance > 0.0
+
+
+def _is_recovery_regime_active() -> bool:
+    if not settings.regime.enable_recovery_regime:
+        return False
+    if regime_classifier.current_regime != Regime.HIGH_VOL:
+        return False
+    status = regime_classifier.get_status()
+    return str(status.get("vix_bucket") or "").upper() == "RECOVERY"
+
+
+def _has_recovery_probe_continuation(*, option_type: OptionType, freshness_meta: dict) -> bool:
+    if option_type != OptionType.CALL:
+        return False
+    cfg = settings.freshness_gate
+    intraday_chg = float(freshness_meta.get("intraday_chg", 0.0) or 0.0)
+    live_break_distance = float(
+        freshness_meta.get("live_break_distance_pct", freshness_meta.get("break_distance_pct", 0.0))
+        or 0.0
+    )
+    volume_ratio = float(freshness_meta.get("volume_ratio", 0.0) or 0.0)
+    return (
+        live_break_distance >= cfg.call_continuation_break_distance_min
+        and intraday_chg >= cfg.call_continuation_intraday_follow_through_min
+        and volume_ratio >= cfg.call_continuation_volume_ratio_min
+    )
+
+
+def _resolve_flow_primary_rank_score(*, confidence: float, tide_bias_adjustment: float) -> float:
+    return round((max(confidence, 0.0) * 0.10) + max(tide_bias_adjustment, 0.0), 4)
+
+
+def _should_use_uw_phase2_priority(now_et: datetime | None) -> bool:
+    if settings.trade_mode != "options":
+        return False
+    if not (
+        bool(settings.uw.next_session_rank_influence_enabled)
+        or bool(settings.uw.next_session_ai_budget_priority_enabled)
+        or bool(settings.uw.next_session_enrichment_priority_enabled)
+    ):
+        return False
+    if now_et is None or not market_clock.is_market_open(now_et):
+        return False
+    minutes_since_open = market_clock.minutes_since_open(now_et)
+    return 0 <= minutes_since_open <= _UW_PHASE2_EARLY_SESSION_MAX_MIN
+
+
+def _load_uw_phase2_prep_snapshot(
+    now_et: datetime | None,
+) -> tuple[dict[str, dict[str, object]], str]:
+    if not _should_use_uw_phase2_priority(now_et):
+        return {}, "phase2_inactive"
+    if now_et is None:
+        return {}, "missing_now_et"
+
+    prep_date = now_et.date()
+    snapshot_path = (
+        _UW_PHASE2_PREP_DIR / f"uw_next_session_prep_{prep_date.strftime('%Y%m%d')}.json"
+    )
+    if not snapshot_path.exists():
+        logger.info("[UW_PHASE2] Prep artifact missing for %s — ignoring", prep_date.isoformat())
+        return {}, "artifact_missing"
+
+    try:
+        payload = json.loads(snapshot_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        logger.warning("[UW_PHASE2] Prep artifact malformed at %s: %s", snapshot_path, exc)
+        return {}, "artifact_malformed"
+
+    if not isinstance(payload, dict):
+        logger.warning("[UW_PHASE2] Prep artifact malformed at %s: payload not dict", snapshot_path)
+        return {}, "artifact_malformed"
+
+    payload_date = str(payload.get("prep_date") or "").strip()
+    if payload_date != prep_date.isoformat():
+        logger.info(
+            "[UW_PHASE2] Prep artifact stale (%s != %s) — ignoring",
+            payload_date or "missing",
+            prep_date.isoformat(),
+        )
+        return {}, "artifact_stale"
+
+    board = payload.get("board")
+    if not isinstance(board, list):
+        logger.warning(
+            "[UW_PHASE2] Prep artifact malformed at %s: board missing/list invalid", snapshot_path
+        )
+        return {}, "artifact_malformed"
+
+    symbol_map: dict[str, dict[str, object]] = {}
+    for row in board:
+        if not isinstance(row, dict):
+            continue
+        symbol = str(row.get("symbol") or "").strip().upper()
+        if not symbol:
+            continue
+        symbol_map[symbol] = row
+
+    logger.info(
+        "[UW_PHASE2] Loaded prep artifact %s with %s symbols",
+        payload_date,
+        len(symbol_map),
+    )
+    return symbol_map, payload_date
+
+
+def _resolve_uw_phase2_priority_boost(
+    prep_row: dict[str, object] | None,
+    *,
+    artifact_date: str,
+) -> tuple[float, str]:
+    if not isinstance(prep_row, dict):
+        return 0.0, "uw_prep_no_match"
+
+    tier = str(prep_row.get("uw_trust_tier") or "").strip().upper()
+    session_label = str(prep_row.get("session_label") or "").strip().lower()
+    regular_hours_confirmed = bool(prep_row.get("regular_hours_confirmed"))
+    stale_flow = bool(prep_row.get("stale_flow_flag"))
+    likely_closing_flow = bool(prep_row.get("likely_closing_flow"))
+    multileg_heavy = bool(prep_row.get("multileg_heavy"))
+
+    if stale_flow:
+        return 0.0, f"uw_prep_{artifact_date}_stale"
+    if likely_closing_flow:
+        return 0.0, f"uw_prep_{artifact_date}_closing_like"
+    if multileg_heavy:
+        return 0.0, f"uw_prep_{artifact_date}_multileg_heavy"
+
+    if (
+        tier == "A"
+        and regular_hours_confirmed
+        and session_label in {"regular_confirmed", "mixed_with_regular"}
+    ):
+        return 3.0, f"uw_prep_{artifact_date}_tier_a_regular_confirmed"
+    if (
+        tier == "B"
+        and regular_hours_confirmed
+        and session_label in {"regular_confirmed", "mixed_with_regular"}
+    ):
+        return 1.5, f"uw_prep_{artifact_date}_tier_b_regular_confirmed"
+    if tier == "A" and session_label == "mixed_with_regular":
+        return 1.0, f"uw_prep_{artifact_date}_tier_a_mixed_with_regular"
+    if tier == "C" or session_label in {"premarket_only", "postmarket_only", "mixed_off_hours"}:
+        return 0.0, f"uw_prep_{artifact_date}_context_only"
+    return 0.0, f"uw_prep_{artifact_date}_no_effect"
+
+
+def _compute_phase2_base_priority(signal: Signal) -> float:
+    snapshot_volume = float(signal.fingerprint.get("snapshot_volume", 0.0) or 0.0)
+    flow_rank = float(signal.fingerprint.get("flow_primary_rank_score", 0.0) or 0.0)
+    return min(snapshot_volume / 1_000_000.0, 20.0) + (flow_rank * 10.0)
+
+
+def _apply_uw_phase2_priority_ordering(
+    queue: list[tuple[Signal, object, object, object]],
+    *,
+    now_et: datetime | None,
+    stage_label: str,
+) -> list[tuple[Signal, object, object, object]]:
+    if not queue or not _should_use_uw_phase2_priority(now_et):
+        return queue
+
+    prep_rows_by_symbol, artifact_date = _load_uw_phase2_prep_snapshot(now_et)
+    if not prep_rows_by_symbol:
+        return queue
+
+    decorated: list[tuple[float, float, int, tuple[Signal, object, object, object]]] = []
+    matched_count = 0
+    original_order = [item[0].ticker for item in queue]
+    for index, item in enumerate(queue):
+        sig = item[0]
+        prep_row = prep_rows_by_symbol.get(sig.ticker)
+        boost, reason = _resolve_uw_phase2_priority_boost(prep_row, artifact_date=artifact_date)
+        if prep_row is not None:
+            matched_count += 1
+        if isinstance(sig.fingerprint, dict):
+            sig.fingerprint["uw_phase2_snapshot_matched"] = prep_row is not None
+            sig.fingerprint["uw_phase2_artifact_date"] = artifact_date
+            sig.fingerprint["uw_phase2_priority_boost"] = float(boost)
+            sig.fingerprint["uw_phase2_reason"] = reason
+            sig.fingerprint["uw_phase2_trust_tier"] = (
+                str(prep_row.get("uw_trust_tier") or "") if prep_row else ""
+            )
+        base_priority = _compute_phase2_base_priority(sig)
+        effective_priority = base_priority + boost
+        decorated.append((effective_priority, base_priority, -index, item))
+
+    reordered = [item for _, _, _, item in sorted(decorated, reverse=True)]
+    changed_count = sum(
+        1
+        for before, after in zip(
+            original_order, [item[0].ticker for item in reordered], strict=False
+        )
+        if before != after
+    )
+    logger.info(
+        "[UW_PHASE2] %s ordering applied: artifact_date=%s matched=%s changed=%s",
+        stage_label,
+        artifact_date,
+        matched_count,
+        changed_count,
+    )
+    return reordered
+
+
 def _resolve_active_options_position_size_multiplier(
     options_policy: OptionsModePolicy | None = None,
 ) -> float:
@@ -158,10 +436,12 @@ def _resolve_live_vix_value(
 def _use_mechanical_paper_aggressive_approval(
     options_policy: OptionsModePolicy | None = None,
 ) -> bool:
-    # AI verdict is now enabled in all modes (including aggressive paper trading).
-    # Haiku cost is negligible (~$0.002/call) and the AI gate catches news/earnings
-    # risks the mechanical filters miss.
-    return False
+    if not settings.ai_verdict.paper_aggressive_mechanical_approval_enabled:
+        return False
+    if not settings.is_paper or settings.trade_mode != "options":
+        return False
+    policy = options_policy or _resolve_active_options_policy()
+    return policy is not None and policy.mode_name == "aggressive"
 
 
 def _evaluate_macro_momentum_thesis(
@@ -414,6 +694,79 @@ def _classify_block_category(
     return "catastrophic_risk"
 
 
+def _reason_code_from_stage_and_reason(
+    *,
+    stage: str,
+    reason: str | None,
+    key_risk: str = "",
+    verdict: str = "",
+) -> str:
+    """Return a stable machine-readable reason code for block analytics."""
+    stage_text = str(stage or "").strip().lower()
+    reason_text = str(reason or "").strip().lower()
+    key_risk_text = str(key_risk or "").strip().lower()
+    verdict_text = str(verdict or "").strip().lower()
+    combined = " ".join(part for part in (stage_text, key_risk_text, reason_text) if part)
+
+    if reason_text and re.fullmatch(r"[a-z0-9_]+", reason_text):
+        return reason_text
+
+    prefixed_reason, sep, _rest = reason_text.partition(":")
+    if sep and re.fullmatch(r"[a-z0-9_]+", prefixed_reason.strip()):
+        if prefixed_reason.strip() == "portfolio_risk" and "missing greeks" in reason_text:
+            return "data_quality_missing_greeks"
+        return prefixed_reason.strip()
+
+    if "missing greeks" in combined:
+        return "data_quality_missing_greeks"
+    if "not an approval label" in combined:
+        return "ai_label_not_approved"
+    if "timeout -> reject" in combined or key_risk_text == "ai_timeout":
+        return "ai_timeout"
+    if (
+        key_risk_text == "contract_unavailable"
+        or "no tradable live option contract/quote" in combined
+    ):
+        return "contract_unavailable"
+    if key_risk_text == "iv_expensiveness" or "iv too expensive" in combined:
+        return "iv_expensiveness"
+    if key_risk_text == "underlying_quality" or "underlying quality" in combined:
+        return "underlying_quality"
+    if "wide spread" in combined:
+        return "wide_spread"
+    if "open interest too low" in combined:
+        return "low_open_interest"
+    if "option volume too low" in combined:
+        return "low_option_volume"
+    if "quote unusable" in combined:
+        return "unusable_quote"
+    if "delta out of range" in combined:
+        return "delta_out_of_range"
+    if "dte out of range" in combined:
+        return "dte_out_of_range"
+    if "rr_ratio" in combined:
+        return "rr_ratio"
+    if "freshness" in combined:
+        return "freshness_gate"
+    if "stage2" in combined:
+        return "stage2_blocked"
+    if "stage4" in combined:
+        return "stage4_blocked"
+    if "enrichment error" in combined:
+        return "ai_enrichment_error"
+    if "conviction" in combined and "threshold" in combined:
+        return "ai_conviction_below_threshold"
+    if stage_text == "ai_approval" and verdict_text == "reject":
+        return "ai_explicit_reject"
+    if stage_text == "macro_filter":
+        return "macro_block"
+    if stage_text == "signal_gate":
+        return "signal_gate_block"
+    if stage_text == "contract_filter":
+        return "contract_filter_block"
+    return f"{stage_text or 'unknown'}_block"
+
+
 def _record_hard_block(
     scan_summary: dict[str, object],
     *,
@@ -421,6 +774,7 @@ def _record_hard_block(
     reason: str,
     category: str | None = None,
     key_risk: str = "",
+    reason_code: str | None = None,
 ) -> None:
     audit = scan_summary.setdefault(
         "hard_block_audit",
@@ -428,20 +782,28 @@ def _record_hard_block(
             "by_category": {},
             "by_stage": {},
             "by_reason": {},
+            "by_reason_code": {},
         },
     )
     if not isinstance(audit, dict):
-        audit = {"by_category": {}, "by_stage": {}, "by_reason": {}}
+        audit = {"by_category": {}, "by_stage": {}, "by_reason": {}, "by_reason_code": {}}
         scan_summary["hard_block_audit"] = audit
 
     category_counts = audit.setdefault("by_category", {})
     stage_counts = audit.setdefault("by_stage", {})
     reason_counts = audit.setdefault("by_reason", {})
+    reason_code_counts = audit.setdefault("by_reason_code", {})
     assert isinstance(category_counts, dict)
     assert isinstance(stage_counts, dict)
     assert isinstance(reason_counts, dict)
+    assert isinstance(reason_code_counts, dict)
 
     resolved_category = category or _classify_block_category(
+        stage=stage,
+        reason=reason,
+        key_risk=key_risk,
+    )
+    resolved_reason_code = reason_code or _reason_code_from_stage_and_reason(
         stage=stage,
         reason=reason,
         key_risk=key_risk,
@@ -449,6 +811,9 @@ def _record_hard_block(
     category_counts[resolved_category] = int(category_counts.get(resolved_category, 0) or 0) + 1
     stage_counts[stage] = int(stage_counts.get(stage, 0) or 0) + 1
     reason_counts[reason] = int(reason_counts.get(reason, 0) or 0) + 1
+    reason_code_counts[resolved_reason_code] = (
+        int(reason_code_counts.get(resolved_reason_code, 0) or 0) + 1
+    )
 
 
 def _freshness_reason_bucket(reason: str) -> str:
@@ -1197,6 +1562,7 @@ def _passes_freshness_gate(
     snap: dict,
     *,
     now_et: datetime | None = None,
+    near_miss_context: dict[str, float | str | bool | None] | None = None,
 ) -> tuple[bool, str, dict[str, float | int | bool | None]]:
     """
     Lightweight event-based freshness check for Minervini-derived candidates.
@@ -1264,6 +1630,7 @@ def _passes_freshness_gate(
     )
 
     etf_label = "index ETF" if is_index_etf else "stock"
+    near_miss_context = dict(near_miss_context or {})
 
     if option_type == OptionType.PUT:
         # bars_since_event: bars back to most recent close at/below prior_low20.
@@ -1308,12 +1675,43 @@ def _passes_freshness_gate(
             ):
                 meta["put_continuation_exception_used"] = True
             else:
+                missing_checks: list[str] = []
+                if not has_live_continuation_break:
+                    missing_checks.append(
+                        f"live_break={live_break_distance:.2%} < "
+                        f"{cfg.put_continuation_break_distance_min:.1%}"
+                    )
+                if not has_live_continuation_volume:
+                    missing_checks.append(
+                        f"rv={volume_ratio:.1f}x < {cfg.put_continuation_volume_ratio_min:.1f}x"
+                    )
+                if not has_live_continuation_intraday:
+                    missing_checks.append(
+                        f"intraday={intraday_chg:.2%} > "
+                        f"{-cfg.first_bar_put_intraday_follow_through_min:.2%}"
+                    )
+                reason = (
+                    f"late_after_breakdown: no close at/below 20-day low within "
+                    f"{max_bars} bars ({etf_label})"
+                )
+                if missing_checks:
+                    reason = f"{reason}; continuation unmet ({'; '.join(missing_checks)})"
+                persist_same_bar_bearish_near_miss(
+                    timestamp=now_et,
+                    symbol=ticker,
+                    reject_stage="freshness_gate",
+                    reject_reason=reason,
+                    rv_actual=volume_ratio,
+                    rv_threshold=cfg.put_continuation_volume_ratio_min,
+                    intraday_chg_actual=intraday_chg,
+                    intraday_chg_threshold=-cfg.first_bar_put_intraday_follow_through_min,
+                    break_distance_actual=live_break_distance,
+                    break_distance_threshold=cfg.put_continuation_break_distance_min,
+                    spot_price_actual=snap_last if snap_last > 0 else None,
+                )
                 return (
                     False,
-                    (
-                        f"late_after_breakdown: no close at/below 20-day low within "
-                        f"{max_bars} bars ({etf_label})"
-                    ),
+                    reason,
                     meta,
                 )
         # Same-bar bearish entries are allowed only when downside momentum is
@@ -1431,6 +1829,10 @@ def _passes_freshness_gate(
     else:  # CALL
         bse = next((i for i, c in enumerate(reversed(closes)) if c >= prior_high20), -1)
         break_distance = (closes[-1] - prior_high20) / prior_high20 if prior_high20 > 0 else 0.0
+        live_break_reference = max(snap_last, closes[-1]) if snap_last > 0 else closes[-1]
+        live_break_distance = (
+            (live_break_reference - prior_high20) / prior_high20 if prior_high20 > 0 else 0.0
+        )
         first_bar_exception_used = False
         meta = {
             "prior_level": prior_high20,
@@ -1441,19 +1843,97 @@ def _passes_freshness_gate(
             "expected_volume_now": expected_volume_now,
             "volume_curve_fraction": volume_curve_fraction,
             "break_distance_pct": break_distance,
+            "live_break_distance_pct": live_break_distance,
             "first_bar_exception_used": first_bar_exception_used,
             "call_first_bar_relaxed_exception_used": False,
+            "call_continuation_exception_used": False,
             "is_index_etf": is_index_etf,
             "is_mega_cap": is_mega_cap,
         }
         recent_closes = closes[-max_bars:]
         if not any(c >= prior_high20 for c in recent_closes):
-            return (
-                False,
-                (f"stale CALL: no close at/above 20-day high within {max_bars} bars ({etf_label})"),
-                meta,
+            # CALL continuation exception — symmetric with PUT continuation above.
+            # When no completed close reached the 20-day high, allow entry if the
+            # *live* price is above the level with volume and upside direction.
+            has_live_continuation_break = (
+                live_break_distance >= cfg.call_continuation_break_distance_min
             )
-        # Mega-cap hard block (symmetric with PUT branch above).
+            has_live_continuation_volume = volume_ratio >= cfg.call_continuation_volume_ratio_min
+            has_live_continuation_intraday = (
+                intraday_chg >= cfg.call_continuation_intraday_follow_through_min
+            )
+            if (
+                has_live_continuation_break
+                and has_live_continuation_volume
+                and has_live_continuation_intraday
+            ):
+                meta["call_continuation_exception_used"] = True
+            else:
+                missing_checks: list[str] = []
+                if not has_live_continuation_break:
+                    missing_checks.append(
+                        f"live_break={live_break_distance:.2%} < "
+                        f"{cfg.call_continuation_break_distance_min:.1%}"
+                    )
+                if not has_live_continuation_volume:
+                    missing_checks.append(
+                        f"rv={volume_ratio:.1f}x < {cfg.call_continuation_volume_ratio_min:.1f}x"
+                    )
+                if not has_live_continuation_intraday:
+                    missing_checks.append(
+                        f"intraday={intraday_chg:.2%} < "
+                        f"{cfg.call_continuation_intraday_follow_through_min:.2%}"
+                    )
+                reason = (
+                    f"late_after_breakout: no close at/above 20-day high within "
+                    f"{max_bars} bars ({etf_label})"
+                )
+                if missing_checks:
+                    reason = f"{reason}; continuation unmet ({'; '.join(missing_checks)})"
+                persist_stale_call_near_miss(
+                    timestamp=now_et,
+                    symbol=ticker,
+                    reject_stage="freshness_gate",
+                    reject_reason=reason,
+                    rv_actual=volume_ratio,
+                    rv_threshold=cfg.call_continuation_volume_ratio_min,
+                    intraday_chg_actual=intraday_chg,
+                    intraday_chg_threshold=cfg.call_continuation_intraday_follow_through_min,
+                    break_distance_actual=live_break_distance,
+                    break_distance_threshold=cfg.call_continuation_break_distance_min,
+                    spot_price_actual=snap_last if snap_last > 0 else None,
+                    flow_primary_detected=bool(near_miss_context.get("flow_primary_detected")),
+                    flow_primary_direction=str(
+                        near_miss_context.get("flow_primary_direction") or ""
+                    )
+                    or None,
+                    flow_primary_confidence=float(
+                        near_miss_context.get("flow_primary_confidence", 0.0) or 0.0
+                    )
+                    if near_miss_context.get("flow_primary_confidence") is not None
+                    else None,
+                    flow_primary_reason_code=str(
+                        near_miss_context.get("flow_primary_reason_code") or ""
+                    )
+                    or None,
+                    avg_dollar_volume_20=float(
+                        near_miss_context.get("avg_dollar_volume_20", 0.0) or 0.0
+                    )
+                    if near_miss_context.get("avg_dollar_volume_20") is not None
+                    else None,
+                    liquid_adv_threshold=float(
+                        near_miss_context.get("liquid_adv_threshold", 0.0) or 0.0
+                    )
+                    if near_miss_context.get("liquid_adv_threshold") is not None
+                    else None,
+                    liquid_underlying=bool(near_miss_context.get("liquid_underlying")),
+                )
+                return (
+                    False,
+                    reason,
+                    meta,
+                )
+        # Mega-cap hard block (not fully symmetric — PUT has override path above).
         if bse == 0 and is_mega_cap:
             return (
                 False,
@@ -1502,6 +1982,15 @@ def _passes_freshness_gate(
                 (
                     f"fresh CALL breakout confirmed ({etf_label}, strong-break exception, "
                     f"break={break_distance:.2%}, rv={volume_ratio:.2f}x)"
+                ),
+                meta,
+            )
+        if meta.get("call_continuation_exception_used"):
+            return (
+                True,
+                (
+                    f"fresh CALL continuation confirmed ({etf_label}, live break "
+                    f"{live_break_distance:.2%}, rv={volume_ratio:.1f}x)"
                 ),
                 meta,
             )
@@ -1827,6 +2316,7 @@ def _build_learning_signal_item(
     reason: str | None = None,
     option_quote: OptionQuote | None = None,
     extra: dict[str, object] | None = None,
+    reason_code: str | None = None,
 ) -> dict[str, object]:
     """Build a compact learning row for scan-cycle metadata."""
     fingerprint = signal.fingerprint or {}
@@ -1883,6 +2373,14 @@ def _build_learning_signal_item(
         item.setdefault("gate_quote_volume", int(getattr(option_quote, "volume", 0) or 0))
     if extra:
         item.update(extra)
+    if reason_code is not None or item.get("reason") not in {None, ""}:
+        resolved_reason_code = reason_code or _reason_code_from_stage_and_reason(
+            stage=stage,
+            reason=str(item.get("reason") or ""),
+            key_risk=str(item.get("key_risk") or ""),
+            verdict=str(item.get("verdict") or ""),
+        )
+        item["reason_code"] = resolved_reason_code
     return {key: value for key, value in item.items() if value is not None and value != ""}
 
 
@@ -2104,6 +2602,7 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
             "by_category": {},
             "by_stage": {},
             "by_reason": {},
+            "by_reason_code": {},
         },
         "db_backed_count": 0,
         "priced_count": 0,
@@ -2553,6 +3052,18 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
             prep_stats["backfill_errors"],
         )
 
+    uw_flow_rows_by_ticker: dict[str, list[dict]] = {}
+    uw_market_tide_rows: list[dict] = []
+    if _should_use_uw_flow_primary_mode():
+        uw_flow_rows_by_ticker, uw_market_tide_rows = await _load_uw_flow_primary_context(
+            candidate_count=len(snap_prices)
+        )
+        logger.info(
+            "UW flow primary context: %s ticker rows, market_tide_samples=%s",
+            len(uw_flow_rows_by_ticker),
+            len(uw_market_tide_rows),
+        )
+
     for ticker, snap in snap_prices.items():
         price = snap.get("last", 0.0)
         if not price or price <= 0:
@@ -2608,6 +3119,22 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
         bypass_minervini_gate = False
         macro_momentum_meta: dict[str, float | str] = {}
         macro_momentum_match = None
+        flow_primary_result = evaluate_primary_flow_signal(
+            uw_flow_rows_by_ticker.get(ticker),
+            underlying_price=price,
+            current_date=market_clock.now_et().date(),
+            flow_min_premium=float(settings.uw.flow_min_premium),
+            flow_strong_premium=float(settings.uw.flow_strong_premium),
+            require_ask_side=bool(settings.uw.flow_require_ask_side),
+            require_volume_gt_oi=bool(settings.uw.flow_require_volume_gt_oi),
+            flow_max_dte_days=int(settings.uw.flow_max_dte_days),
+            flow_fail_closed_on_missing=bool(settings.uw.flow_fail_closed_on_missing),
+        )
+        flow_override_used = "none"
+        flow_reason_code = str(flow_primary_result.reason_code or "flow_not_present")
+        flow_tide_bias_adjustment = 0.0
+        flow_tide_reason = "market_tide_unavailable"
+        flow_primary_rank_score = 0.0
 
         if settings.trade_mode == "options":
             # Options mode: require at least one Minervini stage to fire for a clear
@@ -2615,74 +3142,117 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
             # (Previously fell through to an MA20 fallback which produced wrong direction
             # in correcting markets, e.g. QQQ/NVDA PUTs during a broad-market rally.)
             if not s2_pass and not s4_pass:
-                macro_momentum_match = _evaluate_macro_momentum_thesis(
-                    ticker=ticker,
-                    bars=bar_list,
-                    snap=snap,
-                    now_et=market_clock.now_et(),
-                )
-                if macro_momentum_match is None:
-                    scan_summary["minervini_ambiguous_count"] = (
-                        int(scan_summary.get("minervini_ambiguous_count", 0) or 0) + 1
+                if bool(settings.uw.enable_flow_primary_mode) and flow_primary_result.qualifies:
+                    thesis_source = "uw_flow"
+                    bypass_minervini_gate = True
+                    flow_override_used = "minervini"
+                    flow_reason_code = "flow_override_minervini"
+                    scan_summary["uw_flow_primary_created_count"] = (
+                        int(scan_summary.get("uw_flow_primary_created_count", 0) or 0) + 1
+                    )
+                    scan_summary["uw_flow_override_minervini_count"] = (
+                        int(scan_summary.get("uw_flow_override_minervini_count", 0) or 0) + 1
                     )
                     logger.info(
-                        f"  {ticker}: Minervini ambiguous — neither S2 nor S4 met "
-                        f"(S2: {s2_fails[:2]}, S4: {s4_fails[:2]}) — skipping"
-                    )
-                    continue
-                if not bool(macro_momentum_match.get("matched")):
-                    scan_summary["minervini_ambiguous_count"] = (
-                        int(scan_summary.get("minervini_ambiguous_count", 0) or 0) + 1
-                    )
-                    scan_summary["macro_momentum_rejected_count"] = (
-                        int(scan_summary.get("macro_momentum_rejected_count", 0) or 0) + 1
-                    )
-                    macro_reject_reasons = scan_summary.get("macro_momentum_reject_reasons", {})
-                    if not isinstance(macro_reject_reasons, dict):
-                        macro_reject_reasons = {}
-                        scan_summary["macro_momentum_reject_reasons"] = macro_reject_reasons
-                    primary_reason = str(
-                        macro_momentum_match.get("primary_reason") or "criteria_not_met"
-                    )
-                    macro_reject_reasons[primary_reason] = (
-                        int(macro_reject_reasons.get(primary_reason, 0) or 0) + 1
-                    )
-                    logger.info(
-                        f"  {ticker}: Minervini ambiguous — neither S2 nor S4 met "
-                        f"(S2: {s2_fails[:2]}, S4: {s4_fails[:2]}) — skipping"
-                    )
-                    logger.info(
-                        "  %s: macro momentum rejected — %s",
+                        "  %s: UW flow primary signal created — premium=$%.0f direction=%s "
+                        "confidence=%.2f reason=%s",
                         ticker,
-                        str(macro_momentum_match.get("reason") or "criteria not met"),
+                        flow_primary_result.premium,
+                        flow_primary_result.direction or "unknown",
+                        flow_primary_result.confidence,
+                        flow_reason_code,
                     )
-                    continue
-                if int(scan_summary.get("macro_momentum_passed_count", 0) or 0) >= int(
-                    settings.macro_momentum.max_candidates_per_cycle
-                ):
+                else:
+                    macro_momentum_match = _evaluate_macro_momentum_thesis(
+                        ticker=ticker,
+                        bars=bar_list,
+                        snap=snap,
+                        now_et=market_clock.now_et(),
+                    )
+                    if macro_momentum_match is None:
+                        scan_summary["minervini_ambiguous_count"] = (
+                            int(scan_summary.get("minervini_ambiguous_count", 0) or 0) + 1
+                        )
+                        if flow_primary_result.flow_detected and flow_reason_code in {
+                            "flow_missing_data_blocked",
+                            "flow_rejected_low_quality",
+                            "flow_conflict_blocked",
+                        }:
+                            logger.info(
+                                "  %s: UW flow did not qualify — %s",
+                                ticker,
+                                flow_reason_code,
+                            )
+                        logger.info(
+                            f"  {ticker}: Minervini ambiguous — neither S2 nor S4 met "
+                            f"(S2: {s2_fails[:2]}, S4: {s4_fails[:2]}) — skipping"
+                        )
+                        continue
+                    if not bool(macro_momentum_match.get("matched")):
+                        scan_summary["minervini_ambiguous_count"] = (
+                            int(scan_summary.get("minervini_ambiguous_count", 0) or 0) + 1
+                        )
+                        scan_summary["macro_momentum_rejected_count"] = (
+                            int(scan_summary.get("macro_momentum_rejected_count", 0) or 0) + 1
+                        )
+                        macro_reject_reasons = scan_summary.get("macro_momentum_reject_reasons", {})
+                        if not isinstance(macro_reject_reasons, dict):
+                            macro_reject_reasons = {}
+                            scan_summary["macro_momentum_reject_reasons"] = macro_reject_reasons
+                        primary_reason = str(
+                            macro_momentum_match.get("primary_reason") or "criteria_not_met"
+                        )
+                        macro_reject_reasons[primary_reason] = (
+                            int(macro_reject_reasons.get(primary_reason, 0) or 0) + 1
+                        )
+                        if flow_primary_result.flow_detected and flow_reason_code in {
+                            "flow_missing_data_blocked",
+                            "flow_rejected_low_quality",
+                            "flow_conflict_blocked",
+                        }:
+                            logger.info(
+                                "  %s: UW flow did not qualify — %s",
+                                ticker,
+                                flow_reason_code,
+                            )
+                        logger.info(
+                            f"  {ticker}: Minervini ambiguous — neither S2 nor S4 met "
+                            f"(S2: {s2_fails[:2]}, S4: {s4_fails[:2]}) — skipping"
+                        )
+                        logger.info(
+                            "  %s: macro momentum rejected — %s",
+                            ticker,
+                            str(macro_momentum_match.get("reason") or "criteria not met"),
+                        )
+                        continue
+                    if int(scan_summary.get("macro_momentum_passed_count", 0) or 0) >= int(
+                        settings.macro_momentum.max_candidates_per_cycle
+                    ):
+                        logger.info(
+                            "  %s: macro momentum matched but cycle cap %s reached — skipping",
+                            ticker,
+                            settings.macro_momentum.max_candidates_per_cycle,
+                        )
+                        continue
+                    thesis_source = "macro_momentum"
+                    bypass_minervini_gate = True
+                    macro_momentum_meta = {
+                        "intraday_chg": float(macro_momentum_match["intraday_chg"]),
+                        "volume_ratio": float(macro_momentum_match["volume_ratio"]),
+                        "price_vs_sma20_pct": float(macro_momentum_match["price_vs_sma20_pct"]),
+                        "expected_volume_now": float(macro_momentum_match["expected_volume_now"]),
+                        "volume_curve_fraction": float(
+                            macro_momentum_match["volume_curve_fraction"]
+                        ),
+                    }
+                    scan_summary["macro_momentum_passed_count"] = (
+                        int(scan_summary.get("macro_momentum_passed_count", 0) or 0) + 1
+                    )
                     logger.info(
-                        "  %s: macro momentum matched but cycle cap %s reached — skipping",
+                        "  %s: macro momentum thesis accepted — %s",
                         ticker,
-                        settings.macro_momentum.max_candidates_per_cycle,
+                        macro_momentum_match["reason"],
                     )
-                    continue
-                thesis_source = "macro_momentum"
-                bypass_minervini_gate = True
-                macro_momentum_meta = {
-                    "intraday_chg": float(macro_momentum_match["intraday_chg"]),
-                    "volume_ratio": float(macro_momentum_match["volume_ratio"]),
-                    "price_vs_sma20_pct": float(macro_momentum_match["price_vs_sma20_pct"]),
-                    "expected_volume_now": float(macro_momentum_match["expected_volume_now"]),
-                    "volume_curve_fraction": float(macro_momentum_match["volume_curve_fraction"]),
-                }
-                scan_summary["macro_momentum_passed_count"] = (
-                    int(scan_summary.get("macro_momentum_passed_count", 0) or 0) + 1
-                )
-                logger.info(
-                    "  %s: macro momentum thesis accepted — %s",
-                    ticker,
-                    macro_momentum_match["reason"],
-                )
         else:
             if not s2_pass and not s4_pass:
                 scan_summary["minervini_ambiguous_count"] = (
@@ -2724,6 +3294,12 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                 option_type = macro_momentum_match["option_type"]
                 thesis_direction = macro_momentum_match["thesis_direction"]
                 _is_reversal_trade = False
+            elif thesis_source == "uw_flow" and flow_primary_result.option_type is not None:
+                option_type = flow_primary_result.option_type
+                thesis_direction = (
+                    Direction.LONG if option_type == OptionType.CALL else Direction.SHORT
+                )
+                _is_reversal_trade = False
             elif s2_pass:
                 # Direction is derived purely from Minervini: S2 → CALL, S4 → PUT.
                 # Both-fail tickers are already skipped above so we always have at least one.
@@ -2736,6 +3312,50 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
             direction = thesis_direction
             option_type = OptionType.CALL if s2_pass else OptionType.PUT
             _is_reversal_trade = False
+
+        if (
+            settings.trade_mode == "options"
+            and flow_primary_result.qualifies
+            and flow_primary_result.option_type == option_type
+        ):
+            flow_tide_bias_adjustment, flow_tide_reason = classify_market_tide_bias(
+                uw_market_tide_rows,
+                option_type=option_type,
+            )
+            flow_primary_rank_score = _resolve_flow_primary_rank_score(
+                confidence=flow_primary_result.confidence,
+                tide_bias_adjustment=flow_tide_bias_adjustment,
+            )
+        elif flow_primary_result.qualifies and flow_primary_result.option_type != option_type:
+            flow_reason_code = "flow_conflict_with_thesis"
+
+        if (
+            settings.trade_mode == "options"
+            and thesis_source == "uw_flow"
+            and option_type == OptionType.CALL
+        ):
+            rsi_14 = float(features.get("rsi_14", 0.0) or 0.0)
+            stoch_k = float(
+                features.get("stoch_k")
+                or features.get("stochastic_k")
+                or features.get("stoch_k_14")
+                or 0.0
+            )
+            if rsi_14 >= 70.0 or stoch_k >= 85.0:
+                flow_reason_code = "flow_restricted_blocked_overbought_breakout_long"
+                logger.info(
+                    "  %s: UW flow blocked — overbought long (rsi=%.1f stoch=%.1f)",
+                    ticker,
+                    rsi_14,
+                    stoch_k,
+                )
+                _record_hard_block(
+                    scan_summary,
+                    stage="whale_flow_primary",
+                    reason="overbought breakout long remains blocked",
+                    reason_code=flow_reason_code,
+                )
+                continue
 
         # ---- Higher-timeframe SMA-50 bias check (options mode, non-reversal) ----
         # Stage 2 (CALL): price should trade above SMA-50 for trend alignment.
@@ -2771,6 +3391,12 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
         # Reversal entries are deliberately counter-trend and bypass the block.
         _fresh_meta: dict = {}
         if settings.trade_mode == "options":
+            near_miss_options_policy = _resolve_active_options_policy()
+            liquid_adv_threshold = float(
+                getattr(near_miss_options_policy, "min_underlying_adv20", 0.0) or 0.0
+            )
+            recovery_regime_active = _is_recovery_regime_active()
+            recovery_probe_active = False
             freshness_snap = snap
             if not _is_reversal_trade:
                 freshness_snap = await _apply_freshness_live_data_overrides(
@@ -2786,20 +3412,137 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                 bar_list,
                 freshness_snap,
                 now_et=market_clock.now_et(),
+                near_miss_context={
+                    "flow_primary_detected": bool(
+                        flow_primary_result.qualifies
+                        and flow_primary_result.option_type == option_type
+                    ),
+                    "flow_primary_direction": str(flow_primary_result.direction or ""),
+                    "flow_primary_confidence": float(flow_primary_result.confidence or 0.0),
+                    "flow_primary_reason_code": flow_reason_code,
+                    "avg_dollar_volume_20": float(avg_dollar_volume_20 or 0.0),
+                    "liquid_adv_threshold": liquid_adv_threshold,
+                    "liquid_underlying": bool(
+                        near_miss_options_policy is not None
+                        and avg_dollar_volume_20 >= liquid_adv_threshold
+                    ),
+                },
             )
             if freshness_snap is not snap:
                 _fresh_meta["live_volume_source"] = settings.freshness_gate.live_volume_source
                 _fresh_meta["live_data_source"] = str(freshness_snap.get("source") or "")
             if not _is_reversal_trade:
                 if not _fresh:
-                    logger.info("  %s: freshness gate blocked — %s", ticker, _fresh_reason)
-                    _record_freshness_block(scan_summary, str(_fresh_reason))
-                    _record_hard_block(
-                        scan_summary,
-                        stage="freshness_gate",
-                        reason=str(_fresh_reason),
-                    )
-                    continue
+                    can_use_flow_freshness_override = False
+                    flow_freshness_reason_code = ""
+                    if bool(settings.uw.enable_flow_override) and flow_primary_result.qualifies:
+                        allows_stacked_recovery_override = (
+                            bool(settings.uw.enable_recovery_probe_override)
+                            and recovery_regime_active
+                            and flow_override_used == "minervini"
+                            and option_type == OptionType.CALL
+                            and flow_primary_result.direction == "bullish"
+                            and flow_primary_result.strong_premium
+                            and flow_primary_result.confidence
+                            >= settings.uw.recovery_probe_min_confidence
+                            and _has_intraday_confirmation_for_flow(
+                                option_type=option_type,
+                                freshness_meta=_fresh_meta,
+                            )
+                            and _has_recovery_probe_continuation(
+                                option_type=option_type,
+                                freshness_meta=_fresh_meta,
+                            )
+                        )
+                        if flow_override_used != "none" and not allows_stacked_recovery_override:
+                            flow_freshness_reason_code = "flow_override_multiple_required_blocked"
+                        elif not flow_primary_result.strong_premium:
+                            flow_freshness_reason_code = "flow_override_insufficient_premium"
+                        elif not _has_intraday_confirmation_for_flow(
+                            option_type=option_type,
+                            freshness_meta=_fresh_meta,
+                        ):
+                            flow_freshness_reason_code = (
+                                "flow_override_missing_intraday_confirmation"
+                            )
+                        elif (
+                            flow_override_used == "minervini"
+                            and not allows_stacked_recovery_override
+                            and bool(settings.uw.enable_recovery_probe_override)
+                        ):
+                            if not recovery_regime_active:
+                                flow_freshness_reason_code = (
+                                    "flow_override_recovery_regime_required"
+                                )
+                            elif (
+                                option_type != OptionType.CALL
+                                or flow_primary_result.direction != "bullish"
+                            ):
+                                flow_freshness_reason_code = "flow_override_recovery_long_only"
+                            elif (
+                                flow_primary_result.confidence
+                                < settings.uw.recovery_probe_min_confidence
+                            ):
+                                flow_freshness_reason_code = (
+                                    "flow_override_recovery_confidence_too_low"
+                                )
+                            elif not _has_recovery_probe_continuation(
+                                option_type=option_type,
+                                freshness_meta=_fresh_meta,
+                            ):
+                                flow_freshness_reason_code = "flow_override_recovery_weak_bounce"
+                        else:
+                            can_use_flow_freshness_override = True
+                            recovery_probe_active = allows_stacked_recovery_override
+
+                    if can_use_flow_freshness_override:
+                        if recovery_probe_active:
+                            flow_override_used = "minervini+freshness"
+                            flow_reason_code = "flow_override_stacked_recovery"
+                        else:
+                            flow_override_used = "freshness"
+                            flow_reason_code = "flow_override_freshness"
+                        scan_summary["uw_flow_override_freshness_count"] = (
+                            int(scan_summary.get("uw_flow_override_freshness_count", 0) or 0) + 1
+                        )
+                        if recovery_probe_active:
+                            scan_summary["uw_flow_override_stacked_recovery_count"] = (
+                                int(
+                                    scan_summary.get("uw_flow_override_stacked_recovery_count", 0)
+                                    or 0
+                                )
+                                + 1
+                            )
+                        logger.info(
+                            "  %s: UW flow %s override — premium=$%.0f confidence=%.2f",
+                            ticker,
+                            "stacked recovery" if recovery_probe_active else "freshness",
+                            flow_primary_result.premium,
+                            flow_primary_result.confidence,
+                        )
+                        _fresh_meta["flow_override_used"] = flow_override_used
+                        if recovery_probe_active:
+                            _fresh_meta["recovery_probe_active"] = True
+                            _fresh_meta["recovery_probe_size_multiplier"] = float(
+                                settings.uw.recovery_probe_size_multiplier
+                            )
+                    else:
+                        if flow_freshness_reason_code:
+                            flow_reason_code = flow_freshness_reason_code
+                            logger.info(
+                                "  %s: UW flow override not used — %s",
+                                ticker,
+                                flow_reason_code,
+                            )
+                        logger.info("  %s: freshness gate blocked — %s", ticker, _fresh_reason)
+                        _record_freshness_block(scan_summary, str(_fresh_reason))
+                        _record_hard_block(
+                            scan_summary,
+                            stage="freshness_gate",
+                            reason=str(_fresh_reason),
+                            reason_code=flow_reason_code if flow_freshness_reason_code else "",
+                        )
+                        continue
                 logger.debug("  %s: freshness gate passed — %s", ticker, _fresh_reason)
 
         qualified.append(
@@ -2830,6 +3573,20 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                 "macro_momentum_price_vs_sma20_pct": macro_momentum_meta.get(
                     "price_vs_sma20_pct", 0.0
                 ),
+                "flow_detected": flow_primary_result.flow_detected,
+                "flow_primary_confidence": flow_primary_result.confidence,
+                "flow_primary_premium": flow_primary_result.premium,
+                "flow_primary_direction": flow_primary_result.direction,
+                "flow_primary_side": flow_primary_result.side,
+                "flow_primary_override_used": flow_override_used,
+                "flow_primary_reason_code": flow_reason_code,
+                "recovery_probe_active": bool(_fresh_meta.get("recovery_probe_active", False)),
+                "recovery_probe_size_multiplier": float(
+                    _fresh_meta.get("recovery_probe_size_multiplier", 1.0) or 1.0
+                ),
+                "flow_tide_bias_adjustment": flow_tide_bias_adjustment,
+                "flow_tide_reason": flow_tide_reason,
+                "flow_primary_rank_score": flow_primary_rank_score,
             }
         )
         scan_summary["freshness_passed_count"] = (
@@ -2871,9 +3628,11 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
     )
     scan_summary["freshness_passed_count"] = len(qualified)
     logger.info(
-        "Step 2 thesis: %s clear Minervini directional theses, %s macro momentum theses, %s ambiguous",
+        "Step 2 thesis: %s clear Minervini directional theses, %s macro momentum theses, "
+        "%s UW flow theses, %s ambiguous",
         int(scan_summary["minervini_passed"]),
         int(scan_summary.get("macro_momentum_passed_count", 0) or 0),
+        int(scan_summary.get("uw_flow_primary_created_count", 0) or 0),
         int(scan_summary.get("minervini_ambiguous_count", 0) or 0),
     )
     if settings.trade_mode == "options" and settings.macro_momentum.enabled:
@@ -2907,11 +3666,20 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                 int(scan_summary.get("freshness_live_volume_override_applied_count", 0) or 0),
                 int(scan_summary.get("freshness_live_volume_missing_count", 0) or 0),
             )
+        if _should_use_uw_flow_primary_mode():
+            logger.info(
+                "Step 2 UW flow: primary_created=%s minervini_overrides=%s freshness_overrides=%s",
+                int(scan_summary.get("uw_flow_primary_created_count", 0) or 0),
+                int(scan_summary.get("uw_flow_override_minervini_count", 0) or 0),
+                int(scan_summary.get("uw_flow_override_freshness_count", 0) or 0),
+            )
     logger.info("Step 2: %s candidates qualified for signal building", len(qualified))
 
     if not qualified:
-        total_thesis_count = int(scan_summary.get("minervini_passed", 0) or 0) + int(
-            scan_summary.get("macro_momentum_passed_count", 0) or 0
+        total_thesis_count = (
+            int(scan_summary.get("minervini_passed", 0) or 0)
+            + int(scan_summary.get("macro_momentum_passed_count", 0) or 0)
+            + int(scan_summary.get("uw_flow_primary_created_count", 0) or 0)
         )
         if total_thesis_count == 0:
             if settings.macro_momentum.enabled:
@@ -3076,6 +3844,20 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                 "macro_momentum_price_vs_sma20_pct": candidate.get(
                     "macro_momentum_price_vs_sma20_pct", 0.0
                 ),
+                "flow_detected": candidate.get("flow_detected", False),
+                "flow_primary_confidence": candidate.get("flow_primary_confidence", 0.0),
+                "flow_primary_premium": candidate.get("flow_primary_premium", 0.0),
+                "flow_primary_direction": candidate.get("flow_primary_direction", ""),
+                "flow_primary_side": candidate.get("flow_primary_side", ""),
+                "flow_primary_override_used": candidate.get("flow_primary_override_used", "none"),
+                "flow_primary_reason_code": candidate.get("flow_primary_reason_code", ""),
+                "recovery_probe_active": candidate.get("recovery_probe_active", False),
+                "recovery_probe_size_multiplier": candidate.get(
+                    "recovery_probe_size_multiplier", 1.0
+                ),
+                "flow_tide_bias_adjustment": candidate.get("flow_tide_bias_adjustment", 0.0),
+                "flow_tide_reason": candidate.get("flow_tide_reason", ""),
+                "flow_primary_rank_score": candidate.get("flow_primary_rank_score", 0.0),
             },
             signal_time=datetime.now(ET),
         )
@@ -3233,9 +4015,20 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
     ai_approved: list[tuple[Signal, AIVerdictResult, dict, OptionQuote | None]] = []
     ranked_for_selection = sorted(
         gate_passed,
-        key=lambda item: item[0].fingerprint.get("snapshot_volume", 0),
+        key=lambda item: (
+            float(item[0].fingerprint.get("snapshot_volume", 0) or 0.0),
+            float(item[0].fingerprint.get("flow_primary_rank_score", 0.0) or 0.0),
+        ),
         reverse=True,
     )
+    if not _use_mechanical_paper_aggressive_approval(options_policy) and bool(
+        settings.uw.next_session_rank_influence_enabled
+    ):
+        ranked_for_selection = _apply_uw_phase2_priority_ordering(
+            ranked_for_selection,
+            now_et=market_clock.now_et(),
+            stage_label="ranked_for_selection",
+        )
     scan_summary["top_candidates_count"] = len(ranked_for_selection)
 
     if _use_mechanical_paper_aggressive_approval(options_policy):
@@ -3434,6 +4227,15 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
         scan_summary["approval_mode"] = "ai"
         logger.info("Step 5: Ranking gated signals for AI queue...")
         ai_queue = ranked_for_selection
+        if not bool(settings.uw.next_session_rank_influence_enabled) and (
+            bool(settings.uw.next_session_ai_budget_priority_enabled)
+            or bool(settings.uw.next_session_enrichment_priority_enabled)
+        ):
+            ai_queue = _apply_uw_phase2_priority_ordering(
+                ai_queue,
+                now_et=market_clock.now_et(),
+                stage_label="ai_queue",
+            )
         ai_deferred = []
         scan_summary["ai_queue_count"] = len(ai_queue)
         scan_summary["ai_queue_cap"] = len(ai_queue)
@@ -3488,6 +4290,13 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                         "bars_since_event": sig.fingerprint.get("bars_since_event", -1),
                         "entry_intraday_chg": sig.fingerprint.get("entry_intraday_chg", 0.0),
                         "beta": sig.fingerprint.get("beta", 1.0),
+                        "flow_primary_confidence": sig.fingerprint.get(
+                            "flow_primary_confidence", 0.0
+                        ),
+                        "flow_primary_override_used": sig.fingerprint.get(
+                            "flow_primary_override_used", "none"
+                        ),
+                        "flow_primary_direction": sig.fingerprint.get("flow_primary_direction", ""),
                         "vix": _resolve_live_vix_value(
                             features=features,
                             direction_decision=_direction_decision,
@@ -3514,6 +4323,7 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                     {
                         "ticker": "unknown",
                         "reason": f"AI task error: {str(result)[:60]}",
+                        "reason_code": "ai_task_error",
                     }
                 )
                 continue
@@ -3529,12 +4339,14 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                         sig,
                         stage="ai_approval",
                         reason=f"Enrichment error: {str(enrichment_error)[:60]}",
+                        reason_code="ai_enrichment_error",
                     )
                 )
                 _record_hard_block(
                     scan_summary,
                     stage="ai_approval",
                     reason=f"Enrichment error: {str(enrichment_error)[:60]}",
+                    reason_code="ai_enrichment_error",
                 )
                 continue
 
@@ -3609,24 +4421,29 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                 if verdict.key_risk == "ai_timeout":
                     scan_summary["ai_timeouts"] = int(scan_summary["ai_timeouts"]) + 1
                     rejection_reason: str = f"timeout -> reject (threshold {min_ai_conviction}%)"
+                    rejection_reason_code = "ai_timeout"
                 elif _v == "reject":
                     rejection_reason = verdict.reasoning[:80] or "AI vetoed"
+                    rejection_reason_code = "ai_explicit_reject"
                 elif verdict.conviction >= min_ai_conviction and not is_ai_trade_approved(
                     verdict, min_ai_conviction
                 ):
                     rejection_reason = (
                         f"recommendation '{verdict.recommendation}' is not an approval label"
                     )
+                    rejection_reason_code = "ai_label_not_approved"
                 else:
                     rejection_reason = (
                         f"{verdict.conviction}% conviction < {min_ai_conviction}% threshold"
                     )
+                    rejection_reason_code = "ai_conviction_below_threshold"
                 ai_rejected_items.append(
                     _build_learning_signal_item(
                         sig,
                         stage="ai_approval",
                         reason=rejection_reason,
                         option_quote=gate_preflight_option_quote_lookup.get(sig.ticker),
+                        reason_code=rejection_reason_code,
                         extra={
                             "verdict": _v,
                             "conviction": verdict.conviction,
@@ -3640,6 +4457,7 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                     stage="ai_approval",
                     reason=rejection_reason,
                     key_risk=str(verdict.key_risk or ""),
+                    reason_code=rejection_reason_code,
                 )
 
     approval_label = (
@@ -3669,10 +4487,30 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
             features=_sig_features.get(sig.ticker),
             default=(sig.vix_at_entry or 20.0),
         )
-        macro_result = await macro_filter.check(current_regime, vix, sig.ticker)
+        try:
+            macro_result = await macro_filter.check(
+                current_regime,
+                vix,
+                sig.ticker,
+                signal=sig,
+                ai_recommendation=verdict.recommendation,
+                ai_conviction=verdict.conviction,
+                features=_sig_features.get(sig.ticker),
+            )
+        except TypeError as exc:
+            if "unexpected keyword argument" not in str(exc):
+                raise
+            macro_result = await macro_filter.check(current_regime, vix, sig.ticker)
+        macro_reason_code = str(getattr(macro_result, "reason_code", "") or "")
         if macro_result.allowed:
             if isinstance(sig.fingerprint, dict):
                 sig.fingerprint["macro_size_multiplier"] = float(macro_result.size_multiplier)
+                sig.fingerprint["macro_reason_code"] = macro_reason_code
+                if macro_reason_code == "regime_restricted_allowed_reduced_size":
+                    sig.fingerprint["crisis_restricted_mode_allowed"] = True
+                    sig.fingerprint["crisis_restricted_time_stop_days"] = int(
+                        settings.regime.crisis_reduced_time_stop_days
+                    )
             logger.info(f"  MACRO OK: {sig.ticker} — size_mult={macro_result.size_multiplier}")
             _record_pipeline_pass(scan_summary, "passed_macro_filter")
             macro_passed.append(
@@ -3684,6 +4522,7 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                 scan_summary,
                 stage="macro_filter",
                 reason=str(macro_result.reason or "macro block"),
+                reason_code=macro_reason_code,
             )
             macro_blocked_items = scan_summary["macro_blocked"]
             assert isinstance(macro_blocked_items, list)
@@ -3693,6 +4532,7 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                     stage="macro_filter",
                     reason=str(macro_result.reason or "macro block"),
                     option_quote=option_quote,
+                    reason_code=macro_reason_code,
                 )
             )
 
@@ -3924,6 +4764,18 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                         sig.ticker,
                         _whale_size_boost,
                         sig.fingerprint.get("whale_trade_score", 0),
+                    )
+
+                _recovery_probe_mult = float(
+                    sig.fingerprint.get("recovery_probe_size_multiplier", 1.0) or 1.0
+                )
+                if sig.fingerprint.get("recovery_probe_active") and _recovery_probe_mult < 1.0:
+                    _mode_mult *= _recovery_probe_mult
+                    logger.info(
+                        "  %s: recovery probe size reduction ×%.2f (override=%s)",
+                        sig.ticker,
+                        _recovery_probe_mult,
+                        sig.fingerprint.get("flow_primary_override_used", "none"),
                     )
 
                 # Cascade: VIX-based penalty and confirmation-timing penalty.

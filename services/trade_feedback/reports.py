@@ -7,6 +7,12 @@ def _pct(value: float) -> str:
     return f"{value * 100:.1f}%"
 
 
+def _fmt_pct(value: float | None) -> str:
+    if value is None:
+        return "n/a"
+    return f"{value:.2%}"
+
+
 def _top_items(items: dict[str, Any], *, limit: int = 3) -> list[tuple[str, Any]]:
     return list(items.items())[:limit] if items else []
 
@@ -19,6 +25,8 @@ def format_feedback_report(snapshot: dict[str, Any], anomalies: list[str]) -> st
     trade_funnel = snapshot.get("trade_funnel", {})
     exit_quality = snapshot.get("exit_quality", {})
     hard_block_audit = snapshot.get("hard_block_audit", {})
+    rejected_candidate_learning = snapshot.get("rejected_candidate_learning", {})
+    near_miss_learning = snapshot.get("near_miss_learning", {})
     open_positions = snapshot.get("open_positions", [])
     recommendations = snapshot.get("recommendations", [])
 
@@ -112,8 +120,50 @@ def format_feedback_report(snapshot: dict[str, Any], anomalies: list[str]) -> st
         lines.extend(["", "Hard Blocks:"])
         for category, count in _top_items(hard_block_audit["by_category"]):
             lines.append(f"- {category}: {count}")
+        for reason_code, count in _top_items(hard_block_audit.get("top_reason_codes", {})):
+            lines.append(f"- code {reason_code}: {count}")
         for reason, count in _top_items(hard_block_audit.get("top_reasons", {})):
             lines.append(f"- reason {reason}: {count}")
+
+    if rejected_candidate_learning.get("total_rows"):
+        lines.extend(["", "Rejected Candidate Learning:"])
+        lines.append(f"- Rows: {rejected_candidate_learning['total_rows']}")
+        lines.append(
+            f"- Avg fwd 15m / 30m: "
+            f"{_fmt_pct(rejected_candidate_learning.get('avg_fwd_15m_return'))} / "
+            f"{_fmt_pct(rejected_candidate_learning.get('avg_fwd_30m_return'))}"
+        )
+        for reason_code, count in _top_items(
+            rejected_candidate_learning.get("top_reason_codes", {})
+        ):
+            lines.append(f"- code {reason_code}: {count}")
+
+    if near_miss_learning.get("total_rows"):
+        lines.extend(["", "Near Miss Learning:"])
+        lines.append(f"- Rows: {near_miss_learning['total_rows']}")
+        lines.append(f"- Avg score: {_fmt_pct(near_miss_learning.get('avg_near_miss_score'))}")
+        lines.append(
+            f"- Avg fwd 15m / 30m: "
+            f"{_fmt_pct(near_miss_learning.get('avg_fwd_15m_return'))} / "
+            f"{_fmt_pct(near_miss_learning.get('avg_fwd_30m_return'))}"
+        )
+        for reason, count in _top_items(near_miss_learning.get("top_reasons", {})):
+            lines.append(f"- reason {reason}: {count}")
+        uw_review = near_miss_learning.get("uw_bullish_late_after_breakout_review", {})
+        if uw_review.get("total_rows"):
+            lines.extend(["", "UW Freshness Review:"])
+            lines.append(
+                "- Liquid bullish UW primary blocked as late_after_breakout: "
+                f"{uw_review['total_rows']}"
+            )
+            lines.append(
+                f"- Avg fwd 15m / 30m: "
+                f"{_fmt_pct(uw_review.get('avg_fwd_15m_return'))} / "
+                f"{_fmt_pct(uw_review.get('avg_fwd_30m_return'))}"
+            )
+            lines.append(f"- Avg score: {_fmt_pct(uw_review.get('avg_near_miss_score'))}")
+            for symbol, count in _top_items(uw_review.get("top_symbols", {})):
+                lines.append(f"- symbol {symbol}: {count}")
 
     if anomalies:
         lines.extend(["", "Anomalies:"])

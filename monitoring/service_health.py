@@ -12,7 +12,6 @@ from core.clock import market_clock
 from data.execution import execution_broker
 from db.connection import db
 from monitoring.db_queries import monitoring_queries
-from risk.kill_switch import kill_switch
 
 ET = ZoneInfo("US/Eastern")
 
@@ -302,6 +301,7 @@ class MonitoringStateService:
         health = await monitoring_queries.get_system_health()
         heartbeat = await monitoring_queries.get_latest_service_heartbeat(self.service_name)
         reconciliation = await monitoring_queries.get_latest_reconciliation(self.service_name)
+        daily_summary = await monitoring_queries.get_daily_summary()
 
         if market_clock.is_market_open():
             market_label = "Market OPEN"
@@ -346,11 +346,16 @@ class MonitoringStateService:
 
         try:
             account = await execution_broker.get_account()
+            realized_pnl = 0.0
+            unrealized_pnl = 0.0
+            if not daily_summary.get("error"):
+                realized_pnl = float(daily_summary.get("realized_pnl", 0) or 0)
+                unrealized_pnl = float(daily_summary.get("unrealized_pnl", 0) or 0)
             snapshot.account = AccountSnapshot(
                 equity=float(self._get_field(account, "equity", 0) or 0),
                 buying_power=float(self._get_field(account, "buying_power", 0) or 0),
-                realized_pnl=float(kill_switch.daily_realized_pnl or 0),
-                unrealized_pnl=float(kill_switch.daily_unrealized_pnl or 0),
+                realized_pnl=realized_pnl,
+                unrealized_pnl=unrealized_pnl,
             )
         except Exception:
             snapshot.account = None

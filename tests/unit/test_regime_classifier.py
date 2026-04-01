@@ -6,21 +6,39 @@ Run: pytest tests/unit/test_regime_classifier.py -v
 
 import asyncio
 import csv
-import pytest
-import numpy as np
+from contextlib import contextmanager
+from unittest.mock import patch
 
+import numpy as np
+import pytest
+
+from config.settings import settings
+from core.models import Regime
+from features.technical import _adx, _hurst_exponent
 from strategy.regime_classifier import (
     RegimeClassifier,
     load_cached_vix_history,
     seed_classifier_from_cached_vix,
 )
-from core.models import Regime
-from features.technical import _adx, _hurst_exponent
+
+
+@contextmanager
+def _temporary_absolute_vix_settings(**overrides):
+    config = settings.regime
+    originals = {key: getattr(config, key) for key in overrides}
+    try:
+        for key, value in overrides.items():
+            setattr(config, key, value)
+        yield
+    finally:
+        for key, value in originals.items():
+            setattr(config, key, value)
 
 
 # ================================================================
 # ADX tests
 # ================================================================
+
 
 class TestADX:
     def test_trending_data_high_adx(self):
@@ -60,6 +78,7 @@ class TestADX:
 # Hurst exponent tests
 # ================================================================
 
+
 class TestHurst:
     def test_hurst_range(self):
         """Hurst should be between 0 and 1."""
@@ -79,7 +98,7 @@ class TestHurst:
         mean_rev = np.zeros(200)
         mean_rev[0] = 100
         for i in range(1, 200):
-            mean_rev[i] = mean_rev[i-1] + 0.3 * (100 - mean_rev[i-1]) + np.random.randn() * 0.5
+            mean_rev[i] = mean_rev[i - 1] + 0.3 * (100 - mean_rev[i - 1]) + np.random.randn() * 0.5
         h_mr = _hurst_exponent(mean_rev, 20)
 
         assert h_trend > h_mr, f"Trending Hurst ({h_trend}) should exceed mean-revert ({h_mr})"
@@ -92,6 +111,7 @@ class TestHurst:
 # ================================================================
 # Regime classifier tests
 # ================================================================
+
 
 class TestRegimeClassifier:
     """Test regime classification logic."""
@@ -156,37 +176,27 @@ class TestRegimeClassifier:
 
     def test_crisis_no_trading(self, classifier):
         """CRISIS regime should not allow trading."""
-        asyncio.get_event_loop().run_until_complete(
-            classifier.classify(adx=20, hurst=0.5, vix=35)
-        )
+        asyncio.get_event_loop().run_until_complete(classifier.classify(adx=20, hurst=0.5, vix=35))
         assert not classifier.is_trading_allowed()
         assert classifier.get_position_size_multiplier() == 0.0
         assert classifier.get_active_models() == []
 
     def test_trending_models(self, classifier):
-        asyncio.get_event_loop().run_until_complete(
-            classifier.classify(adx=30, hurst=0.6, vix=18)
-        )
+        asyncio.get_event_loop().run_until_complete(classifier.classify(adx=30, hurst=0.6, vix=18))
         models = classifier.get_active_models()
         assert "model_a_momentum" in models
         assert "model_c_options_flow" in models
 
     def test_trending_full_size(self, classifier):
-        asyncio.get_event_loop().run_until_complete(
-            classifier.classify(adx=30, hurst=0.6, vix=18)
-        )
+        asyncio.get_event_loop().run_until_complete(classifier.classify(adx=30, hurst=0.6, vix=18))
         assert classifier.get_position_size_multiplier() == 1.0
 
     def test_high_vol_reduced_size(self, classifier):
-        asyncio.get_event_loop().run_until_complete(
-            classifier.classify(adx=20, hurst=0.5, vix=22)
-        )
+        asyncio.get_event_loop().run_until_complete(classifier.classify(adx=20, hurst=0.5, vix=22))
         assert classifier.get_position_size_multiplier() == 0.5
 
     def test_status_dict(self, classifier):
-        asyncio.get_event_loop().run_until_complete(
-            classifier.classify(adx=30, hurst=0.6, vix=18)
-        )
+        asyncio.get_event_loop().run_until_complete(classifier.classify(adx=30, hurst=0.6, vix=18))
         status = classifier.get_status()
         assert "regime" in status
         assert "active_models" in status
@@ -249,11 +259,31 @@ class TestRegimeClassifier:
             writer.writeheader()
             for offset, close in enumerate(
                 [
-                    14.5, 15.1, 15.8, 16.0, 16.3,
-                    16.7, 17.0, 17.2, 17.5, 17.9,
-                    18.0, 18.2, 18.5, 18.8, 19.0,
-                    19.2, 19.4, 19.6, 19.9, 20.1,
-                    20.3, 20.5, 20.8, 21.0, 18.6,
+                    14.5,
+                    15.1,
+                    15.8,
+                    16.0,
+                    16.3,
+                    16.7,
+                    17.0,
+                    17.2,
+                    17.5,
+                    17.9,
+                    18.0,
+                    18.2,
+                    18.5,
+                    18.8,
+                    19.0,
+                    19.2,
+                    19.4,
+                    19.6,
+                    19.9,
+                    20.1,
+                    20.3,
+                    20.5,
+                    20.8,
+                    21.0,
+                    18.6,
                 ],
                 start=1,
             ):
@@ -266,3 +296,304 @@ class TestRegimeClassifier:
         assert latest == 18.6
         assert regime != Regime.UNKNOWN
         assert rc.get_position_size_multiplier() > 0.0
+
+    @pytest.mark.asyncio
+    async def test_absolute_vix_18_maps_to_normal_bucket(self, classifier):
+        with _temporary_absolute_vix_settings(use_absolute_vix_thresholds=True):
+            regime = await classifier.classify(adx=30, hurst=0.6, vix=18.0)
+
+        assert regime == Regime.TRENDING
+        status = classifier.get_status()
+        assert status["vix_bucket"] == "NORMAL"
+        assert status["classification_reason"] == "absolute_threshold_adx_hurst_trending"
+
+    @pytest.mark.asyncio
+    async def test_absolute_vix_22_maps_to_elevated_bucket(self, classifier):
+        with _temporary_absolute_vix_settings(use_absolute_vix_thresholds=True):
+            regime = await classifier.classify(adx=30, hurst=0.6, vix=22.0)
+
+        assert regime == Regime.TRENDING
+        status = classifier.get_status()
+        assert status["vix_bucket"] == "ELEVATED"
+        assert status["classification_reason"] == "absolute_threshold_adx_hurst_trending"
+
+    @pytest.mark.asyncio
+    async def test_absolute_vix_28_maps_to_stressed_and_high_vol(self, classifier):
+        with _temporary_absolute_vix_settings(use_absolute_vix_thresholds=True):
+            regime = await classifier.classify(adx=20, hurst=0.5, vix=28.0)
+
+        assert regime == Regime.HIGH_VOL
+        status = classifier.get_status()
+        assert status["vix_bucket"] == "STRESSED"
+        assert classifier.get_position_size_multiplier() == 0.5
+
+    @pytest.mark.asyncio
+    async def test_absolute_vix_40_maps_to_crisis(self, classifier):
+        with _temporary_absolute_vix_settings(use_absolute_vix_thresholds=True):
+            regime = await classifier.classify(adx=20, hurst=0.5, vix=40.0)
+
+        assert regime == Regime.CRISIS
+        status = classifier.get_status()
+        assert status["vix_bucket"] == "CRISIS"
+
+    @pytest.mark.asyncio
+    async def test_absolute_vix_55_maps_to_extreme_crisis(self, classifier):
+        with _temporary_absolute_vix_settings(use_absolute_vix_thresholds=True):
+            regime = await classifier.classify(adx=20, hurst=0.5, vix=55.0)
+
+        assert regime == Regime.CRISIS
+        status = classifier.get_status()
+        assert status["vix_bucket"] == "EXTREME_CRISIS"
+
+    @pytest.mark.asyncio
+    async def test_absolute_vix_flag_off_preserves_legacy_behavior(self, classifier):
+        with _temporary_absolute_vix_settings(use_absolute_vix_thresholds=False):
+            regime = await classifier.classify(adx=20, hurst=0.5, vix=28.0)
+
+        assert regime == Regime.CRISIS
+        status = classifier.get_status()
+        assert status["classification_reason"] == "legacy_percentile"
+
+    @pytest.mark.asyncio
+    async def test_absolute_vix_missing_input_falls_back_to_legacy(self):
+        rc = RegimeClassifier()
+        rc.seed_vix_history(list(range(15, 40)))
+
+        with _temporary_absolute_vix_settings(use_absolute_vix_thresholds=True):
+            regime = await rc.classify(adx=20, hurst=0.5, vix=None)
+
+        assert regime == Regime.CRISIS
+        status = rc.get_status()
+        assert status["classification_reason"] == "legacy_percentile_missing_vix_fallback"
+
+    @pytest.mark.asyncio
+    async def test_absolute_vix_28_can_map_to_recovery_bucket_without_changing_regime(
+        self, classifier
+    ):
+        with _temporary_absolute_vix_settings(
+            use_absolute_vix_thresholds=True,
+            enable_recovery_regime=True,
+        ):
+            regime = await classifier.classify(adx=20, hurst=0.5, vix=28.0)
+
+        assert regime == Regime.HIGH_VOL
+        status = classifier.get_status()
+        assert status["vix_bucket"] == "RECOVERY"
+        assert status["classification_reason"] == "absolute_threshold_recovery"
+
+
+# ================================================================
+# VIX trend downgrade tests
+# ================================================================
+
+
+class TestVixTrendDowngrade:
+    """Test CRISIS → HIGH_VOL downgrade when VIX is declining from recent peak."""
+
+    @pytest.fixture
+    def classifier_with_declining_vix(self):
+        """Seed with VIX that peaked at 33 then declined to ~28.
+
+        The last 3 daily closes are [33, 31, 29], so current VIX 28
+        represents a ~15% decline from the 33 peak.
+        The base uses std=6 so VIX=28 lands in the ~92nd percentile
+        (inside the 90-95 downgrade band).
+        """
+        rc = RegimeClassifier()
+        np.random.seed(42)
+        base = list(np.clip(18 + np.random.randn(249) * 6, 10, 35))
+        # Last 3 days: VIX peaked at 33 then declined
+        base.extend([33.0, 31.0, 29.0])
+        rc.seed_vix_history(base)
+        return rc
+
+    @pytest.mark.asyncio
+    async def test_declining_vix_downgrades_to_high_vol(self, classifier_with_declining_vix):
+        """VIX declining ≥5% from 3-day peak in 90-95th band → HIGH_VOL."""
+        rc = classifier_with_declining_vix
+        with _temporary_absolute_vix_settings(
+            vix_trend_downgrade_enabled=True,
+            vix_trend_downgrade_min_decline_pct=5.0,
+            vix_trend_downgrade_max_percentile=96.0,
+            vix_trend_downgrade_lookback=3,
+        ):
+            regime = await rc.classify(adx=20, hurst=0.5, vix=28.0)
+
+        assert regime == Regime.HIGH_VOL
+        status = rc.get_status()
+        assert "vix_trend_downgrade" in status["classification_reason"]
+
+    @pytest.mark.asyncio
+    async def test_flat_vix_stays_crisis(self, classifier_with_declining_vix):
+        """VIX NOT declining from peak → stays CRISIS."""
+        rc = RegimeClassifier()
+        np.random.seed(42)
+        # Flat VIX at 28 for last 3 days (no decline)
+        base = list(np.clip(18 + np.random.randn(249) * 3, 12, 25))
+        base.extend([28.0, 28.0, 28.0])
+        rc.seed_vix_history(base)
+
+        with _temporary_absolute_vix_settings(
+            vix_trend_downgrade_enabled=True,
+            vix_trend_downgrade_min_decline_pct=5.0,
+            vix_trend_downgrade_max_percentile=95.0,
+            vix_trend_downgrade_lookback=3,
+        ):
+            regime = await rc.classify(adx=20, hurst=0.5, vix=28.0)
+
+        assert regime == Regime.CRISIS
+
+    @pytest.mark.asyncio
+    async def test_extreme_percentile_stays_crisis(self, classifier_with_declining_vix):
+        """VIX at 96th+ percentile stays CRISIS even if declining."""
+        rc = RegimeClassifier()
+        np.random.seed(42)
+        base = list(np.clip(18 + np.random.randn(249) * 3, 12, 25))
+        base.extend([40.0, 38.0, 36.0])
+        rc.seed_vix_history(base)
+
+        with _temporary_absolute_vix_settings(
+            vix_trend_downgrade_enabled=True,
+            vix_trend_downgrade_min_decline_pct=5.0,
+            vix_trend_downgrade_max_percentile=95.0,
+            vix_trend_downgrade_lookback=3,
+        ):
+            # VIX=35 after peaking at 40 is declining, but percentile ≈ 99th
+            regime = await rc.classify(adx=20, hurst=0.5, vix=35.0)
+
+        assert regime == Regime.CRISIS
+
+    @pytest.mark.asyncio
+    async def test_flag_off_preserves_crisis(self, classifier_with_declining_vix):
+        """Feature flag off → CRISIS regardless of VIX trend."""
+        rc = classifier_with_declining_vix
+        with _temporary_absolute_vix_settings(
+            vix_trend_downgrade_enabled=False,
+        ):
+            regime = await rc.classify(adx=20, hurst=0.5, vix=28.0)
+
+        assert regime == Regime.CRISIS
+
+    @pytest.mark.asyncio
+    async def test_spy_crash_override_beats_legacy_vix_downgrade(
+        self, classifier_with_declining_vix
+    ):
+        """A >3% SPY down day must remain CRISIS even if VIX is off its peak."""
+        rc = classifier_with_declining_vix
+        with _temporary_absolute_vix_settings(
+            vix_trend_downgrade_enabled=True,
+            vix_trend_downgrade_min_decline_pct=5.0,
+            vix_trend_downgrade_max_percentile=96.0,
+            vix_trend_downgrade_lookback=3,
+        ):
+            regime = await rc.classify(
+                adx=20,
+                hurst=0.5,
+                vix=28.0,
+                spy_daily_returns=[-0.031],
+            )
+
+        assert regime == Regime.CRISIS
+        status = rc.get_status()
+        assert status["classification_reason"].endswith("_spy_drop")
+
+    @pytest.mark.asyncio
+    async def test_insufficient_seed_stays_crisis(self):
+        """Not enough seed data for trend analysis → CRISIS (fail-closed)."""
+        rc = RegimeClassifier()
+        # Only 25 values, seed_tail will have ≤10 entries but that's enough.
+        # However, if lookback > len(seed_tail) we should fail closed.
+        rc.seed_vix_history([20.0] * 23 + [33.0, 28.0])
+
+        with _temporary_absolute_vix_settings(
+            vix_trend_downgrade_enabled=True,
+            vix_trend_downgrade_min_decline_pct=5.0,
+            vix_trend_downgrade_max_percentile=95.0,
+            vix_trend_downgrade_lookback=3,
+        ):
+            regime = await rc.classify(adx=20, hurst=0.5, vix=28.0)
+
+        # 28 is at 100th percentile of this seed → CRISIS, and seed_tail
+        # only has 2 valid values for lookback=3 → downgrade blocked
+        assert regime == Regime.CRISIS
+
+    @pytest.mark.asyncio
+    async def test_absolute_hybrid_crisis_downgrade(self):
+        """VIX > 35 (absolute CRISIS bucket) can also be downgraded."""
+        rc = RegimeClassifier()
+        np.random.seed(42)
+        base = list(np.clip(18 + np.random.randn(249) * 3, 12, 25))
+        base.extend([42.0, 40.0, 38.0])
+        rc.seed_vix_history(base)
+
+        with _temporary_absolute_vix_settings(
+            use_absolute_vix_thresholds=True,
+            vix_trend_downgrade_enabled=True,
+            vix_trend_downgrade_min_decline_pct=5.0,
+            vix_trend_downgrade_max_percentile=100.0,  # allow any percentile
+            vix_trend_downgrade_lookback=3,
+        ):
+            # VIX=36 > 35 threshold → CRISIS bucket, but declining from 42
+            regime = await rc.classify(adx=20, hurst=0.5, vix=36.0)
+
+        assert regime == Regime.HIGH_VOL
+        status = rc.get_status()
+        assert "vix_trend_downgrade" in status["classification_reason"]
+
+    def test_vix_trend_allows_downgrade_method(self):
+        """Direct unit test of the _vix_trend_allows_downgrade helper."""
+        rc = RegimeClassifier()
+        rc.seed_vix_history([20, 22, 24, 33, 31, 29])
+
+        with _temporary_absolute_vix_settings(
+            vix_trend_downgrade_min_decline_pct=5.0,
+            vix_trend_downgrade_lookback=3,
+        ):
+            # Current 28, peak of last 3 seed values is 33
+            # Decline = (33-28)/33 = 15.2% > 5%
+            allows, peak, decline = rc._vix_trend_allows_downgrade(28.0)
+
+        assert allows is True
+        assert peak == 33.0
+        assert decline > 15.0
+
+    def test_vix_trend_blocks_on_rising_vix(self):
+        """VIX rising from recent lows should NOT allow downgrade."""
+        rc = RegimeClassifier()
+        rc.seed_vix_history([20, 22, 24, 25, 26, 27])
+
+        with _temporary_absolute_vix_settings(
+            vix_trend_downgrade_min_decline_pct=5.0,
+            vix_trend_downgrade_lookback=3,
+        ):
+            # Current 28, peak of last 3 is 27 → VIX is RISING
+            allows, peak, decline = rc._vix_trend_allows_downgrade(28.0)
+
+        assert allows is False
+
+    def test_refresh_vix_history_from_cache_reseeds_tail_and_latest(self, tmp_path):
+        csv_path = tmp_path / "vix_history.csv"
+        csv_path.write_text(
+            "date,close\n" "2026-03-27,31.05\n" "2026-03-30,30.61\n" "2026-03-31,28.57\n"
+        )
+        rc = RegimeClassifier()
+        rc.seed_vix_history([20.0, 21.0, 22.0])
+
+        refreshed = rc.refresh_vix_history_from_cache(csv_path)
+
+        assert refreshed is True
+        assert rc.get_latest_vix() == pytest.approx(28.57)
+        assert rc._vix_seed_tail[-3:] == [31.05, 30.61, 28.57]
+
+    @pytest.mark.asyncio
+    async def test_daily_reset_refreshes_vix_history_from_cache(self, tmp_path):
+        rc = RegimeClassifier()
+        rc.seed_vix_history([20.0, 21.0, 22.0])
+        with patch(
+            "strategy.regime_classifier.load_cached_vix_history",
+            return_value=[31.05, 30.61, 28.57],
+        ):
+            await rc.daily_reset()
+
+        assert rc.get_latest_vix() == pytest.approx(28.57)
+        assert rc._vix_seed_tail[-3:] == [31.05, 30.61, 28.57]

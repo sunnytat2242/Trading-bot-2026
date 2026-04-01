@@ -1,11 +1,14 @@
 """Tests for strategy/macro_filter.py — macro-level pre-trade gate."""
 
-from datetime import UTC, date, datetime
+from __future__ import annotations
+
+from datetime import UTC, date, datetime, timedelta
 from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from core.models import Regime
+from config.settings import settings
+from core.models import Direction, OptionType, Regime, Signal
 from strategy.macro_filter import (
     _FOMC_DATES,
     MacroFilter,
@@ -22,6 +25,42 @@ def _make_filter() -> MacroFilter:
     return MacroFilter()
 
 
+def _make_signal(
+    *,
+    ticker: str = "AAPL",
+    option_type: OptionType = OptionType.CALL,
+    fingerprint: dict | None = None,
+) -> Signal:
+    return Signal(
+        instrument_id=1,
+        ticker=ticker,
+        direction=Direction.LONG,
+        thesis_direction=Direction.LONG,
+        option_type=option_type,
+        strike=200.0,
+        expiry=(datetime.now(UTC) + timedelta(days=21)).date(),
+        dte=21,
+        ml_confidence=0.72,
+        confirming_indicators=["rsi_bullish", "macd_bullish"],
+        expected_return=10.0,
+        risk_score=0.5,
+        execution_cost=2.0,
+        alpha_score=0.0,
+        regime=Regime.CRISIS,
+        fingerprint={
+            "setup_type": "continuation",
+            "bars_since_event": 2,
+            "entry_intraday_chg": 0.01,
+            "avg_dollar_volume_20": 250_000_000.0,
+            "is_reversal_trade": False,
+            "is_mega_cap": True,
+            "is_index_etf": False,
+            **(fingerprint or {}),
+        },
+        signal_time=datetime.now(UTC),
+    )
+
+
 def _patch_today(d: date):
     """Patch datetime.now(UTC).date() inside macro_filter to return d."""
     dt = datetime(d.year, d.month, d.day, 10, 0, 0, tzinfo=UTC)
@@ -35,6 +74,24 @@ def _patch_earnings(earnings_date: date | None):
         "_find_upcoming_earnings",
         new=AsyncMock(return_value=earnings_date),
     )
+
+
+def _enable_crisis_restricted(monkeypatch, **overrides):
+    values = {
+        "crisis_policy": "restricted",
+        "crisis_position_size_multiplier": 0.33,
+        "crisis_require_large_cap_or_liquid": True,
+        "crisis_large_cap_tickers": [],
+        "crisis_min_underlying_adv20": 100_000_000.0,
+        "crisis_block_overbought_breakout_longs": True,
+        "crisis_fail_closed_on_missing_metadata": True,
+        "crisis_allowed_ai_recommendations": ["buy", "strong_buy", "mechanical_buy"],
+        "crisis_allowed_setup_types": ["continuation"],
+        "crisis_reduced_time_stop_days": 5,
+    }
+    values.update(overrides)
+    for key, value in values.items():
+        monkeypatch.setattr(settings.regime, key, value)
 
 
 # ---------------------------------------------------------------------------
@@ -274,7 +331,8 @@ class TestFomcDayBlock:
 
 class TestCrisisBlock:
     @pytest.mark.asyncio
-    async def test_crisis_regime_blocks(self):
+    async def test_crisis_regime_blocks(self, monkeypatch):
+        monkeypatch.setattr(settings.regime, "crisis_policy", "block_all")
         f = _make_filter()
         normal_day = date(2026, 2, 10)
 
@@ -288,10 +346,12 @@ class TestCrisisBlock:
         assert result.allowed is False
         assert result.size_multiplier == 0.0
         assert "CRISIS" in result.reason
+        assert result.reason_code == "regime_blocked_crisis_default"
 
     @pytest.mark.asyncio
-    async def test_crisis_block_fires_before_fomc_check(self):
+    async def test_crisis_block_fires_before_fomc_check(self, monkeypatch):
         """CRISIS is hard block 1; staleness guard is 2a — CRISIS fires first."""
+        monkeypatch.setattr(settings.regime, "crisis_policy", "block_all")
         f = _make_filter()
         fomc_day = date(2026, 1, 28)
 
@@ -305,6 +365,141 @@ class TestCrisisBlock:
         # CRISIS reason, not FOMC reason
         assert "CRISIS" in result.reason
         assert "fomc" not in result.reason.lower()
+
+    @pytest.mark.asyncio
+    async def test_crisis_block_all_mode_keeps_default_behavior(self, monkeypatch):
+        monkeypatch.setattr(settings.regime, "crisis_policy", "block_all")
+        f = _make_filter()
+        normal_day = date(2026, 2, 10)
+
+        with _patch_today(normal_day):
+            result = await f.check(regime=Regime.CRISIS, vix=45.0, ticker="AAPL")
+
+        assert result.allowed is False
+        assert result.size_multiplier == 0.0
+        assert result.reason_code == "regime_blocked_crisis_default"
+
+
+class TestCrisisRestrictedMode:
+    @pytest.mark.asyncio
+    async def test_restricted_mode_blocks_when_metadata_missing(self, monkeypatch):
+        _enable_crisis_restricted(monkeypatch)
+        f = _make_filter()
+        normal_day = date(2026, 2, 10)
+
+        with _patch_today(normal_day):
+            result = await f.check(
+                regime=Regime.CRISIS,
+                vix=38.0,
+                ticker="AAPL",
+                signal=None,
+                ai_recommendation="buy",
+            )
+
+        assert result.allowed is False
+        assert result.reason_code == "regime_restricted_missing_metadata"
+
+    @pytest.mark.asyncio
+    async def test_restricted_mode_allows_only_qualifying_trades_with_reduced_size(
+        self, monkeypatch, caplog
+    ):
+        _enable_crisis_restricted(monkeypatch)
+        f = _make_filter()
+        normal_day = date(2026, 2, 10)
+        signal = _make_signal()
+        features = {"rsi_14": 58.0, "stochastic_k": 55.0}
+
+        with _patch_today(normal_day), _patch_earnings(None), caplog.at_level("INFO"):
+            result = await f.check(
+                regime=Regime.CRISIS,
+                vix=34.0,
+                ticker="AAPL",
+                signal=signal,
+                ai_recommendation="buy",
+                ai_conviction=72,
+                features=features,
+            )
+
+        assert result.allowed is True
+        assert result.size_multiplier == pytest.approx(0.33)
+        assert result.reason_code == "regime_restricted_allowed_reduced_size"
+        assert "regime_restricted_allowed_reduced_size" in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_restricted_mode_blocks_overbought_breakout_long(self, monkeypatch):
+        _enable_crisis_restricted(
+            monkeypatch, crisis_allowed_setup_types=["continuation", "impulse"]
+        )
+        f = _make_filter()
+        normal_day = date(2026, 2, 10)
+        signal = _make_signal(
+            fingerprint={
+                "setup_type": "impulse",
+                "bars_since_event": 0,
+                "entry_intraday_chg": 0.03,
+            }
+        )
+        features = {"rsi_14": 78.6, "stochastic_k": 99.7}
+
+        with _patch_today(normal_day), _patch_earnings(None):
+            result = await f.check(
+                regime=Regime.CRISIS,
+                vix=31.0,
+                ticker="AAPL",
+                signal=signal,
+                ai_recommendation="buy",
+                ai_conviction=75,
+                features=features,
+            )
+
+        assert result.allowed is False
+        assert result.reason_code == "regime_restricted_blocked_overbought_breakout"
+
+    @pytest.mark.asyncio
+    async def test_restricted_mode_blocks_ai_avoid(self, monkeypatch, caplog):
+        _enable_crisis_restricted(monkeypatch)
+        f = _make_filter()
+        normal_day = date(2026, 2, 10)
+        signal = _make_signal()
+        features = {"rsi_14": 58.0, "stochastic_k": 55.0}
+
+        with _patch_today(normal_day), _patch_earnings(None), caplog.at_level("WARNING"):
+            result = await f.check(
+                regime=Regime.CRISIS,
+                vix=33.0,
+                ticker="AAPL",
+                signal=signal,
+                ai_recommendation="avoid",
+                ai_conviction=28,
+                features=features,
+            )
+
+        assert result.allowed is False
+        assert result.reason_code == "regime_restricted_blocked_ai_avoid"
+        assert "regime_restricted_blocked_ai_avoid" in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_restricted_mode_blocks_when_features_missing_for_overbought_check(
+        self, monkeypatch
+    ):
+        _enable_crisis_restricted(monkeypatch)
+        f = _make_filter()
+        normal_day = date(2026, 2, 10)
+        signal = _make_signal()
+
+        with _patch_today(normal_day), _patch_earnings(None):
+            result = await f.check(
+                regime=Regime.CRISIS,
+                vix=30.0,
+                ticker="AAPL",
+                signal=signal,
+                ai_recommendation="buy",
+                ai_conviction=80,
+                features=None,
+            )
+
+        assert result.allowed is False
+        assert result.reason_code == "regime_restricted_missing_metadata"
 
 
 # ---------------------------------------------------------------------------

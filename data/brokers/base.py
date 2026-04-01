@@ -444,6 +444,7 @@ class BrokerBase(abc.ABC):
         side: str,
         order_type: str = "limit",
         limit_price: float | None = None,
+        position_intent: str | None = None,
     ) -> BrokerOrder:
         """
         Place an option order.

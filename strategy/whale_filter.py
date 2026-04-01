@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import UTC, date, datetime
 from typing import Any
 
 from core.models import OptionType
@@ -12,6 +13,19 @@ class WhaleFilterResult:
     reason: str
     score_adjust: int
     trade_score: int = 0
+
+
+@dataclass(slots=True)
+class PrimaryFlowSignalResult:
+    qualifies: bool
+    reason_code: str
+    direction: str = ""
+    option_type: OptionType | None = None
+    confidence: float = 0.0
+    premium: float = 0.0
+    side: str = ""
+    strong_premium: bool = False
+    flow_detected: bool = False
 
 
 def _coerce_float(value: Any) -> float | None:
@@ -48,6 +62,249 @@ def _normalize_text(value: Any) -> str:
     if hasattr(value, "name") and not isinstance(value, str):
         value = value.name
     return str(value).strip().lower()
+
+
+def _coerce_date(value: Any) -> date | None:
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    text = str(value or "").strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = f"{text[:-1]}+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        try:
+            return date.fromisoformat(text[:10])
+        except ValueError:
+            return None
+    return parsed.date()
+
+
+def _resolve_primary_flow_side(row: dict[str, Any]) -> str:
+    explicit_side = _normalize_text(row.get("side"))
+    if explicit_side in {"ask", "bid", "mid"}:
+        return explicit_side
+
+    ask_premium = _coerce_float(row.get("total_ask_side_prem")) or 0.0
+    bid_premium = _coerce_float(row.get("total_bid_side_prem")) or 0.0
+    if ask_premium > bid_premium:
+        return "ask"
+    if bid_premium > ask_premium:
+        return "bid"
+    return "mid"
+
+
+def _resolve_primary_flow_option_type(row: dict[str, Any]) -> OptionType | None:
+    normalized = _normalize_text(row.get("type"))
+    if normalized == "call":
+        return OptionType.CALL
+    if normalized == "put":
+        return OptionType.PUT
+    return None
+
+
+def _resolve_primary_flow_direction(
+    option_type: OptionType | None,
+    side: str,
+    *,
+    require_ask_side: bool,
+) -> str:
+    if option_type == OptionType.CALL:
+        if side == "ask":
+            return "bullish"
+        return "mixed"
+    if option_type == OptionType.PUT:
+        if side == "bid":
+            return "bearish"
+        return "mixed"
+    return "mixed"
+
+
+def _estimate_otm_pct(
+    *,
+    option_type: OptionType,
+    strike: float | None,
+    underlying_price: float | None,
+) -> float | None:
+    strike_value = _coerce_float(strike)
+    underlying_value = _coerce_float(underlying_price)
+    if (
+        strike_value is None
+        or strike_value <= 0.0
+        or underlying_value is None
+        or underlying_value <= 0.0
+    ):
+        return None
+    if option_type == OptionType.CALL:
+        return max((strike_value - underlying_value) / underlying_value, 0.0)
+    return max((underlying_value - strike_value) / underlying_value, 0.0)
+
+
+def _compute_primary_flow_confidence(
+    *,
+    premium: float,
+    strong_premium_threshold: float,
+    volume_oi_ratio: float,
+) -> float:
+    premium_ratio = min(max(premium / max(strong_premium_threshold, 1.0), 0.0), 2.0)
+    volume_ratio = min(max(volume_oi_ratio, 0.0), 3.0)
+    confidence = 0.35 + (0.35 * (premium_ratio / 2.0)) + (0.30 * (volume_ratio / 3.0))
+    return round(max(0.0, min(confidence, 1.0)), 4)
+
+
+def classify_market_tide_bias(
+    market_tide_rows: list[dict[str, Any]] | None,
+    *,
+    option_type: OptionType | None,
+) -> tuple[float, str]:
+    if option_type is None or not market_tide_rows:
+        return 0.0, "market_tide_unavailable"
+
+    directional_samples: list[str] = []
+    for row in market_tide_rows[-2:]:
+        net_call = _coerce_float(row.get("net_call_premium")) or 0.0
+        net_put = _coerce_float(row.get("net_put_premium")) or 0.0
+        net_premium = net_call + net_put
+        total = abs(net_call) + abs(net_put)
+        if total <= 1e-9:
+            continue
+        if abs(net_premium) / total < 0.10:
+            continue
+        directional_samples.append("bullish" if net_premium > 0 else "bearish")
+
+    if not directional_samples:
+        return 0.0, "market_tide_neutral"
+
+    if len(set(directional_samples)) != 1:
+        return 0.0, "market_tide_mixed"
+
+    tide_direction = directional_samples[-1]
+    if (option_type == OptionType.CALL and tide_direction == "bullish") or (
+        option_type == OptionType.PUT and tide_direction == "bearish"
+    ):
+        return 0.05, "market_tide_supportive"
+    return 0.0, "market_tide_neutral"
+
+
+def evaluate_primary_flow_signal(
+    flow_rows: list[dict[str, Any]] | None,
+    *,
+    underlying_price: float | None,
+    current_date: date | None = None,
+    flow_min_premium: float = 500_000.0,
+    flow_strong_premium: float = 1_000_000.0,
+    require_ask_side: bool = True,
+    require_volume_gt_oi: bool = True,
+    flow_max_dte_days: int = 60,
+    flow_fail_closed_on_missing: bool = True,
+    max_otm_pct: float = 0.10,
+) -> PrimaryFlowSignalResult:
+    if not flow_rows:
+        return PrimaryFlowSignalResult(
+            qualifies=False,
+            reason_code="flow_not_present",
+            flow_detected=False,
+        )
+
+    as_of_date = current_date or datetime.now(UTC).date()
+    qualified_rows: list[PrimaryFlowSignalResult] = []
+    qualified_directions: set[str] = set()
+    saw_row = False
+
+    for row in flow_rows:
+        if not isinstance(row, dict):
+            continue
+        saw_row = True
+        premium = _coerce_float(row.get("total_premium"))
+        option_type = _resolve_primary_flow_option_type(row)
+        side = _resolve_primary_flow_side(row)
+        volume = _coerce_float(row.get("volume"))
+        open_interest = _coerce_float(row.get("open_interest"))
+        expiry = _coerce_date(
+            row.get("expiry")
+            or row.get("expiration")
+            or row.get("expiration_date")
+            or row.get("date_expiration")
+        )
+
+        required_values = (premium, option_type, volume, open_interest, expiry)
+        if any(value is None for value in required_values):
+            if flow_fail_closed_on_missing:
+                return PrimaryFlowSignalResult(
+                    qualifies=False,
+                    reason_code="flow_missing_data_blocked",
+                    flow_detected=True,
+                )
+            continue
+
+        premium = float(premium)
+        volume = float(volume)
+        open_interest = float(open_interest)
+        dte_days = (expiry - as_of_date).days if expiry is not None else -1
+        if premium < flow_min_premium:
+            continue
+        if dte_days < 0 or dte_days > flow_max_dte_days:
+            continue
+        if require_volume_gt_oi and not (volume > open_interest):
+            continue
+
+        direction = _resolve_primary_flow_direction(
+            option_type,
+            side,
+            require_ask_side=require_ask_side,
+        )
+        if direction == "mixed":
+            continue
+
+        otm_pct = _estimate_otm_pct(
+            option_type=option_type,
+            strike=(row.get("strike") or row.get("strike_price") or row.get("exercise_price")),
+            underlying_price=underlying_price,
+        )
+        if otm_pct is not None and otm_pct > max_otm_pct:
+            continue
+
+        volume_oi_ratio = volume / max(open_interest, 1.0)
+        result = PrimaryFlowSignalResult(
+            qualifies=True,
+            reason_code="flow_primary_signal_created",
+            direction=direction,
+            option_type=option_type,
+            confidence=_compute_primary_flow_confidence(
+                premium=premium,
+                strong_premium_threshold=flow_strong_premium,
+                volume_oi_ratio=volume_oi_ratio,
+            ),
+            premium=premium,
+            side=side,
+            strong_premium=premium >= flow_strong_premium,
+            flow_detected=True,
+        )
+        qualified_rows.append(result)
+        qualified_directions.add(direction)
+
+    if len(qualified_directions) > 1:
+        return PrimaryFlowSignalResult(
+            qualifies=False,
+            reason_code="flow_conflict_blocked",
+            flow_detected=True,
+        )
+
+    if qualified_rows:
+        return max(
+            qualified_rows,
+            key=lambda item: (item.strong_premium, item.confidence, item.premium),
+        )
+
+    return PrimaryFlowSignalResult(
+        qualifies=False,
+        reason_code="flow_rejected_low_quality",
+        flow_detected=saw_row,
+    )
 
 
 def _resolve_trade_direction(trade: Any) -> str:

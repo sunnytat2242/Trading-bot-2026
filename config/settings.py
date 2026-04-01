@@ -320,13 +320,39 @@ class RegimeConfig(BaseModel):
     adx_mean_rev_threshold: int = Field(default=20, gt=0, le=100)
     hurst_trending_threshold: float = Field(default=0.55, gt=0, le=1.0)
     hurst_mean_rev_threshold: float = Field(default=0.45, gt=0, le=1.0)
+    use_absolute_vix_thresholds: bool = False
     vix_crisis_percentile: int = Field(default=90, gt=0, le=100)
     vix_high_vol_percentile: int = Field(default=70, gt=0, le=100)
     vix_low_vol_percentile: int = Field(default=20, gt=0, le=100)
+    vix_calm_threshold: float = Field(default=15.0, gt=0.0)
+    vix_normal_threshold: float = Field(default=20.0, gt=0.0)
+    vix_elevated_threshold: float = Field(default=25.0, gt=0.0)
+    vix_crisis_threshold: float = Field(default=35.0, gt=0.0)
+    vix_extreme_crisis_threshold: float = Field(default=50.0, gt=0.0)
     realized_vol_high_ratio: float = Field(default=1.5, gt=0)
     spy_direction_change_choppy: int = Field(default=3, gt=0)
     update_interval_min: int = Field(default=30, gt=0)
     hurst_lookback_days: int = Field(default=60, gt=0)
+    crisis_policy: Literal["block_all", "restricted"] = "block_all"
+    crisis_position_size_multiplier: float = Field(default=0.33, gt=0.0, le=1.0)
+    crisis_require_large_cap_or_liquid: bool = True
+    crisis_large_cap_tickers: list[str] = Field(default_factory=list)
+    crisis_min_underlying_adv20: float = Field(default=100_000_000.0, gt=0.0)
+    crisis_block_overbought_breakout_longs: bool = True
+    crisis_fail_closed_on_missing_metadata: bool = True
+    crisis_allowed_ai_recommendations: list[str] = Field(
+        default_factory=lambda: ["buy", "strong_buy", "mechanical_buy"]
+    )
+    crisis_allowed_setup_types: list[str] = Field(default_factory=lambda: ["continuation"])
+    crisis_reduced_time_stop_days: int = Field(default=5, ge=0)
+    enable_recovery_regime: bool = False
+
+    # VIX trend downgrade: CRISIS → HIGH_VOL when VIX is declining from recent peak.
+    # Paper-only feature flag. Only applies in the 90-max_percentile band.
+    vix_trend_downgrade_enabled: bool = False
+    vix_trend_downgrade_min_decline_pct: float = Field(default=5.0, gt=0.0)
+    vix_trend_downgrade_max_percentile: float = Field(default=95.0, gt=0.0, le=100.0)
+    vix_trend_downgrade_lookback: int = Field(default=3, ge=2, le=10)
 
     model_config = {"frozen": False}
 
@@ -349,6 +375,25 @@ class RegimeConfig(BaseModel):
             raise ValueError(
                 f"hurst_mean_rev_threshold ({self.hurst_mean_rev_threshold}) "
                 f"must be less than hurst_trending_threshold ({self.hurst_trending_threshold})"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def check_absolute_vix_thresholds(self):
+        if not (
+            self.vix_calm_threshold
+            < self.vix_normal_threshold
+            < self.vix_elevated_threshold
+            < self.vix_crisis_threshold
+            < self.vix_extreme_crisis_threshold
+        ):
+            raise ValueError(
+                "Absolute VIX thresholds must be in order: "
+                f"calm ({self.vix_calm_threshold}) < "
+                f"normal ({self.vix_normal_threshold}) < "
+                f"elevated ({self.vix_elevated_threshold}) < "
+                f"crisis ({self.vix_crisis_threshold}) < "
+                f"extreme ({self.vix_extreme_crisis_threshold})"
             )
         return self
 
@@ -409,6 +454,10 @@ class WhaleEngineConfig(BaseModel):
     alert_min_total_premium: float = Field(default=250_000.0, gt=0.0)
     alert_min_score: int = Field(default=50, ge=0, le=100)
     alert_max_age_minutes: float = Field(default=60.0, ge=0.0, le=1440.0)
+    hourly_telegram_alerts_enabled: bool = False
+    hourly_telegram_interval_sec: int = Field(default=3600, ge=300, le=86400)
+    hourly_telegram_min_total_premium: float = Field(default=10_000_000.0, gt=0.0)
+    hourly_telegram_max_alerts: int = Field(default=3, ge=1, le=10)
     index_volume_alert_recent_bars: int = Field(default=5, ge=1, le=30)
     index_volume_alert_baseline_bars: int = Field(default=30, ge=5, le=2500)
     index_volume_alert_min_ratio: float = Field(default=3.0, gt=1.0, le=50.0)
@@ -448,6 +497,37 @@ class UnusualWhalesConfig(BaseModel):
     model_config = {"frozen": False}
 
 
+class UWFlowConfig(BaseModel):
+    """Feature-flagged UW flow-primary settings for the early scan funnel."""
+
+    enable_flow_primary_mode: bool = False
+    enable_flow_override: bool = False
+    next_session_prep_enabled: bool = False
+    next_session_snapshot_enabled: bool = False
+    next_session_rank_influence_enabled: bool = False
+    next_session_ai_budget_priority_enabled: bool = False
+    next_session_enrichment_priority_enabled: bool = False
+    flow_min_premium: float = Field(default=500_000.0, gt=0.0)
+    flow_strong_premium: float = Field(default=1_000_000.0, gt=0.0)
+    flow_require_ask_side: bool = True
+    flow_require_volume_gt_oi: bool = True
+    flow_max_dte_days: int = Field(default=60, ge=1, le=365)
+    flow_fail_closed_on_missing: bool = True
+    enable_recovery_probe_override: bool = False
+    recovery_probe_min_confidence: float = Field(default=0.80, ge=0.0, le=1.0)
+    recovery_probe_size_multiplier: float = Field(default=0.33, gt=0.0, le=0.5)
+
+    model_config = {"frozen": False}
+
+    @model_validator(mode="after")
+    def validate_premium_thresholds(self):
+        if self.flow_strong_premium < self.flow_min_premium:
+            raise ValueError(
+                "flow_strong_premium must be greater than or equal to flow_min_premium"
+            )
+        return self
+
+
 class EarningsConfig(BaseModel):
     force_exit_stocks_days_before: int = Field(default=1, ge=0)
     force_exit_options_days_before: int = Field(default=1, ge=0)
@@ -465,6 +545,7 @@ class AIVerdictConfig(BaseModel):
     max_parallel_calls: int = Field(default=3, gt=0)
     max_latency_ms: int = Field(default=3000, gt=0)
     ai_unavailable_policy: str = Field(default="reject")  # "reject" | "skip"
+    paper_aggressive_mechanical_approval_enabled: bool = False
 
     model_config = {"frozen": False}
 
@@ -553,6 +634,12 @@ class FreshnessGateConfig(BaseModel):
     mega_cap_min_bars_since_event: int = Field(default=1, ge=1, le=5)
     call_first_bar_strong_break_distance_min: float = Field(default=0.019, gt=0.0, le=0.20)
     call_first_bar_relaxed_volume_ratio_min: float = Field(default=0.4, gt=0.0, le=10.0)
+    # CALL continuation exception — symmetric with put_continuation_* above.
+    # When no completed close reached the 20-day high within max_bars, allow
+    # entry if the *live* price is above the level with volume and direction.
+    call_continuation_break_distance_min: float = Field(default=0.010, gt=0.0, le=0.20)
+    call_continuation_volume_ratio_min: float = Field(default=1.2, gt=0.0, le=10.0)
+    call_continuation_intraday_follow_through_min: float = Field(default=0.0075, gt=0.0, le=0.10)
 
     model_config = {"frozen": False}
 
@@ -802,6 +889,7 @@ class Settings:
         self.finnhub = FinnhubConfig(**raw.get("finnhub", {}))
         self.whale_engine = WhaleEngineConfig(**raw.get("whale_engine", {}))
         self.unusual_whales = UnusualWhalesConfig(**raw.get("unusual_whales", {}))
+        self.uw = UWFlowConfig(**raw.get("uw", {}))
         self.earnings = EarningsConfig(**raw.get("earnings", {}))
         self.ai_verdict = AIVerdictConfig(**raw.get("ai_verdict", {}))
         self.alpaca = AlpacaConfig(**raw.get("alpaca", {}))
@@ -851,6 +939,7 @@ class Settings:
             ("finnhub", self.finnhub),
             ("whale_engine", self.whale_engine),
             ("unusual_whales", self.unusual_whales),
+            ("uw", self.uw),
             ("earnings", self.earnings),
             ("ai_verdict", self.ai_verdict),
             ("alpaca", self.alpaca),

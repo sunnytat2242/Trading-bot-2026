@@ -22,8 +22,10 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from zoneinfo import ZoneInfo
 
+import pytest
+
 from core.models import Bar, OptionType, Timeframe
-from engine.scan_cycle import _passes_freshness_gate
+from engine.scan_cycle import _has_intraday_confirmation_for_flow, _passes_freshness_gate
 
 ET = ZoneInfo("US/Eastern")
 
@@ -164,6 +166,36 @@ def test_stale_put_blocked_when_no_recent_breakdown():
     passed, reason, _ = _passes_freshness_gate("ROKU", OptionType.PUT, bars, _snap(last=100.0))
     assert not passed, f"Expected blocked but got: {reason}"
     assert "late_after_breakdown" in reason
+
+
+def test_stale_put_records_near_miss_with_continuation_thresholds(monkeypatch):
+    captured: dict = {}
+
+    def _capture(**kwargs):
+        captured.update(kwargs)
+        return None
+
+    monkeypatch.setattr("engine.scan_cycle.persist_same_bar_bearish_near_miss", _capture)
+
+    bars = _flat_bars(60, close=100.0)
+    passed, reason, meta = _passes_freshness_gate(
+        "ROKU",
+        OptionType.PUT,
+        bars,
+        _snap(last=100.0, volume=100_000),
+        now_et=datetime(2026, 3, 27, 10, 0, tzinfo=ET),
+    )
+
+    assert not passed
+    assert "late_after_breakdown" in reason
+    assert "continuation unmet" in reason
+    assert captured["symbol"] == "ROKU"
+    assert captured["reject_stage"] == "freshness_gate"
+    assert captured["reject_reason"] == reason
+    assert captured["rv_actual"] == meta["volume_ratio"]
+    assert captured["rv_threshold"] == 1.2
+    assert captured["break_distance_actual"] == meta["live_break_distance_pct"]
+    assert captured["break_distance_threshold"] == 0.01
 
 
 def test_fresh_put_breakdown_3_bars_ago_passes():
@@ -325,7 +357,54 @@ def test_stale_call_blocked():
     # recent closes all 100.0 < prior_high20=101.0 → blocked
     passed, reason, _ = _passes_freshness_gate("ROKU", OptionType.CALL, bars, _snap(last=100.5))
     assert not passed, f"Expected blocked but got: {reason}"
-    assert "stale CALL" in reason
+    assert "late_after_breakout" in reason
+
+
+def test_stale_call_captures_live_break_distance_for_flow_override():
+    bars = _flat_bars(60, close=100.0)  # highs = 101.0
+    passed, reason, meta = _passes_freshness_gate("ROKU", OptionType.CALL, bars, _snap(last=102.5))
+    assert not passed, f"Expected blocked but got: {reason}"
+    assert "late_after_breakout" in reason
+    assert "continuation unmet" in reason
+    assert meta["break_distance_pct"] < 0.0
+    assert meta["live_break_distance_pct"] > 0.0
+    assert _has_intraday_confirmation_for_flow(option_type=OptionType.CALL, freshness_meta=meta)
+
+
+def test_stale_call_records_uw_primary_context_in_near_miss(monkeypatch):
+    captured: dict = {}
+
+    def _capture(**kwargs):
+        captured.update(kwargs)
+        return None
+
+    monkeypatch.setattr("engine.scan_cycle.persist_stale_call_near_miss", _capture)
+
+    bars = _flat_bars(60, close=100.0)
+    passed, reason, _meta = _passes_freshness_gate(
+        "ROKU",
+        OptionType.CALL,
+        bars,
+        _snap(last=102.5),
+        now_et=datetime(2026, 3, 27, 10, 0, tzinfo=ET),
+        near_miss_context={
+            "flow_primary_detected": True,
+            "flow_primary_direction": "bullish",
+            "flow_primary_confidence": 0.82,
+            "flow_primary_reason_code": "flow_override_minervini",
+            "avg_dollar_volume_20": 125_000_000.0,
+            "liquid_adv_threshold": 50_000_000.0,
+            "liquid_underlying": True,
+        },
+    )
+
+    assert not passed
+    assert "late_after_breakout" in reason
+    assert captured["flow_primary_detected"] is True
+    assert captured["flow_primary_direction"] == "bullish"
+    assert captured["flow_primary_confidence"] == pytest.approx(0.82)
+    assert captured["flow_primary_reason_code"] == "flow_override_minervini"
+    assert captured["liquid_underlying"] is True
 
 
 def test_fresh_call_breakout_3_bars_ago_passes():
@@ -348,7 +427,7 @@ def test_call_breakout_5_bars_ago_blocked():
     # closes[-4:] = [100, 100, 100, 100]; none >= 102 → blocked
     passed, reason, _ = _passes_freshness_gate("ROKU", OptionType.CALL, bars, _snap(last=100.0))
     assert not passed, f"Expected blocked but got: {reason}"
-    assert "stale CALL" in reason
+    assert "late_after_breakout" in reason
 
 
 def test_call_blocked_when_stock_down_intraday():
@@ -465,6 +544,16 @@ def test_mega_cap_same_bar_call_still_blocked():
     assert not passed
     assert "mega-cap follow-through required" in reason
     assert meta["is_mega_cap"] is True
+
+
+def test_etf_stale_call_uses_live_break_distance_for_intraday_confirmation():
+    bars = _flat_bars(60, close=500.0)  # highs = 501.0
+    passed, reason, meta = _passes_freshness_gate("SPY", OptionType.CALL, bars, _snap(last=503.5))
+    assert not passed
+    assert "late_after_breakout" in reason
+    assert "index ETF" in reason
+    assert meta["live_break_distance_pct"] > 0.0
+    assert _has_intraday_confirmation_for_flow(option_type=OptionType.CALL, freshness_meta=meta)
 
 
 def test_non_etf_breakdown_3_bars_ago_passes():

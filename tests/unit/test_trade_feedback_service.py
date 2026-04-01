@@ -149,6 +149,7 @@ def test_build_feedback_snapshot_includes_option_analytics_and_block_audit():
                         "by_category": {"option_economics": 2, "timing_uncertainty": 1},
                         "by_stage": {"ev_veto": 2, "signal_gate": 1},
                         "by_reason": {"EV proxy below threshold": 2, "rr_ratio too low": 1},
+                        "by_reason_code": {"ev_veto": 2, "rr_ratio": 1},
                     },
                 },
             }
@@ -215,6 +216,7 @@ def test_build_feedback_snapshot_includes_option_analytics_and_block_audit():
     assert snapshot["trade_funnel"]["counts"]["passed_portfolio_risk"] == 1
     assert snapshot["exit_quality"]["by_exit_mode"]["profit_harvest_exit"]["attempt_count"] == 1
     assert snapshot["hard_block_audit"]["by_category"]["option_economics"] == 2
+    assert snapshot["hard_block_audit"]["top_reason_codes"]["ev_veto"] == 2
 
 
 def test_format_feedback_report_includes_option_analytics_sections():
@@ -276,6 +278,26 @@ def test_format_feedback_report_includes_option_analytics_sections():
                 },
             }
         ],
+        rejected_candidate_learning={
+            "total_rows": 4,
+            "avg_fwd_15m_return": -0.012,
+            "avg_fwd_30m_return": -0.018,
+            "top_reason_codes": {"ai_label_not_approved": 2},
+        },
+        near_miss_learning={
+            "total_rows": 3,
+            "avg_near_miss_score": 0.72,
+            "avg_fwd_15m_return": -0.01,
+            "avg_fwd_30m_return": -0.015,
+            "top_reasons": {"low_relative_volume_for_time_of_day": 2},
+            "uw_bullish_late_after_breakout_review": {
+                "total_rows": 2,
+                "avg_near_miss_score": 0.85,
+                "avg_fwd_15m_return": -0.0015,
+                "avg_fwd_30m_return": 0.0015,
+                "top_symbols": {"TSLA": 1, "QQQ": 1},
+            },
+        },
     )
     snapshot["recommendations"] = ["Keep logging exit telemetry."]
 
@@ -285,6 +307,10 @@ def test_format_feedback_report_includes_option_analytics_sections():
     assert "Trade Funnel:" in report
     assert "Exit Quality:" in report
     assert "Hard Blocks:" in report
+    assert "Rejected Candidate Learning:" in report
+    assert "Near Miss Learning:" in report
+    assert "UW Freshness Review:" in report
+    assert "Liquid bullish UW primary blocked as late_after_breakout: 2" in report
 
 
 def test_build_recommendations_uses_snapshot_patterns():

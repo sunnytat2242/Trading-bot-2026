@@ -46,6 +46,7 @@ from data.polygon_client import polygon
 from db.connection import db
 from features.technical import compute_technical_features
 from monitoring.telegram_text import sanitize_telegram_text
+from scripts.uw_next_session_prep import generate_uw_next_session_prep
 from strategy.macro_filter import macro_filter
 from strategy.minervini_filter import check_stage2, check_stage4
 
@@ -1568,6 +1569,27 @@ async def run() -> dict:
             logger.warning(f"Phase 6 (Gaps) failed: {e}")
             briefing["gaps"] = []
 
+        # Phase 6B: UW Next-Session Prep (display only)
+        try:
+            briefing["uw_next_session_prep"] = await generate_uw_next_session_prep(
+                scan_tickers,
+                prep_date=datetime.now(ET).date(),
+                now_et=datetime.now(ET),
+            )
+            logger.info(
+                "Phase 6B (UW Prep) complete — %s board entries",
+                len(briefing["uw_next_session_prep"].get("board", [])),
+            )
+        except Exception as e:
+            logger.warning(f"Phase 6B (UW Prep) failed: {e}")
+            briefing["uw_next_session_prep"] = {
+                "enabled": bool(settings.uw.next_session_prep_enabled),
+                "context_only": True,
+                "message": "UW prep unavailable",
+                "board": [],
+                "snapshot_path": None,
+            }
+
         # Phase 7: Watchlist Readiness (watchlist only)
         try:
             briefing["readiness"] = await _phase_watchlist_readiness(watchlist)
@@ -1713,6 +1735,32 @@ async def format_briefing(briefing: dict) -> str:
                 f"  {icon} {g['ticker']}: {sign}{g['gap_pct']:.1f}% "
                 f"(${g['pre_market_price']:.2f} vs ${g['prev_close']:.2f})"
             )
+        lines.append("")
+
+    # ── UW Next Session Prep (context only) ──
+    uw_prep = briefing.get("uw_next_session_prep", {})
+    if uw_prep.get("enabled"):
+        lines.append("<b>UW NEXT-SESSION PREP BOARD (CONTEXT ONLY)</b>")
+        board = uw_prep.get("board", [])
+        if board:
+            for item in board[:5]:
+                reasons = ", ".join(item.get("notes", [])[:2]) or "context only"
+                cautions = ", ".join(item.get("caution_flags", [])[:2])
+                lines.append(
+                    "  "
+                    f"<b>{item.get('symbol', '?')}</b> "
+                    f"Tier {item.get('uw_trust_tier', '?')} "
+                    f"({int(item.get('uw_prep_score', 0) or 0)}) | "
+                    f"{item.get('usage_mode', 'display_only')} | "
+                    f"{item.get('session_label', 'unknown')} | "
+                    f"{reasons}"
+                )
+                if cautions:
+                    lines.append(f"    cautions: {cautions}")
+            if uw_prep.get("snapshot_path"):
+                lines.append("  Snapshot persisted for later review")
+        else:
+            lines.append(f"  {uw_prep.get('message', 'No actionable UW context')}")
         lines.append("")
 
     # ── Top 10 Trending (Main Feature) ──

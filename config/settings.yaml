@@ -29,5 +29,9 @@ overrides:
     watchlist_alerts_enabled: true
     index_volume_alerts_enabled: true
     alert_min_total_premium: 3000000.0
+    hourly_telegram_alerts_enabled: true
+    hourly_telegram_interval_sec: 3600
+    hourly_telegram_min_total_premium: 10000000.0
+    hourly_telegram_max_alerts: 3
     reversal_enabled: true
     reversal_stock_volume_enabled: true

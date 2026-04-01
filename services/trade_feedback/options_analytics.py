@@ -338,6 +338,7 @@ def summarize_hard_block_audit(scan_cycles: list[dict[str, Any]]) -> dict[str, A
     by_category: Counter[str] = Counter()
     by_stage: Counter[str] = Counter()
     by_reason: Counter[str] = Counter()
+    by_reason_code: Counter[str] = Counter()
 
     for cycle in scan_cycles:
         metadata = _coerce_dict(cycle.get("metadata"))
@@ -348,6 +349,8 @@ def summarize_hard_block_audit(scan_cycles: list[dict[str, Any]]) -> dict[str, A
             by_stage[str(key)] += int(value or 0)
         for key, value in _coerce_dict(audit.get("by_reason")).items():
             by_reason[str(key)] += int(value or 0)
+        for key, value in _coerce_dict(audit.get("by_reason_code")).items():
+            by_reason_code[str(key)] += int(value or 0)
 
     total_blocks = sum(by_reason.values())
     return {
@@ -355,6 +358,7 @@ def summarize_hard_block_audit(scan_cycles: list[dict[str, Any]]) -> dict[str, A
         "by_category": dict(by_category.most_common()),
         "by_stage": dict(by_stage.most_common()),
         "top_reasons": dict(by_reason.most_common(10)),
+        "top_reason_codes": dict(by_reason_code.most_common(10)),
     }
 
 

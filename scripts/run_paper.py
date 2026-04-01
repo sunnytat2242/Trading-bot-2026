@@ -98,6 +98,7 @@ _EARNINGS_CACHE_TTL = timedelta(hours=4)
 
 # Current monitor sleep interval in seconds — updated each loop based on open DTEs.
 _current_monitor_interval: int = 60
+_logged_db_only_open_trade_ids: set[int] = set()
 
 
 async def _ensure_db_ready(context: str) -> bool:
@@ -128,13 +129,15 @@ def _collect_db_only_open_trade_ids(
         if trade_id is None:
             continue
         trade_id = int(trade_id)
-        identity = getattr(item, "identity", None)
-        logger.warning(
-            "[reconcile] Ignoring db-only open trade for live management: trade_id=%s label=%s source=%s",
-            trade_id,
-            identity.label() if identity is not None else f"trade_id={trade_id}",
-            source,
-        )
+        if trade_id not in _logged_db_only_open_trade_ids:
+            identity = getattr(item, "identity", None)
+            logger.warning(
+                "[reconcile] Ignoring db-only open trade for live management: trade_id=%s label=%s source=%s",
+                trade_id,
+                identity.label() if identity is not None else f"trade_id={trade_id}",
+                source,
+            )
+            _logged_db_only_open_trade_ids.add(trade_id)
         trade_ids.add(trade_id)
     return trade_ids
 
@@ -768,11 +771,18 @@ async def _monitor_open_option_positions() -> None:
         runtime_report = await startup_reconciliation_service.reconcile_runtime_positions(
             broker_positions
         )
+        logged_db_only_before = len(_logged_db_only_open_trade_ids)
         ignored_db_only_trade_ids = _collect_db_only_open_trade_ids(
             runtime_report.items,
             source="runtime_reconciliation",
         )
-        if runtime_report.items or runtime_report.repair_actions_count:
+        new_db_only_warnings = len(_logged_db_only_open_trade_ids) - logged_db_only_before
+        non_db_only_items = [
+            item
+            for item in runtime_report.items
+            if getattr(item, "issue_type", None) != "db_only_open_trade"
+        ]
+        if non_db_only_items or runtime_report.repair_actions_count or new_db_only_warnings > 0:
             summary = runtime_report.summary()
             logger.warning(
                 "[monitor] Runtime reconciliation: matched=%s broker_only=%s db_only=%s "
@@ -1819,6 +1829,7 @@ async def _daily_reset_loop():
             if not await _ensure_db_ready("daily reset"):
                 await asyncio.sleep(3600)
                 continue
+            await regime_classifier.daily_reset()
             await kill_switch.daily_reset()
             await pdt_counter.daily_reset()
             await fill_tracker.daily_reset()

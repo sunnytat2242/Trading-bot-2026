@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -9,7 +9,11 @@ import pytest
 from core.models import Direction, OptionType, Regime, RiskState, Signal
 from engine.scan_cycle import _apply_whale_filter_to_macro_passed
 from strategy.portfolio_constructor import portfolio_constructor
-from strategy.whale_filter import evaluate_whale_filter
+from strategy.whale_filter import (
+    classify_market_tide_bias,
+    evaluate_primary_flow_signal,
+    evaluate_whale_filter,
+)
 
 
 def _make_signal(
@@ -57,6 +61,21 @@ def _valid_whale_data(**overrides) -> dict[str, object]:
     }
     data.update(overrides)
     return data
+
+
+def _primary_flow_row(**overrides) -> dict[str, object]:
+    row: dict[str, object] = {
+        "ticker": "AAPL",
+        "type": "call",
+        "side": "ask",
+        "total_premium": 1_250_000.0,
+        "volume": 2_000,
+        "open_interest": 1_000,
+        "expiry": "2026-04-17",
+        "strike": 190.0,
+    }
+    row.update(overrides)
+    return row
 
 
 def _macro_tuple(signal: Signal, enrichment: dict | None = None) -> tuple:
@@ -258,6 +277,72 @@ def test_whale_filter_adds_small_alignment_boost():
     assert result.reason == "flow_ok"
     assert result.score_adjust == 5
     assert result.trade_score > 0
+
+
+def test_primary_flow_signal_qualifies_strict_bullish_call():
+    result = evaluate_primary_flow_signal(
+        [_primary_flow_row()],
+        underlying_price=185.0,
+        current_date=date(2026, 3, 31),
+    )
+
+    assert result.qualifies is True
+    assert result.reason_code == "flow_primary_signal_created"
+    assert result.direction == "bullish"
+    assert result.option_type == OptionType.CALL
+    assert result.strong_premium is True
+    assert result.confidence > 0.0
+
+
+def test_primary_flow_signal_rejects_weak_flow():
+    result = evaluate_primary_flow_signal(
+        [_primary_flow_row(total_premium=250_000.0)],
+        underlying_price=185.0,
+        current_date=date(2026, 3, 31),
+    )
+
+    assert result.qualifies is False
+    assert result.reason_code == "flow_rejected_low_quality"
+
+
+def test_primary_flow_signal_fails_closed_on_missing_required_fields():
+    result = evaluate_primary_flow_signal(
+        [_primary_flow_row(expiry="")],
+        underlying_price=185.0,
+        current_date=date(2026, 3, 31),
+        flow_fail_closed_on_missing=True,
+    )
+
+    assert result.qualifies is False
+    assert result.reason_code == "flow_missing_data_blocked"
+
+
+def test_primary_flow_signal_blocks_conflicting_directions():
+    result = evaluate_primary_flow_signal(
+        [
+            _primary_flow_row(type="call", side="ask", total_premium=1_500_000.0),
+            _primary_flow_row(type="put", side="bid", total_premium=1_800_000.0, strike=180.0),
+        ],
+        underlying_price=185.0,
+        current_date=date(2026, 3, 31),
+        require_ask_side=False,
+    )
+
+    assert result.qualifies is False
+    assert result.reason_code == "flow_conflict_blocked"
+
+
+def test_market_tide_bias_is_context_only_and_supportive():
+    bias, reason = classify_market_tide_bias(
+        [
+            {"net_call_premium": 3_000_000.0, "net_put_premium": -500_000.0},
+            {"net_call_premium": 2_500_000.0, "net_put_premium": -250_000.0},
+        ],
+        option_type=OptionType.CALL,
+    )
+
+    assert bias > 0.0
+    assert reason == "market_tide_supportive"
 
 
 def test_whale_filter_uses_configurable_strong_flow_threshold():

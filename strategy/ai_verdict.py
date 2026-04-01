@@ -53,6 +53,7 @@ class AIVerdictResult:
     input_tokens: int = 0
     output_tokens: int = 0
     cost_usd: float = 0.0
+    parse_fallback: str = ""  # empty | verdict_regex | conviction_only
 
 
 # ---------------------------------------------------------------------------
@@ -411,6 +412,7 @@ def _parse_verdict_json(text: str) -> dict[str, Any]:
                 else ("neutral" if raw_v == "reduce_size" else "avoid"),
                 "reasoning": "JSON parse failed; verdict extracted from text.",
                 "key_risk": "Unparseable AI response — treat with caution.",
+                "parse_fallback": "verdict_regex",
             }
     conviction_match = re.search(r"conviction[\"':\s]+(\d{1,3})", text, re.IGNORECASE)
     if conviction_match:
@@ -421,6 +423,7 @@ def _parse_verdict_json(text: str) -> dict[str, Any]:
             "recommendation": "neutral",
             "reasoning": "JSON parse failed; conviction extracted from text.",
             "key_risk": "Unparseable AI response — treat with caution.",
+            "parse_fallback": "conviction_only",
         }
 
     # Complete failure
@@ -443,6 +446,8 @@ def is_ai_trade_approved(result: AIVerdictResult, min_conviction: int) -> bool:
         return True
     if _verdict == "reject":
         return False
+    if getattr(result, "parse_fallback", "") == "conviction_only":
+        return result.conviction >= min_conviction
     # Fallback: model did not return verdict field (old-style response)
     return result.conviction >= min_conviction and is_approving_recommendation(
         result.recommendation
@@ -637,6 +642,7 @@ class AIVerdict:
             input_tokens=input_tokens,
             output_tokens=output_tokens,
             cost_usd=cost,
+            parse_fallback=str(parsed.get("parse_fallback", "")),
         )
 
         if _needs_semantic_retry(trade_context, result):
@@ -680,6 +686,7 @@ class AIVerdict:
                     input_tokens=input_tokens + retry_input_tokens,
                     output_tokens=output_tokens + retry_output_tokens,
                     cost_usd=cost + retry_cost,
+                    parse_fallback=str(retry_parsed.get("parse_fallback", "")),
                 )
             except Exception as exc:
                 logger.warning(

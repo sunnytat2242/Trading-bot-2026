@@ -1272,6 +1272,7 @@ class OrderManager:
 
         right = "C" if signal.option_type == OptionType.CALL else "P"
         side = "buy" if signal.direction == Direction.LONG else "sell"
+        position_intent = "buy_to_open" if side == "buy" else "sell_to_open"
         entry_signal = replace(
             signal,
             strike=option_quote.strike,
@@ -1308,6 +1309,7 @@ class OrderManager:
                 side=side,
                 order_type=order_type,
                 limit_price=broker_limit_price,
+                position_intent=position_intent,
             )
             order_id = broker_order.order_id
 
@@ -1391,6 +1393,7 @@ class OrderManager:
                     side=side,
                     order_type="market",
                     limit_price=None,
+                    position_intent=position_intent,
                 )
                 retry_order_id = retry_order.order_id
 
@@ -1548,6 +1551,7 @@ class OrderManager:
 
             right = "C" if option_type in ("call", "C") else "P"
             side = "sell" if direction == "long" else "buy"
+            position_intent = "sell_to_close" if side == "sell" else "buy_to_close"
             exit_direction = Direction.SHORT if side == "sell" else Direction.LONG
             exit_mode = self._classify_option_exit_mode(reason=reason, is_partial=is_partial)
 
@@ -1704,6 +1708,7 @@ class OrderManager:
                     side=side,
                     order_type=plan.order_type,
                     limit_price=limit_price,
+                    position_intent=position_intent,
                 )
                 order_id = broker_order.order_id
                 order_ids.append(order_id)

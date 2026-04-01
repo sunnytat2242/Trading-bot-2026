@@ -14,21 +14,32 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import date, datetime, timezone
-from typing import Optional
+from datetime import UTC, date, datetime
 
 from ib_insync import (
-    IB, LimitOrder, MarketOrder, Option, ScannerSubscription,
-    Stock, Contract, ExecutionFilter,
+    LimitOrder,
+    MarketOrder,
+    Option,
+    ScannerSubscription,
+    Stock,
 )
 
-from data.brokers.base import (
-    BrokerBase, BrokerCapabilityError,
-    BrokerOrder, BrokerPosition, BrokerAccount, BrokerExecution,
-    BrokerBar, BrokerQuote, BrokerTradeTick, BrokerSnapshot,
-    ScannerResult, OptionContract, OptionSnapshot, PnLResult,
-)
 from config.settings import settings
+from data.brokers.base import (
+    BrokerAccount,
+    BrokerBar,
+    BrokerBase,
+    BrokerExecution,
+    BrokerOrder,
+    BrokerPosition,
+    BrokerQuote,
+    BrokerSnapshot,
+    BrokerTradeTick,
+    OptionContract,
+    OptionSnapshot,
+    PnLResult,
+    ScannerResult,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -45,6 +56,7 @@ class IBKRBroker(BrokerBase):
     def __init__(self):
         # Import here to avoid circular dependency at module load time
         from data.ibkr_connector import ibkr as _ibkr
+
         self._ibkr = _ibkr
 
     # ── Lifecycle ─────────────────────────────────────────────────────────────
@@ -67,7 +79,7 @@ class IBKRBroker(BrokerBase):
         qty: int,
         side: str,
         order_type: str = "market",
-        limit_price: Optional[float] = None,
+        limit_price: float | None = None,
         time_in_force: str = "day",
         **kwargs,
     ) -> BrokerOrder:
@@ -81,7 +93,7 @@ class IBKRBroker(BrokerBase):
             None, lambda: self._ibkr.ib.qualifyContracts(contract)
         )
 
-        action = side.upper()   # "BUY" | "SELL"
+        action = side.upper()  # "BUY" | "SELL"
         tif = time_in_force.upper()
 
         if order_type == "market":
@@ -116,18 +128,20 @@ class IBKRBroker(BrokerBase):
         orders = []
         for trade in self._ibkr.ib.openTrades():
             perm_id = trade.order.permId
-            orders.append(BrokerOrder(
-                order_id=str(perm_id or trade.order.orderId),
-                symbol=trade.contract.symbol,
-                side=trade.order.action.lower(),
-                qty=int(trade.order.totalQuantity),
-                order_type=trade.order.orderType.lower().replace(" ", ""),
-                status=trade.orderStatus.status.lower(),
-                filled_qty=int(trade.orderStatus.filled),
-                filled_avg_price=trade.orderStatus.avgFillPrice or 0.0,
-                limit_price=getattr(trade.order, "lmtPrice", None) or None,
-                raw={"trade": trade},
-            ))
+            orders.append(
+                BrokerOrder(
+                    order_id=str(perm_id or trade.order.orderId),
+                    symbol=trade.contract.symbol,
+                    side=trade.order.action.lower(),
+                    qty=int(trade.order.totalQuantity),
+                    order_type=trade.order.orderType.lower().replace(" ", ""),
+                    status=trade.orderStatus.status.lower(),
+                    filled_qty=int(trade.orderStatus.filled),
+                    filled_avg_price=trade.orderStatus.avgFillPrice or 0.0,
+                    limit_price=getattr(trade.order, "lmtPrice", None) or None,
+                    raw={"trade": trade},
+                )
+            )
         return orders
 
     async def cancel_order(self, order_id: str) -> bool:
@@ -162,16 +176,18 @@ class IBKRBroker(BrokerBase):
             market_value = mkt_price * abs(qty)
             plpc = (unrealized / (avg_cost * abs(qty))) if avg_cost and qty else 0.0
 
-            positions.append(BrokerPosition(
-                symbol=contract.symbol,
-                qty=qty,
-                avg_entry_price=avg_cost,
-                market_value=market_value,
-                unrealized_pl=unrealized,
-                unrealized_plpc=plpc,
-                asset_class="option" if contract.secType == "OPT" else "us_equity",
-                raw={"position": pos},
-            ))
+            positions.append(
+                BrokerPosition(
+                    symbol=contract.symbol,
+                    qty=qty,
+                    avg_entry_price=avg_cost,
+                    market_value=market_value,
+                    unrealized_pl=unrealized,
+                    unrealized_plpc=plpc,
+                    asset_class="option" if contract.secType == "OPT" else "us_equity",
+                    raw={"position": pos},
+                )
+            )
         return positions
 
     async def get_account(self) -> BrokerAccount:
@@ -182,7 +198,9 @@ class IBKRBroker(BrokerBase):
                 summary[av.tag] = float(av.value)
 
         return BrokerAccount(
-            account_id=self._ibkr.ib.managedAccounts()[0] if self._ibkr.ib.managedAccounts() else "",
+            account_id=self._ibkr.ib.managedAccounts()[0]
+            if self._ibkr.ib.managedAccounts()
+            else "",
             equity=summary.get("NetLiquidation", 0.0),
             cash=summary.get("TotalCashValue", 0.0),
             buying_power=summary.get("BuyingPower", 0.0),
@@ -193,7 +211,7 @@ class IBKRBroker(BrokerBase):
 
     async def get_executions(
         self,
-        since: Optional[datetime] = None,
+        since: datetime | None = None,
     ) -> list[BrokerExecution]:
         """ib.reqExecutions / ib.fills() → list[BrokerExecution]."""
         self._ibkr.ib.reqExecutions()
@@ -204,18 +222,21 @@ class IBKRBroker(BrokerBase):
             exec_time = fill.execution.time
             if since and exec_time < since:
                 continue
-            executions.append(BrokerExecution(
-                execution_id=str(fill.execution.execId),
-                order_id=str(fill.execution.orderId),
-                symbol=fill.contract.symbol,
-                side="buy" if fill.execution.side.upper() == "BOT" else "sell",
-                qty=int(fill.execution.shares),
-                price=float(fill.execution.price),
-                timestamp=exec_time if isinstance(exec_time, datetime)
-                          else datetime.fromisoformat(str(exec_time)),
-                realized_pnl=float(fill.commissionReport.realizedPNL or 0.0),
-                raw={"fill": fill},
-            ))
+            executions.append(
+                BrokerExecution(
+                    execution_id=str(fill.execution.execId),
+                    order_id=str(fill.execution.orderId),
+                    symbol=fill.contract.symbol,
+                    side="buy" if fill.execution.side.upper() == "BOT" else "sell",
+                    qty=int(fill.execution.shares),
+                    price=float(fill.execution.price),
+                    timestamp=exec_time
+                    if isinstance(exec_time, datetime)
+                    else datetime.fromisoformat(str(exec_time)),
+                    realized_pnl=float(fill.commissionReport.realizedPNL or 0.0),
+                    raw={"fill": fill},
+                )
+            )
         return executions
 
     # ── Market Data ───────────────────────────────────────────────────────────
@@ -250,8 +271,9 @@ class IBKRBroker(BrokerBase):
         return [
             BrokerBar(
                 symbol=symbol,
-                timestamp=b.date if isinstance(b.date, datetime)
-                          else datetime.combine(b.date, datetime.min.time(), tzinfo=timezone.utc),
+                timestamp=b.date
+                if isinstance(b.date, datetime)
+                else datetime.combine(b.date, datetime.min.time(), tzinfo=UTC),
                 open=b.open,
                 high=b.high,
                 low=b.low,
@@ -299,7 +321,7 @@ class IBKRBroker(BrokerBase):
             ticks = self._ibkr.ib.reqHistoricalTicks(
                 contract,
                 startDateTime="",
-                endDateTime=datetime.now(timezone.utc),
+                endDateTime=datetime.now(UTC),
                 numberOfTicks=limit,
                 whatToShow="TRADES",
                 useRth=True,
@@ -339,8 +361,7 @@ class IBKRBroker(BrokerBase):
                         bid=ticker.bid,
                         ask=ticker.ask,
                         volume=int(ticker.volume or 0),
-                        spread=(ticker.ask - ticker.bid)
-                               if ticker.ask and ticker.bid else None,
+                        spread=(ticker.ask - ticker.bid) if ticker.ask and ticker.bid else None,
                         source="ibkr",
                     )
                 self._ibkr.ib.cancelMktData(contract)
@@ -396,9 +417,9 @@ class IBKRBroker(BrokerBase):
     async def get_option_contracts(
         self,
         symbol: str,
-        expiry: Optional[date] = None,
-        right: Optional[str] = None,
-        strike_range: Optional[tuple[float, float]] = None,
+        expiry: date | None = None,
+        right: str | None = None,
+        strike_range: tuple[float, float] | None = None,
     ) -> list[OptionContract]:
         """
         ib.reqContractDetails(Option) → list[OptionContract].
@@ -416,15 +437,17 @@ class IBKRBroker(BrokerBase):
                     lo, hi = strike_range
                     if not (lo <= c.strike <= hi):
                         continue
-                contracts.append(OptionContract(
-                    underlying=symbol,
-                    contract_id=str(c.conId),
-                    expiry=datetime.strptime(c.lastTradeDateOrContractMonth, "%Y%m%d").date(),
-                    strike=float(c.strike),
-                    right=c.right,
-                    exchange=c.exchange,
-                    multiplier=int(c.multiplier or 100),
-                ))
+                contracts.append(
+                    OptionContract(
+                        underlying=symbol,
+                        contract_id=str(c.conId),
+                        expiry=datetime.strptime(c.lastTradeDateOrContractMonth, "%Y%m%d").date(),
+                        strike=float(c.strike),
+                        right=c.right,
+                        exchange=c.exchange,
+                        multiplier=int(c.multiplier or 100),
+                    )
+                )
             return contracts
         except Exception as e:
             logger.error(f"get_option_contracts IBKR error for {symbol}: {e}")
@@ -439,9 +462,7 @@ class IBKRBroker(BrokerBase):
         """
         stock = Stock(symbol, "SMART", "USD")
         try:
-            chains = self._ibkr.ib.reqSecDefOptParams(
-                stock.symbol, "", stock.secType, stock.conId
-            )
+            chains = self._ibkr.ib.reqSecDefOptParams(stock.symbol, "", stock.secType, stock.conId)
             if not chains:
                 return []
 
@@ -467,23 +488,30 @@ class IBKRBroker(BrokerBase):
                                 strike=strike,
                                 right=right,
                             )
-                            snapshots.append(OptionSnapshot(
-                                contract=opt_contract,
-                                last=ticker.last,
-                                bid=ticker.bid,
-                                ask=ticker.ask,
-                                volume=int(ticker.volume or 0),
-                                delta=getattr(ticker.modelGreeks, "delta", None)
-                                      if ticker.modelGreeks else None,
-                                gamma=getattr(ticker.modelGreeks, "gamma", None)
-                                      if ticker.modelGreeks else None,
-                                theta=getattr(ticker.modelGreeks, "theta", None)
-                                      if ticker.modelGreeks else None,
-                                vega=getattr(ticker.modelGreeks, "vega", None)
-                                     if ticker.modelGreeks else None,
-                                iv=getattr(ticker.modelGreeks, "impliedVol", None)
-                                   if ticker.modelGreeks else None,
-                            ))
+                            snapshots.append(
+                                OptionSnapshot(
+                                    contract=opt_contract,
+                                    last=ticker.last,
+                                    bid=ticker.bid,
+                                    ask=ticker.ask,
+                                    volume=int(ticker.volume or 0),
+                                    delta=getattr(ticker.modelGreeks, "delta", None)
+                                    if ticker.modelGreeks
+                                    else None,
+                                    gamma=getattr(ticker.modelGreeks, "gamma", None)
+                                    if ticker.modelGreeks
+                                    else None,
+                                    theta=getattr(ticker.modelGreeks, "theta", None)
+                                    if ticker.modelGreeks
+                                    else None,
+                                    vega=getattr(ticker.modelGreeks, "vega", None)
+                                    if ticker.modelGreeks
+                                    else None,
+                                    iv=getattr(ticker.modelGreeks, "impliedVol", None)
+                                    if ticker.modelGreeks
+                                    else None,
+                                )
+                            )
                             self._ibkr.ib.cancelMktData(opt)
                         except Exception:
                             pass
@@ -502,7 +530,8 @@ class IBKRBroker(BrokerBase):
         qty: int,
         side: str,
         order_type: str = "limit",
-        limit_price: Optional[float] = None,
+        limit_price: float | None = None,
+        position_intent: str | None = None,
     ) -> BrokerOrder:
         """
         ib.placeOrder(Option contract, LimitOrder/MarketOrder).
@@ -557,11 +586,12 @@ class IBKRBroker(BrokerBase):
             daily_realized_pnl=realized,
             daily_unrealized_pnl=unrealized,
             total_unrealized_pnl=unrealized,
-            timestamp=datetime.now(timezone.utc),
+            timestamp=datetime.now(UTC),
         )
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
+
 
 def _timeframe_to_duration(timeframe: str, start: datetime, end: datetime) -> str:
     """Convert timeframe + date range to an IBKR durationStr."""
