@@ -48,6 +48,16 @@ def _artifact_path(config: IndexReactionConfig | None = None) -> Path:
     return Path(cfg.snapshot_directory) / _ARTIFACT_FILENAME
 
 
+def index_flow_artifact_symbols(config: IndexReactionConfig | None = None) -> tuple[str, ...]:
+    cfg = config or settings.index_reaction
+    ordered: list[str] = []
+    for symbol in (*cfg.symbols, *cfg.spy_context_symbols):
+        normalized = str(symbol or "").strip().upper()
+        if normalized and normalized not in ordered:
+            ordered.append(normalized)
+    return tuple(ordered)
+
+
 def _lock_path(config: IndexReactionConfig | None = None) -> Path:
     return _artifact_path(config).with_suffix(".lock")
 
@@ -183,7 +193,7 @@ def persist_index_flow_records(
         return 0
 
     cfg = config or settings.index_reaction
-    allowed = {symbol.upper() for symbol in cfg.symbols}
+    allowed = set(index_flow_artifact_symbols(cfg))
     normalized_new = [
         record
         for record in records

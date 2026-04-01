@@ -174,6 +174,52 @@ async def test_runtime_builds_and_loads_snapshot_artifact(tmp_path: Path):
 
 
 @pytest.mark.asyncio
+async def test_runtime_builds_spy_snapshot_from_spx_context_rows(tmp_path: Path):
+    cfg = IndexReactionConfig(
+        symbols=("SPY",),
+        spy_context_symbols=("SPX",),
+        snapshot_directory=str(tmp_path),
+        min_flow_premium=5_000_000.0,
+    )
+    broker = AsyncMock()
+    broker.get_snapshots = AsyncMock(
+        return_value={
+            "SPY": BrokerSnapshot(symbol="SPY", last=510.0, bid=509.9, ask=510.1, volume=1_000_000)
+        }
+    )
+    uw_client = AsyncMock()
+    uw_client.get_market_tide = AsyncMock(return_value=[])
+    runtime = IndexReactionRuntime(
+        config=cfg,
+        broker=broker,
+        uw_client=uw_client,
+        shared_flow_hydrator=AsyncMock(return_value=0),
+    )
+    persist_index_flow_records(
+        [
+            {
+                "ticker": "SPX",
+                "type": "put",
+                "strike": 505.0,
+                "total_premium": 25_000_000.0,
+                "side": "ask",
+                "volume": 2200,
+                "open_interest": 800,
+                "expiration": "2026-04-04",
+                "created_at": "2026-03-31T08:15:00Z",
+            }
+        ],
+        config=cfg,
+    )
+
+    built = await runtime.build_and_persist_snapshots(now=datetime(2026, 3, 31, 13, 30, tzinfo=UTC))
+
+    assert "SPY" in built
+    assert built["SPY"].source_flow_count == 1
+    assert built["SPY"].bearish_flow_score > 0
+
+
+@pytest.mark.asyncio
 async def test_runtime_run_cycle_executes_dry_run_entry(tmp_path: Path):
     cfg = IndexReactionConfig(
         symbols=("SPY",),

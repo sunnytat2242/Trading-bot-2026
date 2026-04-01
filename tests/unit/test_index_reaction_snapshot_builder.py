@@ -147,3 +147,32 @@ def test_build_session_positioning_snapshot_filters_low_quality_rows():
     assert snapshot.source_rows_considered == 2
     assert snapshot.support_zones
     assert snapshot.pressure_score < 0
+
+
+def test_build_session_positioning_snapshot_can_use_spx_context_for_spy():
+    cfg = IndexReactionConfig(
+        min_flow_premium=5_000_000.0,
+        spy_context_symbols=("SPX",),
+    )
+    snapshot = build_session_positioning_snapshot(
+        symbol="SPY",
+        source_symbols=("SPY", "SPX"),
+        underlying_price=510.0,
+        flow_rows=[
+            _flow_row(
+                ticker="SPX",
+                option_type="put",
+                strike=505,
+                premium=20_000_000.0,
+                side="ask",
+                volume=2400,
+                open_interest=900,
+            ),
+        ],
+        as_of=datetime(2026, 3, 31, 13, 30, tzinfo=UTC),
+        config=cfg,
+    )
+
+    assert snapshot.source_flow_count == 1
+    assert snapshot.bearish_flow_score > 0
+    assert snapshot.support_zones

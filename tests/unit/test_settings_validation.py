@@ -339,6 +339,7 @@ class TestSettingsSingleton:
         assert config.enabled is False
         assert config.runtime_enabled is False
         assert config.symbols == ("SPY", "QQQ")
+        assert config.spy_context_symbols == ("SPX",)
         assert config.premarket_snapshot_times == ("08:00", "09:20")
         assert config.intraday_snapshot_times == ("11:00", "13:30")
         assert config.snapshot_ttl_hours >= 1

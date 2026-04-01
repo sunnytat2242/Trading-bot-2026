@@ -13,7 +13,7 @@ from app.process_bootstrap import configure_process_logging, install_process_gua
 from config.settings import settings
 from data.execution import execution_broker
 from engines.index_reaction.runtime import IndexReactionRuntime
-from services.uw_alert_artifact import summarize_index_flow_artifact
+from services.uw_alert_artifact import index_flow_artifact_symbols, summarize_index_flow_artifact
 
 logger = logging.getLogger(__name__)
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -35,6 +35,8 @@ def _build_status_payload() -> dict[str, object]:
             "runtime_enabled": settings.index_reaction.runtime_enabled,
             "dry_run": settings.index_reaction.dry_run,
             "symbols": list(settings.index_reaction.symbols),
+            "spy_context_symbols": list(settings.index_reaction.spy_context_symbols),
+            "artifact_symbols": list(index_flow_artifact_symbols(settings.index_reaction)),
             "premarket_snapshot_times": list(settings.index_reaction.premarket_snapshot_times),
             "gamma_provider": settings.index_reaction.gamma_provider,
             "gamma_snapshot_path": str(gamma_path) if gamma_path is not None else "",
@@ -42,7 +44,7 @@ def _build_status_payload() -> dict[str, object]:
         },
         "shared_uw_flow_artifact": summarize_index_flow_artifact(
             config=settings.index_reaction,
-            symbols=settings.index_reaction.symbols,
+            symbols=index_flow_artifact_symbols(settings.index_reaction),
         ),
     }
 
@@ -61,7 +63,8 @@ async def _run(args: argparse.Namespace) -> int:
         settings.index_reaction.gamma_provider,
         list(settings.index_reaction.premarket_snapshot_times),
         summarize_index_flow_artifact(
-            config=settings.index_reaction, symbols=settings.index_reaction.symbols
+            config=settings.index_reaction,
+            symbols=index_flow_artifact_symbols(settings.index_reaction),
         ),
     )
 

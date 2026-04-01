@@ -14,6 +14,7 @@ from services.unusual_whales_client import unusual_whales
 from services.uw_alert_artifact import (
     build_index_alert_record,
     build_index_flow_record,
+    index_flow_artifact_symbols,
     persist_index_flow_records,
 )
 from services.uw_normalization import filter_latest_relevant_uw_rows
@@ -687,7 +688,9 @@ class WhaleEngine:
 
         for ticker, ticker_rows in grouped_rows.items():
             category = "index" if ticker in index_targets else "watchlist"
-            if category == "index" and ticker in settings.index_reaction.symbols:
+            if category == "index" and ticker in index_flow_artifact_symbols(
+                settings.index_reaction
+            ):
                 artifact_records.extend(build_index_flow_record(row) for row in ticker_rows)
             representative = max(
                 ticker_rows,
@@ -778,7 +781,7 @@ class WhaleEngine:
         index_records = [
             build_index_flow_record(row)
             for row in filtered_rows
-            if extract_ticker(row) in settings.index_reaction.symbols
+            if extract_ticker(row) in index_flow_artifact_symbols(settings.index_reaction)
         ]
         if not index_records:
             return 0

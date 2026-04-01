@@ -34,7 +34,11 @@ from execution.models import ExecutionIntent
 from execution.service import execution_service
 from risk.position_sizer import calculate_position_size, max_premium_check
 from services.unusual_whales_client import unusual_whales
-from services.uw_alert_artifact import load_index_flow_records, summarize_index_flow_artifact
+from services.uw_alert_artifact import (
+    index_flow_artifact_symbols,
+    load_index_flow_records,
+    summarize_index_flow_artifact,
+)
 from services.uw_parsers import extract_ticker, resolve_strike, row_timestamp
 from strategy.options_policy import resolve_options_policy
 
@@ -205,6 +209,16 @@ class IndexReactionRuntime:
         end_minutes = end_hour * 60 + end_minute
         return start_minutes <= current_minutes <= end_minutes
 
+    def _flow_source_symbols(self, symbol: str) -> tuple[str, ...]:
+        normalized = symbol.upper()
+        ordered = [normalized]
+        if normalized == "SPY":
+            for context_symbol in self.config.spy_context_symbols:
+                candidate = str(context_symbol or "").strip().upper()
+                if candidate and candidate not in ordered:
+                    ordered.append(candidate)
+        return tuple(ordered)
+
     def _is_material_intraday_row(
         self,
         *,
@@ -282,7 +296,7 @@ class IndexReactionRuntime:
         newer_than = self._last_intraday_alert_at.get(symbol, positioning.created_at)
         records = load_index_flow_records(
             config=self.config,
-            symbols=(symbol,),
+            symbols=self._flow_source_symbols(symbol),
             newer_than=newer_than,
         )
         material_rows = [
@@ -296,6 +310,7 @@ class IndexReactionRuntime:
         overlay = build_session_positioning_snapshot(
             symbol=symbol,
             flow_rows=material_rows,
+            source_symbols=self._flow_source_symbols(symbol),
             underlying_price=price,
             market_tide_rows=None,
             as_of=now_utc,
@@ -377,7 +392,7 @@ class IndexReactionRuntime:
         newer_than = now_utc - timedelta(hours=self.config.snapshot_lookback_hours)
         flow_rows = load_index_flow_records(
             config=self.config,
-            symbols=self.symbols,
+            symbols=index_flow_artifact_symbols(self.config),
             newer_than=newer_than,
         )
         if not flow_rows:
@@ -385,10 +400,13 @@ class IndexReactionRuntime:
             if hydrated_rows:
                 flow_rows = load_index_flow_records(
                     config=self.config,
-                    symbols=self.symbols,
+                    symbols=index_flow_artifact_symbols(self.config),
                     newer_than=newer_than,
                 )
-        flow_summary = summarize_index_flow_artifact(config=self.config, symbols=self.symbols)
+        flow_summary = summarize_index_flow_artifact(
+            config=self.config,
+            symbols=index_flow_artifact_symbols(self.config),
+        )
         market_tide_raw = await self._uw_client.get_market_tide(interval_5m=True)
         market_tide_rows = market_tide_raw if isinstance(market_tide_raw, list) else []
         logger.info(
@@ -404,9 +422,10 @@ class IndexReactionRuntime:
         for row in flow_rows:
             if not isinstance(row, dict):
                 continue
-            symbol = extract_ticker(row)
-            if symbol in grouped:
-                grouped[symbol].append(row)
+            row_symbol = extract_ticker(row)
+            for target_symbol in self.symbols:
+                if row_symbol in self._flow_source_symbols(target_symbol):
+                    grouped[target_symbol].append(row)
 
         built: dict[str, SessionPositioningSnapshot] = {}
         for symbol in self.symbols:
@@ -417,6 +436,7 @@ class IndexReactionRuntime:
             built[symbol] = build_session_positioning_snapshot(
                 symbol=symbol,
                 flow_rows=grouped.get(symbol) or [],
+                source_symbols=self._flow_source_symbols(symbol),
                 underlying_price=price,
                 market_tide_rows=market_tide_rows,
                 as_of=now_utc,

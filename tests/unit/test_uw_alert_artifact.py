@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 from config.settings import IndexReactionConfig
 from services.uw_alert_artifact import (
     _artifact_path,
+    index_flow_artifact_symbols,
     load_index_alert_records,
     persist_index_alert_records,
 )
@@ -57,6 +58,43 @@ def test_persist_and_load_index_alert_records_dedupes_and_filters(tmp_path):
     assert written == 2
     assert len(loaded) == 1
     assert loaded[0]["ticker"] == "SPY"
+
+
+def test_index_flow_artifact_symbols_include_spy_context_symbols(tmp_path):
+    cfg = IndexReactionConfig(
+        symbols=("SPY", "QQQ"),
+        spy_context_symbols=("SPX",),
+        snapshot_directory=str(tmp_path),
+    )
+
+    assert index_flow_artifact_symbols(cfg) == ("SPY", "QQQ", "SPX")
+
+
+def test_persist_index_alert_records_keeps_spx_context_rows(tmp_path):
+    cfg = IndexReactionConfig(
+        symbols=("SPY", "QQQ"),
+        spy_context_symbols=("SPX",),
+        snapshot_directory=str(tmp_path),
+    )
+    written = persist_index_alert_records(
+        [
+            {
+                "id": "spx-1",
+                "ticker": "SPX",
+                "type": "put",
+                "strike": 5100,
+                "total_premium": 50_000_000.0,
+                "created_at": "2026-03-31T14:05:00Z",
+            }
+        ],
+        config=cfg,
+    )
+
+    loaded = load_index_alert_records(config=cfg, symbols=("SPX",))
+
+    assert written == 1
+    assert len(loaded) == 1
+    assert loaded[0]["ticker"] == "SPX"
 
 
 def test_persist_index_alert_records_uses_volume_in_fallback_key(tmp_path):

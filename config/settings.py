@@ -534,6 +534,7 @@ class IndexReactionConfig(BaseModel):
     enabled: bool = False
     runtime_enabled: bool = False
     symbols: tuple[str, ...] = ("SPY", "QQQ")
+    spy_context_symbols: tuple[str, ...] = ("SPX",)
     premarket_snapshot_times: tuple[str, ...] = ("08:00", "09:20")
     intraday_snapshot_times: tuple[str, ...] = ("11:00", "13:30")
     snapshot_lookback_hours: int = Field(default=18, ge=1, le=48)
@@ -584,6 +585,21 @@ class IndexReactionConfig(BaseModel):
             if symbol and symbol not in normalized:
                 normalized.append(symbol)
         return tuple(normalized) or ("SPY", "QQQ")
+
+    @field_validator("spy_context_symbols", mode="before")
+    @classmethod
+    def _normalize_spy_context_symbols(cls, value: Any) -> tuple[str, ...]:
+        if value is None:
+            return ("SPX",)
+        if value == "":
+            return ()
+        raw_values = [value] if isinstance(value, str) else list(value)
+        normalized: list[str] = []
+        for item in raw_values:
+            symbol = str(item or "").strip().upper()
+            if symbol and symbol not in normalized:
+                normalized.append(symbol)
+        return tuple(normalized)
 
     @field_validator("premarket_snapshot_times", mode="before")
     @classmethod

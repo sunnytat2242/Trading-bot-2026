@@ -166,6 +166,7 @@ def build_session_positioning_snapshot(
     *,
     symbol: str,
     flow_rows: list[dict[str, Any]] | None,
+    source_symbols: tuple[str, ...] | None = None,
     underlying_price: float,
     market_tide_rows: list[dict[str, Any]] | None = None,
     as_of: datetime | None = None,
@@ -173,6 +174,7 @@ def build_session_positioning_snapshot(
 ) -> SessionPositioningSnapshot:
     cfg = config or settings.index_reaction
     snapshot_time = as_of or datetime.now(UTC)
+    allowed_symbols = {item.upper() for item in (source_symbols or (symbol.upper(),))}
     symbol_rows: list[dict[str, Any]] = []
     normalized_rows: list[dict[str, Any]] = []
     scored_support: list[_ScoredFlow] = []
@@ -185,7 +187,7 @@ def build_session_positioning_snapshot(
         if not isinstance(row, dict):
             continue
         row_symbol = extract_ticker(row)
-        if row_symbol != symbol.upper():
+        if row_symbol not in allowed_symbols:
             continue
         symbol_rows.append(row)
 
