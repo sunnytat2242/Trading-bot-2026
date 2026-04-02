@@ -188,6 +188,34 @@ def test_premarket_only_flow_does_not_get_strong_usage_mode():
     assert context["usage_mode"] == "prep_context_only"
 
 
+def test_index_premarket_flow_keeps_full_weight_for_options_context():
+    render_time = datetime(2026, 3, 31, 12, 0, tzinfo=UTC)
+    context = build_uw_context_record(
+        symbol="SPY",
+        rows=[
+            _flow_row(
+                ticker="SPY",
+                created_at=datetime(2026, 3, 31, 11, 15, tzinfo=UTC),
+                option_type="call",
+                side="ask",
+                premium=1_800_000.0,
+                volume=2500,
+                open_interest=900,
+                strike=570.0,
+                all_opening_trades=True,
+            )
+        ],
+        render_time=render_time,
+    )
+
+    assert context is not None
+    assert context["index_macro_proxy"] is True
+    assert context["session_label"] == "premarket_only"
+    assert context["directional_confidence"] == "high"
+    assert context["usage_mode"] == "ranking_tiebreak_only"
+    assert context["uw_trust_tier"] in {"A", "B"}
+
+
 def test_repeated_regular_hours_ask_side_flow_scores_above_noisy_flow():
     render_time = datetime(2026, 3, 31, 20, 0, tzinfo=UTC)
     strong = build_uw_context_record(

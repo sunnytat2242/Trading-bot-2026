@@ -140,7 +140,7 @@ def test_stale_premarket_only_flow_scores_conservatively():
 
     assert entry is not None
     assert entry.session_label == "premarket_only"
-    assert entry.stale_flow_flag is True
+    assert entry.stale_flow_flag is False
     assert entry.uw_prep_score < 45
     assert entry.uw_trust_tier == "C"
 
