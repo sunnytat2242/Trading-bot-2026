@@ -68,8 +68,19 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+
+def _parse_allowed_chat_id(raw_value: object) -> int | None:
+    if raw_value in {None, ""}:
+        return None
+    try:
+        return int(str(raw_value).strip())
+    except (TypeError, ValueError):
+        logger.warning("Ignoring invalid TELEGRAM_CHAT_ID value for telegram bot import")
+        return None
+
+
 # Only respond to messages from our chat
-ALLOWED_CHAT_ID = int(settings.telegram.chat_id) if settings.telegram.chat_id else None
+ALLOWED_CHAT_ID = _parse_allowed_chat_id(settings.telegram.chat_id)
 
 
 # ================================================================
