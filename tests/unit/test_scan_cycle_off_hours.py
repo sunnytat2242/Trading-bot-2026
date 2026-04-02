@@ -2356,6 +2356,25 @@ async def test_scan_cycle_carries_freshness_and_htf_bias_into_size_penalties():
 
     original_regime = sc.regime_classifier._current_regime
 
+    def _make_htf_bias_rows(instrument_id: int) -> list[dict]:
+        start = datetime.now(UTC) - timedelta(days=252)
+        raw_rows: list[dict] = []
+        for index in range(252):
+            close = 60.0 + index * 0.2
+            raw_rows.append(
+                {
+                    "instrument_id": instrument_id,
+                    "bar_time": start + timedelta(days=index),
+                    "open": close - 1.0,
+                    "high": close + 1.0,
+                    "low": close - 2.0,
+                    "close": close,
+                    "volume": 1_000_000,
+                }
+            )
+        raw_rows.reverse()
+        return raw_rows
+
     async def classify_side_effect(*args, **kwargs):
         sc.regime_classifier._current_regime = Regime.TRENDING
         return Regime.TRENDING
@@ -2375,7 +2394,7 @@ async def test_scan_cycle_carries_freshness_and_htf_bias_into_size_penalties():
         if query == "SELECT ticker, gics_sector FROM instruments":
             return [{"ticker": "PFE", "gics_sector": "Health Care"}]
         if "SELECT * FROM bars WHERE instrument_id = $1 AND timeframe = '1d'" in query:
-            return _make_bar_rows(args[0], 252)
+            return _make_htf_bias_rows(args[0])
         raise AssertionError(f"Unexpected query: {query}")
 
     logger = Mock()
