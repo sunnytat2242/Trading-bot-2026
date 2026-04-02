@@ -60,6 +60,19 @@ def _temporary_option_ev_overrides(**overrides):
             setattr(settings.option_ev, key, value)
 
 
+@contextmanager
+def _temporary_external_flow_disabled():
+    original_uw_enabled = settings.unusual_whales.enabled
+    original_whale_engine_enabled = settings.whale_engine.enabled
+    settings.unusual_whales.enabled = False
+    settings.whale_engine.enabled = False
+    try:
+        yield
+    finally:
+        settings.unusual_whales.enabled = original_uw_enabled
+        settings.whale_engine.enabled = original_whale_engine_enabled
+
+
 def _make_bar_rows(instrument_id: int, count: int) -> list[dict]:
     start = datetime.now(UTC) - timedelta(days=count)
     rows: list[dict] = []
@@ -1985,6 +1998,7 @@ async def test_scan_cycle_normalized_option_precheck_passes_before_exact_size_re
             stack.enter_context(
                 _temporary_trade_settings(trade_mode="options", options_mode="aggressive")
             )
+            stack.enter_context(_temporary_external_flow_disabled())
             stack.enter_context(_temporary_risk_overrides(max_abs_ticker_net_delta_shares=100))
             stack.enter_context(
                 patch.object(
@@ -2058,6 +2072,21 @@ async def test_scan_cycle_normalized_option_precheck_passes_before_exact_size_re
                     "check",
                     AsyncMock(
                         return_value=SimpleNamespace(allowed=True, reason="", size_multiplier=1.0)
+                    ),
+                )
+            )
+            stack.enter_context(
+                patch.object(
+                    sc.ai_verdict,
+                    "evaluate",
+                    AsyncMock(
+                        return_value=SimpleNamespace(
+                            conviction=72,
+                            recommendation="buy",
+                            cost_usd=0.001,
+                            reasoning="trend confirmed",
+                            key_risk="none",
+                        )
                     ),
                 )
             )
@@ -2388,6 +2417,7 @@ async def test_scan_cycle_carries_freshness_and_htf_bias_into_size_penalties():
             stack.enter_context(
                 _temporary_trade_settings(trade_mode="options", options_mode="aggressive")
             )
+            stack.enter_context(_temporary_external_flow_disabled())
             stack.enter_context(
                 patch.object(
                     sc.market_data_provider,
