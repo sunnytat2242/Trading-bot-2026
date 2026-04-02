@@ -33,14 +33,21 @@ def _candidate_reference_zone(
 
 
 def _volume_ratio(
-    bars: list[BrokerBar], *, confirmation_bars: int, volume_lookback_bars: int
+    bars: list[BrokerBar],
+    *,
+    confirmation_bars: int,
+    volume_lookback_bars: int,
+    volume_recent_bars: int,
 ) -> float:
     if len(bars) < confirmation_bars + 1:
         return 0.0
     ordered = sorted(bars, key=lambda bar: bar.timestamp)
     sample = ordered[-max(volume_lookback_bars, confirmation_bars + 1) :]
-    recent = sample[-confirmation_bars:]
-    prior = sample[:-confirmation_bars]
+    recent_count = min(max(volume_recent_bars, confirmation_bars), len(sample) - 1)
+    recent = sample[-recent_count:]
+    prior = sample[:-recent_count]
+    if len(prior) < 1:
+        return 0.0
     recent_avg = mean(float(bar.volume or 0) for bar in recent)
     prior_avg = mean(float(bar.volume or 0) for bar in prior) if prior else recent_avg
     if prior_avg <= 0:
@@ -75,29 +82,48 @@ def evaluate_index_entry_trigger(
     recent_bars: list[BrokerBar],
     config: IndexReactionConfig | None = None,
 ) -> IndexEntryDecision | None:
+    decision, _ = explain_index_entry_trigger(
+        positioning=positioning,
+        gamma=gamma,
+        snapshot=snapshot,
+        recent_bars=recent_bars,
+        config=config,
+    )
+    return decision
+
+
+def explain_index_entry_trigger(
+    *,
+    positioning: SessionPositioningSnapshot,
+    gamma: GammaRegimeSnapshot | None,
+    snapshot: BrokerSnapshot,
+    recent_bars: list[BrokerBar],
+    config: IndexReactionConfig | None = None,
+) -> tuple[IndexEntryDecision | None, list[str]]:
     cfg = config or settings.index_reaction
     price = float(snapshot.last or 0.0)
     if price <= 0:
-        return None
+        return None, ["invalid_price"]
     current_time = (
         getattr(snapshot, "timestamp", None)
         or (max((bar.timestamp for bar in recent_bars), default=None))
         or datetime.now(UTC)
     )
     if positioning.valid_until <= current_time:
-        return None
+        return None, ["snapshot_expired"]
     if gamma is None and not cfg.allow_trading_without_gamma:
-        return None
+        return None, ["gamma_missing"]
     if gamma is not None and gamma.regime != "trend":
-        return None
+        return None, [f"gamma_regime={gamma.regime}"]
 
     volume_ratio = _volume_ratio(
         recent_bars,
         confirmation_bars=cfg.confirmation_bars,
         volume_lookback_bars=cfg.volume_lookback_bars,
+        volume_recent_bars=cfg.volume_recent_bars,
     )
     if volume_ratio < cfg.volume_confirm_multiple:
-        return None
+        return None, [f"volume_ratio={volume_ratio:.2f}x<{cfg.volume_confirm_multiple:.2f}x"]
 
     bullish_zone = _candidate_reference_zone(
         positioning.resistance_zones, price=price, direction="up"
@@ -106,19 +132,31 @@ def evaluate_index_entry_trigger(
         positioning.support_zones, price=price, direction="down"
     )
     candidates: list[IndexEntryDecision] = []
+    reasons: list[str] = []
 
-    if bullish_zone is not None and positioning.state in {"bullish_pressure", "compression"}:
+    if bullish_zone is None:
+        reasons.append("no_resistance_zone")
+    elif positioning.state not in {"bullish_pressure", "compression"}:
+        reasons.append(f"bullish_state_ineligible={positioning.state}")
+    else:
         breakout_distance = max(price - bullish_zone.level, 0.0) / max(bullish_zone.level, 0.01)
-        if (
-            breakout_distance <= cfg.breakout_max_distance_pct
-            and breakout_distance <= cfg.late_entry_block_pct
-            and _momentum_confirm(
-                recent_bars,
-                confirmation_bars=cfg.confirmation_bars,
-                reference_level=bullish_zone.level,
-                direction="up",
+        momentum_up = _momentum_confirm(
+            recent_bars,
+            confirmation_bars=cfg.confirmation_bars,
+            reference_level=bullish_zone.level,
+            direction="up",
+        )
+        if breakout_distance > cfg.breakout_max_distance_pct:
+            reasons.append(
+                f"bullish_breakout_distance={breakout_distance:.2%}>{cfg.breakout_max_distance_pct:.2%}"
             )
-        ):
+        elif breakout_distance > cfg.late_entry_block_pct:
+            reasons.append(
+                f"bullish_late_entry={breakout_distance:.2%}>{cfg.late_entry_block_pct:.2%}"
+            )
+        elif not momentum_up:
+            reasons.append(f"bullish_momentum_unconfirmed@{bullish_zone.level:.2f}")
+        else:
             candidates.append(
                 IndexEntryDecision(
                     symbol=positioning.symbol,
@@ -142,18 +180,29 @@ def evaluate_index_entry_trigger(
                 )
             )
 
-    if bearish_zone is not None and positioning.state in {"bearish_pressure", "compression"}:
+    if bearish_zone is None:
+        reasons.append("no_support_zone")
+    elif positioning.state not in {"bearish_pressure", "compression"}:
+        reasons.append(f"bearish_state_ineligible={positioning.state}")
+    else:
         breakdown_distance = max(bearish_zone.level - price, 0.0) / max(bearish_zone.level, 0.01)
-        if (
-            breakdown_distance <= cfg.breakout_max_distance_pct
-            and breakdown_distance <= cfg.late_entry_block_pct
-            and _momentum_confirm(
-                recent_bars,
-                confirmation_bars=cfg.confirmation_bars,
-                reference_level=bearish_zone.level,
-                direction="down",
+        momentum_down = _momentum_confirm(
+            recent_bars,
+            confirmation_bars=cfg.confirmation_bars,
+            reference_level=bearish_zone.level,
+            direction="down",
+        )
+        if breakdown_distance > cfg.breakout_max_distance_pct:
+            reasons.append(
+                f"bearish_breakdown_distance={breakdown_distance:.2%}>{cfg.breakout_max_distance_pct:.2%}"
             )
-        ):
+        elif breakdown_distance > cfg.late_entry_block_pct:
+            reasons.append(
+                f"bearish_late_entry={breakdown_distance:.2%}>{cfg.late_entry_block_pct:.2%}"
+            )
+        elif not momentum_down:
+            reasons.append(f"bearish_momentum_unconfirmed@{bearish_zone.level:.2f}")
+        else:
             candidates.append(
                 IndexEntryDecision(
                     symbol=positioning.symbol,
@@ -178,5 +227,5 @@ def evaluate_index_entry_trigger(
             )
 
     if not candidates:
-        return None
-    return max(candidates, key=lambda item: item.confidence)
+        return None, reasons
+    return max(candidates, key=lambda item: item.confidence), reasons

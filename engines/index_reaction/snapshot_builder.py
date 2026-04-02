@@ -195,6 +195,9 @@ def build_session_positioning_snapshot(
     bullish_score = 0.0
     bearish_score = 0.0
     expiration_profile: Counter[str] = Counter()
+    bias_counts: Counter[str] = Counter()
+    directional_confidence_counts: Counter[str] = Counter()
+    likely_closing_count = 0
 
     for row in flow_rows or []:
         if not isinstance(row, dict):
@@ -229,10 +232,16 @@ def build_session_positioning_snapshot(
             continue
 
         bias = str(normalized.get("bullish_bearish_bias") or "mixed")
+        directional_confidence = str(normalized.get("directional_confidence") or "")
         kind = "support" if strike <= underlying_price else "resistance"
         dte_bucket = _resolve_expiration_bucket(row, as_of=snapshot_time)
         expiration_profile[dte_bucket] += 1
         normalized_rows.append(normalized)
+        bias_counts[bias] += 1
+        if directional_confidence:
+            directional_confidence_counts[directional_confidence] += 1
+        if bool(normalized.get("likely_closing_flow")):
+            likely_closing_count += 1
 
         scored = _ScoredFlow(
             strike=strike,
@@ -298,5 +307,10 @@ def build_session_positioning_snapshot(
         expiration_profile=dict(expiration_profile),
         source_flow_count=len(normalized_rows),
         source_rows_considered=len(symbol_rows),
+        bullish_flow_count=int(bias_counts.get("bullish", 0)),
+        bearish_flow_count=int(bias_counts.get("bearish", 0)),
+        mixed_flow_count=int(bias_counts.get("mixed", 0)),
+        context_only_flow_count=int(directional_confidence_counts.get("context_only", 0)),
+        likely_closing_flow_count=int(likely_closing_count),
         invalidation_reason="snapshot expires or zones materially change",
     )

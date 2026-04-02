@@ -7,8 +7,8 @@
 
     <key>ProgramArguments</key>
     <array>
-        <string>/Users/sirichaparala/Desktop/Trading-bot-2026/.venv/bin/python3</string>
-        <string>/Users/sirichaparala/Desktop/Trading-bot-2026/scripts/run_index_reaction.py</string>
+        <string>/bin/bash</string>
+        <string>/Users/sirichaparala/Desktop/Trading-bot-2026/scripts/run_index_reaction_launchd.sh</string>
     </array>
 
     <key>WorkingDirectory</key>

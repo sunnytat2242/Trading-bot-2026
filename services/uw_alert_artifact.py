@@ -12,7 +12,6 @@ from services.uw_parsers import extract_ticker
 from services.uw_parsers import row_timestamp as _row_timestamp
 
 _ARTIFACT_FILENAME = "uw_index_trade_alerts.json"
-_MAX_RECORDS = 100
 _ALERT_ROW_KEYS = (
     "id",
     "ticker",
@@ -169,7 +168,13 @@ def summarize_index_flow_artifact(
         per_symbol[ticker] = per_symbol.get(ticker, 0) + 1
         timestamp = _row_timestamp(record)
         if timestamp is not None:
-            latest_by_symbol[ticker] = timestamp.isoformat()
+            current_latest = latest_by_symbol.get(ticker)
+            if current_latest:
+                current_latest_dt = datetime.fromisoformat(current_latest)
+            else:
+                current_latest_dt = None
+            if current_latest_dt is None or timestamp > current_latest_dt:
+                latest_by_symbol[ticker] = timestamp.isoformat()
             if latest_timestamp is None or timestamp > latest_timestamp:
                 latest_timestamp = timestamp
 
@@ -226,11 +231,38 @@ def persist_index_flow_records(
                 deduped.values(),
                 key=lambda row: _row_timestamp(row) or datetime.min.replace(tzinfo=UTC),
                 reverse=True,
-            )[:_MAX_RECORDS]
+            )
+            kept: list[dict[str, Any]] = []
+            keep_keys: set[str] = set()
+            min_per_symbol = max(int(cfg.artifact_min_records_per_symbol), 1)
+            max_total = max(int(cfg.artifact_max_total_records), min_per_symbol)
+            grouped_by_symbol: dict[str, list[dict[str, Any]]] = {}
+            for record in ordered:
+                grouped_by_symbol.setdefault(extract_ticker(record), []).append(record)
+            for ticker in allowed:
+                for record in grouped_by_symbol.get(ticker, [])[:min_per_symbol]:
+                    key = _record_key(record)
+                    if key in keep_keys:
+                        continue
+                    kept.append(record)
+                    keep_keys.add(key)
+            if len(kept) < max_total:
+                for record in ordered:
+                    key = _record_key(record)
+                    if key in keep_keys:
+                        continue
+                    kept.append(record)
+                    keep_keys.add(key)
+                    if len(kept) >= max_total:
+                        break
+            kept.sort(
+                key=lambda row: _row_timestamp(row) or datetime.min.replace(tzinfo=UTC),
+                reverse=True,
+            )
 
             payload = {
                 "updated_at": (now or datetime.now(UTC)).isoformat(),
-                "records": ordered,
+                "records": kept,
             }
             temp_path = path.with_name(f".{path.name}.{os.getpid()}.tmp")
             temp_path.write_text(

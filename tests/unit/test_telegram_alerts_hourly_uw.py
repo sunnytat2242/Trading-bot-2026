@@ -8,10 +8,11 @@ import pytest
 
 from config.settings import settings
 from monitoring.telegram_alerts import TelegramAlerter
+from services.uw_alert_artifact import load_index_alert_records
 
 
 @pytest.mark.asyncio
-async def test_send_uw_hourly_flow_digest_filters_and_formats(monkeypatch):
+async def test_send_uw_hourly_flow_digest_filters_and_formats(monkeypatch, tmp_path):
     alerter = TelegramAlerter()
     alerter._enabled = True
     alerter._chat_id = "test_chat"
@@ -24,6 +25,7 @@ async def test_send_uw_hourly_flow_digest_filters_and_formats(monkeypatch):
     monkeypatch.setattr(settings.whale_engine, "alert_max_age_minutes", 60.0)
     monkeypatch.setattr(settings.unusual_whales, "enabled", True)
     monkeypatch.setattr(settings.unusual_whales, "api_key", "uw-test-key")
+    monkeypatch.setattr(settings.index_reaction, "snapshot_directory", str(tmp_path))
     now_utc = datetime.now(UTC)
 
     monkeypatch.setattr(
@@ -102,6 +104,57 @@ async def test_send_uw_hourly_flow_digest_filters_and_formats(monkeypatch):
     assert "Reason:" in message
     assert "Caution:" in message
     assert alert_type.startswith("uw_hourly_flow_")
+
+
+@pytest.mark.asyncio
+async def test_send_uw_hourly_flow_digest_persists_spxw_records(monkeypatch, tmp_path):
+    alerter = TelegramAlerter()
+    alerter._enabled = True
+    alerter._chat_id = "test_chat"
+    alerter._bot = object()
+
+    monkeypatch.setattr(settings.whale_engine, "hourly_telegram_alerts_enabled", True)
+    monkeypatch.setattr(settings.whale_engine, "hourly_telegram_interval_sec", 3600)
+    monkeypatch.setattr(settings.whale_engine, "hourly_telegram_min_total_premium", 10_000_000.0)
+    monkeypatch.setattr(settings.whale_engine, "hourly_telegram_max_alerts", 2)
+    monkeypatch.setattr(settings.whale_engine, "alert_max_age_minutes", 60.0)
+    monkeypatch.setattr(settings.unusual_whales, "enabled", True)
+    monkeypatch.setattr(settings.unusual_whales, "api_key", "uw-test-key")
+    monkeypatch.setattr(settings.index_reaction, "snapshot_directory", str(tmp_path))
+    monkeypatch.setattr(settings.index_reaction, "spy_context_symbols", ("SPX", "SPXW"))
+    now_utc = datetime.now(UTC)
+
+    monkeypatch.setattr(
+        "monitoring.telegram_alerts.unusual_whales.get_flow_alerts",
+        AsyncMock(
+            return_value=[
+                {
+                    "id": "uw-spxw-persist",
+                    "ticker": "SPXW",
+                    "type": "put",
+                    "expiry": "2026-04-30",
+                    "strike": "6400",
+                    "total_premium": "34500000",
+                    "side": "mid",
+                    "volume": 3635,
+                    "open_interest": 7249,
+                    "volume_oi_ratio": "0.50",
+                    "created_at": (now_utc - timedelta(minutes=8))
+                    .isoformat()
+                    .replace("+00:00", "Z"),
+                }
+            ]
+        ),
+    )
+    send_mock = AsyncMock(return_value=True)
+    monkeypatch.setattr(alerter, "send_message", send_mock)
+
+    sent = await alerter._send_uw_hourly_flow_digest()
+    stored = load_index_alert_records(config=settings.index_reaction, symbols=("SPXW",))
+
+    assert sent is True
+    assert len(stored) == 1
+    assert stored[0]["ticker"] == "SPXW"
 
 
 @pytest.mark.asyncio

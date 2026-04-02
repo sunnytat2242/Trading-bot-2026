@@ -71,6 +71,7 @@ async def _run_uw_primary_cycle(
     enable_override: bool,
     flow_rows: list[dict] | None,
     freshness_result: tuple[bool, str, dict],
+    recovery_breakout_result: tuple[bool, str, dict] = (False, "", {}),
     ai_conviction: int,
     expected_reason: str,
     expected_trades_allocated: int,
@@ -237,6 +238,12 @@ async def _run_uw_primary_cycle(
                 patch(
                     "engine.scan_cycle._apply_freshness_live_data_overrides",
                     AsyncMock(side_effect=lambda ticker, snap, **kwargs: snap),
+                )
+            )
+            stack.enter_context(
+                patch(
+                    "engine.scan_cycle._evaluate_intraday_recovery_breakout",
+                    AsyncMock(return_value=recovery_breakout_result),
                 )
             )
             stack.enter_context(
@@ -1139,6 +1146,65 @@ async def test_uw_recovery_probe_requires_continuation_confirmation():
 
     blocked.mock_signal_gate.assert_not_awaited()
     blocked.mock_ai_evaluate.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_uw_recovery_probe_can_use_intraday_recovery_breakout_confirmation():
+    flow_rows = [
+        {
+            "ticker": "PFE",
+            "type": "call",
+            "side": "ask",
+            "total_premium": 1_500_000.0,
+            "volume": 2_500,
+            "open_interest": 1_000,
+            "expiry": _uw_test_expiry(),
+            "strike": 121.0,
+        }
+    ]
+    freshness_meta = {
+        "intraday_chg": 0.002,
+        "break_distance_pct": -0.08,
+        "live_break_distance_pct": -0.07,
+        "volume_ratio": 1.1,
+    }
+
+    allowed = await _run_uw_primary_cycle(
+        enable_primary=True,
+        enable_override=False,
+        flow_rows=flow_rows,
+        freshness_result=(False, "late_after_breakout", freshness_meta),
+        recovery_breakout_result=(
+            True,
+            "prior-day high + VWAP recovery breakout confirmed",
+            {
+                "recovery_breakout_confirmed": True,
+                "recovery_breakout_reason": "prior_day_high_vwap_reclaim",
+                "recovery_breakout_prior_day_level": 120.5,
+                "recovery_breakout_vwap": 119.8,
+                "recovery_breakout_bar_volume_ratio": 1.3,
+                "recovery_breakout_bar_close_fraction": 0.8,
+            },
+        ),
+        ai_conviction=72,
+        expected_reason="Execution disabled in off-hours test mode.",
+        expected_trades_allocated=1,
+        stage2_result=(False, ["not bullish"]),
+        stage4_result=(False, ["not bearish"]),
+        extra_setting_overrides={
+            "uw__enable_recovery_probe_override": True,
+            "uw__recovery_probe_min_confidence": 0.80,
+            "uw__recovery_probe_size_multiplier": 0.33,
+            "regime__enable_recovery_regime": True,
+        },
+    )
+
+    allowed.mock_signal_gate.assert_awaited_once()
+    gated_signal = allowed.mock_signal_gate.await_args.args[0]
+    assert gated_signal.fingerprint["flow_primary_override_used"] == "minervini+freshness"
+    assert gated_signal.fingerprint["recovery_probe_active"] is True
+    assert gated_signal.fingerprint["recovery_breakout_confirmed"] is True
+    assert gated_signal.fingerprint["recovery_breakout_reason"] == "prior_day_high_vwap_reclaim"
 
 
 @pytest.mark.asyncio

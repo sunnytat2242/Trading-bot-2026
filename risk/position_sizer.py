@@ -53,6 +53,9 @@ class PositionSizeResult:
     confirmation_multiplier: float = 1.0  # 0.5/0.75 based on bars_since_event
     session_regime_multiplier: float = 1.0  # intraday session regime overlay
     reason: str | None = None  # set when contracts=0
+    minimum_contract_floor_used: bool = (
+        False  # True when a 1-contract floor prevents a zero-size skip
+    )
     streak_was_applied: bool = False  # True only when drawdown_multiplier >= 1.0 (streak is used);
     # False when drawdown is active (<1.0) or trading is paused (<=0) — in those cases
     # streak_multiplier stores the input value but contributed nothing to contract count.
@@ -73,6 +76,7 @@ def calculate_position_size(
     vix_multiplier: float = 1.0,
     confirmation_multiplier: float = 1.0,
     session_regime_multiplier: float = 1.0,
+    allow_minimum_one_contract: bool = False,
 ) -> PositionSizeResult:
     """
     Calculate number of option contracts for a trade.
@@ -164,7 +168,16 @@ def calculate_position_size(
     combined *= session_regime_multiplier
 
     # Apply multiplier and floor
+    floor_used = False
     final_contracts = max(0, math.floor(raw_contracts * combined))
+    if (
+        final_contracts == 0
+        and allow_minimum_one_contract
+        and combined > 0
+        and raw_contracts >= 1.0
+    ):
+        final_contracts = 1
+        floor_used = True
 
     total_risk = final_contracts * risk_per_contract
 
@@ -181,10 +194,13 @@ def calculate_position_size(
         vix_multiplier=vix_multiplier,
         confirmation_multiplier=confirmation_multiplier,
         session_regime_multiplier=session_regime_multiplier,
+        minimum_contract_floor_used=floor_used,
         streak_was_applied=streak_applied,
     )
 
-    if final_contracts == 0 and combined > 0:
+    if floor_used:
+        result.reason = "minimum 1-contract floor applied after cascade penalties"
+    elif final_contracts == 0 and combined > 0:
         result.reason = "risk_budget too small for 1 contract at this stop width"
     elif final_contracts == 0:
         result.reason = f"trading restricted (combined_multiplier={combined})"

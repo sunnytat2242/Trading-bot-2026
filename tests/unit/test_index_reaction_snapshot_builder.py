@@ -111,6 +111,8 @@ def test_build_session_positioning_snapshot_detects_compression():
     assert snapshot.support_zones
     assert snapshot.resistance_zones
     assert snapshot.source_flow_count == 2
+    assert snapshot.bullish_flow_count == 1
+    assert snapshot.bearish_flow_count == 1
 
 
 def test_build_session_positioning_snapshot_filters_low_quality_rows():
@@ -152,7 +154,7 @@ def test_build_session_positioning_snapshot_filters_low_quality_rows():
 def test_build_session_positioning_snapshot_can_use_spx_context_for_spy():
     cfg = IndexReactionConfig(
         min_flow_premium=5_000_000.0,
-        spy_context_symbols=("SPX",),
+        spy_context_symbols=("SPX", "SPXW"),
     )
     snapshot = build_session_positioning_snapshot(
         symbol="SPY",
@@ -175,6 +177,72 @@ def test_build_session_positioning_snapshot_can_use_spx_context_for_spy():
 
     assert snapshot.source_flow_count == 1
     assert snapshot.bearish_flow_score > 0
+    assert snapshot.bearish_flow_count == 1
+    assert snapshot.context_only_flow_count == 1
     assert snapshot.support_zones
     assert any(abs(zone.level - 505.0) < 0.25 for zone in snapshot.support_zones)
     assert all(zone.level < 1000 for zone in snapshot.support_zones)
+
+
+def test_build_session_positioning_snapshot_can_use_spxw_context_for_spy():
+    cfg = IndexReactionConfig(
+        min_flow_premium=5_000_000.0,
+        spy_context_symbols=("SPX", "SPXW"),
+    )
+    snapshot = build_session_positioning_snapshot(
+        symbol="SPY",
+        source_symbols=("SPY", "SPXW"),
+        underlying_price=640.0,
+        flow_rows=[
+            _flow_row(
+                ticker="SPXW",
+                option_type="put",
+                strike=6400,
+                premium=34_500_000.0,
+                side="ask",
+                volume=3635,
+                open_interest=7249,
+            ),
+        ],
+        as_of=datetime(2026, 4, 1, 14, 45, tzinfo=UTC),
+        config=cfg,
+    )
+
+    assert snapshot.source_flow_count == 1
+    assert snapshot.bearish_flow_score > 0
+    assert snapshot.bearish_flow_count == 1
+    assert snapshot.support_zones
+    assert any(abs(zone.level - 640.0) < 0.25 for zone in snapshot.support_zones)
+
+
+def test_build_session_positioning_snapshot_tracks_neutral_context_counts():
+    cfg = IndexReactionConfig(
+        min_flow_premium=3_000_000.0,
+        spy_context_symbols=("SPX", "SPXW"),
+    )
+    snapshot = build_session_positioning_snapshot(
+        symbol="SPY",
+        source_symbols=("SPY", "SPX"),
+        underlying_price=655.0,
+        flow_rows=[
+            {
+                "ticker": "SPX",
+                "type": "put",
+                "strike": 6610,
+                "total_premium": 3_570_000.0,
+                "total_ask_side_prem": 0.0,
+                "total_bid_side_prem": 0.0,
+                "created_at": "2026-04-01T18:43:27Z",
+                "volume": 1893,
+                "open_interest": 3342,
+                "all_opening_trades": False,
+            }
+        ],
+        as_of=datetime(2026, 4, 1, 19, 0, tzinfo=UTC),
+        config=cfg,
+    )
+
+    assert snapshot.state == "neutral"
+    assert snapshot.mixed_flow_count == 1
+    assert snapshot.context_only_flow_count == 1
+    assert snapshot.likely_closing_flow_count == 1

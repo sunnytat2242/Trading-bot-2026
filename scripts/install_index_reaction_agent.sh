@@ -7,6 +7,7 @@ PLIST_NAME="com.tradingbot.indexreaction"
 PLIST_SRC="$PROJECT_DIR/$PLIST_NAME.plist"
 PLIST_DEST="$HOME/Library/LaunchAgents/$PLIST_NAME.plist"
 LOG_DIR="$PROJECT_DIR/logs"
+WRAPPER_SRC="$PROJECT_DIR/scripts/run_index_reaction_launchd.sh"
 
 GREEN='\033[0;32m'
 RED='\033[0;31m'
@@ -26,6 +27,11 @@ install() {
         echo -e "${RED}Error: $PLIST_SRC not found${NC}"
         exit 1
     fi
+    if [ ! -f "$WRAPPER_SRC" ]; then
+        echo -e "${RED}Error: $WRAPPER_SRC not found${NC}"
+        exit 1
+    fi
+    chmod +x "$WRAPPER_SRC"
 
     cp "$PLIST_SRC" "$PLIST_DEST"
     launchctl bootout "gui/$(id -u)" "$PLIST_DEST" 2>/dev/null || true

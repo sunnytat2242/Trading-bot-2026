@@ -14,7 +14,12 @@ from core.clock import market_clock
 from core.models import Direction, OptionType, Regime
 from data.execution import execution_broker
 from engine.whale_engine import whale_engine
-from engines.index_reaction.gamma_regime import GammaProvider, build_gamma_provider
+from engines.index_reaction.gamma_regime import (
+    GammaProvider,
+    build_gamma_provider,
+    describe_gamma_snapshot_source,
+    refresh_gamma_snapshot_from_uw,
+)
 from engines.index_reaction.models import (
     GammaRegimeSnapshot,
     IndexEntryDecision,
@@ -22,7 +27,7 @@ from engines.index_reaction.models import (
     SessionPositioningSnapshot,
 )
 from engines.index_reaction.snapshot_builder import build_session_positioning_snapshot
-from engines.index_reaction.trigger_engine import evaluate_index_entry_trigger
+from engines.index_reaction.trigger_engine import explain_index_entry_trigger
 from engines.options.live_selection import select_top_option_candidate
 from engines.options.models import (
     DirectionDecision,
@@ -96,6 +101,11 @@ def _deserialize_snapshot(row: dict[str, Any]) -> SessionPositioningSnapshot:
         },
         source_flow_count=int(row.get("source_flow_count") or 0),
         source_rows_considered=int(row.get("source_rows_considered") or 0),
+        bullish_flow_count=int(row.get("bullish_flow_count") or 0),
+        bearish_flow_count=int(row.get("bearish_flow_count") or 0),
+        mixed_flow_count=int(row.get("mixed_flow_count") or 0),
+        context_only_flow_count=int(row.get("context_only_flow_count") or 0),
+        likely_closing_flow_count=int(row.get("likely_closing_flow_count") or 0),
         invalidation_reason=str(row.get("invalidation_reason") or ""),
     )
 
@@ -168,6 +178,9 @@ class IndexReactionRuntime:
         self._completed_premarket_snapshot_slots: set[str] = set()
         self._completed_intraday_snapshot_slots: set[str] = set()
         self._last_intraday_alert_at: dict[str, datetime] = {}
+        self._last_no_trade_signature: dict[str, tuple[str, ...]] = {}
+        self._last_gamma_warning_signature: dict[str, str] = {}
+        self._last_gamma_refresh_attempt_at: datetime | None = None
 
     async def close(self) -> None:
         gamma_close = getattr(self._gamma_provider, "close", None)
@@ -196,6 +209,38 @@ class IndexReactionRuntime:
         self._completed_premarket_snapshot_slots.clear()
         self._completed_intraday_snapshot_slots.clear()
         self._last_intraday_alert_at.clear()
+        self._last_no_trade_signature.clear()
+        self._last_gamma_warning_signature.clear()
+        self._last_gamma_refresh_attempt_at = None
+
+    async def _refresh_gamma_snapshot_if_needed(self, now_utc: datetime) -> bool:
+        if self.config.gamma_provider != "file":
+            return False
+        status = describe_gamma_snapshot_source(config=self.config, as_of=now_utc)
+        if status.get("exists") and not status.get("warn_stale"):
+            return False
+        if self._last_gamma_refresh_attempt_at is not None:
+            elapsed = (now_utc - self._last_gamma_refresh_attempt_at).total_seconds()
+            if elapsed < 3600:
+                return False
+        self._last_gamma_refresh_attempt_at = now_utc
+        try:
+            refreshed = await refresh_gamma_snapshot_from_uw(
+                uw_client=self._uw_client,
+                symbols=self.symbols,
+                config=self.config,
+                as_of=now_utc,
+            )
+        except Exception as exc:
+            logger.warning("[index_reaction] Failed to refresh gamma snapshot from UW: %s", exc)
+            return False
+        logger.info(
+            "[index_reaction] Refreshed gamma snapshot from UW path=%s generated_at=%s symbols=%s",
+            refreshed["path"],
+            refreshed["generated_at"],
+            list(refreshed["snapshots"].keys()),
+        )
+        return True
 
     def _is_entry_window(self, now_et: datetime) -> bool:
         if not market_clock.is_market_open(now_et):
@@ -284,6 +329,115 @@ class IndexReactionRuntime:
             source_rows_considered=base.source_rows_considered + overlay.source_rows_considered,
             invalidation_reason="snapshot expires, shared UW alerts update zones, or zones materially change",
         )
+
+    def _gamma_age_hours(
+        self,
+        *,
+        gamma: GammaRegimeSnapshot | None,
+        now_utc: datetime,
+    ) -> float | None:
+        if gamma is None:
+            return None
+        return max((now_utc - gamma.as_of).total_seconds() / 3600.0, 0.0)
+
+    def _is_gamma_expired(
+        self,
+        *,
+        gamma: GammaRegimeSnapshot | None,
+        now_utc: datetime,
+    ) -> bool:
+        age_hours = self._gamma_age_hours(gamma=gamma, now_utc=now_utc)
+        return age_hours is not None and age_hours >= self.config.gamma_max_age_hours
+
+    def _maybe_log_gamma_staleness(
+        self,
+        *,
+        symbol: str,
+        gamma: GammaRegimeSnapshot | None,
+        now_utc: datetime,
+    ) -> list[str]:
+        age_hours = self._gamma_age_hours(gamma=gamma, now_utc=now_utc)
+        if age_hours is None:
+            return []
+        reasons: list[str] = []
+        if age_hours >= self.config.gamma_warn_age_hours:
+            warning_signature = f"{gamma.as_of.isoformat()}|{gamma.regime}|{gamma.provider}"
+            if self._last_gamma_warning_signature.get(symbol) != warning_signature:
+                self._last_gamma_warning_signature[symbol] = warning_signature
+                logger.warning(
+                    "[index_reaction] %s gamma snapshot age %.2fh exceeds warn threshold %.2fh (as_of=%s provider=%s regime=%s)",
+                    symbol,
+                    age_hours,
+                    float(self.config.gamma_warn_age_hours),
+                    gamma.as_of.isoformat(),
+                    gamma.provider,
+                    gamma.regime,
+                )
+            reasons.append(f"gamma_stale={age_hours:.2f}h")
+        if age_hours >= self.config.gamma_max_age_hours:
+            reasons.append(f"gamma_expired={age_hours:.2f}h")
+        return reasons
+
+    def _log_no_trade_reasons(
+        self,
+        *,
+        symbol: str,
+        reasons: list[str],
+        price: float,
+        positioning: SessionPositioningSnapshot,
+        gamma: GammaRegimeSnapshot | None,
+    ) -> None:
+        signature = tuple(sorted(str(reason) for reason in reasons))
+        if self._last_no_trade_signature.get(symbol) == signature:
+            return
+        self._last_no_trade_signature[symbol] = signature
+        neutral_diag = ""
+        if positioning.state == "neutral":
+            neutral_diag = (
+                " snapshot_diag="
+                f"bullish_rows={positioning.bullish_flow_count} "
+                f"bearish_rows={positioning.bearish_flow_count} "
+                f"mixed_rows={positioning.mixed_flow_count} "
+                f"context_only={positioning.context_only_flow_count} "
+                f"likely_closing={positioning.likely_closing_flow_count}"
+            )
+        logger.info(
+            "[index_reaction] No trade %s price=%.2f state=%s confidence=%.2f gamma=%s reasons=%s%s",
+            symbol,
+            price,
+            positioning.state,
+            positioning.confidence,
+            gamma.regime if gamma is not None else "missing",
+            list(signature),
+            neutral_diag,
+        )
+
+    def _build_grouped_flow_rows(
+        self,
+        *,
+        flow_rows: list[dict[str, Any]],
+    ) -> tuple[dict[str, list[dict[str, Any]]], dict[str, dict[str, Any]]]:
+        grouped: dict[str, list[dict[str, Any]]] = {symbol: [] for symbol in self.symbols}
+        for row in flow_rows:
+            if not isinstance(row, dict):
+                continue
+            row_symbol = extract_ticker(row)
+            for target_symbol in self.symbols:
+                if row_symbol in self._flow_source_symbols(target_symbol):
+                    grouped[target_symbol].append(row)
+        grouped_summary: dict[str, dict[str, Any]] = {}
+        for symbol in self.symbols:
+            rows = grouped.get(symbol) or []
+            latest_row_ts = max(
+                (timestamp for timestamp in (row_timestamp(row) for row in rows) if timestamp),
+                default=None,
+            )
+            grouped_summary[symbol] = {
+                "rows": len(rows),
+                "latest": latest_row_ts.isoformat() if latest_row_ts is not None else "",
+                "sources": list(self._flow_source_symbols(symbol)),
+            }
+        return grouped, grouped_summary
 
     def _overlay_shared_intraday_alerts(
         self,
@@ -388,6 +542,7 @@ class IndexReactionRuntime:
         now: datetime | None = None,
     ) -> dict[str, SessionPositioningSnapshot]:
         now_utc = now or datetime.now(UTC)
+        await self._refresh_gamma_snapshot_if_needed(now_utc)
         snapshots = await self._broker.get_snapshots(list(self.symbols))
         newer_than = now_utc - timedelta(hours=self.config.snapshot_lookback_hours)
         flow_rows = load_index_flow_records(
@@ -395,7 +550,20 @@ class IndexReactionRuntime:
             symbols=index_flow_artifact_symbols(self.config),
             newer_than=newer_than,
         )
+        hydrated = False
         if not flow_rows:
+            hydrated_rows = await self._shared_flow_hydrator()
+            if hydrated_rows:
+                hydrated = True
+                flow_rows = load_index_flow_records(
+                    config=self.config,
+                    symbols=index_flow_artifact_symbols(self.config),
+                    newer_than=newer_than,
+                )
+        grouped, grouped_summary = self._build_grouped_flow_rows(flow_rows=flow_rows)
+        if not hydrated and any(
+            (grouped_summary.get(symbol) or {}).get("rows", 0) == 0 for symbol in self.symbols
+        ):
             hydrated_rows = await self._shared_flow_hydrator()
             if hydrated_rows:
                 flow_rows = load_index_flow_records(
@@ -403,6 +571,7 @@ class IndexReactionRuntime:
                     symbols=index_flow_artifact_symbols(self.config),
                     newer_than=newer_than,
                 )
+                grouped, grouped_summary = self._build_grouped_flow_rows(flow_rows=flow_rows)
         flow_summary = summarize_index_flow_artifact(
             config=self.config,
             symbols=index_flow_artifact_symbols(self.config),
@@ -417,15 +586,6 @@ class IndexReactionRuntime:
             flow_summary["latest_timestamp"] or "n/a",
             flow_summary["per_symbol"],
         )
-
-        grouped: dict[str, list[dict[str, Any]]] = {symbol: [] for symbol in self.symbols}
-        for row in flow_rows:
-            if not isinstance(row, dict):
-                continue
-            row_symbol = extract_ticker(row)
-            for target_symbol in self.symbols:
-                if row_symbol in self._flow_source_symbols(target_symbol):
-                    grouped[target_symbol].append(row)
 
         built: dict[str, SessionPositioningSnapshot] = {}
         for symbol in self.symbols:
@@ -453,6 +613,7 @@ class IndexReactionRuntime:
         }
         path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         logger.info("[index_reaction] Persisted %s session snapshot(s) to %s", len(built), path)
+        logger.info("[index_reaction] Snapshot build flow summary: %s", grouped_summary)
         return built
 
     def load_snapshots(
@@ -667,6 +828,7 @@ class IndexReactionRuntime:
         now_et = market_clock.to_et(now_utc)
         if not self._is_entry_window(now_et):
             return []
+        await self._refresh_gamma_snapshot_if_needed(now_utc)
 
         positioning_map: dict[str, SessionPositioningSnapshot]
         if self._should_run_intraday_snapshot(now_utc):
@@ -701,7 +863,21 @@ class IndexReactionRuntime:
                 price=float(snapshot.last),
                 as_of=now_utc,
             )
-            decision = evaluate_index_entry_trigger(
+            gamma_reasons = self._maybe_log_gamma_staleness(
+                symbol=symbol,
+                gamma=gamma,
+                now_utc=now_utc,
+            )
+            if self._is_gamma_expired(gamma=gamma, now_utc=now_utc):
+                self._log_no_trade_reasons(
+                    symbol=symbol,
+                    reasons=gamma_reasons or ["gamma_expired"],
+                    price=float(snapshot.last),
+                    positioning=positioning,
+                    gamma=gamma,
+                )
+                continue
+            decision, trigger_reasons = explain_index_entry_trigger(
                 positioning=positioning,
                 gamma=gamma,
                 snapshot=snapshot,
@@ -709,7 +885,15 @@ class IndexReactionRuntime:
                 config=self.config,
             )
             if decision is None:
+                self._log_no_trade_reasons(
+                    symbol=symbol,
+                    reasons=[*gamma_reasons, *trigger_reasons] or ["no_trigger"],
+                    price=float(snapshot.last),
+                    positioning=positioning,
+                    gamma=gamma,
+                )
                 continue
+            self._last_no_trade_signature.pop(symbol, None)
             executed = await self.execute_decision(
                 decision=decision,
                 positioning=positioning,

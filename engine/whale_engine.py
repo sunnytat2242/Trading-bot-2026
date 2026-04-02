@@ -35,7 +35,7 @@ from strategy.whale_filter import WhaleFilterResult, evaluate_whale_filter, infe
 
 logger = logging.getLogger(__name__)
 
-_INDEX_ALERT_TICKERS: tuple[str, ...] = ("SPY", "QQQ", "SPX")
+_INDEX_ALERT_TICKERS: tuple[str, ...] = ("SPY", "QQQ", "SPX", "SPXW")
 _INDEX_VOLUME_ALERT_TICKERS: tuple[str, ...] = ("SPY", "QQQ", "IWM", "DIA")
 _REVERSAL_CORE_SOURCES: tuple[str, ...] = (
     "market_tide",
@@ -761,7 +761,7 @@ class WhaleEngine:
         )
         rows = await unusual_whales.get_flow_alerts(
             None,
-            limit=max(50, len(settings.index_reaction.symbols) * 25),
+            limit=max(50, len(index_flow_artifact_symbols(settings.index_reaction)) * 25),
             min_premium=min(
                 float(settings.index_reaction.min_flow_premium),
                 float(settings.whale_engine.alert_min_total_premium),

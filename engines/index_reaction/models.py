@@ -30,6 +30,11 @@ class SessionPositioningSnapshot:
     expiration_profile: dict[str, int] = field(default_factory=dict)
     source_flow_count: int = 0
     source_rows_considered: int = 0
+    bullish_flow_count: int = 0
+    bearish_flow_count: int = 0
+    mixed_flow_count: int = 0
+    context_only_flow_count: int = 0
+    likely_closing_flow_count: int = 0
     invalidation_reason: str = ""
 
 

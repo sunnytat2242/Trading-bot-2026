@@ -285,8 +285,7 @@ class TestArtifactRoundTrip:
         ]
         persist_index_flow_records(rows, config=cfg)
         loaded = load_index_flow_records(config=cfg)
-        # _MAX_RECORDS = 100
-        assert len(loaded) <= 100
+        assert len(loaded) <= cfg.artifact_max_total_records
 
 
 # ===========================================================================
@@ -731,7 +730,14 @@ class TestRuntimeFlowIntegration:
     async def test_hydrate_not_called_when_artifact_has_data(self, tmp_path):
         cfg = _cfg(tmp_path, min_flow_premium=3_000_000.0)
         persist_index_flow_records(
-            [_flow_row("SPY", strike=512, row_id="pre-existing", timestamp="2026-03-31T08:00:00Z")],
+            [
+                _flow_row(
+                    "SPY", strike=512, row_id="pre-existing-spy", timestamp="2026-03-31T08:00:00Z"
+                ),
+                _flow_row(
+                    "QQQ", strike=440, row_id="pre-existing-qqq", timestamp="2026-03-31T08:05:00Z"
+                ),
+            ],
             config=cfg,
         )
         hydrate_mock = AsyncMock(return_value=0)

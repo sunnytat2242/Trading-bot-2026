@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -30,6 +31,131 @@ def _parse_iso_datetime(value: Any, *, default: datetime) -> datetime:
     except ValueError:
         return default
     return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
+
+
+def _gamma_total_from_row(row: dict[str, Any]) -> float:
+    return (_coerce_float(row.get("call_gamma")) or 0.0) + (
+        _coerce_float(row.get("put_gamma")) or 0.0
+    )
+
+
+def _gamma_oi_total_from_row(row: dict[str, Any]) -> float:
+    return (_coerce_float(row.get("call_gamma_oi")) or 0.0) + (
+        _coerce_float(row.get("put_gamma_oi")) or 0.0
+    )
+
+
+def _resolve_gex_sign(greek_rows: list[dict[str, Any]], strike_rows: list[dict[str, Any]]) -> str:
+    latest_total = _gamma_total_from_row(greek_rows[-1]) if greek_rows else 0.0
+    if abs(latest_total) > 1e-9:
+        return "positive" if latest_total > 0 else "negative"
+    aggregate_oi_total = sum(_gamma_oi_total_from_row(row) for row in strike_rows)
+    if abs(aggregate_oi_total) > 1e-9:
+        return "positive" if aggregate_oi_total > 0 else "negative"
+    return "unknown"
+
+
+def _resolve_gex_magnitude(
+    greek_rows: list[dict[str, Any]], strike_rows: list[dict[str, Any]]
+) -> float:
+    history = [
+        abs(_gamma_total_from_row(row))
+        for row in greek_rows[-5:]
+        if abs(_gamma_total_from_row(row)) > 1e-9
+    ]
+    latest_total = abs(_gamma_total_from_row(greek_rows[-1])) if greek_rows else 0.0
+    if latest_total > 0 and history:
+        baseline = sorted(history)[len(history) // 2]
+        if baseline > 0:
+            return round(min(max(latest_total / baseline, 0.0), 10.0), 4)
+    aggregate_oi_total = abs(sum(_gamma_oi_total_from_row(row) for row in strike_rows))
+    if aggregate_oi_total > 0:
+        return round(min(max(len(strike_rows) / 10.0, 1.0), 10.0), 4)
+    return 0.0
+
+
+def _resolve_nearest_wall(
+    strike_rows: list[dict[str, Any]], *, price: float | None = None
+) -> float | None:
+    candidates: list[tuple[float, float]] = []
+    for row in strike_rows:
+        strike = _coerce_float(row.get("strike"))
+        gamma_total = _gamma_oi_total_from_row(row)
+        if strike is None or strike <= 0 or abs(gamma_total) <= 1e-9:
+            continue
+        candidates.append((strike, abs(gamma_total)))
+    if not candidates:
+        return None
+    if price is not None and price > 0:
+        candidates.sort(key=lambda item: (-item[1], abs(item[0] - price)))
+    else:
+        candidates.sort(key=lambda item: item[1], reverse=True)
+    return round(float(candidates[0][0]), 4)
+
+
+def _resolve_flip_level(
+    strike_rows: list[dict[str, Any]], *, price: float | None = None
+) -> float | None:
+    points: list[tuple[float, float]] = []
+    for row in strike_rows:
+        strike = _coerce_float(row.get("strike"))
+        gamma_total = _gamma_oi_total_from_row(row)
+        if strike is None or strike <= 0 or abs(gamma_total) <= 1e-9:
+            continue
+        points.append((float(strike), float(gamma_total)))
+    if len(points) < 2:
+        return None
+    points.sort(key=lambda item: item[0])
+    sign_changes: list[tuple[float, float]] = []
+    for left, right in zip(points[:-1], points[1:], strict=False):
+        left_strike, left_gamma = left
+        right_strike, right_gamma = right
+        if left_gamma == 0:
+            sign_changes.append((left_strike, 0.0))
+            continue
+        if right_gamma == 0:
+            sign_changes.append((right_strike, 0.0))
+            continue
+        if left_gamma * right_gamma > 0:
+            continue
+        span = right_strike - left_strike
+        if span <= 0:
+            continue
+        weight = abs(left_gamma) / (abs(left_gamma) + abs(right_gamma))
+        interpolated = left_strike + (span * weight)
+        distance = abs(interpolated - price) if price is not None and price > 0 else 0.0
+        sign_changes.append((interpolated, distance))
+    if sign_changes:
+        sign_changes.sort(key=lambda item: item[1])
+        return round(float(sign_changes[0][0]), 4)
+    nearest_wall = _resolve_nearest_wall(strike_rows, price=price)
+    return round(float(nearest_wall), 4) if nearest_wall is not None else None
+
+
+def build_gamma_snapshot_from_uw(
+    *,
+    symbol: str,
+    greek_rows: list[dict[str, Any]],
+    strike_rows: list[dict[str, Any]],
+    as_of: datetime | None = None,
+) -> dict[str, Any]:
+    snapshot_time = as_of or datetime.now(UTC)
+    price_candidates = [
+        _coerce_float(row.get("price"))
+        for row in reversed(strike_rows)
+        if _coerce_float(row.get("price")) is not None
+    ]
+    price = next((value for value in price_candidates if value and value > 0), None)
+    flip_level = _resolve_flip_level(strike_rows, price=price)
+    nearest_wall = _resolve_nearest_wall(strike_rows, price=price)
+    return {
+        "symbol": symbol.upper(),
+        "as_of": snapshot_time.isoformat(),
+        "flip_level": round(float(flip_level or 0.0), 4),
+        "gex_sign": _resolve_gex_sign(greek_rows, strike_rows),
+        "gex_magnitude": _resolve_gex_magnitude(greek_rows, strike_rows),
+        "nearest_wall": round(float(nearest_wall), 4) if nearest_wall is not None else None,
+    }
 
 
 def classify_gamma_regime(
@@ -129,10 +255,7 @@ class FileGammaProvider:
     config: IndexReactionConfig
 
     def _resolve_path(self, as_of: datetime) -> Path:
-        if self.config.gamma_snapshot_path:
-            return Path(self.config.gamma_snapshot_path)
-        base_dir = Path(self.config.snapshot_directory)
-        return base_dir / f"gamma_snapshot_{as_of.strftime('%Y%m%d')}.json"
+        return resolve_gamma_snapshot_path(config=self.config, as_of=as_of)
 
     def _extract_symbol_record(self, payload: Any, symbol: str) -> dict[str, Any] | None:
         symbol_upper = symbol.upper()
@@ -190,6 +313,117 @@ class FileGammaProvider:
             provider="file",
             config=self.config,
         )
+
+
+def resolve_gamma_snapshot_path(
+    *,
+    config: IndexReactionConfig | None = None,
+    as_of: datetime | None = None,
+) -> Path:
+    cfg = config or settings.index_reaction
+    snapshot_time = as_of or datetime.now(UTC)
+    if cfg.gamma_snapshot_path:
+        return Path(cfg.gamma_snapshot_path)
+    base_dir = Path(cfg.snapshot_directory)
+    return base_dir / f"gamma_snapshot_{snapshot_time.strftime('%Y%m%d')}.json"
+
+
+async def refresh_gamma_snapshot_from_uw(
+    *,
+    uw_client: Any,
+    symbols: tuple[str, ...] | list[str] | None = None,
+    config: IndexReactionConfig | None = None,
+    as_of: datetime | None = None,
+    greek_timeframe: str = "2M",
+    strike_limit: int = 100,
+) -> dict[str, Any]:
+    cfg = config or settings.index_reaction
+    snapshot_time = as_of or datetime.now(UTC)
+    target_symbols = tuple(str(symbol or "").strip().upper() for symbol in (symbols or cfg.symbols))
+    target_symbols = tuple(symbol for symbol in target_symbols if symbol)
+    if not target_symbols:
+        raise ValueError("at least one symbol is required to refresh gamma snapshot")
+
+    async def _fetch_symbol(symbol: str) -> tuple[str, dict[str, Any]]:
+        greek_rows, strike_rows = await asyncio.gather(
+            uw_client.get_greek_exposure(symbol, timeframe=greek_timeframe),
+            uw_client.get_spot_exposures_by_strike(symbol, limit=strike_limit),
+        )
+        return symbol, build_gamma_snapshot_from_uw(
+            symbol=symbol,
+            greek_rows=greek_rows if isinstance(greek_rows, list) else [],
+            strike_rows=strike_rows if isinstance(strike_rows, list) else [],
+            as_of=snapshot_time,
+        )
+
+    results = await asyncio.gather(*(_fetch_symbol(symbol) for symbol in target_symbols))
+    payload = {
+        "generated_at": snapshot_time.isoformat(),
+        "provider": "uw",
+        "snapshots": {symbol: snapshot for symbol, snapshot in results},
+    }
+    path = resolve_gamma_snapshot_path(config=cfg, as_of=snapshot_time)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return {
+        "path": str(path),
+        "generated_at": payload["generated_at"],
+        "snapshots": payload["snapshots"],
+    }
+
+
+def describe_gamma_snapshot_source(
+    *,
+    config: IndexReactionConfig | None = None,
+    as_of: datetime | None = None,
+) -> dict[str, Any]:
+    cfg = config or settings.index_reaction
+    snapshot_time = as_of or datetime.now(UTC)
+    provider = build_gamma_provider(cfg)
+    if not isinstance(provider, FileGammaProvider):
+        return {
+            "provider": cfg.gamma_provider,
+            "path": "",
+            "exists": False,
+            "generated_at": "",
+            "age_hours": None,
+            "warn_stale": False,
+            "expired": False,
+        }
+    path = provider._resolve_path(snapshot_time)
+    if not path.exists():
+        return {
+            "provider": cfg.gamma_provider,
+            "path": str(path),
+            "exists": False,
+            "generated_at": "",
+            "age_hours": None,
+            "warn_stale": False,
+            "expired": False,
+        }
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return {
+            "provider": cfg.gamma_provider,
+            "path": str(path),
+            "exists": True,
+            "generated_at": "",
+            "age_hours": None,
+            "warn_stale": False,
+            "expired": False,
+        }
+    generated_at = _parse_iso_datetime(payload.get("generated_at"), default=snapshot_time)
+    age_hours = max((snapshot_time - generated_at).total_seconds() / 3600.0, 0.0)
+    return {
+        "provider": cfg.gamma_provider,
+        "path": str(path),
+        "exists": True,
+        "generated_at": generated_at.isoformat(),
+        "age_hours": round(age_hours, 2),
+        "warn_stale": age_hours >= cfg.gamma_warn_age_hours,
+        "expired": age_hours >= cfg.gamma_max_age_hours,
+    }
 
 
 def build_gamma_provider(config: IndexReactionConfig | None = None) -> GammaProvider:

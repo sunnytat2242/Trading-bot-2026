@@ -12,6 +12,10 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 from app.process_bootstrap import configure_process_logging, install_process_guards
 from config.settings import settings
 from data.execution import execution_broker
+from engines.index_reaction.gamma_regime import (
+    describe_gamma_snapshot_source,
+    refresh_gamma_snapshot_from_uw,
+)
 from engines.index_reaction.runtime import IndexReactionRuntime
 from services.uw_alert_artifact import index_flow_artifact_symbols, summarize_index_flow_artifact
 
@@ -20,11 +24,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 
 def _build_status_payload() -> dict[str, object]:
-    gamma_path = (
-        Path(settings.index_reaction.gamma_snapshot_path)
-        if settings.index_reaction.gamma_snapshot_path
-        else None
-    )
+    gamma_status = describe_gamma_snapshot_source(config=settings.index_reaction)
     return {
         "mode": settings.mode,
         "broker": settings.broker,
@@ -39,8 +39,12 @@ def _build_status_payload() -> dict[str, object]:
             "artifact_symbols": list(index_flow_artifact_symbols(settings.index_reaction)),
             "premarket_snapshot_times": list(settings.index_reaction.premarket_snapshot_times),
             "gamma_provider": settings.index_reaction.gamma_provider,
-            "gamma_snapshot_path": str(gamma_path) if gamma_path is not None else "",
-            "gamma_snapshot_exists": bool(gamma_path and gamma_path.exists()),
+            "gamma_snapshot_path": gamma_status["path"],
+            "gamma_snapshot_exists": gamma_status["exists"],
+            "gamma_snapshot_generated_at": gamma_status["generated_at"],
+            "gamma_snapshot_age_hours": gamma_status["age_hours"],
+            "gamma_snapshot_warn_stale": gamma_status["warn_stale"],
+            "gamma_snapshot_expired": gamma_status["expired"],
         },
         "shared_uw_flow_artifact": summarize_index_flow_artifact(
             config=settings.index_reaction,
@@ -74,6 +78,19 @@ async def _run(args: argparse.Namespace) -> int:
 
     runtime = IndexReactionRuntime()
     try:
+        if args.refresh_gamma:
+            refreshed = await refresh_gamma_snapshot_from_uw(
+                uw_client=runtime._uw_client,
+                symbols=runtime.symbols,
+                config=settings.index_reaction,
+            )
+            logger.info(
+                "[index_reaction] Manual gamma refresh path=%s generated_at=%s symbols=%s",
+                refreshed["path"],
+                refreshed["generated_at"],
+                list(refreshed["snapshots"].keys()),
+            )
+            return 0
         if args.build_snapshots_only:
             await runtime.build_and_persist_snapshots()
             return 0
@@ -106,6 +123,11 @@ def main() -> int:
         "--refresh-snapshots",
         action="store_true",
         help="Refresh snapshots before a --once run",
+    )
+    parser.add_argument(
+        "--refresh-gamma",
+        action="store_true",
+        help="Refresh the file-backed gamma snapshot from UW and exit",
     )
     parser.add_argument(
         "--dry-run",

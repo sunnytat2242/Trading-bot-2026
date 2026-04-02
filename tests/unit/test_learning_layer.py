@@ -110,7 +110,7 @@ def test_runner_report_and_json_output(tmp_path: Path):
     report = build_report(
         analysis=analysis,
         recommendations=recommendations,
-        source_path=Path("logs/near_miss_rejections_enriched.csv"),
+        source_path=Path("logs/near_miss_rejections.csv"),
         ai_review={
             "summary": "Momentum filter may be worth a paper-only shadow test.",
             "recommendations": [
@@ -134,7 +134,7 @@ def test_runner_report_and_json_output(tmp_path: Path):
     save_review_artifacts(
         analysis=analysis,
         recommendations=recommendations,
-        source_path=Path("logs/near_miss_rejections_enriched.csv"),
+        source_path=Path("logs/near_miss_rejections.csv"),
         ai_review={"summary": "AI review complete", "recommendations": []},
         phase="eod",
         run_date_et="2026-03-28",
@@ -200,7 +200,7 @@ def test_daily_guard_uses_et_date(tmp_path: Path):
     state_path = tmp_path / "learning_review_state.json"
     save_run_state(
         phase="pre_market",
-        source_path=Path("logs/near_miss_rejections_enriched.csv"),
+        source_path=Path("logs/near_miss_rejections.csv"),
         ai_review_used=True,
         path=state_path,
     )

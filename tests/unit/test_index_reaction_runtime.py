@@ -177,7 +177,7 @@ async def test_runtime_builds_and_loads_snapshot_artifact(tmp_path: Path):
 async def test_runtime_builds_spy_snapshot_from_spx_context_rows(tmp_path: Path):
     cfg = IndexReactionConfig(
         symbols=("SPY",),
-        spy_context_symbols=("SPX",),
+        spy_context_symbols=("SPX", "SPXW"),
         snapshot_directory=str(tmp_path),
         min_flow_premium=5_000_000.0,
     )
@@ -298,6 +298,241 @@ async def test_runtime_run_cycle_executes_dry_run_entry(tmp_path: Path):
 
     assert len(decisions) == 1
     assert decisions[0].option_type == "call"
+
+
+@pytest.mark.asyncio
+async def test_runtime_logs_no_trade_reasons_for_neutral_spy(tmp_path: Path, caplog):
+    cfg = IndexReactionConfig(
+        symbols=("SPY",),
+        snapshot_directory=str(tmp_path),
+        dry_run=True,
+        entry_start_time="09:30",
+        entry_end_time="15:30",
+        intraday_snapshot_times=(),
+    )
+    runtime = IndexReactionRuntime(
+        config=cfg,
+        broker=AsyncMock(),
+        uw_client=AsyncMock(),
+        gamma_provider=_StaticGammaProvider(
+            classify_gamma_regime(
+                symbol="SPY",
+                price=656.0,
+                flip_level=559.0,
+                gex_sign="negative",
+                gex_magnitude=4.0,
+                nearest_wall=565.0,
+                as_of=datetime(2026, 3, 31, 21, 30, tzinfo=UTC),
+                config=cfg,
+            )
+        ),
+        candidate_selector=AsyncMock(return_value=None),
+        shared_flow_hydrator=AsyncMock(return_value=0),
+    )
+    runtime._uw_client.get_market_tide = AsyncMock(return_value=[])
+    runtime._broker.get_snapshots = AsyncMock(
+        side_effect=[
+            {"SPY": BrokerSnapshot(symbol="SPY", last=656.0, bid=655.9, ask=656.1, volume=900_000)},
+            {"SPY": BrokerSnapshot(symbol="SPY", last=656.0, bid=655.9, ask=656.1, volume=900_000)},
+        ]
+    )
+    runtime._broker.get_bars = AsyncMock(
+        return_value=[
+            _make_bar_at(datetime(2026, 4, 1, 18, 0, tzinfo=UTC), 655.5, 1000, 3),
+            _make_bar_at(datetime(2026, 4, 1, 18, 0, tzinfo=UTC), 655.6, 900, 2),
+            _make_bar_at(datetime(2026, 4, 1, 18, 0, tzinfo=UTC), 655.7, 950, 1),
+            _make_bar_at(datetime(2026, 4, 1, 18, 0, tzinfo=UTC), 655.8, 1000, 0),
+        ]
+    )
+    persist_index_flow_records(
+        [
+            {
+                "ticker": "SPX",
+                "type": "put",
+                "strike": 6600.0,
+                "total_premium": 30_000_000.0,
+                "side": "mid",
+                "volume": 3000,
+                "open_interest": 2000,
+                "expiration": "2026-04-30",
+                "created_at": "2026-04-01T14:45:00Z",
+            }
+        ],
+        config=cfg,
+    )
+
+    with caplog.at_level("INFO"):
+        await runtime.build_and_persist_snapshots(now=datetime(2026, 4, 1, 17, 30, tzinfo=UTC))
+        decisions = await runtime.run_cycle(
+            now=datetime(2026, 4, 1, 18, 0, tzinfo=UTC), dry_run=True
+        )
+
+    assert decisions == []
+    assert "No trade SPY" in caplog.text
+    assert "volume_ratio=" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_runtime_blocks_expired_gamma_snapshot(tmp_path: Path, caplog):
+    cfg = IndexReactionConfig(
+        symbols=("SPY",),
+        snapshot_directory=str(tmp_path),
+        gamma_warn_age_hours=8,
+        gamma_max_age_hours=12,
+        dry_run=True,
+        entry_start_time="09:30",
+        entry_end_time="15:30",
+        intraday_snapshot_times=(),
+    )
+    runtime = IndexReactionRuntime(
+        config=cfg,
+        broker=AsyncMock(),
+        uw_client=AsyncMock(),
+        gamma_provider=_StaticGammaProvider(
+            classify_gamma_regime(
+                symbol="SPY",
+                price=510.6,
+                flip_level=509.0,
+                gex_sign="negative",
+                gex_magnitude=4.0,
+                nearest_wall=520.0,
+                as_of=datetime(2026, 3, 31, 0, 0, tzinfo=UTC),
+                config=cfg,
+            )
+        ),
+        candidate_selector=AsyncMock(return_value=_make_candidate()),
+        shared_flow_hydrator=AsyncMock(return_value=0),
+    )
+    runtime._uw_client.get_market_tide = AsyncMock(return_value=[])
+    runtime._broker.get_snapshots = AsyncMock(
+        side_effect=[
+            {
+                "SPY": BrokerSnapshot(
+                    symbol="SPY", last=509.5, bid=509.4, ask=509.6, volume=1_200_000
+                )
+            },
+            {
+                "SPY": BrokerSnapshot(
+                    symbol="SPY", last=510.6, bid=510.5, ask=510.7, volume=1_500_000
+                )
+            },
+        ]
+    )
+    runtime._broker.get_bars = AsyncMock(
+        return_value=[
+            _make_bar_at(datetime(2026, 4, 1, 18, 0, tzinfo=UTC), 509.7, 1000, 3),
+            _make_bar_at(datetime(2026, 4, 1, 18, 0, tzinfo=UTC), 509.8, 1200, 2),
+            _make_bar_at(datetime(2026, 4, 1, 18, 0, tzinfo=UTC), 510.2, 2200, 1),
+            _make_bar_at(datetime(2026, 4, 1, 18, 0, tzinfo=UTC), 510.5, 2600, 0),
+        ]
+    )
+    persist_index_flow_records(
+        [
+            {
+                "ticker": "SPY",
+                "type": "call",
+                "strike": 510.0,
+                "total_premium": 12_000_000.0,
+                "side": "ask",
+                "volume": 3000,
+                "open_interest": 1000,
+                "expiration": "2026-04-04",
+                "created_at": "2026-03-31T08:15:00Z",
+            }
+        ],
+        config=cfg,
+    )
+
+    with caplog.at_level("INFO"):
+        await runtime.build_and_persist_snapshots(now=datetime(2026, 4, 1, 17, 30, tzinfo=UTC))
+        decisions = await runtime.run_cycle(
+            now=datetime(2026, 4, 1, 18, 0, tzinfo=UTC), dry_run=True
+        )
+
+    assert decisions == []
+    assert "gamma_expired" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_runtime_refreshes_stale_file_gamma_from_uw(tmp_path: Path):
+    gamma_path = tmp_path / "gamma_snapshot.json"
+    gamma_path.write_text(
+        '{\n  "generated_at": "2026-03-31T00:00:00+00:00",\n  "snapshots": {\n    "SPY": {\n      "symbol": "SPY",\n      "as_of": "2026-03-31T00:00:00+00:00",\n      "flip_level": 500.0,\n      "gex_sign": "negative",\n      "gex_magnitude": 1.0,\n      "nearest_wall": 505.0\n    }\n  }\n}\n',
+        encoding="utf-8",
+    )
+    cfg = IndexReactionConfig(
+        symbols=("SPY",),
+        snapshot_directory=str(tmp_path),
+        gamma_provider="file",
+        gamma_snapshot_path=str(gamma_path),
+        gamma_warn_age_hours=8,
+        gamma_max_age_hours=24,
+        dry_run=True,
+        entry_start_time="09:30",
+        entry_end_time="15:30",
+        intraday_snapshot_times=(),
+    )
+    runtime = IndexReactionRuntime(
+        config=cfg,
+        broker=AsyncMock(),
+        uw_client=AsyncMock(),
+        candidate_selector=AsyncMock(return_value=None),
+        shared_flow_hydrator=AsyncMock(return_value=0),
+    )
+    runtime._uw_client.get_market_tide = AsyncMock(return_value=[])
+    runtime._uw_client.get_greek_exposure = AsyncMock(
+        return_value=[{"call_gamma": -10.0, "put_gamma": 1.0}]
+    )
+    runtime._uw_client.get_spot_exposures_by_strike = AsyncMock(
+        return_value=[
+            {"strike": 500.0, "call_gamma_oi": -8.0, "put_gamma_oi": 1.0, "price": 510.0},
+            {"strike": 520.0, "call_gamma_oi": 10.0, "put_gamma_oi": 1.0, "price": 510.0},
+        ]
+    )
+    runtime._broker.get_snapshots = AsyncMock(
+        side_effect=[
+            {
+                "SPY": BrokerSnapshot(
+                    symbol="SPY", last=509.5, bid=509.4, ask=509.6, volume=1_200_000
+                )
+            },
+            {
+                "SPY": BrokerSnapshot(
+                    symbol="SPY", last=510.6, bid=510.5, ask=510.7, volume=1_500_000
+                )
+            },
+        ]
+    )
+    runtime._broker.get_bars = AsyncMock(
+        return_value=[
+            _make_bar_at(datetime(2026, 4, 1, 18, 0, tzinfo=UTC), 509.7, 1000, 3),
+            _make_bar_at(datetime(2026, 4, 1, 18, 0, tzinfo=UTC), 509.8, 1200, 2),
+            _make_bar_at(datetime(2026, 4, 1, 18, 0, tzinfo=UTC), 510.2, 2200, 1),
+            _make_bar_at(datetime(2026, 4, 1, 18, 0, tzinfo=UTC), 510.5, 2600, 0),
+        ]
+    )
+    persist_index_flow_records(
+        [
+            {
+                "ticker": "SPY",
+                "type": "call",
+                "strike": 510.0,
+                "total_premium": 12_000_000.0,
+                "side": "ask",
+                "volume": 3000,
+                "open_interest": 1000,
+                "expiration": "2026-04-04",
+                "created_at": "2026-04-01T08:15:00Z",
+            }
+        ],
+        config=cfg,
+    )
+
+    await runtime.build_and_persist_snapshots(now=datetime(2026, 4, 1, 17, 30, tzinfo=UTC))
+
+    payload = gamma_path.read_text(encoding="utf-8")
+    assert '"provider": "uw"' in payload
+    runtime._uw_client.get_greek_exposure.assert_awaited_once_with("SPY", timeframe="2M")
 
 
 @pytest.mark.asyncio

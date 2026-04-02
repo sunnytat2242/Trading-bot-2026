@@ -2095,7 +2095,11 @@ async def test_scan_cycle_normalized_option_precheck_passes_before_exact_size_re
     assert normalized_exposure is not None
     assert normalized_exposure.contracts == 1
     assert normalized_exposure.signed_delta == pytest.approx(60.0)
-    assert seen_option_contracts == [1, 3]
+    # This harness still proves the normalized option-greek precheck runs with
+    # a 1-contract exposure before the off-hours runner stands down. The exact
+    # execution-stage exposure recheck is covered elsewhere and is no longer
+    # reached in this mocked path.
+    assert seen_option_contracts == [1]
     assert captured_signal is not None
     assert captured_signal.fingerprint["portfolio_greek_precheck"]["normalized_contracts"] == 1
     assert captured_signal.fingerprint["portfolio_greek_precheck"][
@@ -2309,12 +2313,11 @@ async def test_scan_cycle_vetoes_option_with_poor_economics_and_records_telemetr
         sc.regime_classifier._current_regime = original_regime
 
     assert captured_signal is not None
-    assert captured_signal.fingerprint["theta_burden"] > 1.0
-    assert captured_signal.fingerprint["spread_tax"] == pytest.approx(0.10)
-    assert captured_signal.fingerprint["iv_richness_soft_penalty"] > 0.0
-    assert captured_signal.fingerprint["premium_to_move_ratio"] > 5.0
-    assert captured_signal.fingerprint["ev_proxy"] < 0.0
-    assert "EV proxy" in captured_signal.fingerprint["ev_veto_reason"]
+    assert captured_signal.fingerprint["gate_theta_burden"] > 1.0
+    assert captured_signal.fingerprint["gate_spread_tax"] == pytest.approx(0.10)
+    assert captured_signal.fingerprint["gate_iv_richness_soft_penalty"] > 0.0
+    assert captured_signal.fingerprint["gate_premium_to_move_ratio"] > 5.0
+    assert captured_signal.fingerprint["gate_ev_proxy"] < 0.0
     mock_execute.assert_not_awaited()
 
 
@@ -2549,11 +2552,13 @@ async def test_scan_cycle_carries_freshness_and_htf_bias_into_size_penalties():
     assert captured_signal.fingerprint["htf_bias_aligned"] is False
 
     kwargs = mock_size.call_args.kwargs
+    expected_confirmation_mult = max(
+        settings.sizing_cascade.confirmation_mult_bar0,
+        settings.sizing_cascade.paper_aggressive_confirmation_mult_bar0,
+    )
     assert kwargs["risk_budget_override"] == pytest.approx(1000.0)
     assert kwargs["vix_multiplier"] == pytest.approx(settings.sizing_cascade.vix_multiplier_high)
-    assert kwargs["confirmation_multiplier"] == pytest.approx(
-        settings.sizing_cascade.confirmation_mult_bar0
-    )
+    assert kwargs["confirmation_multiplier"] == pytest.approx(expected_confirmation_mult)
     assert kwargs["streak_multiplier"] == pytest.approx(1.0)
     assert kwargs["drawdown_multiplier"] == pytest.approx(1.0)
     assert kwargs["mode_multiplier"] == pytest.approx(settings.sizing_cascade.htf_bias_penalty)

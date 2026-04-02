@@ -52,6 +52,12 @@ jobs:
           ALPACA_BASE_URL: https://paper-api.alpaca.markets
           ALPACA_DATA_URL: https://data.alpaca.markets
           FINNHUB_API_KEY: ci_placeholder
+      - run: |
+          python scripts/analyze_near_miss_lanes.py \
+            --input tests/fixtures/high_momentum_replay_fixture.csv \
+            --output /tmp/near_miss_lane_report.md
+          test -s /tmp/near_miss_lane_report.md
+          grep -q "high_momentum_continuation" /tmp/near_miss_lane_report.md
 
   test-integration:
     name: Integration Tests (Postgres)

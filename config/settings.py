@@ -534,7 +534,7 @@ class IndexReactionConfig(BaseModel):
     enabled: bool = False
     runtime_enabled: bool = False
     symbols: tuple[str, ...] = ("SPY", "QQQ")
-    spy_context_symbols: tuple[str, ...] = ("SPX",)
+    spy_context_symbols: tuple[str, ...] = ("SPX", "SPXW")
     premarket_snapshot_times: tuple[str, ...] = ("08:00", "09:20")
     intraday_snapshot_times: tuple[str, ...] = ("11:00", "13:30")
     snapshot_lookback_hours: int = Field(default=18, ge=1, le=48)
@@ -552,13 +552,18 @@ class IndexReactionConfig(BaseModel):
     gamma_provider: Literal["none", "file"] = "none"
     gamma_snapshot_path: str = ""
     allow_trading_without_gamma: bool = False
+    gamma_warn_age_hours: int = Field(default=8, ge=1, le=72)
+    gamma_max_age_hours: int = Field(default=24, ge=1, le=168)
     gamma_near_flip_pct: float = Field(default=0.003, gt=0.0, le=0.05)
     gamma_near_wall_pct: float = Field(default=0.003, gt=0.0, le=0.05)
+    artifact_max_total_records: int = Field(default=200, ge=20, le=2000)
+    artifact_min_records_per_symbol: int = Field(default=25, ge=1, le=250)
     poll_interval_sec: int = Field(default=120, ge=1, le=300)
     bar_timeframe: str = "1Min"
     bar_lookback_minutes: int = Field(default=20, ge=3, le=240)
     confirmation_bars: int = Field(default=2, ge=1, le=5)
     volume_lookback_bars: int = Field(default=10, ge=3, le=50)
+    volume_recent_bars: int = Field(default=3, ge=1, le=10)
     volume_confirm_multiple: float = Field(default=1.5, gt=1.0, le=10.0)
     breakout_max_distance_pct: float = Field(default=0.005, gt=0.0, le=0.05)
     late_entry_block_pct: float = Field(default=0.015, gt=0.0, le=0.10)
@@ -590,7 +595,7 @@ class IndexReactionConfig(BaseModel):
     @classmethod
     def _normalize_spy_context_symbols(cls, value: Any) -> tuple[str, ...]:
         if value is None:
-            return ("SPX",)
+            return ("SPX", "SPXW")
         if value == "":
             return ()
         raw_values = [value] if isinstance(value, str) else list(value)
@@ -642,6 +647,14 @@ class IndexReactionConfig(BaseModel):
         return tuple(normalized)
 
     @model_validator(mode="after")
+    def _validate_gamma_age_thresholds(self):
+        if self.gamma_max_age_hours < self.gamma_warn_age_hours:
+            raise ValueError(
+                "gamma_max_age_hours must be greater than or equal to gamma_warn_age_hours"
+            )
+        return self
+
+    @model_validator(mode="after")
     def validate_thresholds(self):
         if self.strong_flow_premium < self.min_flow_premium:
             raise ValueError(
@@ -669,6 +682,12 @@ class IndexReactionConfig(BaseModel):
             if prior_minutes is not None and total_minutes <= prior_minutes:
                 raise ValueError("intraday_snapshot_times must be strictly increasing")
             prior_minutes = total_minutes
+        if self.volume_recent_bars >= self.volume_lookback_bars:
+            raise ValueError("volume_recent_bars must be less than volume_lookback_bars")
+        if self.artifact_min_records_per_symbol > self.artifact_max_total_records:
+            raise ValueError(
+                "artifact_min_records_per_symbol must be less than or equal to artifact_max_total_records"
+            )
         return self
 
 
@@ -765,6 +784,8 @@ class FreshnessGateConfig(BaseModel):
 
     max_bars_stock: int = Field(default=4, ge=1, le=10)
     max_bars_index_etf: int = Field(default=2, ge=1, le=10)
+    high_vol_chop_extra_bars_stock: int = Field(default=2, ge=0, le=5)
+    high_vol_chop_extra_bars_index_etf: int = Field(default=1, ge=0, le=5)
     live_volume_source: Literal["alpaca", "unusual_whales"] = "alpaca"
     first_bar_exception_volume_ratio_min: float = Field(default=3.0, gt=0.0, le=10.0)
     first_bar_exception_break_distance_min: float = Field(default=0.005, gt=0.0, le=0.05)
@@ -775,6 +796,8 @@ class FreshnessGateConfig(BaseModel):
     put_continuation_volume_ratio_min: float = Field(default=1.2, gt=0.0, le=10.0)
     mega_cap_put_same_bar_relative_volume_ratio_min: float = Field(default=1.8, gt=0.0, le=10.0)
     mega_cap_put_same_bar_break_distance_min: float = Field(default=0.020, gt=0.0, le=0.20)
+    mega_cap_call_same_bar_relative_volume_ratio_min: float = Field(default=1.8, gt=0.0, le=10.0)
+    mega_cap_call_same_bar_break_distance_min: float = Field(default=0.020, gt=0.0, le=0.20)
     mega_cap_min_bars_since_event: int = Field(default=1, ge=1, le=5)
     call_first_bar_strong_break_distance_min: float = Field(default=0.019, gt=0.0, le=0.20)
     call_first_bar_relaxed_volume_ratio_min: float = Field(default=0.4, gt=0.0, le=10.0)
@@ -784,6 +807,35 @@ class FreshnessGateConfig(BaseModel):
     call_continuation_break_distance_min: float = Field(default=0.010, gt=0.0, le=0.20)
     call_continuation_volume_ratio_min: float = Field(default=1.2, gt=0.0, le=10.0)
     call_continuation_intraday_follow_through_min: float = Field(default=0.0075, gt=0.0, le=0.10)
+    recovery_breakout_volume_ratio_min: float = Field(default=1.05, gt=0.0, le=10.0)
+    recovery_breakout_volume_lookback_bars: int = Field(default=3, ge=2, le=10)
+    recovery_breakout_close_fraction_min: float = Field(default=0.60, ge=0.0, le=1.0)
+    grinding_put_continuation_enabled: bool = True
+    grinding_put_lookback_bars: int = Field(default=5, ge=3, le=10)
+    grinding_put_cumulative_move_min: float = Field(default=0.03, gt=0.0, le=0.20)
+    grinding_put_last_bar_move_min: float = Field(default=0.006, gt=0.0, le=0.10)
+    grinding_put_volume_ratio_min: float = Field(default=1.0, gt=0.0, le=10.0)
+    high_momentum_continuation_enabled: bool = False
+    high_momentum_continuation_high_vol_chop_only: bool = True
+    high_momentum_continuation_max_bars_since_event: int = Field(default=10, ge=3, le=20)
+    high_momentum_continuation_lookback_bars: int = Field(default=3, ge=2, le=6)
+    high_momentum_continuation_break_distance_min: float = Field(default=0.020, gt=0.0, le=0.20)
+    high_momentum_continuation_volume_ratio_min: float = Field(default=8.0, gt=0.0, le=50.0)
+    high_momentum_continuation_extreme_volume_ratio_min: float = Field(
+        default=25.0, gt=0.0, le=100.0
+    )
+    high_momentum_continuation_same_bar_break_distance_min: float = Field(
+        default=0.0075, gt=0.0, le=0.20
+    )
+    high_momentum_continuation_recent_retrace_tolerance: float = Field(
+        default=0.03, gt=0.0, le=0.20
+    )
+    high_momentum_continuation_adverse_intraday_tolerance: float = Field(
+        default=0.003, ge=0.0, le=0.05
+    )
+    high_momentum_continuation_cumulative_move_min: float = Field(default=0.010, gt=0.0, le=0.20)
+    high_momentum_continuation_last_bar_move_min: float = Field(default=0.003, gt=0.0, le=0.10)
+    high_momentum_continuation_min_adv20: float = Field(default=50_000_000.0, ge=0.0)
 
     model_config = {"frozen": False}
 
@@ -861,6 +913,7 @@ class SizingCascadeConfig(BaseModel):
     # or the very next bar (bse=1).  bse >= 2 gets full size.
     confirmation_mult_bar0: float = Field(default=0.5, gt=0, le=1.0)
     confirmation_mult_bar1: float = Field(default=0.75, gt=0, le=1.0)
+    paper_aggressive_confirmation_mult_bar0: float = Field(default=0.65, gt=0, le=1.0)
 
     # Higher-timeframe bias: penalise trades against the SMA-50 trend direction.
     htf_bias_penalty: float = Field(default=0.80, gt=0, le=1.0)

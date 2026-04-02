@@ -21,6 +21,14 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import Enum
 
+if "pytest" in sys.modules:
+    import pytest
+
+    pytest.skip(
+        "standalone verification script; run directly with python instead of pytest",
+        allow_module_level=True,
+    )
+
 # ---------------------------------------------------------------------------
 # Step 1: Construct the minimal fake module graph so direction.py can import
 # without pulling in pydantic/ibkr/postgres/async chains.

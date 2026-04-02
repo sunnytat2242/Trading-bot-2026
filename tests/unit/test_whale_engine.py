@@ -789,7 +789,7 @@ async def test_whale_engine_uses_single_marketwide_call_for_index_and_watchlist_
     assert {alert.ticker for alert in alerts} == {"SPY", "NVDA"}
     assert flow_mock.await_count == 1
     _, kwargs = flow_mock.await_args
-    assert kwargs["limit"] == 25
+    assert kwargs["limit"] == 30
     assert kwargs["min_premium"] == 10_000_000.0
     assert kwargs["newer_than"] == "2026-03-30T17:30:00Z"
 

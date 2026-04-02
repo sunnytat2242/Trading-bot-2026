@@ -266,7 +266,7 @@ index_reaction:
   enabled: false
   runtime_enabled: false
   symbols: ["SPY", "QQQ"]
-  spy_context_symbols: ["SPX"]
+  spy_context_symbols: ["SPX", "SPXW"]
   premarket_snapshot_times: ["08:00", "09:20"]
   intraday_snapshot_times: ["11:00", "13:30"]
   snapshot_lookback_hours: 18
@@ -284,13 +284,18 @@ index_reaction:
   gamma_provider: none
   gamma_snapshot_path: ""
   allow_trading_without_gamma: false
+  gamma_warn_age_hours: 8
+  gamma_max_age_hours: 24
   gamma_near_flip_pct: 0.003
   gamma_near_wall_pct: 0.003
+  artifact_max_total_records: 200
+  artifact_min_records_per_symbol: 25
   poll_interval_sec: 120
   bar_timeframe: "1Min"
   bar_lookback_minutes: 20
   confirmation_bars: 2
   volume_lookback_bars: 10
+  volume_recent_bars: 3
   volume_confirm_multiple: 1.5
   breakout_max_distance_pct: 0.005
   late_entry_block_pct: 0.015
@@ -373,6 +378,8 @@ data:
 freshness_gate:
   max_bars_stock: 4                         # stocks: require event within last 4 completed bars
   max_bars_index_etf: 2                     # broad index ETFs: stricter 2-bar freshness
+  high_vol_chop_extra_bars_stock: 2         # in HIGH_VOL + chop, let stocks prove freshness over 6 bars instead of 4
+  high_vol_chop_extra_bars_index_etf: 1     # in HIGH_VOL + chop, let index ETFs use 3 bars instead of 2
   live_volume_source: "alpaca"             # use Alpaca by default; override when a broader live volume source is desired
   first_bar_exception_volume_ratio_min: 3.0 # allow same-bar entry only with >3x avg volume
   first_bar_exception_break_distance_min: 0.005 # and >0.5% break beyond the 20-day level
@@ -383,12 +390,35 @@ freshness_gate:
   put_continuation_volume_ratio_min: 1.2    # continuation exception still requires elevated time-adjusted RV
   mega_cap_put_same_bar_relative_volume_ratio_min: 1.8 # mega-cap PUT override needs unusually strong adjusted RV
   mega_cap_put_same_bar_break_distance_min: 0.020 # mega-cap PUT override also needs a deeper break than the general same-bar minimum
+  mega_cap_call_same_bar_relative_volume_ratio_min: 1.8 # mega-cap CALL override needs unusually strong adjusted RV
+  mega_cap_call_same_bar_break_distance_min: 0.020 # mega-cap CALL override also needs a deeper break than the general same-bar minimum
   mega_cap_min_bars_since_event: 1          # mega-caps require at least one full follow-through bar
   call_first_bar_strong_break_distance_min: 0.019 # only very strong first-bar CALL breakouts may use the relaxed path
   call_first_bar_relaxed_volume_ratio_min: 0.4 # relaxed RV floor for those extreme-break CALL setups
   call_continuation_break_distance_min: 0.010 # allow stale CALLs only when live price >=1.0% above 20-day high
   call_continuation_volume_ratio_min: 1.2     # CALL continuation still requires elevated time-adjusted RV
   call_continuation_intraday_follow_through_min: 0.0075 # require at least +0.75% live upside follow-through
+  recovery_breakout_volume_ratio_min: 1.05    # stacked recovery override needs the latest 5m bar to beat recent volume
+  recovery_breakout_volume_lookback_bars: 3   # compare the breakout bar against the prior 3 regular-session bars
+  recovery_breakout_close_fraction_min: 0.60  # breakout bar should close in the top 40% of its range
+  grinding_put_continuation_enabled: true   # allow active downside grinds to count as fresh in high-vol chop
+  grinding_put_lookback_bars: 5             # evaluate recent selloff shape over the last 5 completed bars
+  grinding_put_cumulative_move_min: 0.03    # need at least -3% cumulative move across the lookback
+  grinding_put_last_bar_move_min: 0.006     # last completed bar must still be down at least -0.6%
+  grinding_put_volume_ratio_min: 1.0        # require at least average time-adjusted volume for grind continuation
+  high_momentum_continuation_enabled: false # separate paper-research lane; disabled by default
+  high_momentum_continuation_high_vol_chop_only: true # keep this lane rare until measured
+  high_momentum_continuation_max_bars_since_event: 10 # allow continuation only when the original break is recent-ish
+  high_momentum_continuation_lookback_bars: 3 # require recent directional structure, not a single noisy print
+  high_momentum_continuation_break_distance_min: 0.020 # live price must still be >=2.0% through the 20-day level
+  high_momentum_continuation_volume_ratio_min: 8.0 # truly extreme time-adjusted RV only
+  high_momentum_continuation_extreme_volume_ratio_min: 25.0 # flow-memory rescue only for very rare, institution-heavy bursts
+  high_momentum_continuation_same_bar_break_distance_min: 0.0075 # same-bar HM rescue still needs a meaningful initial break
+  high_momentum_continuation_recent_retrace_tolerance: 0.03 # allow a post-break pause/retrace without forcing a fresh live break
+  high_momentum_continuation_adverse_intraday_tolerance: 0.003 # small opposite wobble is okay; strong reversal is not
+  high_momentum_continuation_cumulative_move_min: 0.010 # recent window must still move at least 1% in the thesis direction
+  high_momentum_continuation_last_bar_move_min: 0.003 # latest completed bar must still be directional
+  high_momentum_continuation_min_adv20: 50000000.0 # liquid names only for the first paper-trading rollout
 
 # ---- Optional Macro Momentum Thesis Path ----
 # Disabled by default. When enabled, only these allowlisted names may bypass
@@ -468,6 +498,7 @@ sizing_cascade:
   vix_multiplier_high: 0.7       # 30% size reduction when VIX >= 22
   confirmation_mult_bar0: 0.5    # 50% size on same-bar entry (bars_since_event == 0)
   confirmation_mult_bar1: 0.75   # 25% reduction on next-bar entry (bars_since_event == 1)
+  paper_aggressive_confirmation_mult_bar0: 0.65  # paper-only relief for same-bar options entries
   htf_bias_penalty: 0.80         # 20% penalty when price is on wrong side of SMA-50
   regime_chop_mult: 0.80         # phase 2: reduce all trade size in chop; trending regimes stay neutral
 
