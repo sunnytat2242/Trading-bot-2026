@@ -27,6 +27,7 @@ from services.uw_parsers import (
 from services.uw_parsers import (
     extract_ticker,
     parse_timestamp,
+    resolve_strike,
 )
 from services.uw_parsers import (
     normalize_text as _shared_normalize_text,
@@ -67,6 +68,8 @@ class WhaleTradeAlert:
     placed_at: str
     direction_hint: str
     option_type: str
+    strike: float | None
+    expiration: str
     side: str
     opening_signal: bool
     is_multileg: bool
@@ -137,6 +140,20 @@ def _format_et_timestamp(value: Any) -> str:
 
 def _utc_now() -> datetime:
     return datetime.now(UTC)
+
+
+def _resolve_expiration(row: dict[str, Any]) -> str:
+    for key in ("expiration", "expiry", "expiration_date"):
+        value = str(row.get(key) or "").strip()
+        if value:
+            return value
+    return "unknown"
+
+
+def _format_strike(value: float | None) -> str:
+    if value is None:
+        return "unknown"
+    return str(int(value)) if float(value).is_integer() else f"{value:.2f}"
 
 
 def _market_session_label(session_code: Any) -> str:
@@ -396,6 +413,8 @@ class WhaleEngine:
         side = self._resolve_alert_side(row)
         direction_hint = self._resolve_alert_direction_hint(row, side)
         option_type = _normalize_text(row.get("type"))
+        strike = resolve_strike(row)
+        expiration = _resolve_expiration(row)
         volume_oi_ratio = _coerce_float(row.get("volume_oi_ratio")) or 0.0
         opening_signal = self._opening_signal_from_alert_row(row)
         is_multileg = _coerce_bool(row.get("has_multileg"))
@@ -427,6 +446,8 @@ class WhaleEngine:
             "side": side,
             "direction_hint": direction_hint,
             "option_type": option_type or "unknown",
+            "strike": strike,
+            "expiration": expiration,
             "opening_signal": opening_signal,
             "is_multileg": is_multileg,
             "volume_oi_ratio": volume_oi_ratio,
@@ -704,6 +725,8 @@ class WhaleEngine:
             opening_label = "yes" if details["opening_signal"] else "no"
             multileg_label = "yes" if details["is_multileg"] else "no"
             option_label = str(details["option_type"]).upper()
+            strike_label = _format_strike(details["strike"])
+            expiration_label = str(details["expiration"])
             direction_hint = str(details["direction_hint"])
             side = str(details["side"])
             volume_oi_ratio = float(details["volume_oi_ratio"])
@@ -713,6 +736,7 @@ class WhaleEngine:
                 f"<b>UW Unusual Flow</b>\n"
                 f"<code>{ticker}</code> {category} alert — score {score}/100\n"
                 f"Placed: {placed_at}\n"
+                f"Contract: {option_label} {strike_label} exp {expiration_label}\n"
                 f"Premium: ${total_premium:,.0f} | Direction: {direction_hint} | "
                 f"Type: {option_label} | Side: {side}\n"
                 f"Opening: {opening_label} | Multileg: {multileg_label} | "
@@ -728,6 +752,8 @@ class WhaleEngine:
                     placed_at=placed_at,
                     direction_hint=direction_hint,
                     option_type=option_label,
+                    strike=details["strike"],
+                    expiration=expiration_label,
                     side=side,
                     opening_signal=bool(details["opening_signal"]),
                     is_multileg=bool(details["is_multileg"]),

@@ -596,6 +596,8 @@ async def test_whale_engine_collects_watchlist_unusual_trade_alerts(monkeypatch)
                 "side": "ask",
                 "direction_hint": "bullish",
                 "option_type": "call",
+                "strike": 210.0,
+                "expiration": "2026-04-17",
                 "opening_signal": True,
                 "is_multileg": False,
                 "volume_oi_ratio": 2.1,
@@ -607,6 +609,8 @@ async def test_whale_engine_collects_watchlist_unusual_trade_alerts(monkeypatch)
             {
                 "ticker": "AAPL",
                 "type": "call",
+                "strike": 210.0,
+                "expiration": "2026-04-17",
                 "total_premium": 850_000.0,
                 "total_ask_side_prem": 800_000.0,
                 "total_bid_side_prem": 50_000.0,
@@ -631,6 +635,9 @@ async def test_whale_engine_collects_watchlist_unusual_trade_alerts(monkeypatch)
     assert alerts[0].ticker == "AAPL"
     assert alerts[0].category == "watchlist"
     assert alerts[0].score == 82
+    assert alerts[0].strike == 210.0
+    assert alerts[0].expiration == "2026-04-17"
+    assert "Contract: CALL 210 exp 2026-04-17" in alerts[0].message
     assert "UW Unusual Flow" in alerts[0].message
     flow_mock.assert_awaited_once()
 
@@ -643,6 +650,8 @@ async def test_whale_engine_alert_message_uses_trade_timestamp(monkeypatch):
             {
                 "ticker": "AAPL",
                 "type": "call",
+                "strike": 210.0,
+                "expiration": "2026-04-17",
                 "timestamp": "2026-03-29T13:31:45Z",
                 "total_premium": 12_500_000.0,
                 "total_ask_side_prem": 12_000_000.0,
@@ -669,6 +678,7 @@ async def test_whale_engine_alert_message_uses_trade_timestamp(monkeypatch):
     assert len(alerts) == 1
     assert alerts[0].placed_at == "2026-03-29 09:31:45 ET"
     assert "Placed: 2026-03-29 09:31:45 ET" in alerts[0].message
+    assert "Contract: CALL 210 exp 2026-04-17" in alerts[0].message
 
 
 @pytest.mark.asyncio

@@ -117,6 +117,10 @@ def _classify_recency_bucket(age_minutes: float | None, *, session_label: str | 
     return "stale"
 
 
+def _uses_index_session_weight(index_macro_proxy: bool, session_label: str | None) -> bool:
+    return bool(index_macro_proxy) and session_label in {"premarket", "postmarket", "off_hours"}
+
+
 def _classify_opening_confidence(
     *,
     row: dict[str, Any],
@@ -225,11 +229,18 @@ def normalize_uw_trade(
         side=side,
     )
     session_label = _resolve_session_label(trade_time)
-    recency_bucket = _classify_recency_bucket(age_minutes, session_label=session_label)
+    index_macro_proxy = symbol in _INDEX_MACRO_PROXY_TICKERS
+    recency_bucket = _classify_recency_bucket(
+        age_minutes,
+        session_label=(
+            "regular"
+            if _uses_index_session_weight(index_macro_proxy, session_label)
+            else session_label
+        ),
+    )
     multileg_heavy = bool(
         _coerce_bool(row.get("has_multileg")) or _coerce_bool(row.get("is_multileg"))
     )
-    index_macro_proxy = symbol in _INDEX_MACRO_PROXY_TICKERS
     likely_closing_flow = opening_confidence == "likely_closing"
     hedge_like = likely_closing_flow or (
         index_macro_proxy and execution_quality != "ask_aggressive"
@@ -280,7 +291,7 @@ def normalize_uw_trade(
     elif index_macro_proxy and execution_quality != "ask_aggressive":
         directional_confidence = "context_only"
         usage_mode = "display_only"
-    elif session_label in {"premarket", "postmarket", "off_hours"}:
+    elif session_label in {"premarket", "postmarket", "off_hours"} and not index_macro_proxy:
         directional_confidence = "low"
         usage_mode = "prep_context_only"
     elif bias == "mixed":
@@ -456,6 +467,7 @@ def _build_context_score(
     session_label: str,
     market_tide_alignment: str,
     structure_confidence: str,
+    index_macro_proxy: bool,
 ) -> tuple[int, dict[str, float]]:
     components: dict[str, float] = {"base": 30.0}
     strong_premium = max(float(settings.uw.flow_strong_premium), 1.0)
@@ -486,6 +498,12 @@ def _build_context_score(
         "stale": -8.0,
         "unknown": -3.0,
     }.get(recency_bucket, -3.0)
+    session_context_label = (
+        "regular_confirmed"
+        if index_macro_proxy
+        and session_label in {"premarket_only", "postmarket_only", "mixed_off_hours"}
+        else session_label
+    )
     components["session_context"] = {
         "regular_confirmed": 7.0,
         "mixed_with_regular": 3.0,
@@ -493,7 +511,7 @@ def _build_context_score(
         "postmarket_only": -8.0,
         "mixed_off_hours": -4.0,
         "unknown": -2.0,
-    }.get(session_label, -2.0)
+    }.get(session_context_label, -2.0)
     components["market_tide"] = {
         "supportive": 3.0,
         "neutral": 0.0,
@@ -517,7 +535,11 @@ def determine_uw_usage_mode(context: dict[str, Any]) -> str:
         return "display_only"
     if context.get("structure_confidence") != "single_leg_clean":
         return "display_only"
-    if context.get("session_label") in {"premarket_only", "postmarket_only", "mixed_off_hours"}:
+    if context.get("session_label") in {
+        "premarket_only",
+        "postmarket_only",
+        "mixed_off_hours",
+    } and not context.get("index_macro_proxy"):
         return "prep_context_only"
     if context.get("directional_confidence") in {"high", "medium"}:
         return "ranking_tiebreak_only"
@@ -631,9 +653,21 @@ def build_uw_context_record(
         session_label = "mixed_off_hours"
     else:
         session_label = "unknown"
+    index_macro_proxy = bool(
+        normalized_rows[0].get("index_macro_proxy")
+        or str(symbol).upper() in _INDEX_MACRO_PROXY_TICKERS
+    )
     recency_bucket = _classify_recency_bucket(
         age_minutes,
-        session_label="regular" if regular_hours_confirmed else session_label,
+        session_label=(
+            "regular"
+            if regular_hours_confirmed
+            or (
+                index_macro_proxy
+                and session_label in {"premarket_only", "postmarket_only", "mixed_off_hours"}
+            )
+            else session_label
+        ),
     )
 
     dominant_side = max(
@@ -675,11 +709,6 @@ def build_uw_context_record(
         sum(volume_oi_values) / len(volume_oi_values) if volume_oi_values else None
     )
     vol_oi_quality_label = _classify_vol_oi_quality(avg_volume_oi_ratio)
-
-    index_macro_proxy = bool(
-        normalized_rows[0].get("index_macro_proxy")
-        or str(symbol).upper() in _INDEX_MACRO_PROXY_TICKERS
-    )
     possible_paired_structure = bool(
         index_macro_proxy
         and bullish_premium > 0.0
@@ -719,6 +748,7 @@ def build_uw_context_record(
     elif (
         session_label in {"premarket_only", "postmarket_only", "mixed_off_hours"}
         and not regular_hours_confirmed
+        and not index_macro_proxy
     ):
         directional_confidence = "low"
     elif (
@@ -727,9 +757,13 @@ def build_uw_context_record(
         and vol_oi_quality_label in {"strong", "supported"}
         and recency_bucket in {"fresh", "aging"}
     ):
-        directional_confidence = "high" if regular_hours_confirmed else "medium"
+        directional_confidence = (
+            "high" if (regular_hours_confirmed or index_macro_proxy) else "medium"
+        )
     else:
-        directional_confidence = "medium" if regular_hours_confirmed else "low"
+        directional_confidence = (
+            "medium" if (regular_hours_confirmed or index_macro_proxy) else "low"
+        )
 
     context = {
         "symbol": symbol,
@@ -831,6 +865,7 @@ def build_uw_context_record(
         session_label=session_label,
         market_tide_alignment=market_tide_alignment,
         structure_confidence=structure_confidence,
+        index_macro_proxy=index_macro_proxy,
     )
     context["context_score"] = score
     context["score_components"] = score_components
