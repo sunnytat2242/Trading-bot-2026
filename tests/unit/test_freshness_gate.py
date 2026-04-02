@@ -20,12 +20,17 @@ Key implementation detail the tests must account for:
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 import pytest
 
-from core.models import Bar, OptionType, Timeframe
-from engine.scan_cycle import _has_intraday_confirmation_for_flow, _passes_freshness_gate
+from core.models import Bar, OptionType, Regime, Timeframe
+from engine.scan_cycle import (
+    _evaluate_intraday_recovery_breakout,
+    _has_intraday_confirmation_for_flow,
+    _passes_freshness_gate,
+)
 
 ET = ZoneInfo("US/Eastern")
 
@@ -59,6 +64,25 @@ def _flat_bars(n: int = 60, close: float = 100.0) -> list[Bar]:
 
 def _snap(last: float | None, *, volume: float | int | None = 0) -> dict:
     return {"last": last, "ticker": "TEST", "volume": volume}
+
+
+def _intraday_bar(
+    bar_time: datetime,
+    *,
+    open: float,
+    high: float,
+    low: float,
+    close: float,
+    volume: int,
+):
+    return SimpleNamespace(
+        timestamp=bar_time,
+        open=open,
+        high=high,
+        low=low,
+        close=close,
+        volume=volume,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -228,6 +252,22 @@ def test_put_breakdown_5_bars_ago_blocked():
     assert "late_after_breakdown" in reason
 
 
+def test_put_breakdown_5_bars_ago_passes_in_high_vol_chop():
+    bars = _flat_bars(60, close=200.0)
+    bars[-5] = _make_bar(198.0, low=198.0)
+    passed, reason, meta = _passes_freshness_gate(
+        "ROKU",
+        OptionType.PUT,
+        bars,
+        _snap(last=199.5),
+        market_regime=Regime.HIGH_VOL,
+        session_regime_label="chop",
+    )
+    assert passed, reason
+    assert "6-bar window" in reason
+    assert meta["high_vol_chop_window_widened"] is True
+
+
 def test_stale_put_passes_with_strong_live_continuation():
     bars = _flat_bars(60, close=100.0)
     passed, reason, meta = _passes_freshness_gate(
@@ -241,6 +281,30 @@ def test_stale_put_passes_with_strong_live_continuation():
     assert meta["put_continuation_exception_used"] is True
     assert meta["live_break_distance_pct"] >= 0.01
     assert meta["volume_ratio"] >= 1.2
+
+
+def test_stale_put_passes_with_grinding_continuation_in_high_vol_chop():
+    bars = _flat_bars(60, close=100.0)
+    bars[-10] = _make_bar(94.0, low=94.0)
+    bars[-5] = _make_bar(99.0)
+    bars[-4] = _make_bar(98.2)
+    bars[-3] = _make_bar(97.1)
+    bars[-2] = _make_bar(96.1)
+    bars[-1] = _make_bar(95.0)
+    passed, reason, meta = _passes_freshness_gate(
+        "ROKU",
+        OptionType.PUT,
+        bars,
+        _snap(last=94.6, volume=1_100_000),
+        now_et=datetime(2026, 4, 1, 11, 0, tzinfo=ET),
+        market_regime=Regime.HIGH_VOL,
+        session_regime_label="chop",
+    )
+    assert passed, reason
+    assert "grinding continuation" in reason
+    assert meta["put_grinding_continuation_exception_used"] is True
+    assert meta["grinding_put_cumulative_move_pct"] <= -0.03
+    assert meta["grinding_put_last_bar_move_pct"] <= -0.006
 
 
 def test_put_blocked_when_stock_up_intraday():
@@ -358,6 +422,22 @@ def test_stale_call_blocked():
     passed, reason, _ = _passes_freshness_gate("ROKU", OptionType.CALL, bars, _snap(last=100.5))
     assert not passed, f"Expected blocked but got: {reason}"
     assert "late_after_breakout" in reason
+
+
+def test_call_breakout_5_bars_ago_passes_in_high_vol_chop():
+    bars = _flat_bars(60, close=200.0)
+    bars[-5] = _make_bar(202.0, high=202.0)
+    passed, reason, meta = _passes_freshness_gate(
+        "ROKU",
+        OptionType.CALL,
+        bars,
+        _snap(last=201.0),
+        market_regime=Regime.HIGH_VOL,
+        session_regime_label="chop",
+    )
+    assert passed, reason
+    assert "6-bar window" in reason
+    assert meta["high_vol_chop_window_widened"] is True
 
 
 def test_stale_call_captures_live_break_distance_for_flow_override():
@@ -539,11 +619,28 @@ def test_mega_cap_same_bar_call_still_blocked():
         "AAPL",
         OptionType.CALL,
         bars,
-        _snap(last=103.5, volume=4_000_000),
+        _snap(last=101.5, volume=1_000_000),
     )
     assert not passed
     assert "mega-cap follow-through required" in reason
     assert meta["is_mega_cap"] is True
+    assert meta["mega_cap_same_bar_override_used"] is False
+
+
+def test_mega_cap_same_bar_call_passes_with_strong_override():
+    bars = _flat_bars(60, close=100.0)
+    bars[-1] = _make_bar(103.0, high=104.0)
+    passed, reason, meta = _passes_freshness_gate(
+        "AAPL",
+        OptionType.CALL,
+        bars,
+        _snap(last=103.5, volume=2_000_000),
+    )
+    assert passed, reason
+    assert meta["is_mega_cap"] is True
+    assert meta["bars_since_event"] == 0
+    assert meta["mega_cap_same_bar_override_used"] is True
+    assert meta["first_bar_exception_used"] is True
 
 
 def test_etf_stale_call_uses_live_break_distance_for_intraday_confirmation():
@@ -588,3 +685,123 @@ def test_missing_snap_last_skips_intraday_check():
     bars[-2] = _make_bar(98.0, low=98.0)
     passed, reason, _ = _passes_freshness_gate("ROKU", OptionType.PUT, bars, _snap(None))
     assert passed, reason
+
+
+@pytest.mark.asyncio
+async def test_intraday_recovery_breakout_confirms_prior_day_high_vwap_reclaim(monkeypatch):
+    bars = _flat_bars(60, close=100.0)
+    bars[-1] = _make_bar(100.0, high=103.0, low=99.0)
+    now_et = datetime(2026, 4, 1, 10, 5, tzinfo=ET)
+    intraday_bars = [
+        _intraday_bar(
+            datetime(2026, 4, 1, 13, 45, tzinfo=UTC),
+            open=101.0,
+            high=102.0,
+            low=100.8,
+            close=101.6,
+            volume=1000,
+        ),
+        _intraday_bar(
+            datetime(2026, 4, 1, 13, 50, tzinfo=UTC),
+            open=101.7,
+            high=102.5,
+            low=101.6,
+            close=102.2,
+            volume=1100,
+        ),
+        _intraday_bar(
+            datetime(2026, 4, 1, 13, 55, tzinfo=UTC),
+            open=102.2,
+            high=102.9,
+            low=102.0,
+            close=102.6,
+            volume=1200,
+        ),
+        _intraday_bar(
+            datetime(2026, 4, 1, 14, 0, tzinfo=UTC),
+            open=102.7,
+            high=104.2,
+            low=102.6,
+            close=104.0,
+            volume=1500,
+        ),
+    ]
+
+    async def _mock_get_bars(*args, **kwargs):
+        return intraday_bars
+
+    monkeypatch.setattr("engine.scan_cycle.execution_broker.get_bars", _mock_get_bars)
+
+    passed, reason, meta = await _evaluate_intraday_recovery_breakout(
+        ticker="TSLA",
+        option_type=OptionType.CALL,
+        bars=bars,
+        snap={"last": 104.1, "vwap": 103.2},
+        now_et=now_et,
+        cache={},
+    )
+
+    assert passed, reason
+    assert meta["recovery_breakout_confirmed"] is True
+    assert meta["recovery_breakout_reason"] == "prior_day_high_vwap_reclaim"
+    assert meta["recovery_breakout_prior_day_level"] == pytest.approx(103.0)
+    assert meta["recovery_breakout_bar_volume_ratio"] == pytest.approx(1500 / 1100)
+
+
+@pytest.mark.asyncio
+async def test_intraday_recovery_breakout_rejects_weak_latest_bar(monkeypatch):
+    bars = _flat_bars(60, close=100.0)
+    bars[-1] = _make_bar(100.0, high=103.0, low=99.0)
+    now_et = datetime(2026, 4, 1, 10, 5, tzinfo=ET)
+    intraday_bars = [
+        _intraday_bar(
+            datetime(2026, 4, 1, 13, 45, tzinfo=UTC),
+            open=101.0,
+            high=102.0,
+            low=100.8,
+            close=101.6,
+            volume=1000,
+        ),
+        _intraday_bar(
+            datetime(2026, 4, 1, 13, 50, tzinfo=UTC),
+            open=101.7,
+            high=102.5,
+            low=101.6,
+            close=102.2,
+            volume=1100,
+        ),
+        _intraday_bar(
+            datetime(2026, 4, 1, 13, 55, tzinfo=UTC),
+            open=102.2,
+            high=102.9,
+            low=102.0,
+            close=102.6,
+            volume=1200,
+        ),
+        _intraday_bar(
+            datetime(2026, 4, 1, 14, 0, tzinfo=UTC),
+            open=103.9,
+            high=104.2,
+            low=103.0,
+            close=103.2,
+            volume=1400,
+        ),
+    ]
+
+    async def _mock_get_bars(*args, **kwargs):
+        return intraday_bars
+
+    monkeypatch.setattr("engine.scan_cycle.execution_broker.get_bars", _mock_get_bars)
+
+    passed, reason, meta = await _evaluate_intraday_recovery_breakout(
+        ticker="TSLA",
+        option_type=OptionType.CALL,
+        bars=bars,
+        snap={"last": 103.4, "vwap": 103.1},
+        now_et=now_et,
+        cache={},
+    )
+
+    assert not passed
+    assert "closed too weak" in reason or "closed red" in reason
+    assert meta["recovery_breakout_confirmed"] is False

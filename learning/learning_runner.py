@@ -25,7 +25,7 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_INPUT_PATHS = (
     PROJECT_ROOT / "logs" / "rejected_candidates_learning.csv",
-    PROJECT_ROOT / "logs" / "near_miss_rejections_enriched.csv",
+    PROJECT_ROOT / "logs" / "near_miss_rejections.csv",
 )
 REVIEW_DIR = PROJECT_ROOT / "data" / "learning_reviews"
 LATEST_JSON_PATH = REVIEW_DIR / "latest.json"

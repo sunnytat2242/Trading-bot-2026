@@ -48,7 +48,13 @@ from monitoring.reporting import (
 )
 from monitoring.service_health import monitoring_state
 from services.unusual_whales_client import unusual_whales
+from services.uw_alert_artifact import (
+    build_index_flow_record,
+    index_flow_artifact_symbols,
+    persist_index_flow_records,
+)
 from services.uw_normalization import filter_latest_relevant_uw_rows, group_related_uw_flows
+from services.uw_parsers import extract_ticker
 
 logger = logging.getLogger(__name__)
 
@@ -1027,6 +1033,14 @@ class TelegramAlerter:
             qualifying.append(row)
         if not qualifying:
             return False
+
+        index_records = [
+            build_index_flow_record(row)
+            for row in qualifying
+            if extract_ticker(row) in index_flow_artifact_symbols(settings.index_reaction)
+        ]
+        if index_records:
+            persist_index_flow_records(index_records, config=settings.index_reaction, now=now_utc)
 
         contexts = group_related_uw_flows(
             qualifying,

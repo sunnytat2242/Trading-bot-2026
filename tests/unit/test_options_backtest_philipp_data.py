@@ -3,6 +3,9 @@ from __future__ import annotations
 from datetime import date
 
 import pandas as pd
+import pytest
+
+pytest.importorskip("duckdb")
 
 from services.options_backtest.philipp_data import PhilippOptionsDataset
 

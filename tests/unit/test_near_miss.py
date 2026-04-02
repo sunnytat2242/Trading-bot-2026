@@ -251,7 +251,7 @@ def test_summarize_near_miss_rows_builds_uw_bullish_late_breakout_review():
 
 
 def test_load_near_miss_summary_filters_recent_rows(tmp_path):
-    report_path = tmp_path / "near_miss_rejections_enriched.csv"
+    report_path = tmp_path / "near_miss_rejections.csv"
     recent_ts = datetime.now(UTC)
     stale_ts = recent_ts.replace(year=recent_ts.year - 1)
     report_path.write_text(
@@ -271,38 +271,25 @@ def test_load_near_miss_summary_filters_recent_rows(tmp_path):
     assert summary["top_reasons"]["low_relative_volume_for_time_of_day"] == 1
 
 
-def test_load_near_miss_summary_prefers_fresher_raw_rows(tmp_path, monkeypatch):
+def test_load_near_miss_summary_uses_canonical_raw_report(tmp_path, monkeypatch):
     import engine.near_miss as near_miss
 
     raw_path = tmp_path / "near_miss_rejections.csv"
-    enriched_path = tmp_path / "near_miss_rejections_enriched.csv"
     recent_ts = datetime.now(UTC)
 
     raw_path.write_text(
         "\n".join(
             [
-                "timestamp,symbol,reject_stage,reject_reason,near_miss_score",
-                f"{recent_ts.isoformat()},TSLA,freshness_gate,raw_reason,0.9",
-            ]
-        ),
-        encoding="utf-8",
-    )
-    enriched_path.write_text(
-        "\n".join(
-            [
                 "timestamp,symbol,reject_stage,reject_reason,near_miss_score,fwd_15m_return,fwd_30m_return",
-                f"{recent_ts.isoformat()},TSLA,freshness_gate,enriched_reason,0.2,-0.01,-0.02",
+                f"{recent_ts.isoformat()},TSLA,freshness_gate,raw_reason,0.9,-0.01,-0.02",
             ]
         ),
         encoding="utf-8",
     )
     raw_mtime = recent_ts.timestamp()
-    enriched_mtime = raw_mtime - 3600
     os.utime(raw_path, (raw_mtime, raw_mtime))
-    os.utime(enriched_path, (enriched_mtime, enriched_mtime))
 
     monkeypatch.setattr(near_miss, "NEAR_MISS_REPORT_PATH", raw_path)
-    monkeypatch.setattr(near_miss, "NEAR_MISS_ENRICHED_REPORT_PATH", enriched_path)
 
     summary = near_miss.load_near_miss_summary(days=30)
 

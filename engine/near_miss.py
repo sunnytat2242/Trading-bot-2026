@@ -12,9 +12,6 @@ from typing import Any
 from core.models import Bar
 
 NEAR_MISS_REPORT_PATH = Path(__file__).resolve().parent.parent / "logs" / "near_miss_rejections.csv"
-NEAR_MISS_ENRICHED_REPORT_PATH = NEAR_MISS_REPORT_PATH.with_name(
-    f"{NEAR_MISS_REPORT_PATH.stem}_enriched.csv"
-)
 
 
 @dataclass(slots=True)
@@ -35,6 +32,9 @@ class NearMissRecord:
     break_gap: float | None
     near_miss_score: float
     spot_price_actual: float | None = None
+    fwd_5m_return: float | None = None
+    fwd_15m_return: float | None = None
+    fwd_30m_return: float | None = None
     flow_primary_detected: bool | None = None
     flow_primary_direction: str | None = None
     flow_primary_confidence: float | None = None
@@ -99,19 +99,8 @@ def _safe_float(value: Any) -> float | None:
 def _resolve_near_miss_summary_path(report_path: Path | None = None) -> Path | None:
     if report_path is not None:
         return report_path
-
-    raw_exists = NEAR_MISS_REPORT_PATH.exists()
-    enriched_exists = NEAR_MISS_ENRICHED_REPORT_PATH.exists()
-    if raw_exists and not enriched_exists:
+    if NEAR_MISS_REPORT_PATH.exists():
         return NEAR_MISS_REPORT_PATH
-    if enriched_exists and not raw_exists:
-        return NEAR_MISS_ENRICHED_REPORT_PATH
-    if raw_exists and enriched_exists:
-        raw_mtime = NEAR_MISS_REPORT_PATH.stat().st_mtime
-        enriched_mtime = NEAR_MISS_ENRICHED_REPORT_PATH.stat().st_mtime
-        if raw_mtime > enriched_mtime:
-            return NEAR_MISS_REPORT_PATH
-        return NEAR_MISS_ENRICHED_REPORT_PATH
     return None
 
 

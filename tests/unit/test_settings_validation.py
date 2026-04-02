@@ -16,6 +16,7 @@ from config.settings import (
     DatabaseConfig,
     FreshnessGateConfig,
     IBKRConfig,
+    IndexReactionConfig,
     IntradaySessionRegimeConfig,
     MacroMomentumConfig,
     OptionEVConfig,
@@ -212,6 +213,7 @@ class TestSizingCascadeConfigValidation:
         config = SizingCascadeConfig()
         assert config.vix_high_threshold == 22.0
         assert config.confirmation_mult_bar0 == 0.5
+        assert config.paper_aggressive_confirmation_mult_bar0 >= config.confirmation_mult_bar0
         assert config.htf_bias_penalty == 0.80
         assert config.regime_chop_mult == 0.80
 
@@ -332,6 +334,35 @@ class TestSettingsSingleton:
         assert config.flow_strong_premium >= config.flow_min_premium
         assert config.flow_max_dte_days > 0
         assert config.flow_fail_closed_on_missing is True
+
+    def test_index_reaction_config_defaults(self):
+        config = IndexReactionConfig()
+        assert config.enabled is False
+        assert config.runtime_enabled is False
+        assert config.symbols == ("SPY", "QQQ")
+        assert config.spy_context_symbols == ("SPX", "SPXW")
+        assert config.premarket_snapshot_times == ("08:00", "09:20")
+        assert config.intraday_snapshot_times == ("11:00", "13:30")
+        assert config.snapshot_ttl_hours >= 1
+        assert config.zone_top_n >= 1
+        assert config.strong_flow_premium >= config.min_flow_premium
+        assert config.gamma_provider in {"none", "file"}
+        assert config.gamma_max_age_hours >= config.gamma_warn_age_hours
+        assert config.volume_recent_bars < config.volume_lookback_bars
+        assert config.artifact_min_records_per_symbol <= config.artifact_max_total_records
+        assert config.volume_confirm_multiple > 1.0
+
+    def test_index_reaction_invalid_premarket_snapshot_times_rejected(self):
+        with pytest.raises(ValidationError):
+            IndexReactionConfig(premarket_snapshot_times=("09:20", "08:00"))
+
+    def test_index_reaction_invalid_intraday_snapshot_times_rejected(self):
+        with pytest.raises(ValidationError):
+            IndexReactionConfig(intraday_snapshot_times=("13:30", "11:00"))
+
+    def test_index_reaction_invalid_volume_recent_bars_rejected(self):
+        with pytest.raises(ValidationError):
+            IndexReactionConfig(volume_lookback_bars=5, volume_recent_bars=5)
 
     def test_dsn_property(self):
         config = DatabaseConfig(host="localhost", port=5432, name="test", user="u", password="p")

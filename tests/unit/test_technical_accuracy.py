@@ -27,6 +27,8 @@ import pytest
 # Ensure project root on path
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 
+pytest.importorskip("ta")
+
 # ── Reference library imports ──
 from datetime import UTC
 

@@ -247,6 +247,44 @@ class TestMultipliers:
         assert result.risk_budget == pytest.approx(1_250.0)
         assert result.contracts == 11
 
+    def test_minimum_one_contract_floor_can_rescue_penalized_trade(self):
+        result = calculate_position_size(
+            account_value=100_000,
+            entry_price=5.98,
+            stop_price=3.588,
+            spread_cost=0.50,
+            regime_multiplier=1.0,
+            risk_budget_override=1_024.0,
+            mode_multiplier=1.0,
+            vix_multiplier=0.70,
+            confirmation_multiplier=0.50,
+            session_regime_multiplier=0.80,
+            allow_minimum_one_contract=True,
+        )
+
+        assert result.contracts == 1
+        assert result.minimum_contract_floor_used is True
+        assert "minimum 1-contract floor applied" in str(result.reason)
+
+    def test_minimum_one_contract_floor_does_not_bypass_true_underfunding(self):
+        result = calculate_position_size(
+            account_value=100_000,
+            entry_price=5.98,
+            stop_price=3.588,
+            spread_cost=0.50,
+            regime_multiplier=1.0,
+            risk_budget_override=200.0,
+            mode_multiplier=1.0,
+            vix_multiplier=0.70,
+            confirmation_multiplier=0.50,
+            session_regime_multiplier=0.80,
+            allow_minimum_one_contract=True,
+        )
+
+        assert result.contracts == 0
+        assert result.minimum_contract_floor_used is False
+        assert "risk_budget too small" in str(result.reason)
+
 
 class TestPyramiding:
     def test_options_entry_gets_full_budget(self):

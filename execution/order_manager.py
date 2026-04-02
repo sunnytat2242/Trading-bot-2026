@@ -1771,6 +1771,7 @@ class OrderManager:
                     index + 1 < len(attempt_plans)
                     and attempt_plans[index + 1].order_type != "market"
                 ):
+                    prior_quote = current_quote
                     refreshed_context = await self._load_option_exit_quote_context(
                         ticker=ticker,
                         option_type=option_type,
@@ -1783,6 +1784,17 @@ class OrderManager:
                         current_spread_bucket = self._bucket_option_exit_spread(
                             current_quote.spread_pct
                         )
+                    elif prior_quote is not None:
+                        logger.warning(
+                            "Option exit quote refresh unavailable after timeout: "
+                            "trade_id=%s ticker=%s step=%s freshness=%s; "
+                            "reusing last quote for next step",
+                            trade_id,
+                            ticker,
+                            plan.path_label,
+                            refreshed_context.freshness,
+                        )
+                        current_quote = prior_quote
                     else:
                         current_quote = None
                     current_quote_freshness = refreshed_context.freshness

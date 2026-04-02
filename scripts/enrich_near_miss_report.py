@@ -1,5 +1,5 @@
 """
-Append forward underlying returns to the near-miss rejection CSV.
+Update the canonical near-miss rejection CSV with forward underlying returns.
 
 Usage:
     venv/bin/python scripts/enrich_near_miss_report.py
@@ -43,15 +43,11 @@ def main() -> None:
         description="Enrich near-miss rejection CSV with forward returns."
     )
     parser.add_argument("--input", default=str(NEAR_MISS_REPORT_PATH))
-    parser.add_argument("--output", help="Defaults to <input>_enriched.csv")
+    parser.add_argument("--output", help="Defaults to overwriting the input file in place")
     args = parser.parse_args()
 
     input_path = Path(args.input)
-    output_path = (
-        Path(args.output)
-        if args.output
-        else input_path.with_name(f"{input_path.stem}_enriched.csv")
-    )
+    output_path = Path(args.output) if args.output else input_path
     asyncio.run(_run(input_path=input_path, output_path=output_path))
 
 

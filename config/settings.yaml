@@ -20,6 +20,16 @@ overrides:
     update_interval_min: 30
   freshness_gate:
     live_volume_source: unusual_whales
+  index_reaction:
+    enabled: true
+    runtime_enabled: true
+    spy_context_symbols: ["SPX", "SPXW"]
+    gamma_provider: file
+    gamma_snapshot_path: "data/research/index_reaction/gamma_snapshot_active.json"
+    premarket_snapshot_times: ["08:00", "09:20"]
+    poll_interval_sec: 120
+    dry_run: false
+    allow_trading_without_gamma: false
   unusual_whales:
     enabled: true
   whale_engine:
