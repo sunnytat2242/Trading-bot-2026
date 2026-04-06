@@ -109,6 +109,17 @@ async def test_format_briefing_includes_uw_next_session_board():
         "date": "Tuesday Mar 31, 2026",
         "health": {"db": "ok", "ibkr": "ok", "polygon": "ok", "finnhub": "ok"},
         "macro": {"vix": 20.0, "vix_stale": False, "futures": {}, "etf_context": {}},
+        "market_outlook": {
+            "direction": "bullish",
+            "confidence": "medium",
+            "drivers": [
+                "ETF fallback positive (+0.4% prev-day avg)",
+                "UW context: AAPL bullish A/72",
+            ],
+            "component_scores": {"macro": 0.8, "news": 0.0, "uw": 0.6, "total": 1.4},
+            "uw_headline": "AAPL bullish A/72",
+        },
+        "stale_data": {"items": []},
         "earnings": [],
         "gaps": [],
         "uw_next_session_prep": {
@@ -142,6 +153,90 @@ async def test_format_briefing_includes_uw_next_session_board():
 
     text = await pmp.format_briefing(briefing)
 
+    assert "MARKET OUTLOOK" in text
+    assert "Predicted direction: 🟢 BULLISH (medium)" in text
+    assert "Weights: macro +0.80 | news +0.00 | UW +0.60 | total +1.40" in text
+    assert "STALE DATA CHECK" in text
+    assert "No stale data flags in the morning briefing inputs" in text
+    assert "NEWS + FLOW CONTEXT" in text
+    assert "UW: AAPL bullish A/72" in text
     assert "UW NEXT-SESSION PREP BOARD (CONTEXT ONLY)" in text
     assert "AAPL" in text
     assert "Snapshot persisted for later review" in text
+
+
+def test_build_market_outlook_prefers_macro_news_and_uw_bias():
+    import scripts.pre_market_prep as pmp
+
+    briefing = {
+        "macro": {
+            "futures": {
+                "ES": {"change_pct": -0.8},
+                "NQ": {"change_pct": -1.0},
+                "RTY": {"change_pct": -0.5},
+            },
+            "etf_context": {},
+            "vix_stale": False,
+        },
+        "news": [
+            {
+                "ticker": "SPY",
+                "headline_count": 2,
+                "sentiment": -0.6,
+                "top_headline": "Risk-off weekend headlines",
+            },
+            {
+                "ticker": "QQQ",
+                "headline_count": 1,
+                "sentiment": -0.3,
+                "top_headline": "Tech under pressure",
+            },
+        ],
+        "uw_next_session_prep": {
+            "enabled": True,
+            "board": [
+                {
+                    "symbol": "SPY",
+                    "index_macro_proxy": True,
+                    "bullish_bearish_bias": "bearish",
+                    "directional_confidence": "medium",
+                    "uw_prep_score": 78,
+                    "uw_trust_tier": "A",
+                    "stale_flow_flag": False,
+                }
+            ],
+        },
+        "stale_data": {"items": []},
+    }
+
+    outlook = pmp._build_market_outlook(briefing)
+
+    assert outlook["direction"] == "bearish"
+    assert outlook["confidence"] in {"medium", "high"}
+    assert outlook["component_scores"]["macro"] < 0
+    assert outlook["component_scores"]["news"] < 0
+    assert outlook["component_scores"]["uw"] < 0
+    assert "UW context" in " | ".join(outlook["drivers"])
+
+
+def test_build_stale_data_report_collects_vix_watchlist_and_uw_flags():
+    import scripts.pre_market_prep as pmp
+
+    briefing = {
+        "macro": {"vix_stale": True},
+        "readiness": {"stale": ["AAPL", "MSFT", "NVDA", "TSLA"]},
+        "uw_next_session_prep": {
+            "enabled": True,
+            "board": [
+                {"symbol": "SPY", "stale_flow_flag": True},
+                {"symbol": "QQQ", "stale_flow_flag": True},
+            ],
+        },
+    }
+
+    stale = pmp._build_stale_data_report(briefing)
+
+    assert stale["has_stale"] is True
+    assert "VIX CSV stale" in stale["items"]
+    assert any("watchlist stale: AAPL, MSFT, NVDA (+1)" == item for item in stale["items"])
+    assert any("UW flow aging/stale: SPY, QQQ" == item for item in stale["items"])

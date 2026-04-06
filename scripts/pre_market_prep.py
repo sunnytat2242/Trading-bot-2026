@@ -918,6 +918,283 @@ async def _phase_prepare_scan_readiness(
     }
 
 
+def _direction_from_score(score: float) -> str:
+    if score >= 0.75:
+        return "bullish"
+    if score <= -0.75:
+        return "bearish"
+    return "neutral"
+
+
+def _score_from_direction(direction: str) -> float:
+    if direction == "bullish":
+        return 1.0
+    if direction == "bearish":
+        return -1.0
+    return 0.0
+
+
+def _confidence_from_score(score: float, *, stale_items: int = 0, signal_count: int = 0) -> str:
+    magnitude = abs(score)
+    if magnitude >= 2.4 and signal_count >= 2:
+        confidence = "high"
+    elif magnitude >= 1.25 and signal_count >= 1:
+        confidence = "medium"
+    else:
+        confidence = "low"
+
+    if stale_items <= 0:
+        return confidence
+    if confidence == "high":
+        return "medium"
+    if confidence == "medium":
+        return "low"
+    return confidence
+
+
+def _summarize_macro_signal(macro: dict[str, object]) -> dict[str, object]:
+    futures = macro.get("futures", {})
+    etf_context = macro.get("etf_context", {})
+
+    changes: list[float] = []
+    source = "none"
+    if isinstance(futures, dict) and futures:
+        source = "futures"
+        for sym in ("ES", "NQ", "RTY"):
+            payload = futures.get(sym)
+            if isinstance(payload, dict):
+                changes.append(float(payload.get("change_pct", 0.0) or 0.0))
+    elif isinstance(etf_context, dict) and etf_context:
+        source = "etf_fallback"
+        for sym in ("SPY", "QQQ", "IWM"):
+            payload = etf_context.get(sym)
+            if isinstance(payload, dict):
+                changes.append(float(payload.get("change_pct", 0.0) or 0.0))
+
+    if not changes:
+        return {
+            "direction": "neutral",
+            "score": 0.0,
+            "summary": "macro tape unavailable",
+            "source": source,
+        }
+
+    avg_change = sum(changes) / len(changes)
+    score = max(min(avg_change / 0.35, 2.0), -2.0)
+    direction = _direction_from_score(score)
+    if source == "futures":
+        if direction == "bullish":
+            summary = f"futures risk-on ({avg_change:+.1f}% avg)"
+        elif direction == "bearish":
+            summary = f"futures risk-off ({avg_change:+.1f}% avg)"
+        else:
+            summary = f"futures mixed ({avg_change:+.1f}% avg)"
+    else:
+        if direction == "bullish":
+            summary = f"ETF fallback positive ({avg_change:+.1f}% prev-day avg)"
+        elif direction == "bearish":
+            summary = f"ETF fallback weak ({avg_change:+.1f}% prev-day avg)"
+        else:
+            summary = f"ETF fallback mixed ({avg_change:+.1f}% prev-day avg)"
+
+    return {
+        "direction": direction,
+        "score": round(score, 2),
+        "summary": summary,
+        "source": source,
+    }
+
+
+def _summarize_news_signal(news: list[dict[str, object]]) -> dict[str, object]:
+    if not news:
+        return {"direction": "neutral", "score": 0.0, "summary": "overnight news quiet"}
+
+    weighted_sum = 0.0
+    total_weight = 0.0
+    highlights: list[str] = []
+    for item in news:
+        headline = str(item.get("top_headline") or "").strip()
+        sentiment = float(item.get("sentiment", 0.0) or 0.0)
+        headline_count = max(int(item.get("headline_count", 0) or 0), 1)
+        ticker = str(item.get("ticker") or "").strip().upper()
+        weight = float(headline_count)
+        if ticker in {"SPY", "QQQ", "IWM"}:
+            weight *= 2.0
+        if headline:
+            weighted_sum += sentiment * weight
+            total_weight += weight
+            if len(highlights) < 2:
+                highlights.append(f"{ticker} {sentiment:+.1f}")
+
+    if total_weight <= 0:
+        return {"direction": "neutral", "score": 0.0, "summary": "overnight news mixed"}
+
+    avg_sentiment = weighted_sum / total_weight
+    score = max(min(avg_sentiment * 2.5, 1.5), -1.5)
+    direction = _direction_from_score(score)
+    if direction == "bullish":
+        summary = f"news tone supportive ({avg_sentiment:+.2f})"
+    elif direction == "bearish":
+        summary = f"news tone cautious ({avg_sentiment:+.2f})"
+    else:
+        summary = f"news tone mixed ({avg_sentiment:+.2f})"
+    if highlights:
+        summary += f" | {'; '.join(highlights)}"
+
+    return {
+        "direction": direction,
+        "score": round(score, 2),
+        "summary": summary,
+    }
+
+
+def _summarize_uw_signal(uw_prep: dict[str, object]) -> dict[str, object]:
+    if not uw_prep.get("enabled"):
+        return {
+            "direction": "neutral",
+            "score": 0.0,
+            "summary": "UW prep disabled",
+            "headline": "UW prep disabled",
+            "stale_symbols": [],
+        }
+
+    board = [item for item in uw_prep.get("board", []) if isinstance(item, dict)]
+    if not board:
+        message = str(uw_prep.get("message") or "No actionable UW context")
+        return {
+            "direction": "neutral",
+            "score": 0.0,
+            "summary": message,
+            "headline": message,
+            "stale_symbols": [],
+        }
+
+    focus = [
+        item
+        for item in board
+        if bool(item.get("index_macro_proxy"))
+        or str(item.get("symbol") or "").upper() in {"SPY", "QQQ", "IWM", "SPX", "SPXW"}
+    ]
+    if not focus:
+        focus = board[:2]
+
+    score = 0.0
+    stale_symbols: list[str] = []
+    headline_parts: list[str] = []
+    for item in focus:
+        symbol = str(item.get("symbol") or "?").upper()
+        bias = str(item.get("bullish_bearish_bias") or "mixed")
+        confidence = str(item.get("directional_confidence") or "context_only")
+        stale = bool(item.get("stale_flow_flag"))
+        if stale:
+            stale_symbols.append(symbol)
+
+        weight = 1.0 + min(float(item.get("uw_prep_score", 0) or 0.0), 100.0) / 100.0
+        weight *= {
+            "high": 1.0,
+            "medium": 0.8,
+            "low": 0.55,
+            "context_only": 0.35,
+        }.get(confidence, 0.45)
+        if stale:
+            weight *= 0.35
+        score += _score_from_direction(bias) * weight
+
+        trust_tier = str(item.get("uw_trust_tier") or "?")
+        prep_score = int(item.get("uw_prep_score", 0) or 0)
+        suffix = " stale" if stale else ""
+        headline_parts.append(f"{symbol} {bias} {trust_tier}/{prep_score}{suffix}")
+
+    direction = _direction_from_score(score)
+    return {
+        "direction": direction,
+        "score": round(score, 2),
+        "summary": "UW context: " + " | ".join(headline_parts[:2]),
+        "headline": " | ".join(headline_parts[:2]),
+        "stale_symbols": stale_symbols,
+    }
+
+
+def _build_stale_data_report(briefing: dict[str, object]) -> dict[str, object]:
+    items: list[str] = []
+
+    macro = briefing.get("macro", {})
+    if isinstance(macro, dict) and macro.get("vix_stale"):
+        items.append("VIX CSV stale")
+
+    readiness = briefing.get("readiness", {})
+    if isinstance(readiness, dict):
+        stale = [str(t).upper() for t in readiness.get("stale", []) if str(t).strip()]
+        if stale:
+            preview = ", ".join(stale[:3])
+            suffix = f" (+{len(stale) - 3})" if len(stale) > 3 else ""
+            items.append(f"watchlist stale: {preview}{suffix}")
+
+    uw_prep = briefing.get("uw_next_session_prep", {})
+    if isinstance(uw_prep, dict) and uw_prep.get("enabled"):
+        stale_symbols: list[str] = []
+        for item in uw_prep.get("board", []):
+            if not isinstance(item, dict):
+                continue
+            if bool(item.get("stale_flow_flag")):
+                stale_symbols.append(str(item.get("symbol") or "?").upper())
+        if stale_symbols:
+            preview = ", ".join(stale_symbols[:3])
+            suffix = f" (+{len(stale_symbols) - 3})" if len(stale_symbols) > 3 else ""
+            items.append(f"UW flow aging/stale: {preview}{suffix}")
+
+    return {
+        "has_stale": bool(items),
+        "items": items,
+    }
+
+
+def _build_market_outlook(briefing: dict[str, object]) -> dict[str, object]:
+    macro_signal = _summarize_macro_signal(dict(briefing.get("macro", {})))
+    news_signal = _summarize_news_signal(list(briefing.get("news", [])))
+    uw_signal = _summarize_uw_signal(dict(briefing.get("uw_next_session_prep", {})))
+    stale_report = dict(briefing.get("stale_data", {}))
+    stale_items = list(stale_report.get("items", []))
+
+    total_score = (
+        float(macro_signal.get("score", 0.0) or 0.0)
+        + float(news_signal.get("score", 0.0) or 0.0)
+        + float(uw_signal.get("score", 0.0) or 0.0)
+    )
+    direction = _direction_from_score(total_score)
+    signal_count = sum(
+        1
+        for signal in (macro_signal, news_signal, uw_signal)
+        if str(signal.get("direction") or "neutral") != "neutral"
+    )
+    confidence = _confidence_from_score(
+        total_score,
+        stale_items=len(stale_items),
+        signal_count=signal_count,
+    )
+    drivers = [
+        str(macro_signal.get("summary") or "").strip(),
+        str(news_signal.get("summary") or "").strip(),
+        str(uw_signal.get("summary") or "").strip(),
+    ]
+    component_scores = {
+        "macro": round(float(macro_signal.get("score", 0.0) or 0.0), 2),
+        "news": round(float(news_signal.get("score", 0.0) or 0.0), 2),
+        "uw": round(float(uw_signal.get("score", 0.0) or 0.0), 2),
+        "total": round(total_score, 2),
+    }
+
+    return {
+        "direction": direction,
+        "confidence": confidence,
+        "score": round(total_score, 2),
+        "drivers": [driver for driver in drivers if driver][:3],
+        "component_scores": component_scores,
+        "uw_headline": str(uw_signal.get("headline") or "").strip(),
+        "stale_data_count": len(stale_items),
+    }
+
+
 # ══════════════════════════════════════════════════════════════════
 # Phase 8: Top 10 Trending Stocks
 # ══════════════════════════════════════════════════════════════════
@@ -1628,6 +1905,9 @@ async def run() -> dict:
             logger.warning(f"Phase 8 (Top 10) failed: {e}")
             briefing["top10"] = []
 
+        briefing["stale_data"] = _build_stale_data_report(briefing)
+        briefing["market_outlook"] = _build_market_outlook(briefing)
+
         return briefing
     finally:
         if owns_db:
@@ -1705,6 +1985,43 @@ async def format_briefing(briefing: dict) -> str:
         events.append("EARLY CLOSE")
     if events:
         lines.append(f"  Events: {', '.join(events)}")
+    lines.append("")
+
+    # ── Market Outlook ──
+    outlook = briefing.get("market_outlook", {})
+    if outlook:
+        direction = str(outlook.get("direction") or "neutral")
+        confidence = str(outlook.get("confidence") or "low")
+        direction_emoji = {"bullish": "🟢", "bearish": "🔴", "neutral": "⚪"}.get(direction, "⚪")
+        lines.append("<b>MARKET OUTLOOK</b>")
+        lines.append(f"  Predicted direction: {direction_emoji} {direction.upper()} ({confidence})")
+        component_scores = outlook.get("component_scores", {})
+        if component_scores:
+            macro_score = float(component_scores.get("macro", 0.0) or 0.0)
+            news_score = float(component_scores.get("news", 0.0) or 0.0)
+            uw_score = float(component_scores.get("uw", 0.0) or 0.0)
+            total_score = float(component_scores.get("total", 0.0) or 0.0)
+            lines.append(
+                "  Weights: "
+                f"macro {macro_score:+.2f} | "
+                f"news {news_score:+.2f} | "
+                f"UW {uw_score:+.2f} | "
+                f"total {total_score:+.2f}"
+            )
+        drivers = [str(item).strip() for item in outlook.get("drivers", []) if str(item).strip()]
+        if drivers:
+            lines.append(f"  Drivers: {' | '.join(drivers[:3])}")
+        lines.append("")
+
+    # ── Stale Data Check ──
+    stale_data = briefing.get("stale_data", {})
+    stale_items = [str(item).strip() for item in stale_data.get("items", []) if str(item).strip()]
+    lines.append("<b>STALE DATA CHECK</b>")
+    if stale_items:
+        for item in stale_items[:5]:
+            lines.append(f"  {item}")
+    else:
+        lines.append("  No stale data flags in the morning briefing inputs")
     lines.append("")
 
     # ── Earnings Today ──
@@ -1805,11 +2122,14 @@ async def format_briefing(briefing: dict) -> str:
 
         lines.append("")
 
-    # ── Overnight News (compact) ──
+    # ── Overnight News + UW Flow Context (compact) ──
     news = briefing.get("news", [])
     news_with_headline = [n for n in news if n.get("top_headline", "").strip()]
-    if news_with_headline:
-        lines.append("<b>NEWS SENTIMENT</b>")
+    uw_headline = str(outlook.get("uw_headline") or "").strip() if outlook else ""
+    if news_with_headline or uw_headline:
+        lines.append("<b>NEWS + FLOW CONTEXT</b>")
+        if uw_headline:
+            lines.append(f"  UW: {uw_headline}")
         for n in news_with_headline[:8]:
             sign = "+" if n["sentiment"] >= 0 else ""
             emoji = "🟢" if n["sentiment"] > 0.1 else ("🔴" if n["sentiment"] < -0.1 else "⚪")
