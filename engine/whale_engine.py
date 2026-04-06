@@ -15,6 +15,7 @@ from services.uw_alert_artifact import (
     build_index_alert_record,
     build_index_flow_record,
     index_flow_artifact_symbols,
+    persist_index_flow_archive_records,
     persist_index_flow_records,
 )
 from services.uw_normalization import filter_latest_relevant_uw_rows
@@ -773,6 +774,7 @@ class WhaleEngine:
         alerts.sort(key=lambda alert: (alert.score, alert.total_premium), reverse=True)
         if artifact_records:
             persist_index_flow_records(artifact_records)
+            persist_index_flow_archive_records(artifact_records)
         return alerts
 
     async def hydrate_index_flow_artifact(self) -> int:
@@ -812,6 +814,7 @@ class WhaleEngine:
         if not index_records:
             return 0
         written = persist_index_flow_records(index_records, config=settings.index_reaction, now=now)
+        persist_index_flow_archive_records(index_records, config=settings.index_reaction, now=now)
         logger.info(
             "[whale_engine] Hydrated shared index UW flow artifact with %s row(s)",
             written,

@@ -14,6 +14,7 @@ from pydantic import ValidationError
 
 from config.settings import (
     DatabaseConfig,
+    DealerTapeFlowConfig,
     FreshnessGateConfig,
     IBKRConfig,
     IndexReactionConfig,
@@ -185,6 +186,23 @@ class TestMacroMomentumConfigValidation:
             MacroMomentumConfig(max_candidates_per_cycle=0)
 
 
+class TestDealerTapeFlowConfigValidation:
+    def test_manual_tickers_are_normalized(self):
+        config = DealerTapeFlowConfig(ticker_source="manual", tickers=(" spy ", "tsla", "SPY"))
+        assert config.tickers == ("SPY", "TSLA")
+
+    def test_enabled_manual_mode_requires_tickers(self):
+        with pytest.raises(ValidationError):
+            DealerTapeFlowConfig(enabled=True, ticker_source="manual", tickers=())
+
+    def test_seed_universe_reuses_seed_instruments(self):
+        config = DealerTapeFlowConfig(ticker_source="seed_universe")
+        assert "TSLA" in config.tickers
+        assert "SPY" not in config.tickers
+        assert "QQQ" not in config.tickers
+        assert len(config.tickers) > 20
+
+
 class TestWhaleFilterConfigValidation:
     def test_valid_defaults(self):
         config = WhaleFilterConfig()
@@ -343,6 +361,14 @@ class TestSettingsSingleton:
         assert config.spy_context_symbols == ("SPX", "SPXW")
         assert config.premarket_snapshot_times == ("08:00", "09:20")
         assert config.intraday_snapshot_times == ("11:00", "13:30")
+        assert config.snapshot_actionable_sessions == ("premarket", "regular")
+        assert config.snapshot_aggregate_window_minutes == 5
+        assert config.snapshot_allow_context_inference is False
+        assert config.snapshot_context_min_premium <= config.min_flow_premium
+        assert 0.0 < config.snapshot_context_score_multiplier <= 1.0
+        assert config.snapshot_dual_channel_mode is False
+        assert config.snapshot_zone_min_premium <= config.min_flow_premium
+        assert config.snapshot_zone_require_ask_aggressive is True
         assert config.snapshot_ttl_hours >= 1
         assert config.zone_top_n >= 1
         assert config.strong_flow_premium >= config.min_flow_premium
@@ -363,6 +389,22 @@ class TestSettingsSingleton:
     def test_index_reaction_invalid_volume_recent_bars_rejected(self):
         with pytest.raises(ValidationError):
             IndexReactionConfig(volume_lookback_bars=5, volume_recent_bars=5)
+
+    def test_index_reaction_invalid_context_min_premium_rejected(self):
+        with pytest.raises(ValidationError):
+            IndexReactionConfig(
+                min_flow_premium=5_000_000.0,
+                snapshot_allow_context_inference=True,
+                snapshot_context_min_premium=6_000_000.0,
+            )
+
+    def test_index_reaction_invalid_zone_min_premium_rejected(self):
+        with pytest.raises(ValidationError):
+            IndexReactionConfig(
+                min_flow_premium=5_000_000.0,
+                snapshot_dual_channel_mode=True,
+                snapshot_zone_min_premium=6_000_000.0,
+            )
 
     def test_dsn_property(self):
         config = DatabaseConfig(host="localhost", port=5432, name="test", user="u", password="p")

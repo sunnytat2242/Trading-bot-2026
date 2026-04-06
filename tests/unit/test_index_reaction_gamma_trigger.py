@@ -198,7 +198,218 @@ def test_explain_index_entry_trigger_reports_neutral_state_and_volume_block():
     )
 
     assert decision is None
-    assert "volume_ratio=1.03x<1.50x" in reasons
+    assert "volume_confirm_failed(one_min=1.03x, smoothed=0.00x, need=1.50x)" in reasons
+
+
+def test_neutral_high_vol_snapshot_allows_call_breakout_when_both_sides_exist():
+    cfg = IndexReactionConfig(
+        allow_trading_without_gamma=False,
+        allow_neutral_dual_direction_in_trend=True,
+        confirmation_bars=2,
+        volume_confirm_multiple=1.5,
+        breakout_max_distance_pct=0.01,
+        late_entry_block_pct=0.02,
+        volume_recent_bars=2,
+    )
+    positioning = SessionPositioningSnapshot(
+        symbol="SPY",
+        created_at=datetime(2026, 3, 31, 12, 0, tzinfo=UTC),
+        valid_until=datetime(2026, 4, 1, 20, 0, tzinfo=UTC),
+        state="neutral",
+        confidence=0.35,
+        pressure_score=0.0,
+        bullish_flow_score=0.0,
+        bearish_flow_score=0.0,
+        support_zones=(
+            PriceZone(
+                level=508.0,
+                strength=0.5,
+                score=3.0,
+                hit_count=2,
+                kind="support",
+                dominant_bias="mixed",
+            ),
+        ),
+        resistance_zones=(
+            PriceZone(
+                level=510.0,
+                strength=0.6,
+                score=3.5,
+                hit_count=2,
+                kind="resistance",
+                dominant_bias="mixed",
+            ),
+        ),
+    )
+    gamma = classify_gamma_regime(
+        symbol="SPY",
+        price=510.6,
+        flip_level=509.0,
+        gex_sign="negative",
+        gex_magnitude=4.0,
+        nearest_wall=520.0,
+        as_of=datetime(2026, 3, 31, 14, 0, tzinfo=UTC),
+        config=cfg,
+    )
+    snapshot = BrokerSnapshot(symbol="SPY", last=510.6, bid=510.5, ask=510.7, volume=1_500_000)
+    decision = evaluate_index_entry_trigger(
+        positioning=positioning,
+        gamma=gamma,
+        snapshot=snapshot,
+        recent_bars=[
+            _bar(509.7, 1000, 3),
+            _bar(509.8, 1200, 2),
+            _bar(510.2, 2200, 1),
+            _bar(510.5, 2600, 0),
+        ],
+        config=cfg,
+    )
+
+    assert decision is not None
+    assert decision.option_type == "call"
+    assert decision.reason == "bullish_breakout_confirmed"
+
+
+def test_neutral_high_vol_snapshot_allows_put_breakdown_when_both_sides_exist():
+    cfg = IndexReactionConfig(
+        allow_trading_without_gamma=False,
+        allow_neutral_dual_direction_in_trend=True,
+        confirmation_bars=2,
+        volume_confirm_multiple=1.5,
+        breakout_max_distance_pct=0.01,
+        late_entry_block_pct=0.02,
+        volume_recent_bars=2,
+    )
+    positioning = SessionPositioningSnapshot(
+        symbol="SPY",
+        created_at=datetime(2026, 3, 31, 12, 0, tzinfo=UTC),
+        valid_until=datetime(2026, 4, 1, 20, 0, tzinfo=UTC),
+        state="neutral",
+        confidence=0.35,
+        pressure_score=0.0,
+        bullish_flow_score=0.0,
+        bearish_flow_score=0.0,
+        support_zones=(
+            PriceZone(
+                level=505.0,
+                strength=0.6,
+                score=3.5,
+                hit_count=2,
+                kind="support",
+                dominant_bias="mixed",
+            ),
+        ),
+        resistance_zones=(
+            PriceZone(
+                level=510.0,
+                strength=0.5,
+                score=3.0,
+                hit_count=2,
+                kind="resistance",
+                dominant_bias="mixed",
+            ),
+        ),
+    )
+    gamma = classify_gamma_regime(
+        symbol="SPY",
+        price=504.5,
+        flip_level=503.0,
+        gex_sign="negative",
+        gex_magnitude=4.0,
+        nearest_wall=520.0,
+        as_of=datetime(2026, 3, 31, 14, 0, tzinfo=UTC),
+        config=cfg,
+    )
+    snapshot = BrokerSnapshot(symbol="SPY", last=504.5, bid=504.4, ask=504.6, volume=1_500_000)
+    decision = evaluate_index_entry_trigger(
+        positioning=positioning,
+        gamma=gamma,
+        snapshot=snapshot,
+        recent_bars=[
+            _bar(505.5, 1000, 3),
+            _bar(505.2, 1200, 2),
+            _bar(504.8, 2200, 1),
+            _bar(504.5, 2600, 0),
+        ],
+        config=cfg,
+    )
+
+    assert decision is not None
+    assert decision.option_type == "put"
+    assert decision.reason == "bearish_breakdown_confirmed"
+
+
+def test_evaluate_index_entry_trigger_accepts_smoothed_volume_build():
+    cfg = IndexReactionConfig(
+        allow_trading_without_gamma=False,
+        confirmation_bars=2,
+        volume_confirm_multiple=1.2,
+        breakout_max_distance_pct=0.01,
+        late_entry_block_pct=0.02,
+        volume_recent_bars=3,
+    )
+    positioning = SessionPositioningSnapshot(
+        symbol="SPY",
+        created_at=datetime(2026, 3, 31, 12, 0, tzinfo=UTC),
+        valid_until=datetime(2026, 4, 1, 20, 0, tzinfo=UTC),
+        state="bullish_pressure",
+        confidence=0.7,
+        pressure_score=5.0,
+        bullish_flow_score=7.0,
+        bearish_flow_score=1.0,
+        support_zones=(
+            PriceZone(
+                level=508.0,
+                strength=0.6,
+                score=3.0,
+                hit_count=1,
+                kind="support",
+                dominant_bias="bullish",
+            ),
+        ),
+        resistance_zones=(
+            PriceZone(
+                level=510.0,
+                strength=0.7,
+                score=4.0,
+                hit_count=1,
+                kind="resistance",
+                dominant_bias="bullish",
+            ),
+        ),
+    )
+    gamma = classify_gamma_regime(
+        symbol="SPY",
+        price=510.6,
+        flip_level=509.0,
+        gex_sign="negative",
+        gex_magnitude=4.0,
+        nearest_wall=520.0,
+        as_of=datetime(2026, 3, 31, 14, 0, tzinfo=UTC),
+        config=cfg,
+    )
+    snapshot = BrokerSnapshot(symbol="SPY", last=510.6, bid=510.5, ask=510.7, volume=1_300_000)
+    decision = evaluate_index_entry_trigger(
+        positioning=positioning,
+        gamma=gamma,
+        snapshot=snapshot,
+        recent_bars=[
+            _bar(509.6, 100, 9),
+            _bar(509.7, 100, 8),
+            _bar(509.8, 100, 7),
+            _bar(509.9, 100, 6),
+            _bar(510.0, 100, 5),
+            _bar(510.1, 150, 4),
+            _bar(510.2, 150, 3),
+            _bar(510.3, 110, 2),
+            _bar(510.4, 110, 1),
+            _bar(510.5, 110, 0),
+        ],
+        config=cfg,
+    )
+
+    assert decision is not None
+    assert decision.option_type == "call"
 
 
 def test_build_gamma_snapshot_from_uw_interpolates_flip_from_strikes():

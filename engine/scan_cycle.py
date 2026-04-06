@@ -36,6 +36,7 @@ from engine.intraday_session_regime import (
 from engine.mega_cap_override_tracker import persist_mega_cap_same_bar_override_pass
 from engine.near_miss import persist_same_bar_bearish_near_miss, persist_stale_call_near_miss
 from engine.whale_engine import whale_engine
+from engines.index_reaction.gamma_regime import build_gamma_snapshot_from_uw, classify_gamma_regime
 from engines.options.direction import DirectionEngine
 from engines.options.models import INDEX_ETF_TICKERS, MEGA_CAP_TICKERS, FilterThresholds, MarketBias
 from engines.options.scanning import (
@@ -138,6 +139,29 @@ def _should_use_uw_flow_primary_mode() -> bool:
     )
 
 
+def _should_use_dealer_tape_flow() -> bool:
+    cfg = settings.dealer_tape_flow
+    if settings.trade_mode != "options" or not bool(cfg.enabled):
+        return False
+    if cfg.paper_only and not settings.is_paper:
+        return False
+    return bool(settings.unusual_whales.enabled) and bool(settings.unusual_whales.api_key)
+
+
+def _resolve_dealer_tape_discovery_tickers() -> list[str]:
+    if not _should_use_dealer_tape_flow():
+        return []
+    return [
+        str(ticker or "").strip().upper()
+        for ticker in settings.dealer_tape_flow.tickers
+        if str(ticker or "").strip()
+    ]
+
+
+def _should_load_uw_flow_context() -> bool:
+    return _should_use_uw_flow_primary_mode() or _should_use_dealer_tape_flow()
+
+
 def _resolve_signal_thesis_source(signal: Signal) -> str:
     fingerprint = signal.fingerprint or {}
     if bool(fingerprint.get("is_reversal_trade")):
@@ -208,10 +232,11 @@ def _build_recovery_regime_diagnostics(session_regime=None) -> dict[str, object]
 
 def _sync_scan_summary_stage_counts(scan_summary: dict[str, object]) -> None:
     freshness_clean = int(scan_summary.get("freshness_passed_clean_count", 0) or 0)
+    freshness_dealer_tape = int(scan_summary.get("freshness_passed_dealer_tape_count", 0) or 0)
     freshness_override = int(scan_summary.get("freshness_passed_override_count", 0) or 0)
     freshness_stacked = int(scan_summary.get("freshness_passed_stacked_recovery_count", 0) or 0)
     scan_summary["freshness_passed_count"] = (
-        freshness_clean + freshness_override + freshness_stacked
+        freshness_clean + freshness_dealer_tape + freshness_override + freshness_stacked
     )
     funnel_counts = scan_summary.get("funnel_counts", {})
     if isinstance(funnel_counts, dict):
@@ -233,7 +258,7 @@ async def _load_uw_flow_primary_context(
     *,
     candidate_count: int,
 ) -> tuple[dict[str, list[dict]], list[dict]]:
-    if not _should_use_uw_flow_primary_mode():
+    if not _should_load_uw_flow_context():
         return {}, []
 
     max_age_minutes = float(getattr(settings.whale_engine, "alert_max_age_minutes", 60.0) or 60.0)
@@ -335,26 +360,86 @@ async def _evaluate_intraday_recovery_breakout(
     snap_vwap = _coerce_optional_float(snap.get("vwap"))
     if snap_last is None or snap_last <= 0:
         return False, "snapshot last unavailable", meta
-    if snap_vwap is None or snap_vwap <= 0:
-        return False, "snapshot vwap unavailable", meta
     if snap_last <= prior_day_high:
         return False, "live price has not reclaimed prior-day high", meta
-    if snap_last <= snap_vwap:
+
+    session_bars = await _load_regular_session_intraday_bars(
+        ticker=ticker,
+        now_et=now_et,
+        cache=cache,
+        lookback_days=2,
+    )
+
+    if not session_bars:
+        return False, "no regular-session 5m bars available", meta
+
+    resolved_vwap, vwap_source = _resolve_session_vwap(
+        session_bars=session_bars,
+        snap_vwap=snap_vwap,
+    )
+    if resolved_vwap is None or resolved_vwap <= 0:
+        return False, "session vwap unavailable", meta
+    if snap_last <= resolved_vwap:
         return False, "live price is still below VWAP", meta
 
+    latest_metrics = _build_latest_session_bar_metrics(
+        session_bars=session_bars,
+        lookback_bars=max(2, int(settings.freshness_gate.recovery_breakout_volume_lookback_bars)),
+    )
+    if latest_metrics is None:
+        return False, "not enough recent 5m bars for breakout quality", meta
+    latest_close = float(latest_metrics["latest_close"])
+    latest_open = float(latest_metrics["latest_open"])
+    if latest_close <= prior_day_high:
+        return False, "latest 5m close did not clear prior-day high", meta
+    if latest_close <= resolved_vwap:
+        return False, "latest 5m close is still below VWAP", meta
+
+    volume_ratio = float(latest_metrics["volume_ratio"])
+    if volume_ratio < settings.freshness_gate.recovery_breakout_volume_ratio_min:
+        return False, "latest 5m bar volume did not expand versus recent bars", meta
+
+    close_fraction = float(latest_metrics["close_fraction"])
+    if close_fraction < settings.freshness_gate.recovery_breakout_close_fraction_min:
+        return False, "latest 5m breakout bar closed too weak", meta
+    if latest_close < latest_open:
+        return False, "latest 5m breakout bar closed red", meta
+
+    meta.update(
+        {
+            "recovery_breakout_confirmed": True,
+            "recovery_breakout_reason": "prior_day_high_vwap_reclaim",
+            "recovery_breakout_prior_day_level": prior_day_high,
+            "recovery_breakout_vwap": resolved_vwap,
+            "recovery_breakout_vwap_source": vwap_source,
+            "recovery_breakout_bar_close": latest_close,
+            "recovery_breakout_bar_volume_ratio": volume_ratio,
+            "recovery_breakout_bar_close_fraction": close_fraction,
+        }
+    )
+    return True, "prior-day high + VWAP recovery breakout confirmed", meta
+
+
+async def _load_regular_session_intraday_bars(
+    *,
+    ticker: str,
+    now_et: datetime,
+    cache: dict[str, list[object] | None],
+    lookback_days: int,
+) -> list[object]:
     if ticker not in cache:
-        start_utc = market_clock.to_utc(now_et - timedelta(days=2))
+        start_utc = market_clock.to_utc(now_et - timedelta(days=lookback_days))
         end_utc = market_clock.to_utc(now_et + timedelta(minutes=5))
         cache[ticker] = await execution_broker.get_bars(
             ticker,
             "5Min",
             start_utc,
             end_utc,
-            limit=200,
+            limit=500,
         )
 
     intraday_bars = cache.get(ticker) or []
-    session_bars = []
+    session_bars: list[object] = []
     for intraday_bar in intraday_bars:
         try:
             ts_et = market_clock.to_et(intraday_bar.timestamp)
@@ -367,53 +452,406 @@ async def _evaluate_intraday_recovery_breakout(
         if not market_clock.is_market_open(ts_et):
             continue
         session_bars.append(intraday_bar)
+    return session_bars
 
+
+def _resolve_session_vwap(
+    *,
+    session_bars: list[object],
+    snap_vwap: float | None,
+) -> tuple[float | None, str]:
+    resolved_vwap = snap_vwap if snap_vwap is not None and snap_vwap > 0 else None
+    vwap_source = "snapshot"
+    if resolved_vwap is not None:
+        return resolved_vwap, vwap_source
+
+    latest_bar = session_bars[-1] if session_bars else None
+    latest_bar_vwap = _coerce_optional_float(getattr(latest_bar, "vwap", None))
+    if latest_bar_vwap is not None and latest_bar_vwap > 0:
+        return latest_bar_vwap, "latest_5m_bar"
+
+    total_notional = 0.0
+    total_volume = 0.0
+    for session_bar in session_bars:
+        bar_volume = float(getattr(session_bar, "volume", 0.0) or 0.0)
+        if bar_volume <= 0:
+            continue
+        bar_vwap = _coerce_optional_float(getattr(session_bar, "vwap", None))
+        price_proxy = (
+            bar_vwap
+            if bar_vwap is not None and bar_vwap > 0
+            else float(getattr(session_bar, "close", 0.0) or 0.0)
+        )
+        if price_proxy <= 0:
+            continue
+        total_notional += price_proxy * bar_volume
+        total_volume += bar_volume
+    if total_volume > 0:
+        return total_notional / total_volume, "session_5m_fallback"
+    return None, "unavailable"
+
+
+def _build_latest_session_bar_metrics(
+    *,
+    session_bars: list[object],
+    lookback_bars: int,
+) -> dict[str, float] | None:
     if not session_bars:
-        return False, "no regular-session 5m bars available", meta
-
+        return None
     latest_bar = session_bars[-1]
+    recent_bars = session_bars[-(lookback_bars + 1) : -1]
+    if len(recent_bars) < lookback_bars:
+        return None
+
     latest_close = float(getattr(latest_bar, "close", 0.0) or 0.0)
     latest_open = float(getattr(latest_bar, "open", latest_close) or latest_close)
     latest_high = float(getattr(latest_bar, "high", latest_close) or latest_close)
     latest_low = float(getattr(latest_bar, "low", latest_close) or latest_close)
     latest_volume = float(getattr(latest_bar, "volume", 0.0) or 0.0)
-    if latest_close <= prior_day_high:
-        return False, "latest 5m close did not clear prior-day high", meta
-    if latest_close <= snap_vwap:
-        return False, "latest 5m close is still below VWAP", meta
-
-    lookback_bars = max(2, int(settings.freshness_gate.recovery_breakout_volume_lookback_bars))
-    recent_bars = session_bars[-(lookback_bars + 1) : -1]
-    if len(recent_bars) < lookback_bars:
-        return False, "not enough recent 5m bars for breakout quality", meta
     recent_avg_volume = sum(float(getattr(bar, "volume", 0.0) or 0.0) for bar in recent_bars) / len(
         recent_bars
     )
     volume_ratio = latest_volume / recent_avg_volume if recent_avg_volume > 0 else 0.0
-    if volume_ratio < settings.freshness_gate.recovery_breakout_volume_ratio_min:
-        return False, "latest 5m bar volume did not expand versus recent bars", meta
-
     bar_range = max(latest_high - latest_low, 0.0)
     close_fraction = (
         1.0 if bar_range <= 0 else max(0.0, min(1.0, (latest_close - latest_low) / bar_range))
     )
-    if close_fraction < settings.freshness_gate.recovery_breakout_close_fraction_min:
-        return False, "latest 5m breakout bar closed too weak", meta
-    if latest_close < latest_open:
-        return False, "latest 5m breakout bar closed red", meta
+    return {
+        "latest_close": latest_close,
+        "latest_open": latest_open,
+        "latest_high": latest_high,
+        "latest_low": latest_low,
+        "latest_volume": latest_volume,
+        "volume_ratio": volume_ratio,
+        "close_fraction": close_fraction,
+    }
+
+
+async def _resolve_dealer_gamma_context(
+    *,
+    ticker: str,
+    price: float,
+    cache: dict[str, dict[str, object]],
+) -> dict[str, object]:
+    if ticker in cache:
+        return dict(cache[ticker])
+
+    meta: dict[str, object] = {
+        "dealer_gamma_available": False,
+        "dealer_gamma_reason": "unavailable",
+        "dealer_gamma_flip_level": None,
+        "dealer_gamma_regime": "",
+        "dealer_gamma_gex_sign": "",
+        "dealer_gamma_nearest_wall": None,
+        "dealer_gamma_confidence": 0.0,
+        "dealer_gamma_supportive": False,
+    }
+    try:
+        greek_rows, strike_rows = await asyncio.gather(
+            unusual_whales.get_greek_exposure(ticker, timeframe="2M"),
+            unusual_whales.get_spot_exposures_by_strike(ticker, limit=200),
+            return_exceptions=True,
+        )
+    except Exception as exc:
+        meta["dealer_gamma_reason"] = f"request_failed:{exc.__class__.__name__}"
+        cache[ticker] = dict(meta)
+        return dict(meta)
+
+    greek_rows = greek_rows if isinstance(greek_rows, list) else []
+    strike_rows = strike_rows if isinstance(strike_rows, list) else []
+    if not strike_rows:
+        meta["dealer_gamma_reason"] = "no_strike_rows"
+        cache[ticker] = dict(meta)
+        return dict(meta)
+
+    try:
+        snapshot = build_gamma_snapshot_from_uw(
+            symbol=ticker,
+            greek_rows=greek_rows,
+            strike_rows=strike_rows,
+        )
+        regime = classify_gamma_regime(
+            symbol=ticker,
+            price=price,
+            flip_level=float(snapshot.get("flip_level") or 0.0),
+            gex_sign=str(snapshot.get("gex_sign") or "unknown"),
+            gex_magnitude=float(snapshot.get("gex_magnitude") or 0.0),
+            nearest_wall=snapshot.get("nearest_wall"),
+            provider="uw",
+        )
+    except Exception as exc:
+        meta["dealer_gamma_reason"] = f"classify_failed:{exc.__class__.__name__}"
+        cache[ticker] = dict(meta)
+        return dict(meta)
 
     meta.update(
         {
-            "recovery_breakout_confirmed": True,
-            "recovery_breakout_reason": "prior_day_high_vwap_reclaim",
-            "recovery_breakout_prior_day_level": prior_day_high,
-            "recovery_breakout_vwap": snap_vwap,
-            "recovery_breakout_bar_close": latest_close,
-            "recovery_breakout_bar_volume_ratio": volume_ratio,
-            "recovery_breakout_bar_close_fraction": close_fraction,
+            "dealer_gamma_available": True,
+            "dealer_gamma_reason": "ok",
+            "dealer_gamma_flip_level": float(snapshot.get("flip_level") or 0.0),
+            "dealer_gamma_regime": regime.regime,
+            "dealer_gamma_gex_sign": regime.gex_sign,
+            "dealer_gamma_nearest_wall": snapshot.get("nearest_wall"),
+            "dealer_gamma_confidence": float(regime.confidence or 0.0),
         }
     )
-    return True, "prior-day high + VWAP recovery breakout confirmed", meta
+    cache[ticker] = dict(meta)
+    return dict(meta)
+
+
+def _dealer_gamma_supports_tape_setup(
+    *,
+    option_type: OptionType,
+    price: float,
+    gamma_meta: dict[str, object],
+) -> tuple[bool, str]:
+    if not bool(gamma_meta.get("dealer_gamma_available")):
+        return False, str(gamma_meta.get("dealer_gamma_reason") or "gamma_unavailable")
+
+    regime = str(gamma_meta.get("dealer_gamma_regime") or "")
+    flip_level = float(gamma_meta.get("dealer_gamma_flip_level") or 0.0)
+    if settings.dealer_tape_flow.require_trend_gamma_regime and regime != "trend":
+        return False, f"gamma_regime={regime or 'unknown'}"
+    if flip_level <= 0:
+        return False, "gamma_flip_missing"
+    if option_type == OptionType.CALL and price < flip_level:
+        return False, f"price_below_gamma_flip ({price:.2f}<{flip_level:.2f})"
+    if option_type == OptionType.PUT and price > flip_level:
+        return False, f"price_above_gamma_flip ({price:.2f}>{flip_level:.2f})"
+    return True, "gamma_aligned"
+
+
+async def _evaluate_dealer_tape_flow_thesis(
+    *,
+    ticker: str,
+    bars: list[Bar],
+    snap: dict[str, object],
+    now_et: datetime,
+    avg_dollar_volume_20: float,
+    intraday_bar_cache: dict[str, list[object] | None],
+    gamma_cache: dict[str, dict[str, object]],
+    flow_rows: list[dict[str, object]] | None,
+) -> dict[str, object] | None:
+    cfg = settings.dealer_tape_flow
+    if not _should_use_dealer_tape_flow():
+        return None
+    if not market_clock.is_market_open(now_et):
+        return {
+            "matched": False,
+            "primary_reason": "market_not_open",
+            "reason": "dealer tape requires live regular-session evaluation",
+        }
+    if cfg.tickers and ticker not in cfg.tickers:
+        return {
+            "matched": False,
+            "primary_reason": "ticker_not_enabled",
+            "reason": f"{ticker} not in dealer_tape_flow allowlist",
+        }
+    if len(bars) < 20:
+        return {
+            "matched": False,
+            "primary_reason": "insufficient_bars",
+            "reason": f"insufficient daily bars: {len(bars)} < 20",
+        }
+    if avg_dollar_volume_20 < cfg.min_avg_dollar_volume_20:
+        return {
+            "matched": False,
+            "primary_reason": "illiquid_underlying",
+            "reason": (
+                f"adv20=${avg_dollar_volume_20:,.0f} < " f"${cfg.min_avg_dollar_volume_20:,.0f}"
+            ),
+        }
+
+    snap_last = _coerce_optional_float(snap.get("last"))
+    snap_vwap = _coerce_optional_float(snap.get("vwap"))
+    if snap_last is None or snap_last <= 0:
+        return {
+            "matched": False,
+            "primary_reason": "snapshot_last_missing",
+            "reason": "snapshot last unavailable",
+        }
+
+    session_bars = await _load_regular_session_intraday_bars(
+        ticker=ticker,
+        now_et=now_et,
+        cache=intraday_bar_cache,
+        lookback_days=cfg.intraday_bar_lookback_days,
+    )
+    if not session_bars:
+        return {
+            "matched": False,
+            "primary_reason": "session_bars_missing",
+            "reason": "no regular-session 5m bars available",
+        }
+
+    resolved_vwap, vwap_source = _resolve_session_vwap(
+        session_bars=session_bars, snap_vwap=snap_vwap
+    )
+    if resolved_vwap is None or resolved_vwap <= 0:
+        return {
+            "matched": False,
+            "primary_reason": "session_vwap_missing",
+            "reason": "session vwap unavailable",
+        }
+    latest_metrics = _build_latest_session_bar_metrics(
+        session_bars=session_bars,
+        lookback_bars=max(2, int(cfg.volume_lookback_bars)),
+    )
+    if latest_metrics is None:
+        return {
+            "matched": False,
+            "primary_reason": "insufficient_intraday_bars",
+            "reason": "not enough 5m bars for dealer tape quality check",
+        }
+
+    prior_day_low = float(bars[-1].low)
+    prior_day_high = float(bars[-1].high)
+    prior_close = float(bars[-1].close)
+    sma20 = sum(b.close for b in bars[-20:]) / 20.0
+    price_vs_sma20_pct = ((snap_last / sma20) - 1.0) if sma20 > 0 else 0.0
+    if price_vs_sma20_pct > cfg.max_price_vs_sma20_pct:
+        return {
+            "matched": False,
+            "primary_reason": "not_damaged_enough",
+            "reason": (
+                f"price_vs_sma20={price_vs_sma20_pct:+.2%} > " f"{cfg.max_price_vs_sma20_pct:+.2%}"
+            ),
+        }
+
+    intraday_chg = ((snap_last / prior_close) - 1.0) if prior_close > 0 else 0.0
+    session_low = min(float(getattr(bar, "low", snap_last) or snap_last) for bar in session_bars)
+    gamma_meta = await _resolve_dealer_gamma_context(
+        ticker=ticker, price=snap_last, cache=gamma_cache
+    )
+    flow_result = evaluate_primary_flow_signal(
+        flow_rows,
+        underlying_price=snap_last,
+        current_date=now_et.date(),
+        flow_min_premium=float(settings.uw.flow_min_premium),
+        flow_strong_premium=float(settings.uw.flow_strong_premium),
+        require_ask_side=bool(settings.uw.flow_require_ask_side),
+        require_volume_gt_oi=bool(settings.uw.flow_require_volume_gt_oi),
+        flow_max_dte_days=int(settings.uw.flow_max_dte_days),
+        flow_fail_closed_on_missing=bool(settings.uw.flow_fail_closed_on_missing),
+    )
+
+    breakdown_pass = (
+        cfg.breakdown_enabled
+        and latest_metrics["latest_close"]
+        <= prior_day_low * (1.0 - cfg.breakdown_prior_day_break_pct)
+        and snap_last <= prior_day_low * (1.0 - cfg.breakdown_prior_day_break_pct)
+        and latest_metrics["latest_close"] < resolved_vwap
+        and snap_last < resolved_vwap
+        and intraday_chg <= -cfg.breakdown_intraday_move_min
+        and latest_metrics["volume_ratio"] >= cfg.breakdown_volume_ratio_min
+        and latest_metrics["close_fraction"] <= cfg.breakdown_close_fraction_max
+        and latest_metrics["latest_close"] <= latest_metrics["latest_open"]
+    )
+    if breakdown_pass:
+        gamma_ok = True
+        gamma_reason = "gamma_not_required"
+        if cfg.require_gamma_alignment:
+            gamma_ok, gamma_reason = _dealer_gamma_supports_tape_setup(
+                option_type=OptionType.PUT,
+                price=snap_last,
+                gamma_meta=gamma_meta,
+            )
+        if gamma_ok:
+            return {
+                "matched": True,
+                "thesis_direction": Direction.SHORT,
+                "option_type": OptionType.PUT,
+                "setup_type": "breakdown_continuation",
+                "reason": (
+                    f"{ticker} dealer tape PUT (pd_low break, vwap reject, "
+                    f"rv={latest_metrics['volume_ratio']:.2f}x, intraday={intraday_chg:+.2%}, "
+                    f"gamma={gamma_reason})"
+                ),
+                "intraday_chg": intraday_chg,
+                "volume_ratio": float(latest_metrics["volume_ratio"]),
+                "price_vs_sma20_pct": price_vs_sma20_pct,
+                "prior_day_level": prior_day_low,
+                "session_vwap": resolved_vwap,
+                "session_vwap_source": vwap_source,
+                "flow_primary_direction": flow_result.direction,
+                "flow_primary_confidence": float(flow_result.confidence or 0.0),
+                "flow_primary_premium": float(flow_result.premium or 0.0),
+                "thesis_size_multiplier": 1.0,
+                **gamma_meta,
+            }
+
+    first_thirty_high = max(
+        float(getattr(bar, "high", snap_last) or snap_last)
+        for bar in session_bars[: min(len(session_bars), 6)]
+    )
+    recent_close_window = [
+        float(getattr(bar, "close", 0.0) or 0.0) for bar in session_bars[-4:-1] if bar is not None
+    ]
+    recent_close_break = bool(recent_close_window) and latest_metrics["latest_close"] >= max(
+        recent_close_window
+    )
+    reversal_pass = (
+        cfg.reversal_enabled
+        and session_low <= prior_day_low * (1.0 - cfg.reversal_flush_below_prior_low_min)
+        and latest_metrics["latest_close"] > prior_close
+        and snap_last > prior_close * (1.0 + cfg.reversal_intraday_move_min)
+        and latest_metrics["latest_close"] > resolved_vwap
+        and snap_last > resolved_vwap
+        and latest_metrics["volume_ratio"] >= cfg.reversal_volume_ratio_min
+        and latest_metrics["close_fraction"] >= cfg.reversal_close_fraction_min
+        and latest_metrics["latest_close"] >= latest_metrics["latest_open"]
+        and (
+            len(session_bars) < 6
+            or latest_metrics["latest_close"] >= first_thirty_high
+            or recent_close_break
+        )
+    )
+    if reversal_pass:
+        gamma_ok = True
+        gamma_reason = "gamma_not_required"
+        if cfg.require_gamma_alignment:
+            gamma_ok, gamma_reason = _dealer_gamma_supports_tape_setup(
+                option_type=OptionType.CALL,
+                price=snap_last,
+                gamma_meta=gamma_meta,
+            )
+        if gamma_ok:
+            return {
+                "matched": True,
+                "thesis_direction": Direction.LONG,
+                "option_type": OptionType.CALL,
+                "setup_type": "capitulation_reversal",
+                "reason": (
+                    f"{ticker} dealer tape CALL (flush/reclaim, vwap hold, "
+                    f"rv={latest_metrics['volume_ratio']:.2f}x, intraday={intraday_chg:+.2%}, "
+                    f"gamma={gamma_reason})"
+                ),
+                "intraday_chg": intraday_chg,
+                "volume_ratio": float(latest_metrics["volume_ratio"]),
+                "price_vs_sma20_pct": price_vs_sma20_pct,
+                "prior_day_level": prior_day_high,
+                "prior_close_level": prior_close,
+                "session_vwap": resolved_vwap,
+                "session_vwap_source": vwap_source,
+                "flow_primary_direction": flow_result.direction,
+                "flow_primary_confidence": float(flow_result.confidence or 0.0),
+                "flow_primary_premium": float(flow_result.premium or 0.0),
+                "thesis_size_multiplier": float(cfg.reversal_position_size_multiplier),
+                **gamma_meta,
+            }
+
+    return {
+        "matched": False,
+        "primary_reason": "dealer_tape_criteria_not_met",
+        "reason": (
+            f"dealer tape unmet (intraday={intraday_chg:+.2%}, "
+            f"rv={latest_metrics['volume_ratio']:.2f}x, price_vs_sma20={price_vs_sma20_pct:+.2%})"
+        ),
+        "intraday_chg": intraday_chg,
+        "volume_ratio": float(latest_metrics["volume_ratio"]),
+        "price_vs_sma20_pct": price_vs_sma20_pct,
+        **gamma_meta,
+    }
 
 
 def _resolve_effective_freshness_max_bars(
@@ -861,6 +1299,11 @@ def _describe_signal_setup(signal: Signal) -> str:
     thesis_source = _resolve_signal_thesis_source(signal)
     if thesis_source == "reversal":
         return "Reversal"
+    if thesis_source == "dealer_tape_flow":
+        setup_type = str((signal.fingerprint or {}).get("dealer_tape_setup_type") or "").strip()
+        if setup_type:
+            return f"Dealer tape ({setup_type.replace('_', ' ')})"
+        return "Dealer tape"
     if thesis_source == "uw_flow":
         return "UW flow"
     if thesis_source == "macro_momentum":
@@ -875,6 +1318,8 @@ def _describe_signal_setup(signal: Signal) -> str:
 
 def _resolve_ai_setup_code(signal: Signal) -> str:
     fingerprint = signal.fingerprint or {}
+    if fingerprint.get("thesis_source") == "dealer_tape_flow":
+        return "dealer_tape_flow"
     if fingerprint.get("thesis_source") == "macro_momentum":
         return "macro_momentum"
     if fingerprint.get("stage2"):
@@ -2961,11 +3406,17 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
         "macro_momentum_passed_count": 0,
         "macro_momentum_rejected_count": 0,
         "macro_momentum_reject_reasons": {},
+        "dealer_tape_flow_passed_count": 0,
+        "dealer_tape_flow_rejected_count": 0,
+        "dealer_tape_flow_breakdown_count": 0,
+        "dealer_tape_flow_reversal_count": 0,
+        "dealer_tape_flow_reject_reasons": {},
         "minervini_ambiguous_count": 0,
         "freshness_passed_count": 0,
         "freshness_passed_clean_count": 0,
         "freshness_passed_override_count": 0,
         "freshness_passed_stacked_recovery_count": 0,
+        "freshness_passed_dealer_tape_count": 0,
         "freshness_blocked": 0,
         "freshness_blocked_count": 0,
         "freshness_block_reasons": {},
@@ -3128,23 +3579,42 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
 
     db_rows = await db.fetch("SELECT ticker FROM instruments WHERE in_watchlist = true")
     db_tickers = [r["ticker"] for r in db_rows]
+    dealer_tape_tickers = _resolve_dealer_tape_discovery_tickers()
     source_bucket_counts = dict(scan_summary["source_bucket_counts"])
     source_bucket_counts["db_watchlist"] = len(db_tickers)
+    if dealer_tape_tickers:
+        source_bucket_counts["dealer_tape_universe"] = len(dealer_tape_tickers)
     scan_summary["source_bucket_counts"] = source_bucket_counts
     merged = list(
         dict.fromkeys(
             str(ticker or "").strip().upper()
-            for ticker in db_tickers + scanner_tickers
+            for ticker in db_tickers + scanner_tickers + dealer_tape_tickers
             if str(ticker or "").strip()
         )
     )
+    if (
+        settings.is_paper
+        and settings.dealer_tape_flow.enabled
+        and settings.dealer_tape_flow.ticker_source == "manual"
+        and settings.dealer_tape_flow.tickers
+    ):
+        focused = set(settings.dealer_tape_flow.tickers)
+        before_focus = len(merged)
+        merged = [ticker for ticker in merged if ticker in focused]
+        logger.info(
+            "Paper focus universe active: %s -> %s candidates (%s)",
+            before_focus,
+            len(merged),
+            ", ".join(sorted(focused)),
+        )
     raw_merged_count = len(merged)
     filtered_symbols: list[str] = []
     if settings.trade_mode == "options":
         merged, filtered_symbols = _filter_live_scan_candidate_tickers(merged)
     logger.info(
         f"Merged candidates: {len(db_tickers)} DB watchlist + "
-        f"{len(scanner_tickers)} scanner = {raw_merged_count} unique"
+        f"{len(scanner_tickers)} scanner + "
+        f"{len(dealer_tape_tickers)} dealer_tape = {raw_merged_count} unique"
     )
     if filtered_symbols:
         sample = ", ".join(filtered_symbols[:8])
@@ -3421,6 +3891,7 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
     recovery_diagnostics = _build_recovery_regime_diagnostics(recovery_session_regime)
     recovery_regime_active = bool(recovery_diagnostics.get("recovery_regime_active", False))
     recovery_intraday_bar_cache: dict[str, list[object] | None] = {}
+    dealer_tape_gamma_cache: dict[str, dict[str, object]] = {}
     scan_summary["recovery_regime_detected"] = recovery_regime_active
     scan_summary["recovery_regime_diagnostics"] = recovery_diagnostics
     logger.info(
@@ -3503,10 +3974,13 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
 
         s2_pass, s2_fails = check_stage2(bar_list)
         s4_pass, s4_fails = check_stage4(bar_list)
+        avg_dollar_volume_20 = _average_dollar_volume_lookback(bar_list, lookback=20)
         thesis_source = "minervini"
         bypass_minervini_gate = False
         macro_momentum_meta: dict[str, float | str] = {}
         macro_momentum_match = None
+        dealer_tape_meta: dict[str, object] = {}
+        dealer_tape_match = None
         flow_primary_result = evaluate_primary_flow_signal(
             uw_flow_rows_by_ticker.get(ticker),
             underlying_price=price,
@@ -3551,13 +4025,93 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                         flow_reason_code,
                     )
                 else:
-                    macro_momentum_match = _evaluate_macro_momentum_thesis(
+                    dealer_tape_match = await _evaluate_dealer_tape_flow_thesis(
                         ticker=ticker,
                         bars=bar_list,
                         snap=snap,
                         now_et=market_clock.now_et(),
+                        avg_dollar_volume_20=avg_dollar_volume_20,
+                        intraday_bar_cache=recovery_intraday_bar_cache,
+                        gamma_cache=dealer_tape_gamma_cache,
+                        flow_rows=uw_flow_rows_by_ticker.get(ticker),
                     )
-                    if macro_momentum_match is None:
+                    if dealer_tape_match is not None and bool(dealer_tape_match.get("matched")):
+                        if int(scan_summary.get("dealer_tape_flow_passed_count", 0) or 0) >= int(
+                            settings.dealer_tape_flow.max_candidates_per_cycle
+                        ):
+                            logger.info(
+                                "  %s: dealer tape matched but cycle cap %s reached — skipping",
+                                ticker,
+                                settings.dealer_tape_flow.max_candidates_per_cycle,
+                            )
+                            continue
+                        thesis_source = "dealer_tape_flow"
+                        bypass_minervini_gate = True
+                        dealer_tape_meta = dict(dealer_tape_match)
+                        scan_summary["dealer_tape_flow_passed_count"] = (
+                            int(scan_summary.get("dealer_tape_flow_passed_count", 0) or 0) + 1
+                        )
+                        if dealer_tape_match.get("setup_type") == "breakdown_continuation":
+                            scan_summary["dealer_tape_flow_breakdown_count"] = (
+                                int(scan_summary.get("dealer_tape_flow_breakdown_count", 0) or 0)
+                                + 1
+                            )
+                        elif dealer_tape_match.get("setup_type") == "capitulation_reversal":
+                            scan_summary["dealer_tape_flow_reversal_count"] = (
+                                int(scan_summary.get("dealer_tape_flow_reversal_count", 0) or 0) + 1
+                            )
+                        logger.info(
+                            "  %s: dealer tape thesis accepted — %s | flow=%s conf=%.2f premium=$%.0f gamma=%s flip=%s wall=%s",
+                            ticker,
+                            str(dealer_tape_match.get("reason") or "dealer tape setup"),
+                            str(dealer_tape_match.get("flow_primary_direction") or "none"),
+                            float(dealer_tape_match.get("flow_primary_confidence", 0.0) or 0.0),
+                            float(dealer_tape_match.get("flow_primary_premium", 0.0) or 0.0),
+                            str(dealer_tape_match.get("dealer_gamma_regime") or "unknown"),
+                            (
+                                f"{float(dealer_tape_match.get('dealer_gamma_flip_level') or 0.0):.2f}"
+                                if dealer_tape_match.get("dealer_gamma_flip_level") is not None
+                                else "n/a"
+                            ),
+                            (
+                                f"{float(dealer_tape_match.get('dealer_gamma_nearest_wall') or 0.0):.2f}"
+                                if dealer_tape_match.get("dealer_gamma_nearest_wall") is not None
+                                else "n/a"
+                            ),
+                        )
+                    else:
+                        if dealer_tape_match is not None:
+                            scan_summary["dealer_tape_flow_rejected_count"] = (
+                                int(scan_summary.get("dealer_tape_flow_rejected_count", 0) or 0) + 1
+                            )
+                            dealer_reject_reasons = scan_summary.get(
+                                "dealer_tape_flow_reject_reasons", {}
+                            )
+                            if not isinstance(dealer_reject_reasons, dict):
+                                dealer_reject_reasons = {}
+                                scan_summary["dealer_tape_flow_reject_reasons"] = (
+                                    dealer_reject_reasons
+                                )
+                            primary_reason = str(
+                                dealer_tape_match.get("primary_reason") or "criteria_not_met"
+                            )
+                            dealer_reject_reasons[primary_reason] = (
+                                int(dealer_reject_reasons.get(primary_reason, 0) or 0) + 1
+                            )
+                            logger.info(
+                                "  %s: dealer tape rejected — %s",
+                                ticker,
+                                str(dealer_tape_match.get("reason") or "criteria not met"),
+                            )
+                        macro_momentum_match = _evaluate_macro_momentum_thesis(
+                            ticker=ticker,
+                            bars=bar_list,
+                            snap=snap,
+                            now_et=market_clock.now_et(),
+                        )
+                    if (
+                        dealer_tape_match is None or not bool(dealer_tape_match.get("matched"))
+                    ) and macro_momentum_match is None:
                         scan_summary["minervini_ambiguous_count"] = (
                             int(scan_summary.get("minervini_ambiguous_count", 0) or 0) + 1
                         )
@@ -3576,7 +4130,9 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                             f"(S2: {s2_fails[:2]}, S4: {s4_fails[:2]}) — skipping"
                         )
                         continue
-                    if not bool(macro_momentum_match.get("matched")):
+                    if (
+                        dealer_tape_match is None or not bool(dealer_tape_match.get("matched"))
+                    ) and not bool(macro_momentum_match.get("matched")):
                         scan_summary["minervini_ambiguous_count"] = (
                             int(scan_summary.get("minervini_ambiguous_count", 0) or 0) + 1
                         )
@@ -3613,34 +4169,37 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                             str(macro_momentum_match.get("reason") or "criteria not met"),
                         )
                         continue
-                    if int(scan_summary.get("macro_momentum_passed_count", 0) or 0) >= int(
-                        settings.macro_momentum.max_candidates_per_cycle
-                    ):
-                        logger.info(
-                            "  %s: macro momentum matched but cycle cap %s reached — skipping",
-                            ticker,
-                            settings.macro_momentum.max_candidates_per_cycle,
+                    if dealer_tape_match is None or not bool(dealer_tape_match.get("matched")):
+                        if int(scan_summary.get("macro_momentum_passed_count", 0) or 0) >= int(
+                            settings.macro_momentum.max_candidates_per_cycle
+                        ):
+                            logger.info(
+                                "  %s: macro momentum matched but cycle cap %s reached — skipping",
+                                ticker,
+                                settings.macro_momentum.max_candidates_per_cycle,
+                            )
+                            continue
+                        thesis_source = "macro_momentum"
+                        bypass_minervini_gate = True
+                        macro_momentum_meta = {
+                            "intraday_chg": float(macro_momentum_match["intraday_chg"]),
+                            "volume_ratio": float(macro_momentum_match["volume_ratio"]),
+                            "price_vs_sma20_pct": float(macro_momentum_match["price_vs_sma20_pct"]),
+                            "expected_volume_now": float(
+                                macro_momentum_match["expected_volume_now"]
+                            ),
+                            "volume_curve_fraction": float(
+                                macro_momentum_match["volume_curve_fraction"]
+                            ),
+                        }
+                        scan_summary["macro_momentum_passed_count"] = (
+                            int(scan_summary.get("macro_momentum_passed_count", 0) or 0) + 1
                         )
-                        continue
-                    thesis_source = "macro_momentum"
-                    bypass_minervini_gate = True
-                    macro_momentum_meta = {
-                        "intraday_chg": float(macro_momentum_match["intraday_chg"]),
-                        "volume_ratio": float(macro_momentum_match["volume_ratio"]),
-                        "price_vs_sma20_pct": float(macro_momentum_match["price_vs_sma20_pct"]),
-                        "expected_volume_now": float(macro_momentum_match["expected_volume_now"]),
-                        "volume_curve_fraction": float(
-                            macro_momentum_match["volume_curve_fraction"]
-                        ),
-                    }
-                    scan_summary["macro_momentum_passed_count"] = (
-                        int(scan_summary.get("macro_momentum_passed_count", 0) or 0) + 1
-                    )
-                    logger.info(
-                        "  %s: macro momentum thesis accepted — %s",
-                        ticker,
-                        macro_momentum_match["reason"],
-                    )
+                        logger.info(
+                            "  %s: macro momentum thesis accepted — %s",
+                            ticker,
+                            macro_momentum_match["reason"],
+                        )
         else:
             if not s2_pass and not s4_pass:
                 scan_summary["minervini_ambiguous_count"] = (
@@ -3664,8 +4223,6 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                 default=20.0,
             )
 
-        avg_dollar_volume_20 = _average_dollar_volume_lookback(bar_list, lookback=20)
-
         thesis_direction = Direction.LONG if s2_pass else Direction.SHORT
         if settings.trade_mode == "options":
             direction = Direction.LONG
@@ -3681,6 +4238,10 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
             elif thesis_source == "macro_momentum" and macro_momentum_match is not None:
                 option_type = macro_momentum_match["option_type"]
                 thesis_direction = macro_momentum_match["thesis_direction"]
+                _is_reversal_trade = False
+            elif thesis_source == "dealer_tape_flow" and dealer_tape_match is not None:
+                option_type = dealer_tape_match["option_type"]
+                thesis_direction = dealer_tape_match["thesis_direction"]
                 _is_reversal_trade = False
             elif thesis_source == "uw_flow" and flow_primary_result.option_type is not None:
                 option_type = flow_primary_result.option_type
@@ -3785,42 +4346,66 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
             )
             recovery_probe_active = False
             freshness_snap = snap
-            if not _is_reversal_trade:
-                freshness_snap = await _apply_freshness_live_data_overrides(
-                    ticker,
-                    snap,
-                    now_et=market_clock.now_et(),
-                    cache=freshness_live_data_cache,
-                    scan_summary=scan_summary,
+            if thesis_source == "dealer_tape_flow":
+                _fresh = True
+                _fresh_reason = str(
+                    dealer_tape_meta.get("reason") or "dealer tape event freshness confirmed"
                 )
-            _fresh, _fresh_reason, _fresh_meta = _passes_freshness_gate(
-                ticker,
-                option_type,
-                bar_list,
-                freshness_snap,
-                now_et=market_clock.now_et(),
-                market_regime=regime_classifier.current_regime,
-                session_regime_label=recovery_session_regime.label,
-                near_miss_context={
-                    "flow_primary_detected": bool(
-                        flow_primary_result.qualifies
-                        and flow_primary_result.option_type == option_type
-                    ),
-                    "flow_primary_direction": str(flow_primary_result.direction or ""),
-                    "flow_primary_confidence": float(flow_primary_result.confidence or 0.0),
-                    "flow_primary_reason_code": flow_reason_code,
-                    "avg_dollar_volume_20": float(avg_dollar_volume_20 or 0.0),
-                    "liquid_adv_threshold": liquid_adv_threshold,
-                    "liquid_underlying": bool(
-                        near_miss_options_policy is not None
-                        and avg_dollar_volume_20 >= liquid_adv_threshold
-                    ),
-                },
-            )
-            if freshness_snap is not snap:
-                _fresh_meta["live_volume_source"] = settings.freshness_gate.live_volume_source
-                _fresh_meta["live_data_source"] = str(freshness_snap.get("source") or "")
-            if not _is_reversal_trade:
+                _fresh_meta = {
+                    "entry_lane": str(dealer_tape_meta.get("setup_type") or "dealer_tape_flow"),
+                    "setup_type": str(dealer_tape_meta.get("setup_type") or ""),
+                    "bars_since_event": 0,
+                    "intraday_chg": float(dealer_tape_meta.get("intraday_chg", 0.0) or 0.0),
+                    "volume_ratio": float(dealer_tape_meta.get("volume_ratio", 0.0) or 0.0),
+                    "prior_level": dealer_tape_meta.get("prior_day_level"),
+                    "prior_close_level": dealer_tape_meta.get("prior_close_level"),
+                    "session_vwap": dealer_tape_meta.get("session_vwap"),
+                    "session_vwap_source": dealer_tape_meta.get("session_vwap_source", ""),
+                    "dealer_tape_freshness_bypassed": True,
+                    "dealer_tape_setup_type": dealer_tape_meta.get("setup_type", ""),
+                }
+                logger.info(
+                    "  %s: dealer tape freshness bypass — event=%s",
+                    ticker,
+                    str(dealer_tape_meta.get("setup_type") or "dealer_tape_flow"),
+                )
+            else:
+                if not _is_reversal_trade:
+                    freshness_snap = await _apply_freshness_live_data_overrides(
+                        ticker,
+                        snap,
+                        now_et=market_clock.now_et(),
+                        cache=freshness_live_data_cache,
+                        scan_summary=scan_summary,
+                    )
+                _fresh, _fresh_reason, _fresh_meta = _passes_freshness_gate(
+                    ticker,
+                    option_type,
+                    bar_list,
+                    freshness_snap,
+                    now_et=market_clock.now_et(),
+                    market_regime=regime_classifier.current_regime,
+                    session_regime_label=recovery_session_regime.label,
+                    near_miss_context={
+                        "flow_primary_detected": bool(
+                            flow_primary_result.qualifies
+                            and flow_primary_result.option_type == option_type
+                        ),
+                        "flow_primary_direction": str(flow_primary_result.direction or ""),
+                        "flow_primary_confidence": float(flow_primary_result.confidence or 0.0),
+                        "flow_primary_reason_code": flow_reason_code,
+                        "avg_dollar_volume_20": float(avg_dollar_volume_20 or 0.0),
+                        "liquid_adv_threshold": liquid_adv_threshold,
+                        "liquid_underlying": bool(
+                            near_miss_options_policy is not None
+                            and avg_dollar_volume_20 >= liquid_adv_threshold
+                        ),
+                    },
+                )
+                if freshness_snap is not snap:
+                    _fresh_meta["live_volume_source"] = settings.freshness_gate.live_volume_source
+                    _fresh_meta["live_data_source"] = str(freshness_snap.get("source") or "")
+            if not _is_reversal_trade and thesis_source != "dealer_tape_flow":
                 if not _fresh:
                     can_use_flow_freshness_override = False
                     flow_freshness_reason_code = ""
@@ -4030,6 +4615,29 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                 "macro_momentum_price_vs_sma20_pct": macro_momentum_meta.get(
                     "price_vs_sma20_pct", 0.0
                 ),
+                "dealer_tape_setup_type": dealer_tape_meta.get("setup_type", ""),
+                "dealer_tape_reason": dealer_tape_meta.get("reason", ""),
+                "dealer_tape_intraday_chg": float(dealer_tape_meta.get("intraday_chg", 0.0) or 0.0),
+                "dealer_tape_volume_ratio": float(dealer_tape_meta.get("volume_ratio", 0.0) or 0.0),
+                "dealer_tape_price_vs_sma20_pct": float(
+                    dealer_tape_meta.get("price_vs_sma20_pct", 0.0) or 0.0
+                ),
+                "dealer_tape_prior_day_level": dealer_tape_meta.get("prior_day_level"),
+                "dealer_tape_prior_close_level": dealer_tape_meta.get("prior_close_level"),
+                "dealer_tape_session_vwap": dealer_tape_meta.get("session_vwap"),
+                "dealer_tape_gamma_available": bool(
+                    dealer_tape_meta.get("dealer_gamma_available", False)
+                ),
+                "dealer_tape_gamma_regime": dealer_tape_meta.get("dealer_gamma_regime", ""),
+                "dealer_tape_flip_level": dealer_tape_meta.get("dealer_gamma_flip_level"),
+                "dealer_tape_gex_sign": dealer_tape_meta.get("dealer_gamma_gex_sign", ""),
+                "dealer_tape_nearest_wall": dealer_tape_meta.get("dealer_gamma_nearest_wall"),
+                "dealer_tape_gamma_confidence": float(
+                    dealer_tape_meta.get("dealer_gamma_confidence", 0.0) or 0.0
+                ),
+                "thesis_size_multiplier": float(
+                    dealer_tape_meta.get("thesis_size_multiplier", 1.0) or 1.0
+                ),
                 "flow_detected": flow_primary_result.flow_detected,
                 "flow_primary_confidence": flow_primary_result.confidence,
                 "flow_primary_premium": flow_primary_result.premium,
@@ -4049,6 +4657,10 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
         if flow_override_used == "minervini+freshness":
             scan_summary["freshness_passed_stacked_recovery_count"] = (
                 int(scan_summary.get("freshness_passed_stacked_recovery_count", 0) or 0) + 1
+            )
+        elif thesis_source == "dealer_tape_flow":
+            scan_summary["freshness_passed_dealer_tape_count"] = (
+                int(scan_summary.get("freshness_passed_dealer_tape_count", 0) or 0) + 1
             )
         elif flow_override_used == "freshness":
             scan_summary["freshness_passed_override_count"] = (
@@ -4095,13 +4707,28 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
     scan_summary["step2_qualified_count"] = len(qualified)
     _sync_scan_summary_stage_counts(scan_summary)
     logger.info(
-        "Step 2 thesis: %s clear Minervini directional theses, %s macro momentum bypass theses, "
+        "Step 2 thesis: %s clear Minervini directional theses, %s dealer tape bypass theses, %s macro momentum bypass theses, "
         "%s UW flow-created theses, %s ambiguous",
         int(scan_summary["minervini_passed"]),
+        int(scan_summary.get("dealer_tape_flow_passed_count", 0) or 0),
         int(scan_summary.get("macro_momentum_passed_count", 0) or 0),
         int(scan_summary.get("uw_flow_primary_created_count", 0) or 0),
         int(scan_summary.get("minervini_ambiguous_count", 0) or 0),
     )
+    if settings.trade_mode == "options" and settings.dealer_tape_flow.enabled:
+        logger.info(
+            "Step 2 dealer tape: %s passed (%s breakdown, %s reversal), %s rejected",
+            int(scan_summary.get("dealer_tape_flow_passed_count", 0) or 0),
+            int(scan_summary.get("dealer_tape_flow_breakdown_count", 0) or 0),
+            int(scan_summary.get("dealer_tape_flow_reversal_count", 0) or 0),
+            int(scan_summary.get("dealer_tape_flow_rejected_count", 0) or 0),
+        )
+        dealer_reject_reasons = scan_summary.get("dealer_tape_flow_reject_reasons", {})
+        if isinstance(dealer_reject_reasons, dict) and dealer_reject_reasons:
+            logger.info(
+                "Step 2 dealer tape blockers: %s",
+                _format_top_reason_counts(dealer_reject_reasons),
+            )
     if settings.trade_mode == "options" and settings.macro_momentum.enabled:
         logger.info(
             "Step 2 macro momentum: %s passed, %s rejected",
@@ -4116,9 +4743,10 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
             )
     if settings.trade_mode == "options":
         logger.info(
-            "Step 2 freshness: %s passed (%s clean, %s override, %s stacked recovery), %s blocked",
+            "Step 2 freshness: %s passed (%s clean, %s dealer tape, %s override, %s stacked recovery), %s blocked",
             int(scan_summary.get("freshness_passed_count", 0) or 0),
             int(scan_summary.get("freshness_passed_clean_count", 0) or 0),
+            int(scan_summary.get("freshness_passed_dealer_tape_count", 0) or 0),
             int(scan_summary.get("freshness_passed_override_count", 0) or 0),
             int(scan_summary.get("freshness_passed_stacked_recovery_count", 0) or 0),
             int(scan_summary.get("freshness_blocked_count", 0) or 0),
@@ -4153,11 +4781,31 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
     if not qualified:
         total_thesis_count = (
             int(scan_summary.get("minervini_passed", 0) or 0)
+            + int(scan_summary.get("dealer_tape_flow_passed_count", 0) or 0)
             + int(scan_summary.get("macro_momentum_passed_count", 0) or 0)
             + int(scan_summary.get("uw_flow_primary_created_count", 0) or 0)
         )
         if total_thesis_count == 0:
-            if settings.macro_momentum.enabled and _should_use_uw_flow_primary_mode():
+            if (
+                settings.dealer_tape_flow.enabled
+                and settings.macro_momentum.enabled
+                and _should_use_uw_flow_primary_mode()
+            ):
+                no_cand_msg = (
+                    "No candidates had a clear directional thesis (Minervini S2/S4, dealer tape, "
+                    "macro momentum bypass, or UW flow)."
+                )
+            elif settings.dealer_tape_flow.enabled and settings.macro_momentum.enabled:
+                no_cand_msg = (
+                    "No candidates had a clear directional thesis (Minervini S2/S4, dealer tape, "
+                    "or macro momentum bypass)."
+                )
+            elif settings.dealer_tape_flow.enabled and _should_use_uw_flow_primary_mode():
+                no_cand_msg = (
+                    "No candidates had a clear directional thesis (Minervini S2/S4, dealer tape, "
+                    "or UW flow)."
+                )
+            elif settings.macro_momentum.enabled and _should_use_uw_flow_primary_mode():
                 no_cand_msg = (
                     "No candidates had a clear directional thesis "
                     "(Minervini S2/S4, macro momentum bypass, or UW flow)."
@@ -4177,7 +4825,30 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
             settings.trade_mode == "options"
             and int(scan_summary.get("freshness_blocked_count", 0) or 0) > 0
         ):
-            if settings.macro_momentum.enabled and _should_use_uw_flow_primary_mode():
+            if (
+                settings.dealer_tape_flow.enabled
+                and settings.macro_momentum.enabled
+                and _should_use_uw_flow_primary_mode()
+            ):
+                no_cand_msg = (
+                    "No directional candidates from Minervini, dealer tape, macro momentum, or UW flow "
+                    "survived the freshness gate."
+                )
+            elif settings.dealer_tape_flow.enabled and settings.macro_momentum.enabled:
+                no_cand_msg = (
+                    "No directional candidates from Minervini, dealer tape, or macro momentum "
+                    "survived the freshness gate."
+                )
+            elif settings.dealer_tape_flow.enabled and _should_use_uw_flow_primary_mode():
+                no_cand_msg = (
+                    "No directional candidates from Minervini, dealer tape, or UW flow "
+                    "survived the freshness gate."
+                )
+            elif settings.dealer_tape_flow.enabled:
+                no_cand_msg = (
+                    "No clear Minervini or dealer tape candidates survived the freshness gate."
+                )
+            elif settings.macro_momentum.enabled and _should_use_uw_flow_primary_mode():
                 no_cand_msg = (
                     "No directional candidates from Minervini, macro momentum, or UW flow "
                     "survived the freshness gate."
@@ -4197,7 +4868,7 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
         await send_scan_summary(no_cand_msg)
         return
 
-    if settings.macro_momentum.enabled:
+    if settings.macro_momentum.enabled or settings.dealer_tape_flow.enabled:
         logger.info("Step 3: Building signals for all qualified directional candidates...")
     else:
         logger.info("Step 3: Building signals for all Minervini-qualified candidates...")
@@ -4245,10 +4916,15 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
         _sig_closes = [b.close for b in candidate["bars"]]
         _sig_hv20 = _compute_hv(_sig_closes)
         _freshness_meta = candidate.get("freshness_meta", {}) or {}
-        _setup_type = _infer_option_setup_type(
-            is_reversal=bool(candidate.get("is_reversal_trade", False)),
-            bars_since_event=_freshness_meta.get("bars_since_event"),
-            break_distance_pct=_freshness_meta.get("break_distance_pct"),
+        _dealer_tape_setup_type = str(candidate.get("dealer_tape_setup_type") or "").strip()
+        _setup_type = (
+            _dealer_tape_setup_type
+            if _dealer_tape_setup_type
+            else _infer_option_setup_type(
+                is_reversal=bool(candidate.get("is_reversal_trade", False)),
+                bars_since_event=_freshness_meta.get("bars_since_event"),
+                break_distance_pct=_freshness_meta.get("break_distance_pct"),
+            )
         )
         _entry_lane = str(_freshness_meta.get("entry_lane") or "")
         _record_mega_cap_same_bar_override_pass_if_needed(
@@ -4339,6 +5015,23 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                 "macro_momentum_price_vs_sma20_pct": candidate.get(
                     "macro_momentum_price_vs_sma20_pct", 0.0
                 ),
+                "dealer_tape_setup_type": candidate.get("dealer_tape_setup_type", ""),
+                "dealer_tape_reason": candidate.get("dealer_tape_reason", ""),
+                "dealer_tape_intraday_chg": candidate.get("dealer_tape_intraday_chg", 0.0),
+                "dealer_tape_volume_ratio": candidate.get("dealer_tape_volume_ratio", 0.0),
+                "dealer_tape_price_vs_sma20_pct": candidate.get(
+                    "dealer_tape_price_vs_sma20_pct", 0.0
+                ),
+                "dealer_tape_prior_day_level": candidate.get("dealer_tape_prior_day_level"),
+                "dealer_tape_prior_close_level": candidate.get("dealer_tape_prior_close_level"),
+                "dealer_tape_session_vwap": candidate.get("dealer_tape_session_vwap"),
+                "dealer_tape_gamma_available": candidate.get("dealer_tape_gamma_available", False),
+                "dealer_tape_gamma_regime": candidate.get("dealer_tape_gamma_regime", ""),
+                "dealer_tape_flip_level": candidate.get("dealer_tape_flip_level"),
+                "dealer_tape_gex_sign": candidate.get("dealer_tape_gex_sign", ""),
+                "dealer_tape_nearest_wall": candidate.get("dealer_tape_nearest_wall"),
+                "dealer_tape_gamma_confidence": candidate.get("dealer_tape_gamma_confidence", 0.0),
+                "thesis_size_multiplier": candidate.get("thesis_size_multiplier", 1.0),
                 "flow_detected": candidate.get("flow_detected", False),
                 "flow_primary_confidence": candidate.get("flow_primary_confidence", 0.0),
                 "flow_primary_premium": candidate.get("flow_primary_premium", 0.0),
@@ -4376,6 +5069,7 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
     scan_summary["signals_built_count"] = len(signals_with_data)
 
     logger.info("Step 4: Running signal gate on all built signals...")
+    mechanical_approval_mode = _use_mechanical_paper_aggressive_approval(options_policy)
     live_broker_positions = await execution_broker.get_positions()
     open_reversal_tickers: set[str] = set()
     if live_broker_positions:
@@ -4468,6 +5162,7 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
             candidate_option_exposure=candidate_option_exposure,
             account_value=account_value_for_gate,
             fail_closed_on_missing_option_greeks=fail_closed_on_missing_option_greeks,
+            mechanical_approval_mode=mechanical_approval_mode,
         )
         if result.passed:
             logger.info(f"  PASS: {sig.ticker} — {result.checks_passed}")
@@ -4530,9 +5225,7 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
         ),
         reverse=True,
     )
-    if not _use_mechanical_paper_aggressive_approval(options_policy) and bool(
-        settings.uw.next_session_rank_influence_enabled
-    ):
+    if not mechanical_approval_mode and bool(settings.uw.next_session_rank_influence_enabled):
         ranked_for_selection = _apply_uw_phase2_priority_ordering(
             ranked_for_selection,
             now_et=market_clock.now_et(),
@@ -4540,7 +5233,7 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
         )
     scan_summary["top_candidates_count"] = len(ranked_for_selection)
 
-    if _use_mechanical_paper_aggressive_approval(options_policy):
+    if mechanical_approval_mode:
         scan_summary["approval_mode"] = "mechanical_options"
         scan_summary["ai_queue_count"] = len(ranked_for_selection)
         scan_summary["ai_queue_cap"] = len(ranked_for_selection)
@@ -5290,6 +5983,19 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                         sig.ticker,
                         _recovery_probe_mult,
                         sig.fingerprint.get("flow_primary_override_used", "none"),
+                    )
+
+                _thesis_size_mult = float(sig.fingerprint.get("thesis_size_multiplier", 1.0) or 1.0)
+                if _thesis_size_mult < 1.0:
+                    _mode_mult *= _thesis_size_mult
+                    logger.info(
+                        "  %s: setup size reduction ×%.2f (%s)",
+                        sig.ticker,
+                        _thesis_size_mult,
+                        str(
+                            sig.fingerprint.get("dealer_tape_setup_type")
+                            or _resolve_signal_thesis_source(sig)
+                        ),
                     )
 
                 # Cascade: VIX-based penalty and confirmation-timing penalty.

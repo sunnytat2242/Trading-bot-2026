@@ -55,6 +55,26 @@ def _volume_ratio(
     return recent_avg / prior_avg
 
 
+def _smoothed_volume_ratio(
+    bars: list[BrokerBar],
+    *,
+    recent_block_bars: int = 5,
+    prior_block_bars: int = 5,
+) -> float:
+    required = recent_block_bars + prior_block_bars
+    if len(bars) < required:
+        return 0.0
+    ordered = sorted(bars, key=lambda bar: bar.timestamp)
+    sample = ordered[-required:]
+    prior = sample[:prior_block_bars]
+    recent = sample[prior_block_bars:]
+    prior_avg = mean(float(bar.volume or 0) for bar in prior)
+    if prior_avg <= 0:
+        return 0.0
+    recent_avg = mean(float(bar.volume or 0) for bar in recent)
+    return recent_avg / prior_avg
+
+
 def _momentum_confirm(
     bars: list[BrokerBar],
     *,
@@ -72,6 +92,28 @@ def _momentum_confirm(
     return all(close < reference_level for close in closes) and closes == sorted(
         closes, reverse=True
     )
+
+
+def _state_allows_direction(
+    *,
+    positioning: SessionPositioningSnapshot,
+    gamma: GammaRegimeSnapshot | None,
+    direction: str,
+    config: IndexReactionConfig,
+) -> bool:
+    if direction == "up":
+        primary_allowed = {"bullish_pressure", "compression"}
+    else:
+        primary_allowed = {"bearish_pressure", "compression"}
+    if positioning.state in primary_allowed:
+        return True
+    if not config.allow_neutral_dual_direction_in_trend:
+        return False
+    if positioning.state != "neutral":
+        return False
+    if gamma is None or gamma.regime != "trend":
+        return False
+    return bool(positioning.support_zones) and bool(positioning.resistance_zones)
 
 
 def evaluate_index_entry_trigger(
@@ -122,8 +164,15 @@ def explain_index_entry_trigger(
         volume_lookback_bars=cfg.volume_lookback_bars,
         volume_recent_bars=cfg.volume_recent_bars,
     )
-    if volume_ratio < cfg.volume_confirm_multiple:
-        return None, [f"volume_ratio={volume_ratio:.2f}x<{cfg.volume_confirm_multiple:.2f}x"]
+    smoothed_volume_ratio = _smoothed_volume_ratio(recent_bars)
+    effective_volume_ratio = max(volume_ratio, smoothed_volume_ratio)
+    if effective_volume_ratio < cfg.volume_confirm_multiple:
+        return None, [
+            "volume_confirm_failed("
+            f"one_min={volume_ratio:.2f}x, "
+            f"smoothed={smoothed_volume_ratio:.2f}x, "
+            f"need={cfg.volume_confirm_multiple:.2f}x)"
+        ]
 
     bullish_zone = _candidate_reference_zone(
         positioning.resistance_zones, price=price, direction="up"
@@ -136,7 +185,12 @@ def explain_index_entry_trigger(
 
     if bullish_zone is None:
         reasons.append("no_resistance_zone")
-    elif positioning.state not in {"bullish_pressure", "compression"}:
+    elif not _state_allows_direction(
+        positioning=positioning,
+        gamma=gamma,
+        direction="up",
+        config=cfg,
+    ):
         reasons.append(f"bullish_state_ineligible={positioning.state}")
     else:
         breakout_distance = max(price - bullish_zone.level, 0.0) / max(bullish_zone.level, 0.01)
@@ -172,7 +226,10 @@ def explain_index_entry_trigger(
                             0.35
                             + (positioning.confidence * 0.25)
                             + (bullish_zone.strength * 0.20)
-                            + (min(volume_ratio / cfg.volume_confirm_multiple, 2.0) * 0.10)
+                            + (
+                                min(effective_volume_ratio / cfg.volume_confirm_multiple, 2.0)
+                                * 0.10
+                            )
                             + ((gamma.confidence if gamma is not None else 0.0) * 0.10),
                         ),
                         4,
@@ -182,7 +239,12 @@ def explain_index_entry_trigger(
 
     if bearish_zone is None:
         reasons.append("no_support_zone")
-    elif positioning.state not in {"bearish_pressure", "compression"}:
+    elif not _state_allows_direction(
+        positioning=positioning,
+        gamma=gamma,
+        direction="down",
+        config=cfg,
+    ):
         reasons.append(f"bearish_state_ineligible={positioning.state}")
     else:
         breakdown_distance = max(bearish_zone.level - price, 0.0) / max(bearish_zone.level, 0.01)
@@ -218,7 +280,10 @@ def explain_index_entry_trigger(
                             0.35
                             + (positioning.confidence * 0.25)
                             + (bearish_zone.strength * 0.20)
-                            + (min(volume_ratio / cfg.volume_confirm_multiple, 2.0) * 0.10)
+                            + (
+                                min(effective_volume_ratio / cfg.volume_confirm_multiple, 2.0)
+                                * 0.10
+                            )
                             + ((gamma.confidence if gamma is not None else 0.0) * 0.10),
                         ),
                         4,

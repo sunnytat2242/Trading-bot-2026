@@ -305,6 +305,46 @@ def test_primary_flow_signal_rejects_weak_flow():
     assert result.reason_code == "flow_rejected_low_quality"
 
 
+def test_primary_flow_signal_combines_chunked_same_expiry_flow():
+    result = evaluate_primary_flow_signal(
+        [
+            _primary_flow_row(total_premium=600_000.0, volume=650, open_interest=1_000),
+            _primary_flow_row(
+                total_premium=480_000.0,
+                volume=500,
+                open_interest=1_000,
+                created_at="2026-03-31T14:01:00Z",
+            ),
+        ],
+        underlying_price=185.0,
+        current_date=date(2026, 3, 31),
+    )
+
+    assert result.qualifies is True
+    assert result.reason_code == "flow_primary_signal_created"
+    assert result.strong_premium is True
+    assert result.premium == pytest.approx(1_080_000.0)
+
+
+def test_primary_flow_signal_does_not_merge_different_expiry_chunks():
+    result = evaluate_primary_flow_signal(
+        [
+            _primary_flow_row(total_premium=600_000.0, expiry="2026-04-17"),
+            _primary_flow_row(
+                total_premium=620_000.0,
+                expiry="2026-05-15",
+                created_at="2026-03-31T14:01:00Z",
+            ),
+        ],
+        underlying_price=185.0,
+        current_date=date(2026, 3, 31),
+    )
+
+    assert result.qualifies is True
+    assert result.strong_premium is False
+    assert result.premium == pytest.approx(620_000.0)
+
+
 def test_primary_flow_signal_fails_closed_on_missing_required_fields():
     result = evaluate_primary_flow_signal(
         [_primary_flow_row(expiry="")],

@@ -22,7 +22,15 @@ from typing import Any, Literal
 import yaml
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from config.instruments import SEED_INSTRUMENTS
+
 logger = logging.getLogger(__name__)
+
+_DEALER_TAPE_SEED_TICKERS: tuple[str, ...] = tuple(
+    symbol
+    for symbol, _name, sector, _industry in SEED_INSTRUMENTS
+    if str(sector or "").strip().upper() != "ETF"
+)
 
 
 # ---- Path resolution ----
@@ -264,6 +272,7 @@ class SizingConfig(BaseModel):
 
 class OptionsConfig(BaseModel):
     options_mode: Literal["aggressive", "stable"] = "aggressive"
+    aggressive_max_risk_per_trade_pct: float = Field(default=0.02, gt=0, le=0.10)
     min_dte: int = Field(default=7, ge=0)
     preferred_dte_min: int = Field(default=14, ge=0)
     preferred_dte_max: int = Field(default=30, gt=0)
@@ -509,6 +518,8 @@ class UWFlowConfig(BaseModel):
     next_session_enrichment_priority_enabled: bool = False
     flow_min_premium: float = Field(default=500_000.0, gt=0.0)
     flow_strong_premium: float = Field(default=1_000_000.0, gt=0.0)
+    # Compatibility knob only for now; the primary-flow classifier remains
+    # strict-side-only and does not broaden CALL/PUT direction when disabled.
     flow_require_ask_side: bool = True
     flow_require_volume_gt_oi: bool = True
     flow_max_dte_days: int = Field(default=60, ge=1, le=365)
@@ -537,6 +548,14 @@ class IndexReactionConfig(BaseModel):
     spy_context_symbols: tuple[str, ...] = ("SPX", "SPXW")
     premarket_snapshot_times: tuple[str, ...] = ("08:00", "09:20")
     intraday_snapshot_times: tuple[str, ...] = ("11:00", "13:30")
+    snapshot_actionable_sessions: tuple[str, ...] = ("premarket", "regular")
+    snapshot_aggregate_window_minutes: int = Field(default=5, ge=0, le=60)
+    snapshot_allow_context_inference: bool = False
+    snapshot_context_min_premium: float = Field(default=1_500_000.0, gt=0.0)
+    snapshot_context_score_multiplier: float = Field(default=0.60, gt=0.0, le=1.0)
+    snapshot_dual_channel_mode: bool = False
+    snapshot_zone_min_premium: float = Field(default=3_000_000.0, gt=0.0)
+    snapshot_zone_require_ask_aggressive: bool = True
     snapshot_lookback_hours: int = Field(default=18, ge=1, le=48)
     snapshot_ttl_hours: int = Field(default=18, ge=1, le=48)
     snapshot_directory: str = "data/research/index_reaction"
@@ -567,10 +586,11 @@ class IndexReactionConfig(BaseModel):
     volume_confirm_multiple: float = Field(default=1.5, gt=1.0, le=10.0)
     breakout_max_distance_pct: float = Field(default=0.005, gt=0.0, le=0.05)
     late_entry_block_pct: float = Field(default=0.015, gt=0.0, le=0.10)
-    entry_start_time: str = "09:35"
+    entry_start_time: str = "09:45"
     entry_end_time: str = "15:30"
     max_trades_per_day: int = Field(default=2, ge=1, le=10)
     after_2pm_size_mult: float = Field(default=0.5, gt=0.0, le=1.0)
+    allow_neutral_dual_direction_in_trend: bool = True
     dry_run: bool = True
 
     model_config = {"frozen": False}
@@ -646,6 +666,26 @@ class IndexReactionConfig(BaseModel):
                 normalized.append(normalized_time)
         return tuple(normalized)
 
+    @field_validator("snapshot_actionable_sessions", mode="before")
+    @classmethod
+    def _normalize_snapshot_actionable_sessions(cls, value: Any) -> tuple[str, ...]:
+        if value is None or value == "":
+            return ("premarket", "regular")
+        raw_values = [value] if isinstance(value, str) else list(value)
+        normalized: list[str] = []
+        allowed = {"premarket", "regular", "postmarket", "off_hours", "unknown"}
+        for item in raw_values:
+            label = str(item or "").strip().lower()
+            if not label:
+                continue
+            if label not in allowed:
+                raise ValueError(
+                    "snapshot_actionable_sessions must only contain premarket, regular, postmarket, off_hours, or unknown"
+                )
+            if label not in normalized:
+                normalized.append(label)
+        return tuple(normalized) or ("premarket", "regular")
+
     @model_validator(mode="after")
     def _validate_gamma_age_thresholds(self):
         if self.gamma_max_age_hours < self.gamma_warn_age_hours:
@@ -659,6 +699,20 @@ class IndexReactionConfig(BaseModel):
         if self.strong_flow_premium < self.min_flow_premium:
             raise ValueError(
                 "strong_flow_premium must be greater than or equal to min_flow_premium"
+            )
+        if (
+            self.snapshot_allow_context_inference
+            and self.snapshot_context_min_premium > self.min_flow_premium
+        ):
+            raise ValueError(
+                "snapshot_context_min_premium must be less than or equal to min_flow_premium"
+            )
+        if (
+            self.snapshot_dual_channel_mode
+            and self.snapshot_zone_min_premium > self.min_flow_premium
+        ):
+            raise ValueError(
+                "snapshot_zone_min_premium must be less than or equal to min_flow_premium"
             )
         prior_minutes: int | None = None
         for value in self.premarket_snapshot_times:
@@ -866,6 +920,67 @@ class MacroMomentumConfig(BaseModel):
                 if str(ticker or "").strip()
             )
         )
+        self.tickers = normalized
+        return self
+
+
+class DealerTapeFlowConfig(BaseModel):
+    """Paper-only dealer-tape discovery path for damaged but liquid names.
+
+    This path is intentionally separate from Minervini trend health. It is
+    designed to discover two tape patterns that a trend-template scan misses:
+
+    - downside continuation after a clean prior-day-low break
+    - capitulation reversal after a flush/reclaim sequence
+
+    The resulting candidates still rejoin the normal signal gate → contract
+    selection → EV → sizing → execution pipeline.
+    """
+
+    enabled: bool = False
+    paper_only: bool = True
+    ticker_source: Literal["manual", "seed_universe"] = "manual"
+    tickers: tuple[str, ...] = ()
+    max_candidates_per_cycle: int = Field(default=2, ge=1, le=20)
+    min_avg_dollar_volume_20: float = Field(default=100_000_000.0, ge=0.0)
+    max_price_vs_sma20_pct: float = Field(default=0.0, ge=-0.50, le=0.20)
+    intraday_bar_lookback_days: int = Field(default=2, ge=1, le=5)
+    volume_lookback_bars: int = Field(default=3, ge=2, le=10)
+
+    breakdown_enabled: bool = True
+    breakdown_prior_day_break_pct: float = Field(default=0.0025, ge=0.0, le=0.05)
+    breakdown_intraday_move_min: float = Field(default=0.02, ge=0.0, le=0.20)
+    breakdown_volume_ratio_min: float = Field(default=1.2, ge=0.0, le=10.0)
+    breakdown_close_fraction_max: float = Field(default=0.45, ge=0.0, le=1.0)
+
+    reversal_enabled: bool = True
+    reversal_flush_below_prior_low_min: float = Field(default=0.005, ge=0.0, le=0.10)
+    reversal_intraday_move_min: float = Field(default=0.005, ge=0.0, le=0.20)
+    reversal_volume_ratio_min: float = Field(default=1.1, ge=0.0, le=10.0)
+    reversal_close_fraction_min: float = Field(default=0.60, ge=0.0, le=1.0)
+    reversal_position_size_multiplier: float = Field(default=0.50, ge=0.0, le=1.0)
+
+    require_gamma_alignment: bool = True
+    require_trend_gamma_regime: bool = True
+
+    model_config = {"frozen": False}
+
+    @model_validator(mode="after")
+    def normalize_tickers(self):
+        raw_tickers = self.tickers
+        if self.ticker_source == "seed_universe":
+            raw_tickers = _DEALER_TAPE_SEED_TICKERS
+        normalized = tuple(
+            dict.fromkeys(
+                str(ticker or "").strip().upper()
+                for ticker in raw_tickers
+                if str(ticker or "").strip()
+            )
+        )
+        if self.enabled and self.ticker_source == "manual" and not normalized:
+            raise ValueError(
+                "dealer_tape_flow.enabled=true with ticker_source=manual requires non-empty tickers"
+            )
         self.tickers = normalized
         return self
 
@@ -1097,6 +1212,7 @@ class Settings:
         self.reversal = ReversalConfig(**raw.get("reversal", {}))
         self.freshness_gate = FreshnessGateConfig(**raw.get("freshness_gate", {}))
         self.macro_momentum = MacroMomentumConfig(**raw.get("macro_momentum", {}))
+        self.dealer_tape_flow = DealerTapeFlowConfig(**raw.get("dealer_tape_flow", {}))
         self.whale_filter = WhaleFilterConfig(**raw.get("whale_filter", {}))
         self.intraday_session_regime = IntradaySessionRegimeConfig(
             **raw.get("intraday_session_regime", {})
@@ -1148,6 +1264,7 @@ class Settings:
             ("reversal", self.reversal),
             ("freshness_gate", self.freshness_gate),
             ("macro_momentum", self.macro_momentum),
+            ("dealer_tape_flow", self.dealer_tape_flow),
             ("whale_filter", self.whale_filter),
             ("intraday_session_regime", self.intraday_session_regime),
             ("sizing_cascade", self.sizing_cascade),

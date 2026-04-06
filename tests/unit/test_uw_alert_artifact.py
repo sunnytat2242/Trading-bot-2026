@@ -6,10 +6,14 @@ from datetime import UTC, datetime
 
 from config.settings import IndexReactionConfig
 from services.uw_alert_artifact import (
+    _archive_path,
     _artifact_path,
     index_flow_artifact_symbols,
     load_index_alert_records,
+    load_index_flow_archive_records,
     persist_index_alert_records,
+    persist_index_flow_archive_records,
+    summarize_index_flow_archive,
     summarize_index_flow_artifact,
 )
 
@@ -327,3 +331,79 @@ def test_persist_index_alert_records_retains_minimum_rows_per_symbol(tmp_path):
 
     assert len(loaded) == 20
     assert sum(1 for row in loaded if row["ticker"] == "QQQ") == 2
+
+
+def test_persist_index_flow_archive_records_keeps_all_rows_beyond_live_cap(tmp_path):
+    cfg = IndexReactionConfig(
+        symbols=("SPY", "QQQ"),
+        snapshot_directory=str(tmp_path),
+        artifact_max_total_records=20,
+        artifact_min_records_per_symbol=2,
+    )
+    rows = []
+    for index in range(30):
+        rows.append(
+            {
+                "id": f"spy-{index}",
+                "ticker": "SPY",
+                "type": "call",
+                "strike": 500 + index,
+                "total_premium": 10_000_000.0 + index,
+                "created_at": f"2026-04-01T14:{index % 60:02d}:00Z",
+            }
+        )
+
+    live_written = persist_index_alert_records(rows, config=cfg)
+    archive_written = persist_index_flow_archive_records(rows, config=cfg)
+
+    live_loaded = load_index_alert_records(config=cfg, symbols=("SPY",))
+    archive_loaded = load_index_flow_archive_records(config=cfg, symbols=("SPY",))
+
+    assert live_written == 30
+    assert archive_written == 30
+    assert len(live_loaded) == cfg.artifact_max_total_records
+    assert len(archive_loaded) == 30
+    assert _archive_path(cfg).exists()
+
+
+def test_summarize_index_flow_archive_uses_all_retained_rows(tmp_path):
+    cfg = IndexReactionConfig(
+        symbols=("SPY", "QQQ"),
+        snapshot_directory=str(tmp_path),
+    )
+    persist_index_flow_archive_records(
+        [
+            {
+                "id": "spy-new",
+                "ticker": "SPY",
+                "type": "call",
+                "strike": 510,
+                "total_premium": 12_000_000.0,
+                "created_at": "2026-04-01T14:05:00Z",
+            },
+            {
+                "id": "spy-old",
+                "ticker": "SPY",
+                "type": "call",
+                "strike": 510,
+                "total_premium": 11_000_000.0,
+                "created_at": "2026-03-31T14:05:00Z",
+            },
+            {
+                "id": "qqq-new",
+                "ticker": "QQQ",
+                "type": "put",
+                "strike": 430,
+                "total_premium": 9_000_000.0,
+                "created_at": "2026-04-01T15:05:00Z",
+            },
+        ],
+        config=cfg,
+    )
+
+    summary = summarize_index_flow_archive(config=cfg)
+
+    assert summary["record_count"] == 3
+    assert summary["per_symbol"]["SPY"] == 2
+    assert summary["per_symbol"]["QQQ"] == 1
+    assert summary["latest_by_symbol"]["SPY"] == "2026-04-01T14:05:00+00:00"

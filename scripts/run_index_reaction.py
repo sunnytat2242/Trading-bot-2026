@@ -76,8 +76,9 @@ async def _run(args: argparse.Namespace) -> int:
         logger.error("Failed to connect execution broker")
         return 1
 
-    runtime = IndexReactionRuntime()
+    runtime: IndexReactionRuntime | None = None
     try:
+        runtime = IndexReactionRuntime()
         if args.refresh_gamma:
             refreshed = await refresh_gamma_snapshot_from_uw(
                 uw_client=runtime._uw_client,
@@ -102,7 +103,8 @@ async def _run(args: argparse.Namespace) -> int:
         await runtime.run_forever(dry_run=args.dry_run)
         return 0
     finally:
-        await runtime.close()
+        if runtime is not None:
+            await runtime.close()
         await execution_broker.disconnect()
 
 

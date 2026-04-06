@@ -15,6 +15,28 @@ class PriceZone:
 
 
 @dataclass(frozen=True, slots=True)
+class InterestLevel:
+    symbol: str
+    level_price: float
+    expiry_bucket: str
+    source_mix: tuple[str, ...] = field(default_factory=tuple)
+    importance_score: float = 0.0
+    total_premium: float = 0.0
+    call_premium: float = 0.0
+    put_premium: float = 0.0
+    volume: int = 0
+    open_interest: int = 0
+    volume_oi_ratio: float | None = None
+    recency_minutes: float | None = None
+    distance_from_spot_pct: float | None = None
+    row_count: int = 0
+    distinct_expiry_count: int = 0
+    off_hours_contribution: float = 0.0
+    dark_pool_contribution: float = 0.0
+    spx_context_reinforcement: float = 0.0
+
+
+@dataclass(frozen=True, slots=True)
 class SessionPositioningSnapshot:
     symbol: str
     created_at: datetime
@@ -30,11 +52,19 @@ class SessionPositioningSnapshot:
     expiration_profile: dict[str, int] = field(default_factory=dict)
     source_flow_count: int = 0
     source_rows_considered: int = 0
+    invalid_strike_flow_count: int = 0
+    low_score_flow_count: int = 0
+    actionable_flow_count: int = 0
+    inferred_actionable_flow_count: int = 0
     bullish_flow_count: int = 0
     bearish_flow_count: int = 0
     mixed_flow_count: int = 0
     context_only_flow_count: int = 0
     likely_closing_flow_count: int = 0
+    directional_confidence_profile: dict[str, int] = field(default_factory=dict)
+    opening_confidence_profile: dict[str, int] = field(default_factory=dict)
+    usage_mode_profile: dict[str, int] = field(default_factory=dict)
+    actionability_blocker_profile: dict[str, int] = field(default_factory=dict)
     invalidation_reason: str = ""
 
 

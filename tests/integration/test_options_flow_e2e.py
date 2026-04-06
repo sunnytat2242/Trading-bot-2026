@@ -323,6 +323,78 @@ class TestCandidatePool:
             merged.count("AAPL") == 1
         ), f"AAPL dedup failed — appeared {merged.count('AAPL')} times in merged list"
 
+    @pytest.mark.asyncio
+    async def test_dealer_tape_tickers_feed_candidate_pool_when_enabled(self):
+        """Dealer-tape universe should seed discovery even when scanner/watchlist are empty."""
+        import engine.scan_cycle as sc
+
+        merged: list[str] = []
+
+        async def capture_stage1(tickers):
+            merged.extend(tickers)
+            return []
+
+        original_enabled = sc.settings.dealer_tape_flow.enabled
+        original_tickers = sc.settings.dealer_tape_flow.tickers
+        original_paper_only = sc.settings.dealer_tape_flow.paper_only
+        original_source = sc.settings.dealer_tape_flow.ticker_source
+        try:
+            sc.settings.dealer_tape_flow.enabled = True
+            sc.settings.dealer_tape_flow.paper_only = False
+            sc.settings.dealer_tape_flow.ticker_source = "manual"
+            sc.settings.dealer_tape_flow.tickers = ("TSLA",)
+
+            with ExitStack() as s:
+                s.enter_context(
+                    patch.object(
+                        sc.market_data_provider,
+                        "stage0_scanner_discovery_details",
+                        AsyncMock(return_value={"tickers": [], "source_bucket_counts": {}}),
+                    )
+                )
+                s.enter_context(
+                    patch.object(
+                        sc.market_data_provider,
+                        "stage1_snapshot_scan",
+                        AsyncMock(side_effect=capture_stage1),
+                    )
+                )
+                s.enter_context(
+                    patch.object(
+                        sc.db,
+                        "fetch",
+                        AsyncMock(side_effect=lambda q, *a: []),
+                    )
+                )
+                s.enter_context(patch.object(sc.db, "fetchrow", AsyncMock(return_value=None)))
+                s.enter_context(
+                    patch.object(sc.monitoring_state, "start_scan_cycle", AsyncMock(return_value=1))
+                )
+                s.enter_context(patch.object(sc.monitoring_state, "finish_scan_cycle", AsyncMock()))
+                s.enter_context(patch.object(sc.telegram_alerter, "send_scan_summary", AsyncMock()))
+
+                from engine.scan_cycle import ScanCycleDependencies, run_full_scan_cycle
+
+                deps = ScanCycleDependencies(
+                    ensure_db_ready=AsyncMock(return_value=True),
+                    enrich_candidate=AsyncMock(),
+                    build_risk_state=AsyncMock(
+                        return_value=RiskState(account_value=100000.0, account_peak=100000.0)
+                    ),
+                    fetch_live_option_quote=AsyncMock(return_value=None),
+                    logger=Mock(),
+                    et=ET,
+                    allow_execution=False,
+                )
+                await run_full_scan_cycle(deps)
+        finally:
+            sc.settings.dealer_tape_flow.enabled = original_enabled
+            sc.settings.dealer_tape_flow.tickers = original_tickers
+            sc.settings.dealer_tape_flow.paper_only = original_paper_only
+            sc.settings.dealer_tape_flow.ticker_source = original_source
+
+        assert "TSLA" in merged
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # PART 2B — Bar readiness classification
@@ -2253,3 +2325,206 @@ class TestMinerviniGateBehavior:
         assert gated_signal.option_type == OptionType.CALL
         assert gated_signal.fingerprint["thesis_source"] == "macro_momentum"
         assert gated_signal.fingerprint["bypass_minervini_gate"] is True
+
+    @pytest.mark.asyncio
+    async def test_options_mode_dealer_tape_flow_can_bypass_ambiguous_minervini_when_enabled(self):
+        from unit.test_scan_cycle_dry_run_scenarios import _temporary_trade_settings
+
+        import engine.scan_cycle as sc
+        from engine.scan_cycle import ScanCycleDependencies, run_full_scan_cycle
+
+        ticker = "MU"
+        bars_raw = list(
+            reversed(
+                [
+                    {
+                        "instrument_id": 1,
+                        "bar_time": datetime.now(ET) - timedelta(days=(251 - i)),
+                        "open": 120.0 - (i * 0.2),
+                        "high": 121.0 - (i * 0.2),
+                        "low": 118.0 - (i * 0.2),
+                        "close": 119.0 - (i * 0.2),
+                        "volume": 5_000_000,
+                    }
+                    for i in range(252)
+                ]
+            )
+        )
+
+        async def fetch_side(query, *args):
+            if "in_watchlist = true" in query:
+                return [{"ticker": ticker}]
+            if "instrument_id, ticker, gics_sector" in query:
+                return [
+                    {
+                        "instrument_id": 1,
+                        "ticker": ticker,
+                        "gics_sector": "Technology",
+                        "beta_to_spy": 1.3,
+                    }
+                ]
+            if "FROM bars WHERE instrument_id" in query:
+                return bars_raw
+            return []
+
+        async def fetchrow_side(query, *args):
+            if "COUNT(*) AS cnt, MAX(bar_time) AS last_bar" in query:
+                return {"cnt": 252, "last_bar": datetime.now(UTC)}
+            return None
+
+        mock_gate = AsyncMock(
+            return_value=SimpleNamespace(
+                passed=False, checks_passed=[], checks_failed=["test_fail"]
+            )
+        )
+
+        original_regime = sc.regime_classifier._current_regime
+        original_dealer_enabled = sc.settings.dealer_tape_flow.enabled
+        original_dealer_tickers = sc.settings.dealer_tape_flow.tickers
+        original_dealer_paper_only = sc.settings.dealer_tape_flow.paper_only
+        original_macro_enabled = sc.settings.macro_momentum.enabled
+        original_uw_primary = sc.settings.uw.enable_flow_primary_mode
+        original_recovery_override = sc.settings.uw.enable_recovery_probe_override
+        original_freshness_source = sc.settings.freshness_gate.live_volume_source
+        original_reversal_enabled = sc.settings.reversal.enabled
+        try:
+            sc.settings.dealer_tape_flow.enabled = True
+            sc.settings.dealer_tape_flow.tickers = (ticker,)
+            sc.settings.dealer_tape_flow.paper_only = False
+            sc.settings.macro_momentum.enabled = False
+            sc.settings.uw.enable_flow_primary_mode = False
+            sc.settings.uw.enable_recovery_probe_override = False
+            sc.settings.freshness_gate.live_volume_source = "alpaca"
+            sc.settings.reversal.enabled = False
+            with ExitStack() as stack:
+                stack.enter_context(
+                    _temporary_trade_settings(trade_mode="options", options_mode="aggressive")
+                )
+                stack.enter_context(
+                    patch.object(
+                        sc.market_data_provider,
+                        "stage0_scanner_discovery_details",
+                        AsyncMock(return_value={"tickers": [ticker], "source_bucket_counts": {}}),
+                    )
+                )
+                stack.enter_context(
+                    patch.object(
+                        sc.market_data_provider,
+                        "stage1_snapshot_scan",
+                        AsyncMock(
+                            return_value=[
+                                {
+                                    "ticker": ticker,
+                                    "last": 101.5,
+                                    "prev_close": 100.0,
+                                    "day_open": 97.0,
+                                    "volume": 8_000_000,
+                                    "vwap": 99.8,
+                                }
+                            ]
+                        ),
+                    )
+                )
+                stack.enter_context(patch.object(sc.db, "fetch", AsyncMock(side_effect=fetch_side)))
+                stack.enter_context(
+                    patch.object(sc.db, "fetchrow", AsyncMock(side_effect=fetchrow_side))
+                )
+                stack.enter_context(
+                    patch.object(sc, "check_stage2", return_value=(False, ["below_150ma"]))
+                )
+                stack.enter_context(
+                    patch.object(sc, "check_stage4", return_value=(False, ["above_150ma"]))
+                )
+                stack.enter_context(
+                    patch.object(
+                        sc,
+                        "compute_technical_features",
+                        return_value={"atr_14": 3.0, "rsi_14": 58.0, "adx_14": 24.0},
+                    )
+                )
+                stack.enter_context(
+                    patch.object(
+                        sc,
+                        "_evaluate_dealer_tape_flow_thesis",
+                        AsyncMock(
+                            return_value={
+                                "matched": True,
+                                "thesis_direction": Direction.LONG,
+                                "option_type": OptionType.CALL,
+                                "setup_type": "capitulation_reversal",
+                                "reason": "MU dealer tape CALL",
+                                "intraday_chg": 0.015,
+                                "volume_ratio": 1.4,
+                                "price_vs_sma20_pct": -0.05,
+                                "prior_day_level": 96.0,
+                                "prior_close_level": 100.0,
+                                "session_vwap": 99.8,
+                                "session_vwap_source": "snapshot",
+                                "flow_primary_direction": "bullish",
+                                "flow_primary_confidence": 0.92,
+                                "flow_primary_premium": 1_250_000.0,
+                                "thesis_size_multiplier": 0.5,
+                                "dealer_gamma_available": True,
+                                "dealer_gamma_regime": "trend",
+                                "dealer_gamma_flip_level": 100.5,
+                                "dealer_gamma_gex_sign": "negative",
+                                "dealer_gamma_nearest_wall": 110.0,
+                                "dealer_gamma_confidence": 0.7,
+                            }
+                        ),
+                    )
+                )
+                stack.enter_context(patch.object(sc.signal_gate, "evaluate", mock_gate))
+                stack.enter_context(
+                    patch.object(sc.execution_broker, "get_positions", AsyncMock(return_value=[]))
+                )
+                stack.enter_context(
+                    patch.object(
+                        sc.execution_broker,
+                        "get_account",
+                        AsyncMock(return_value=SimpleNamespace(equity=100_000.0)),
+                    )
+                )
+                stack.enter_context(
+                    patch.object(sc.monitoring_state, "start_scan_cycle", AsyncMock(return_value=1))
+                )
+                stack.enter_context(
+                    patch.object(sc.monitoring_state, "finish_scan_cycle", AsyncMock())
+                )
+                stack.enter_context(
+                    patch.object(sc.telegram_alerter, "send_scan_summary", AsyncMock())
+                )
+                stack.enter_context(patch.object(sc.portfolio_risk, "update_positions", Mock()))
+                stack.enter_context(patch.object(sc.event_bus, "publish", AsyncMock()))
+
+                deps = ScanCycleDependencies(
+                    ensure_db_ready=AsyncMock(return_value=True),
+                    enrich_candidate=AsyncMock(),
+                    build_risk_state=AsyncMock(
+                        return_value=RiskState(account_value=100_000.0, account_peak=100_000.0)
+                    ),
+                    fetch_live_option_quote=AsyncMock(return_value=None),
+                    logger=Mock(),
+                    et=ET,
+                    allow_execution=False,
+                )
+                await run_full_scan_cycle(deps)
+        finally:
+            sc.regime_classifier._current_regime = original_regime
+            sc.settings.dealer_tape_flow.enabled = original_dealer_enabled
+            sc.settings.dealer_tape_flow.tickers = original_dealer_tickers
+            sc.settings.dealer_tape_flow.paper_only = original_dealer_paper_only
+            sc.settings.macro_momentum.enabled = original_macro_enabled
+            sc.settings.uw.enable_flow_primary_mode = original_uw_primary
+            sc.settings.uw.enable_recovery_probe_override = original_recovery_override
+            sc.settings.freshness_gate.live_volume_source = original_freshness_source
+            sc.settings.reversal.enabled = original_reversal_enabled
+
+        mock_gate.assert_awaited_once()
+        gated_signal = mock_gate.await_args.args[0]
+        assert gated_signal.ticker == ticker
+        assert gated_signal.option_type == OptionType.CALL
+        assert gated_signal.fingerprint["thesis_source"] == "dealer_tape_flow"
+        assert gated_signal.fingerprint["bypass_minervini_gate"] is True
+        assert gated_signal.fingerprint["dealer_tape_setup_type"] == "capitulation_reversal"
+        assert gated_signal.fingerprint["thesis_size_multiplier"] == pytest.approx(0.5)

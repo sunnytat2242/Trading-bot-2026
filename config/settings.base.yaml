@@ -86,6 +86,7 @@ sizing:
 # ---- Options ----
 options:
   options_mode: aggressive
+  aggressive_max_risk_per_trade_pct: 0.02
   min_dte: 7
   preferred_dte_min: 14
   preferred_dte_max: 30
@@ -253,7 +254,7 @@ uw:
   next_session_enrichment_priority_enabled: false
   flow_min_premium: 500000.0
   flow_strong_premium: 1000000.0
-  flow_require_ask_side: true
+  flow_require_ask_side: true          # compatibility knob only; primary-flow classification remains strict-side-only today
   flow_require_volume_gt_oi: true
   flow_max_dte_days: 60
   flow_fail_closed_on_missing: true
@@ -299,8 +300,9 @@ index_reaction:
   volume_confirm_multiple: 1.5
   breakout_max_distance_pct: 0.005
   late_entry_block_pct: 0.015
-  entry_start_time: "09:35"
+  entry_start_time: "09:45"
   entry_end_time: "15:30"
+  allow_neutral_dual_direction_in_trend: true
   max_trades_per_day: 2
   after_2pm_size_mult: 0.50
   dry_run: true
@@ -431,6 +433,35 @@ macro_momentum:
   min_time_adjusted_relative_volume: 0.75
   min_price_vs_sma20_pct: 0.0
   max_candidates_per_cycle: 3
+
+# ---- Dealer Tape Flow ----
+# Paper-only discovery path for damaged but liquid names where the tape, VWAP,
+# and dealer positioning matter more than Minervini trend health.
+# This path is discovery-only: candidates still rejoin the normal signal gate,
+# contract filter, EV veto, sizing, and execution pipeline.
+dealer_tape_flow:
+  enabled: false
+  paper_only: true
+  ticker_source: manual   # manual | seed_universe ; seed_universe reuses non-ETF seeded liquid-options stocks
+  tickers: []
+  max_candidates_per_cycle: 2
+  min_avg_dollar_volume_20: 100000000.0
+  max_price_vs_sma20_pct: 0.0
+  intraday_bar_lookback_days: 2
+  volume_lookback_bars: 3
+  breakdown_enabled: true
+  breakdown_prior_day_break_pct: 0.0025
+  breakdown_intraday_move_min: 0.02
+  breakdown_volume_ratio_min: 1.2
+  breakdown_close_fraction_max: 0.45
+  reversal_enabled: true
+  reversal_flush_below_prior_low_min: 0.005
+  reversal_intraday_move_min: 0.005
+  reversal_volume_ratio_min: 1.1
+  reversal_close_fraction_min: 0.60
+  reversal_position_size_multiplier: 0.50
+  require_gamma_alignment: true
+  require_trend_gamma_regime: true
 
 # ---- Whale Engine ----
 # Master switch for all optional whale-flow runtime behavior.

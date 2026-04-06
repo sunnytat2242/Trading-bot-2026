@@ -193,6 +193,40 @@ class TestMinerviniBlock:
         assert result.passed, f"Expected UW flow bypass to pass but got: {result.checks_failed}"
         assert "minervini_skipped (uw flow setup)" in result.checks_passed
 
+    @pytest.mark.asyncio
+    async def test_dealer_tape_signal_skips_minervini_recheck_with_setup_label(self, gate):
+        downtrend_bars = [
+            Bar(
+                instrument_id=1,
+                ticker="MU",
+                timeframe=Timeframe.D1,
+                bar_time=datetime(2025, 1, 1, tzinfo=UTC),
+                open=130 - (i * 80 / 299),
+                high=130 - (i * 80 / 299) * 0.99,
+                low=130 - (i * 80 / 299) * 1.01,
+                close=130 - (i * 80 / 299),
+                volume=1000,
+            )
+            for i in range(300)
+        ]
+        signal = _make_signal(
+            ticker="MU",
+            option_type=OptionType.CALL,
+            fingerprint={
+                "gics_sector": "Technology",
+                "beta": 1.4,
+                "thesis_source": "dealer_tape_flow",
+                "dealer_tape_setup_type": "capitulation_reversal",
+                "bypass_minervini_gate": True,
+                "thesis_size_multiplier": 0.5,
+            },
+        )
+
+        result = await gate.evaluate(signal, downtrend_bars, _make_risk_state(), [])
+
+        assert result.passed, f"Expected dealer tape bypass to pass but got: {result.checks_failed}"
+        assert "minervini_skipped (dealer tape capitulation reversal)" in result.checks_passed
+
 
 class TestMLConfidence:
     @pytest.mark.asyncio
@@ -208,6 +242,41 @@ class TestMLConfidence:
         signal = _make_signal(ml_confidence=0.85)
         result = await gate.evaluate(signal, bars, _make_risk_state(), [])
         assert any("high_override" in p for p in result.checks_passed)
+
+    @pytest.mark.asyncio
+    async def test_mechanical_mode_skips_ml_confidence_gate(self, gate, bars):
+        signal = _make_signal(ml_confidence=0.10)
+        result = await gate.evaluate(
+            signal,
+            bars,
+            _make_risk_state(),
+            [],
+            asset_class="option",
+            mechanical_approval_mode=True,
+        )
+        assert result.passed, f"Expected mechanical mode pass but got: {result.checks_failed}"
+        assert "ml_confidence_skipped_mechanical_mode" in result.checks_passed
+
+
+class TestOptionDeferredEconomics:
+    @pytest.mark.asyncio
+    async def test_option_rr_and_edge_are_deferred_until_live_contract(self, gate, bars):
+        signal = _make_signal(
+            expected_return=0.10,
+            execution_cost=1.00,
+        )
+
+        result = await gate.evaluate(
+            signal,
+            bars,
+            _make_risk_state(),
+            [],
+            asset_class="option",
+        )
+
+        assert result.passed, f"Expected option gate pass but got: {result.checks_failed}"
+        assert "rr_ratio (deferred until live contract economics)" in result.checks_passed
+        assert "edge_threshold (deferred until live contract economics)" in result.checks_passed
 
 
 class TestConfirmingIndicators:

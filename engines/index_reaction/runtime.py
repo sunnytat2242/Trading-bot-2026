@@ -8,6 +8,7 @@ from dataclasses import asdict, replace
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from config.settings import IndexReactionConfig, settings
 from core.clock import market_clock
@@ -48,6 +49,7 @@ from services.uw_parsers import extract_ticker, resolve_strike, row_timestamp
 from strategy.options_policy import resolve_options_policy
 
 logger = logging.getLogger(__name__)
+ET = ZoneInfo("America/New_York")
 
 
 def _snapshot_dir(config: IndexReactionConfig) -> Path:
@@ -61,6 +63,40 @@ def _parse_time_string(value: str) -> tuple[int, int]:
 
 def _snapshot_path(config: IndexReactionConfig, trading_day: date) -> Path:
     return _snapshot_dir(config) / f"session_snapshot_{trading_day.strftime('%Y%m%d')}.json"
+
+
+def _snapshot_row_session_label(row: dict[str, Any]) -> str:
+    ts = row_timestamp(row)
+    if ts is None:
+        return "unknown"
+    ts_et = ts.astimezone(ET)
+    if ts_et.weekday() >= 5:
+        return "off_hours"
+    current = ts_et.time()
+    if current < time(9, 30):
+        return "premarket"
+    if current >= time(16, 0):
+        return "postmarket"
+    return "regular"
+
+
+def _filter_snapshot_source_rows(
+    rows: list[dict[str, Any]],
+    *,
+    allowed_sessions: tuple[str, ...],
+) -> tuple[list[dict[str, Any]], Counter[str], Counter[str]]:
+    allowed = {str(item or "").strip().lower() for item in allowed_sessions}
+    kept: list[dict[str, Any]] = []
+    session_counts: Counter[str] = Counter()
+    dropped_counts: Counter[str] = Counter()
+    for row in rows:
+        label = _snapshot_row_session_label(row)
+        session_counts[label] += 1
+        if label in allowed:
+            kept.append(row)
+        else:
+            dropped_counts[label] += 1
+    return kept, session_counts, dropped_counts
 
 
 def _serialize_snapshot(snapshot: SessionPositioningSnapshot) -> dict[str, Any]:
@@ -101,11 +137,29 @@ def _deserialize_snapshot(row: dict[str, Any]) -> SessionPositioningSnapshot:
         },
         source_flow_count=int(row.get("source_flow_count") or 0),
         source_rows_considered=int(row.get("source_rows_considered") or 0),
+        invalid_strike_flow_count=int(row.get("invalid_strike_flow_count") or 0),
+        low_score_flow_count=int(row.get("low_score_flow_count") or 0),
+        actionable_flow_count=int(row.get("actionable_flow_count") or 0),
         bullish_flow_count=int(row.get("bullish_flow_count") or 0),
         bearish_flow_count=int(row.get("bearish_flow_count") or 0),
         mixed_flow_count=int(row.get("mixed_flow_count") or 0),
         context_only_flow_count=int(row.get("context_only_flow_count") or 0),
         likely_closing_flow_count=int(row.get("likely_closing_flow_count") or 0),
+        directional_confidence_profile={
+            str(key): int(value)
+            for key, value in dict(row.get("directional_confidence_profile") or {}).items()
+        },
+        opening_confidence_profile={
+            str(key): int(value)
+            for key, value in dict(row.get("opening_confidence_profile") or {}).items()
+        },
+        usage_mode_profile={
+            str(key): int(value) for key, value in dict(row.get("usage_mode_profile") or {}).items()
+        },
+        actionability_blocker_profile={
+            str(key): int(value)
+            for key, value in dict(row.get("actionability_blocker_profile") or {}).items()
+        },
         invalidation_reason=str(row.get("invalidation_reason") or ""),
     )
 
@@ -149,6 +203,22 @@ def _merge_zone_sets(
 
     merged.sort(key=lambda item: (item.score, item.hit_count, item.level), reverse=True)
     return tuple(merged[:top_n])
+
+
+def _build_fallback_zone(
+    *,
+    level: float,
+    kind: str,
+    cfg: IndexReactionConfig,
+) -> PriceZone:
+    return PriceZone(
+        level=round(level, 2),
+        strength=0.35,
+        score=round(max(cfg.min_zone_score, 1.0), 4),
+        hit_count=1,
+        kind=kind,
+        dominant_bias="mixed",
+    )
 
 
 class IndexReactionRuntime:
@@ -330,6 +400,166 @@ class IndexReactionRuntime:
             invalidation_reason="snapshot expires, shared UW alerts update zones, or zones materially change",
         )
 
+    async def _build_fallback_positioning_snapshot(
+        self,
+        *,
+        symbol: str,
+        price: float,
+        now_utc: datetime,
+    ) -> SessionPositioningSnapshot | None:
+        if price <= 0:
+            return None
+
+        support_levels: list[float] = []
+        resistance_levels: list[float] = []
+        now_et = market_clock.to_et(now_utc)
+        get_bars = getattr(self._broker, "get_bars", None)
+        if not callable(get_bars):
+            return None
+
+        try:
+            daily_rows = await get_bars(
+                symbol,
+                "1Day",
+                now_utc - timedelta(days=10),
+                now_utc + timedelta(minutes=5),
+                limit=5,
+            )
+        except Exception:
+            daily_rows = []
+        if not isinstance(daily_rows, list | tuple):
+            daily_rows = []
+
+        prior_completed_bar = None
+        for bar in sorted(
+            daily_rows, key=lambda item: item.timestamp if item is not None else now_utc
+        ):
+            try:
+                bar_et = market_clock.to_et(bar.timestamp)
+            except Exception:
+                continue
+            if bar_et.date() >= now_et.date():
+                continue
+            prior_completed_bar = bar
+        if prior_completed_bar is not None:
+            support_levels.append(float(prior_completed_bar.low))
+            resistance_levels.append(float(prior_completed_bar.high))
+
+        if market_clock.is_market_open(now_et):
+            session_start_et = datetime.combine(now_et.date(), time(9, 30), tzinfo=now_et.tzinfo)
+            try:
+                intraday_rows = await get_bars(
+                    symbol,
+                    self.config.bar_timeframe,
+                    market_clock.to_utc(session_start_et),
+                    now_utc + timedelta(minutes=5),
+                    limit=max(int(self.config.bar_lookback_minutes), 30),
+                )
+            except Exception:
+                intraday_rows = []
+            if not isinstance(intraday_rows, list | tuple):
+                intraday_rows = []
+
+            session_bars = []
+            for bar in intraday_rows:
+                try:
+                    bar_et = market_clock.to_et(bar.timestamp)
+                except Exception:
+                    continue
+                if bar_et.date() != now_et.date():
+                    continue
+                if bar_et > now_et:
+                    continue
+                if not market_clock.is_market_open(bar_et):
+                    continue
+                session_bars.append(bar)
+
+            opening_range_bars = [
+                bar
+                for bar in session_bars
+                if market_clock.to_et(bar.timestamp).time() < time(9, 45)
+            ]
+            if opening_range_bars:
+                support_levels.append(min(float(bar.low) for bar in opening_range_bars))
+                resistance_levels.append(max(float(bar.high) for bar in opening_range_bars))
+
+        def _build_zones(levels: list[float], kind: str) -> tuple[PriceZone, ...]:
+            deduped: list[float] = []
+            for level in sorted(levels):
+                threshold = max(abs(level) * self.config.zone_cluster_width_pct, 0.5)
+                if deduped and abs(level - deduped[-1]) <= threshold:
+                    deduped[-1] = round((deduped[-1] + level) / 2.0, 4)
+                else:
+                    deduped.append(level)
+            return tuple(
+                _build_fallback_zone(level=level, kind=kind, cfg=self.config)
+                for level in deduped[: self.config.zone_top_n]
+            )
+
+        support_zones = _build_zones(support_levels, "support")
+        resistance_zones = _build_zones(resistance_levels, "resistance")
+        if not support_zones and not resistance_zones:
+            return None
+
+        state = "compression" if support_zones and resistance_zones else "neutral"
+        confidence = 0.35 if state == "compression" else 0.2
+        return SessionPositioningSnapshot(
+            symbol=symbol,
+            created_at=now_utc,
+            valid_until=now_utc + timedelta(hours=self.config.snapshot_ttl_hours),
+            state=state,
+            confidence=confidence,
+            pressure_score=0.0,
+            bullish_flow_score=0.0,
+            bearish_flow_score=0.0,
+            support_zones=support_zones,
+            resistance_zones=resistance_zones,
+            market_tide_bias="unavailable",
+            expiration_profile={},
+            source_flow_count=0,
+            source_rows_considered=0,
+            invalid_strike_flow_count=0,
+            low_score_flow_count=0,
+            actionable_flow_count=0,
+            bullish_flow_count=0,
+            bearish_flow_count=0,
+            mixed_flow_count=0,
+            context_only_flow_count=0,
+            likely_closing_flow_count=0,
+            directional_confidence_profile={},
+            opening_confidence_profile={},
+            usage_mode_profile={},
+            actionability_blocker_profile={},
+            invalidation_reason=(
+                "snapshot expires, prior-day/opening-range fallback levels refresh intraday, "
+                "or shared UW alerts update zones"
+            ),
+        )
+
+    def _apply_fallback_positioning_snapshot(
+        self,
+        *,
+        base: SessionPositioningSnapshot,
+        fallback: SessionPositioningSnapshot,
+    ) -> SessionPositioningSnapshot:
+        support_zones = base.support_zones or fallback.support_zones
+        resistance_zones = base.resistance_zones or fallback.resistance_zones
+        use_fallback_state = (
+            base.state == "neutral"
+            and base.bullish_flow_score <= 0
+            and base.bearish_flow_score <= 0
+            and bool(support_zones)
+            and bool(resistance_zones)
+        )
+        return replace(
+            base,
+            state=fallback.state if use_fallback_state else base.state,
+            confidence=max(base.confidence, fallback.confidence),
+            support_zones=support_zones,
+            resistance_zones=resistance_zones,
+            invalidation_reason=(base.invalidation_reason or fallback.invalidation_reason),
+        )
+
     def _gamma_age_hours(
         self,
         *,
@@ -395,12 +625,25 @@ class IndexReactionRuntime:
         if positioning.state == "neutral":
             neutral_diag = (
                 " snapshot_diag="
+                f"rows={positioning.source_rows_considered} "
+                f"scored={positioning.source_flow_count} "
+                f"invalid_strike={positioning.invalid_strike_flow_count} "
+                f"low_score={positioning.low_score_flow_count} "
+                f"actionable={positioning.actionable_flow_count} "
                 f"bullish_rows={positioning.bullish_flow_count} "
                 f"bearish_rows={positioning.bearish_flow_count} "
                 f"mixed_rows={positioning.mixed_flow_count} "
                 f"context_only={positioning.context_only_flow_count} "
                 f"likely_closing={positioning.likely_closing_flow_count}"
             )
+            if positioning.actionability_blocker_profile:
+                neutral_diag += f" blockers={positioning.actionability_blocker_profile}"
+            if positioning.directional_confidence_profile:
+                neutral_diag += f" directional={positioning.directional_confidence_profile}"
+            if positioning.opening_confidence_profile:
+                neutral_diag += f" opening={positioning.opening_confidence_profile}"
+            if positioning.usage_mode_profile:
+                neutral_diag += f" usage={positioning.usage_mode_profile}"
         logger.info(
             "[index_reaction] No trade %s price=%.2f state=%s confidence=%.2f gamma=%s reasons=%s%s",
             symbol,
@@ -593,15 +836,61 @@ class IndexReactionRuntime:
             price = float(getattr(snap, "last", 0.0) or 0.0)
             if price <= 0:
                 continue
-            built[symbol] = build_session_positioning_snapshot(
+            source_rows = grouped.get(symbol) or []
+            filtered_rows, session_counts, dropped_counts = _filter_snapshot_source_rows(
+                source_rows,
+                allowed_sessions=self.config.snapshot_actionable_sessions,
+            )
+            if dropped_counts:
+                logger.info(
+                    "[index_reaction] Filtered snapshot rows for %s kept=%s dropped=%s allowed=%s sessions=%s dropped_by_session=%s",
+                    symbol,
+                    len(filtered_rows),
+                    sum(dropped_counts.values()),
+                    list(self.config.snapshot_actionable_sessions),
+                    dict(session_counts),
+                    dict(dropped_counts),
+                )
+            positioning = build_session_positioning_snapshot(
                 symbol=symbol,
-                flow_rows=grouped.get(symbol) or [],
+                flow_rows=filtered_rows,
                 source_symbols=self._flow_source_symbols(symbol),
                 underlying_price=price,
                 market_tide_rows=market_tide_rows,
                 as_of=now_utc,
                 config=self.config,
             )
+            if (
+                not positioning.support_zones
+                or not positioning.resistance_zones
+                or positioning.state == "neutral"
+            ):
+                fallback_snapshot = await self._build_fallback_positioning_snapshot(
+                    symbol=symbol,
+                    price=price,
+                    now_utc=now_utc,
+                )
+                if fallback_snapshot is not None:
+                    original_state = positioning.state
+                    original_support_count = len(positioning.support_zones)
+                    original_resistance_count = len(positioning.resistance_zones)
+                    positioning = self._apply_fallback_positioning_snapshot(
+                        base=positioning,
+                        fallback=fallback_snapshot,
+                    )
+                    if (
+                        positioning.state != original_state
+                        or len(positioning.support_zones) != original_support_count
+                        or len(positioning.resistance_zones) != original_resistance_count
+                    ):
+                        logger.info(
+                            "[index_reaction] Applied fallback structure for %s state=%s support=%s resistance=%s",
+                            symbol,
+                            positioning.state,
+                            len(positioning.support_zones),
+                            len(positioning.resistance_zones),
+                        )
+            built[symbol] = positioning
 
         path = _snapshot_path(self.config, market_clock.to_et(now_utc).date())
         path.parent.mkdir(parents=True, exist_ok=True)

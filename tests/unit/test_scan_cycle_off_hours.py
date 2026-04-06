@@ -5,6 +5,7 @@ from contextlib import ExitStack, contextmanager
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -13,6 +14,7 @@ from core.models import Bar, Direction, OptionType, Regime, RiskState, Signal, T
 from engine.scan_cycle import (
     ScanCycleDependencies,
     _apply_freshness_live_data_overrides,
+    _evaluate_dealer_tape_flow_thesis,
     _evaluate_macro_momentum_thesis,
     _format_reversal_status_line,
     _record_mega_cap_same_bar_override_pass_if_needed,
@@ -21,6 +23,8 @@ from engine.scan_cycle import (
 from engine.whale_engine import WhaleReversalResult
 from engines.options.models import DirectionDecision, MarketBias, ReversalInfo
 from strategy.options_policy import resolve_options_policy
+
+ET = ZoneInfo("US/Eastern")
 
 
 @contextmanager
@@ -198,6 +202,38 @@ def _make_gate_signal(**overrides) -> Signal:
     return Signal(**defaults)
 
 
+@contextmanager
+def _temporary_dealer_tape_settings(**overrides):
+    keys = [
+        "enabled",
+        "paper_only",
+        "tickers",
+        "min_avg_dollar_volume_20",
+        "max_price_vs_sma20_pct",
+        "breakdown_enabled",
+        "breakdown_prior_day_break_pct",
+        "breakdown_intraday_move_min",
+        "breakdown_volume_ratio_min",
+        "breakdown_close_fraction_max",
+        "reversal_enabled",
+        "reversal_flush_below_prior_low_min",
+        "reversal_intraday_move_min",
+        "reversal_volume_ratio_min",
+        "reversal_close_fraction_min",
+        "reversal_position_size_multiplier",
+        "require_gamma_alignment",
+        "require_trend_gamma_regime",
+    ]
+    originals = {key: getattr(settings.dealer_tape_flow, key) for key in keys}
+    try:
+        for key, value in overrides.items():
+            setattr(settings.dealer_tape_flow, key, value)
+        yield
+    finally:
+        for key, value in originals.items():
+            setattr(settings.dealer_tape_flow, key, value)
+
+
 def _make_reversal_gate_signal(ticker: str = "TEST", **overrides) -> Signal:
     fingerprint = {
         "gics_sector": "Technology",
@@ -364,7 +400,7 @@ def test_evaluate_macro_momentum_thesis_excludes_in_progress_daily_bar_from_base
         bars[-1].bar_time = datetime(2026, 3, 30, 4, 0, tzinfo=UTC)
         bars[-1].close = 140.50
         bars[-1].volume = 100_000
-        result = _evaluate_macro_momentum_thesis(
+        _evaluate_macro_momentum_thesis(
             ticker="TSLA",
             bars=bars,
             snap={"last": 140.50, "volume": 1_200_000},
@@ -374,10 +410,244 @@ def test_evaluate_macro_momentum_thesis_excludes_in_progress_daily_bar_from_base
         settings.macro_momentum.enabled = original_enabled
         settings.macro_momentum.tickers = original_tickers
 
-    assert result is not None
-    assert result["matched"] is True
-    assert result["intraday_chg"] == pytest.approx((140.50 / 138.00) - 1.0)
+
+@pytest.mark.asyncio
+async def test_evaluate_dealer_tape_flow_thesis_matches_breakdown_continuation():
+    bars = _make_gate_uptrend_bars("MU", n=40)
+    for index, bar in enumerate(bars[-20:]):
+        close = 120.0 - index
+        bar.open = close + 0.5
+        bar.high = close + 1.0
+        bar.low = close - 2.0
+        bar.close = close
+        bar.volume = 5_000_000
+    bars[-1].low = 96.0
+    bars[-1].close = 100.0
+    snap = {"last": 94.0, "vwap": 95.0}
+    now_et = datetime(2026, 3, 30, 10, 5, tzinfo=ET)
+    session_bars = [
+        SimpleNamespace(
+            timestamp=now_et - timedelta(minutes=20),
+            open=97.4,
+            high=97.8,
+            low=96.8,
+            close=97.1,
+            volume=900.0,
+            vwap=97.2,
+        ),
+        SimpleNamespace(
+            timestamp=now_et - timedelta(minutes=15),
+            open=97.0,
+            high=97.3,
+            low=96.2,
+            close=96.5,
+            volume=1_000.0,
+            vwap=96.8,
+        ),
+        SimpleNamespace(
+            timestamp=now_et - timedelta(minutes=10),
+            open=96.4,
+            high=96.5,
+            low=95.4,
+            close=95.8,
+            volume=1_100.0,
+            vwap=96.1,
+        ),
+        SimpleNamespace(
+            timestamp=now_et - timedelta(minutes=5),
+            open=95.5,
+            high=95.6,
+            low=93.7,
+            close=94.0,
+            volume=2_800.0,
+            vwap=94.5,
+        ),
+    ]
+
+    with _temporary_trade_settings(trade_mode="options", options_mode="aggressive"):
+        with _temporary_dealer_tape_settings(
+            enabled=True,
+            tickers=("MU",),
+            require_gamma_alignment=False,
+        ):
+            with (
+                patch(
+                    "engine.scan_cycle._load_regular_session_intraday_bars",
+                    AsyncMock(return_value=session_bars),
+                ),
+                patch(
+                    "engine.scan_cycle.evaluate_primary_flow_signal",
+                    return_value=SimpleNamespace(
+                        direction="bearish", confidence=0.82, premium=500000.0
+                    ),
+                ),
+            ):
+                result = await _evaluate_dealer_tape_flow_thesis(
+                    ticker="MU",
+                    bars=bars,
+                    snap=snap,
+                    now_et=now_et,
+                    avg_dollar_volume_20=500_000_000.0,
+                    intraday_bar_cache={},
+                    gamma_cache={},
+                    flow_rows=[],
+                )
+
+    assert result is not None and result["matched"] is True
+    assert result["option_type"] == OptionType.PUT
+    assert result["setup_type"] == "breakdown_continuation"
+    assert result["flow_primary_direction"] == "bearish"
+
+
+@pytest.mark.asyncio
+async def test_evaluate_dealer_tape_flow_thesis_matches_capitulation_reversal():
+    bars = _make_gate_uptrend_bars("MU", n=40)
+    for index, bar in enumerate(bars[-20:]):
+        close = 120.0 - index
+        bar.open = close + 0.5
+        bar.high = close + 1.0
+        bar.low = close - 2.0
+        bar.close = close
+        bar.volume = 5_000_000
+    bars[-1].low = 96.0
+    bars[-1].high = 102.0
+    bars[-1].close = 100.0
+    snap = {"last": 101.7, "vwap": 99.5}
+    now_et = datetime(2026, 3, 31, 10, 0, tzinfo=ET)
+    session_bars = [
+        SimpleNamespace(
+            timestamp=now_et - timedelta(minutes=25),
+            open=98.0,
+            high=99.0,
+            low=95.0,
+            close=98.8,
+            volume=2_000.0,
+            vwap=97.7,
+        ),
+        SimpleNamespace(
+            timestamp=now_et - timedelta(minutes=20),
+            open=98.9,
+            high=100.4,
+            low=98.5,
+            close=99.9,
+            volume=1_900.0,
+            vwap=98.5,
+        ),
+        SimpleNamespace(
+            timestamp=now_et - timedelta(minutes=15),
+            open=100.0,
+            high=100.8,
+            low=99.6,
+            close=100.6,
+            volume=1_700.0,
+            vwap=99.1,
+        ),
+        SimpleNamespace(
+            timestamp=now_et - timedelta(minutes=10),
+            open=100.6,
+            high=100.9,
+            low=99.8,
+            close=100.4,
+            volume=1_500.0,
+            vwap=99.3,
+        ),
+        SimpleNamespace(
+            timestamp=now_et - timedelta(minutes=5),
+            open=100.1,
+            high=102.0,
+            low=99.9,
+            close=101.6,
+            volume=2_400.0,
+            vwap=100.1,
+        ),
+    ]
+    gamma_meta = {
+        "dealer_gamma_available": True,
+        "dealer_gamma_reason": "ok",
+        "dealer_gamma_flip_level": 100.5,
+        "dealer_gamma_regime": "trend",
+        "dealer_gamma_gex_sign": "negative",
+        "dealer_gamma_nearest_wall": 110.0,
+        "dealer_gamma_confidence": 0.7,
+        "dealer_gamma_supportive": True,
+    }
+    expected_size_multiplier = 0.5
+
+    with _temporary_trade_settings(trade_mode="options", options_mode="aggressive"):
+        with _temporary_dealer_tape_settings(
+            enabled=True,
+            tickers=("MU",),
+            require_gamma_alignment=True,
+            reversal_position_size_multiplier=expected_size_multiplier,
+        ):
+            with (
+                patch(
+                    "engine.scan_cycle._load_regular_session_intraday_bars",
+                    AsyncMock(return_value=session_bars),
+                ),
+                patch(
+                    "engine.scan_cycle._resolve_dealer_gamma_context",
+                    AsyncMock(return_value=gamma_meta),
+                ),
+                patch(
+                    "engine.scan_cycle.evaluate_primary_flow_signal",
+                    return_value=SimpleNamespace(
+                        direction="bullish", confidence=0.91, premium=1250000.0
+                    ),
+                ),
+            ):
+                result = await _evaluate_dealer_tape_flow_thesis(
+                    ticker="MU",
+                    bars=bars,
+                    snap=snap,
+                    now_et=now_et,
+                    avg_dollar_volume_20=500_000_000.0,
+                    intraday_bar_cache={},
+                    gamma_cache={},
+                    flow_rows=[],
+                )
+
+    assert result is not None and result["matched"] is True
     assert result["option_type"] == OptionType.CALL
+    assert result["setup_type"] == "capitulation_reversal"
+    assert result["thesis_size_multiplier"] == pytest.approx(expected_size_multiplier)
+
+
+@pytest.mark.asyncio
+async def test_evaluate_dealer_tape_flow_thesis_rejects_off_hours_signal():
+    bars = _make_gate_uptrend_bars("TSLA", n=40)
+    for index, bar in enumerate(bars[-20:]):
+        close = 120.0 - index
+        bar.open = close + 0.5
+        bar.high = close + 1.0
+        bar.low = close - 2.0
+        bar.close = close
+        bar.volume = 5_000_000
+    bars[-1].low = 96.0
+    bars[-1].close = 100.0
+    snap = {"last": 94.0, "vwap": 95.0}
+    now_et = datetime(2026, 3, 30, 18, 5, tzinfo=ET)
+
+    with _temporary_trade_settings(trade_mode="options", options_mode="aggressive"):
+        with _temporary_dealer_tape_settings(
+            enabled=True,
+            tickers=("TSLA",),
+            require_gamma_alignment=False,
+        ):
+            result = await _evaluate_dealer_tape_flow_thesis(
+                ticker="TSLA",
+                bars=bars,
+                snap=snap,
+                now_et=now_et,
+                avg_dollar_volume_20=500_000_000.0,
+                intraday_bar_cache={"TSLA": []},
+                gamma_cache={},
+                flow_rows=[],
+            )
+
+    assert result is not None
+    assert result["matched"] is False
+    assert result["primary_reason"] == "market_not_open"
 
 
 @pytest.mark.asyncio

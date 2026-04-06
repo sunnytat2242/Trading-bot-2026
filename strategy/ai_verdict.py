@@ -273,6 +273,8 @@ def _format_setup_context(trade_context: dict[str, Any] | None) -> str:
             setup_label = "Minervini Stage 2 (bullish)"
         elif setup == "stage4":
             setup_label = "Minervini Stage 4 (bearish)"
+        elif setup == "dealer_tape_flow":
+            setup_label = "Dealer tape flow"
         elif setup == "macro_momentum":
             setup_label = "Macro momentum"
         else:

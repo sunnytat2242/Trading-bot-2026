@@ -8,7 +8,7 @@ Stocks flow must never depend on this module.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Optional, TYPE_CHECKING
+from typing import TYPE_CHECKING
 
 from config.settings import settings
 
@@ -60,8 +60,8 @@ class OptionsModePolicy:
     time_stop_days: int
     time_stop_min_gain_pct: float
     # DTE-tiered premium decay stops
-    decay_stop_short_dte_pct: float   # DTE <= 14
-    decay_stop_mid_dte_pct: float     # DTE 15-30
+    decay_stop_short_dte_pct: float  # DTE <= 14
+    decay_stop_mid_dte_pct: float  # DTE 15-30
     # ---- Reversal / counter-trend trade parameters ----
     # When DirectionDecision.is_reversal is True, these override the normal
     # sizing, DTE window, and exit thresholds for that trade.
@@ -73,8 +73,8 @@ class OptionsModePolicy:
 
 
 def resolve_options_policy(
-    mode: Optional[str] = None,
-    settings_obj: Optional["Settings"] = None,
+    mode: str | None = None,
+    settings_obj: Settings | None = None,
 ) -> OptionsModePolicy:
     """
     Resolve the current options-mode policy.
@@ -87,12 +87,12 @@ def resolve_options_policy(
     if resolved_mode == "aggressive":
         return OptionsModePolicy(
             mode_name="aggressive",
-            max_risk_per_trade_pct=0.02,
+            max_risk_per_trade_pct=cfg.options.aggressive_max_risk_per_trade_pct,
             force_market_entry=True,
             max_open_positions=8,
             max_per_sector=2,
             portfolio_beta_cap=5.0,
-            min_dte=14,            # optimised: 14 beats 10 and 21
+            min_dte=14,  # optimised: 14 beats 10 and 21
             max_dte=45,
             preferred_dte_min=14,
             preferred_dte_max=30,
@@ -117,19 +117,19 @@ def resolve_options_policy(
             position_size_multiplier=1.0,
             min_remaining_dte_exit=5,
             # Profit ladder: ride winners in stages, not a quick 100% exit.
-            first_profit_trim_gain_pct=0.30,   # optimised: +30% → trim 25%
+            first_profit_trim_gain_pct=0.30,  # optimised: +30% → trim 25%
             first_profit_trim_fraction=0.25,
             second_profit_trim_gain_pct=0.60,  # +60% → trim another 25%
             second_profit_trim_fraction=0.25,
-            final_profit_exit_gain_pct=1.00,   # +100% → exit remainder
+            final_profit_exit_gain_pct=1.00,  # +100% → exit remainder
             post_trim_giveback_exit_pct=0.12,
             low_dte_post_trim_giveback_exit_pct=0.06,
             # Time stop: kill theta bleeders after 10 days if < +10%
-            time_stop_days=10,               # optimised: 10 > 7 > 5
+            time_stop_days=10,  # optimised: 10 > 7 > 5
             time_stop_min_gain_pct=0.10,
             # DTE-tiered premium decay stops
-            decay_stop_short_dte_pct=0.20,   # DTE <= 14 (tight: less room)
-            decay_stop_mid_dte_pct=0.35,     # DTE 15-30
+            decay_stop_short_dte_pct=0.20,  # DTE <= 14 (tight: less room)
+            decay_stop_mid_dte_pct=0.35,  # DTE 15-30
         )
 
     if resolved_mode == "stable":
@@ -183,7 +183,7 @@ def resolve_options_policy(
 
 
 def is_aggressive_paper_options_mode(
-    settings_obj: Optional["Settings"] = None,
+    settings_obj: Settings | None = None,
 ) -> bool:
     """Return True when the active lane is paper + aggressive options."""
     cfg = settings_obj or settings

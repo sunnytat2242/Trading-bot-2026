@@ -74,6 +74,7 @@ def _intraday_bar(
     low: float,
     close: float,
     volume: int,
+    vwap: float | None = None,
 ):
     return SimpleNamespace(
         timestamp=bar_time,
@@ -82,6 +83,7 @@ def _intraday_bar(
         low=low,
         close=close,
         volume=volume,
+        vwap=vwap,
     )
 
 
@@ -805,3 +807,67 @@ async def test_intraday_recovery_breakout_rejects_weak_latest_bar(monkeypatch):
     assert not passed
     assert "closed too weak" in reason or "closed red" in reason
     assert meta["recovery_breakout_confirmed"] is False
+
+
+@pytest.mark.asyncio
+async def test_intraday_recovery_breakout_uses_session_vwap_when_snapshot_missing(monkeypatch):
+    bars = _flat_bars(60, close=100.0)
+    bars[-1] = _make_bar(100.0, high=103.0, low=99.0)
+    now_et = datetime(2026, 4, 1, 10, 5, tzinfo=ET)
+    intraday_bars = [
+        _intraday_bar(
+            datetime(2026, 4, 1, 13, 45, tzinfo=UTC),
+            open=101.0,
+            high=102.0,
+            low=100.8,
+            close=101.6,
+            volume=1000,
+            vwap=101.2,
+        ),
+        _intraday_bar(
+            datetime(2026, 4, 1, 13, 50, tzinfo=UTC),
+            open=101.7,
+            high=102.5,
+            low=101.6,
+            close=102.2,
+            volume=1100,
+            vwap=101.8,
+        ),
+        _intraday_bar(
+            datetime(2026, 4, 1, 13, 55, tzinfo=UTC),
+            open=102.2,
+            high=102.9,
+            low=102.0,
+            close=102.6,
+            volume=1200,
+            vwap=102.3,
+        ),
+        _intraday_bar(
+            datetime(2026, 4, 1, 14, 0, tzinfo=UTC),
+            open=102.7,
+            high=104.2,
+            low=102.6,
+            close=104.0,
+            volume=1500,
+            vwap=103.1,
+        ),
+    ]
+
+    async def _mock_get_bars(*args, **kwargs):
+        return intraday_bars
+
+    monkeypatch.setattr("engine.scan_cycle.execution_broker.get_bars", _mock_get_bars)
+
+    passed, reason, meta = await _evaluate_intraday_recovery_breakout(
+        ticker="TSLA",
+        option_type=OptionType.CALL,
+        bars=bars,
+        snap={"last": 104.1, "vwap": None},
+        now_et=now_et,
+        cache={},
+    )
+
+    assert passed, reason
+    assert meta["recovery_breakout_confirmed"] is True
+    assert meta["recovery_breakout_vwap"] == pytest.approx(103.1)
+    assert meta["recovery_breakout_vwap_source"] == "latest_5m_bar"

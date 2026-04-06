@@ -12,6 +12,7 @@ from services.uw_parsers import extract_ticker
 from services.uw_parsers import row_timestamp as _row_timestamp
 
 _ARTIFACT_FILENAME = "uw_index_trade_alerts.json"
+_ARCHIVE_FILENAME = "uw_index_trade_alerts_archive.json"
 _ALERT_ROW_KEYS = (
     "id",
     "ticker",
@@ -47,6 +48,11 @@ def _artifact_path(config: IndexReactionConfig | None = None) -> Path:
     return Path(cfg.snapshot_directory) / _ARTIFACT_FILENAME
 
 
+def _archive_path(config: IndexReactionConfig | None = None) -> Path:
+    cfg = config or settings.index_reaction
+    return Path(cfg.snapshot_directory) / _ARCHIVE_FILENAME
+
+
 def index_flow_artifact_symbols(config: IndexReactionConfig | None = None) -> tuple[str, ...]:
     cfg = config or settings.index_reaction
     ordered: list[str] = []
@@ -59,6 +65,10 @@ def index_flow_artifact_symbols(config: IndexReactionConfig | None = None) -> tu
 
 def _lock_path(config: IndexReactionConfig | None = None) -> Path:
     return _artifact_path(config).with_suffix(".lock")
+
+
+def _archive_lock_path(config: IndexReactionConfig | None = None) -> Path:
+    return _archive_path(config).with_suffix(".lock")
 
 
 def _read_records(path: Path) -> list[dict[str, Any]]:
@@ -140,6 +150,32 @@ def load_index_flow_records(
     return loaded
 
 
+def load_index_flow_archive_records(
+    *,
+    config: IndexReactionConfig | None = None,
+    symbols: tuple[str, ...] | None = None,
+    newer_than: datetime | None = None,
+) -> list[dict[str, Any]]:
+    path = _archive_path(config)
+    records = _read_records(path)
+
+    allowed = {symbol.upper() for symbol in (symbols or ())}
+    loaded: list[dict[str, Any]] = []
+    for record in records:
+        if not isinstance(record, dict):
+            continue
+        ticker = extract_ticker(record)
+        if allowed and ticker not in allowed:
+            continue
+        timestamp = _row_timestamp(record)
+        if timestamp is None:
+            continue
+        if newer_than is not None and timestamp <= newer_than:
+            continue
+        loaded.append(record)
+    return loaded
+
+
 def load_index_alert_records(
     *,
     config: IndexReactionConfig | None = None,
@@ -173,6 +209,42 @@ def summarize_index_flow_artifact(
                 current_latest_dt = datetime.fromisoformat(current_latest)
             else:
                 current_latest_dt = None
+            if current_latest_dt is None or timestamp > current_latest_dt:
+                latest_by_symbol[ticker] = timestamp.isoformat()
+            if latest_timestamp is None or timestamp > latest_timestamp:
+                latest_timestamp = timestamp
+
+    return {
+        "path": str(path),
+        "exists": path.exists(),
+        "record_count": len(records),
+        "latest_timestamp": latest_timestamp.isoformat() if latest_timestamp is not None else "",
+        "per_symbol": dict(sorted(per_symbol.items())),
+        "latest_by_symbol": dict(sorted(latest_by_symbol.items())),
+    }
+
+
+def summarize_index_flow_archive(
+    *,
+    config: IndexReactionConfig | None = None,
+    symbols: tuple[str, ...] | None = None,
+) -> dict[str, Any]:
+    cfg = config or settings.index_reaction
+    path = _archive_path(cfg)
+    records = load_index_flow_archive_records(config=cfg, symbols=symbols)
+    per_symbol: dict[str, int] = {}
+    latest_timestamp: datetime | None = None
+    latest_by_symbol: dict[str, str] = {}
+
+    for record in records:
+        ticker = extract_ticker(record)
+        if not ticker:
+            continue
+        per_symbol[ticker] = per_symbol.get(ticker, 0) + 1
+        timestamp = _row_timestamp(record)
+        if timestamp is not None:
+            current_latest = latest_by_symbol.get(ticker)
+            current_latest_dt = datetime.fromisoformat(current_latest) if current_latest else None
             if current_latest_dt is None or timestamp > current_latest_dt:
                 latest_by_symbol[ticker] = timestamp.isoformat()
             if latest_timestamp is None or timestamp > latest_timestamp:
@@ -256,6 +328,66 @@ def persist_index_flow_records(
                     if len(kept) >= max_total:
                         break
             kept.sort(
+                key=lambda row: _row_timestamp(row) or datetime.min.replace(tzinfo=UTC),
+                reverse=True,
+            )
+
+            payload = {
+                "updated_at": (now or datetime.now(UTC)).isoformat(),
+                "records": kept,
+            }
+            temp_path = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+            temp_path.write_text(
+                json.dumps(payload, indent=2, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+            os.replace(temp_path, path)
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+    return len(normalized_new)
+
+
+def persist_index_flow_archive_records(
+    records: list[dict[str, Any]],
+    *,
+    config: IndexReactionConfig | None = None,
+    now: datetime | None = None,
+) -> int:
+    if not records:
+        return 0
+
+    cfg = config or settings.index_reaction
+    allowed = set(index_flow_artifact_symbols(cfg))
+    normalized_new = [
+        record
+        for record in records
+        if isinstance(record, dict)
+        and extract_ticker(record) in allowed
+        and _row_timestamp(record) is not None
+    ]
+    if not normalized_new:
+        return 0
+
+    path = _archive_path(cfg)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = _archive_lock_path(cfg)
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+", encoding="utf-8") as lock_file:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        try:
+            existing = [
+                record
+                for record in _read_records(path)
+                if isinstance(record, dict)
+                and extract_ticker(record) in allowed
+                and _row_timestamp(record) is not None
+            ]
+            deduped: dict[str, dict[str, Any]] = {}
+            for record in [*existing, *normalized_new]:
+                deduped[_record_key(record)] = record
+
+            kept = sorted(
+                deduped.values(),
                 key=lambda row: _row_timestamp(row) or datetime.min.replace(tzinfo=UTC),
                 reverse=True,
             )

@@ -9,6 +9,7 @@ from core.models import OptionType
 
 logger = logging.getLogger(__name__)
 _STRICT_PRIMARY_FLOW_SIDE_WARNING_EMITTED = False
+_PRIMARY_FLOW_GROUP_WINDOW_SECONDS = 180
 
 
 @dataclass(slots=True)
@@ -111,6 +112,22 @@ def _resolve_primary_flow_option_type(row: dict[str, Any]) -> OptionType | None:
     return None
 
 
+def _resolve_primary_flow_time(row: dict[str, Any]) -> datetime | None:
+    for field in ("created_at", "trade_time", "executed_at", "updated_at", "timestamp"):
+        value = row.get(field)
+        if value in {None, ""}:
+            continue
+        text = str(value).strip()
+        if text.endswith("Z"):
+            text = f"{text[:-1]}+00:00"
+        try:
+            parsed = datetime.fromisoformat(text)
+        except ValueError:
+            continue
+        return parsed.astimezone(UTC) if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+    return None
+
+
 def _resolve_primary_flow_direction(
     option_type: OptionType | None,
     side: str,
@@ -167,6 +184,122 @@ def _compute_primary_flow_confidence(
     volume_ratio = min(max(volume_oi_ratio, 0.0), 3.0)
     confidence = 0.35 + (0.35 * (premium_ratio / 2.0)) + (0.30 * (volume_ratio / 3.0))
     return round(max(0.0, min(confidence, 1.0)), 4)
+
+
+def _aggregate_primary_flow_rows(flow_rows: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    if not flow_rows:
+        return []
+
+    normalized_rows = [row for row in flow_rows if isinstance(row, dict)]
+    if not normalized_rows:
+        return []
+
+    grouped_rows = sorted(
+        normalized_rows,
+        key=lambda row: (
+            str(row.get("ticker") or row.get("ticker_symbol") or "").strip().upper(),
+            _normalize_text(row.get("type")),
+            _resolve_primary_flow_side(row),
+            str(
+                row.get("expiry")
+                or row.get("expiration")
+                or row.get("expiration_date")
+                or row.get("date_expiration")
+                or ""
+            ),
+            _resolve_primary_flow_time(row) or datetime.min.replace(tzinfo=UTC),
+        ),
+    )
+
+    clusters: list[list[dict[str, Any]]] = []
+    current: list[dict[str, Any]] = []
+    current_key: tuple[str, str, str, str] | None = None
+    current_time: datetime | None = None
+
+    for row in grouped_rows:
+        row_key = (
+            str(row.get("ticker") or row.get("ticker_symbol") or "").strip().upper(),
+            _normalize_text(row.get("type")),
+            _resolve_primary_flow_side(row),
+            str(
+                row.get("expiry")
+                or row.get("expiration")
+                or row.get("expiration_date")
+                or row.get("date_expiration")
+                or ""
+            ),
+        )
+        trade_time = _resolve_primary_flow_time(row)
+        if not current:
+            current = [row]
+            current_key = row_key
+            current_time = trade_time
+            continue
+
+        near_in_time = (
+            trade_time is not None
+            and current_time is not None
+            and abs((trade_time - current_time).total_seconds())
+            <= _PRIMARY_FLOW_GROUP_WINDOW_SECONDS
+        )
+        if row_key == current_key and (near_in_time or trade_time is None or current_time is None):
+            current.append(row)
+            if trade_time is not None and (current_time is None or trade_time > current_time):
+                current_time = trade_time
+            continue
+
+        clusters.append(current)
+        current = [row]
+        current_key = row_key
+        current_time = trade_time
+
+    if current:
+        clusters.append(current)
+
+    aggregated: list[dict[str, Any]] = []
+    for cluster in clusters:
+        representative = max(
+            cluster, key=lambda row: _coerce_float(row.get("total_premium")) or 0.0
+        )
+        premium_total = sum((_coerce_float(row.get("total_premium")) or 0.0) for row in cluster)
+        volume_total = sum((_coerce_float(row.get("volume")) or 0.0) for row in cluster)
+        open_interest_max = max((_coerce_float(row.get("open_interest")) or 0.0) for row in cluster)
+        ask_premium_total = sum(
+            (_coerce_float(row.get("total_ask_side_prem")) or 0.0)
+            if row.get("total_ask_side_prem") not in {None, ""}
+            else (
+                (_coerce_float(row.get("total_premium")) or 0.0)
+                if _resolve_primary_flow_side(row) == "ask"
+                else 0.0
+            )
+            for row in cluster
+        )
+        bid_premium_total = sum(
+            (_coerce_float(row.get("total_bid_side_prem")) or 0.0)
+            if row.get("total_bid_side_prem") not in {None, ""}
+            else (
+                (_coerce_float(row.get("total_premium")) or 0.0)
+                if _resolve_primary_flow_side(row) == "bid"
+                else 0.0
+            )
+            for row in cluster
+        )
+        latest_trade_time = max(
+            (_resolve_primary_flow_time(row) for row in cluster if _resolve_primary_flow_time(row)),
+            default=None,
+        )
+
+        aggregated_row = dict(representative)
+        aggregated_row["total_premium"] = round(premium_total, 2)
+        aggregated_row["volume"] = round(volume_total, 2)
+        aggregated_row["open_interest"] = round(open_interest_max, 2)
+        aggregated_row["total_ask_side_prem"] = round(ask_premium_total, 2)
+        aggregated_row["total_bid_side_prem"] = round(bid_premium_total, 2)
+        if latest_trade_time is not None:
+            aggregated_row["created_at"] = latest_trade_time.isoformat().replace("+00:00", "Z")
+        aggregated.append(aggregated_row)
+
+    return aggregated
 
 
 def classify_market_tide_bias(
@@ -236,7 +369,7 @@ def evaluate_primary_flow_signal(
     qualified_directions: set[str] = set()
     saw_row = False
 
-    for row in flow_rows:
+    for row in _aggregate_primary_flow_rows(flow_rows):
         if not isinstance(row, dict):
             continue
         saw_row = True

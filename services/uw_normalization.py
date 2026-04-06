@@ -425,24 +425,32 @@ def _cluster_rows(rows: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
     clusters: list[list[dict[str, Any]]] = []
     current: list[dict[str, Any]] = []
     current_symbol = ""
+    current_expiry = ""
     current_time: datetime | None = None
     for row in rows:
         row_symbol = extract_ticker(row, include_symbol_field=True)
+        row_expiry = str(row.get("top_contract_expiry") or "?")
         trade_time = (
             _parse_timestamp(row.get("trade_time_et")) if row.get("trade_time_et") else None
         )
         if not current:
             current = [row]
             current_symbol = row_symbol
+            current_expiry = row_expiry
             current_time = trade_time
             continue
         same_symbol = row_symbol == current_symbol
+        same_expiry = row_expiry == current_expiry
         near_in_time = (
             trade_time is not None
             and current_time is not None
             and abs((trade_time - current_time).total_seconds()) <= (_GROUP_WINDOW_MINUTES * 60.0)
         )
-        if same_symbol and (near_in_time or trade_time is None or current_time is None):
+        if (
+            same_symbol
+            and same_expiry
+            and (near_in_time or trade_time is None or current_time is None)
+        ):
             current.append(row)
             if trade_time is not None and (current_time is None or trade_time > current_time):
                 current_time = trade_time
@@ -450,6 +458,7 @@ def _cluster_rows(rows: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
         clusters.append(current)
         current = [row]
         current_symbol = row_symbol
+        current_expiry = row_expiry
         current_time = trade_time
     if current:
         clusters.append(current)

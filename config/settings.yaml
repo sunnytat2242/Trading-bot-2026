@@ -16,8 +16,31 @@ profiles:
   - alpaca-options
 
 overrides:
+  risk:
+    max_premium_at_risk_pct: 0.20
+    max_gross_premium_pct_equity: 0.20
+    max_ticker_gross_premium_pct_equity: 0.20
+    max_single_expiry_premium_pct_equity: 0.20
+    max_front_week_premium_pct_equity: 0.20
+  options:
+    aggressive_max_risk_per_trade_pct: 0.04
+    premium_decay_stop_pct: 0.20
   regime:
     update_interval_min: 30
+  # Paper observation trial:
+  # - disable the older ambiguous-name discovery branches
+  # - route damaged liquid names through the new dealer-tape path instead
+  macro_momentum:
+    enabled: false
+  uw:
+    enable_flow_primary_mode: false
+    enable_recovery_probe_override: false
+  dealer_tape_flow:
+    enabled: true
+    paper_only: true
+    ticker_source: manual
+    tickers: ["SPY", "MU", "TSLA"]
+    max_candidates_per_cycle: 2
   freshness_gate:
     live_volume_source: unusual_whales
   index_reaction:
@@ -30,6 +53,7 @@ overrides:
     poll_interval_sec: 120
     dry_run: false
     allow_trading_without_gamma: false
+    volume_confirm_multiple: 1.2
   unusual_whales:
     enabled: true
   whale_engine:

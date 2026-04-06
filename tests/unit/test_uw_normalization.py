@@ -216,6 +216,35 @@ def test_index_premarket_flow_keeps_full_weight_for_options_context():
     assert context["uw_trust_tier"] in {"A", "B"}
 
 
+def test_group_related_uw_flows_splits_same_symbol_different_expiry_clusters():
+    render_time = datetime(2026, 3, 31, 15, 0, tzinfo=UTC)
+    contexts = group_related_uw_flows(
+        [
+            _flow_row(
+                ticker="AAPL",
+                created_at=datetime(2026, 3, 31, 14, 40, tzinfo=UTC),
+                premium=700_000.0,
+                expiry="2026-04-17",
+                strike=210,
+                all_opening_trades=True,
+            ),
+            _flow_row(
+                ticker="AAPL",
+                created_at=datetime(2026, 3, 31, 14, 41, tzinfo=UTC),
+                premium=650_000.0,
+                expiry="2026-05-15",
+                strike=215,
+                all_opening_trades=True,
+            ),
+        ],
+        render_time=render_time,
+    )
+
+    assert len(contexts) == 2
+    assert {context["top_contract_expiry"] for context in contexts} == {"2026-04-17", "2026-05-15"}
+    assert {context["premium_total"] for context in contexts} == {700_000.0, 650_000.0}
+
+
 def test_repeated_regular_hours_ask_side_flow_scores_above_noisy_flow():
     render_time = datetime(2026, 3, 31, 20, 0, tzinfo=UTC)
     strong = build_uw_context_record(

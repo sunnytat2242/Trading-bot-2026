@@ -39,6 +39,11 @@ logger = logging.getLogger(__name__)
 def _resolve_minervini_bypass_label(signal: Signal) -> str:
     fingerprint = signal.fingerprint or {}
     thesis_source = str(fingerprint.get("thesis_source") or "").strip().lower()
+    if thesis_source == "dealer_tape_flow":
+        setup_type = str(fingerprint.get("dealer_tape_setup_type") or "").strip()
+        if setup_type:
+            return f"minervini_skipped (dealer tape {setup_type.replace('_', ' ')})"
+        return "minervini_skipped (dealer tape setup)"
     if thesis_source == "macro_momentum":
         return "minervini_skipped (macro momentum setup)"
     if thesis_source == "uw_flow":
@@ -77,6 +82,7 @@ class SignalGate:
         candidate_option_exposure: OptionExposure | None = None,
         account_value: float | None = None,
         fail_closed_on_missing_option_greeks: bool = False,
+        mechanical_approval_mode: bool = False,
     ) -> GateResult:
         """
         Run the full pre-trade checklist against a signal.
@@ -112,16 +118,27 @@ class SignalGate:
             passed.append("minervini_skipped (reversal trade)")
 
         # 2. ML confidence
-        self._check_ml_confidence(signal, passed, failed)
+        self._check_ml_confidence(
+            signal,
+            passed,
+            failed,
+            mechanical_approval_mode=mechanical_approval_mode,
+        )
 
         # 3. Confirming indicators
         self._check_confirming_indicators(signal, passed, failed, options_policy)
 
         # 4. Risk/reward ratio
-        self._check_rr_ratio(signal, risk_state, passed, failed)
+        self._check_rr_ratio(
+            signal,
+            risk_state,
+            passed,
+            failed,
+            asset_class=asset_class,
+        )
 
         # 5. Edge threshold
-        self._check_edge_threshold(signal, passed, failed)
+        self._check_edge_threshold(signal, passed, failed, asset_class=asset_class)
 
         # 6. Portfolio risk
         self._check_portfolio_risk(
@@ -142,7 +159,13 @@ class SignalGate:
         self._check_drawdown(passed, failed)
 
         # 9. PDT
-        self._check_pdt(signal, risk_state, passed, failed)
+        self._check_pdt(
+            signal,
+            risk_state,
+            passed,
+            failed,
+            mechanical_approval_mode=mechanical_approval_mode,
+        )
 
         # 10. Reversal-specific constraints (time window, max concurrent, enabled flag)
         if is_reversal:
@@ -224,8 +247,14 @@ class SignalGate:
         signal: Signal,
         passed: list[str],
         failed: list[str],
+        *,
+        mechanical_approval_mode: bool = False,
     ) -> None:
         """Check ML model confidence meets threshold."""
+        if mechanical_approval_mode:
+            passed.append("ml_confidence_skipped_mechanical_mode")
+            return
+
         threshold = settings.signals.ml_confidence_threshold
 
         # High confidence override: skip other ML checks if very high
@@ -267,8 +296,14 @@ class SignalGate:
         risk_state: RiskState,
         passed: list[str],
         failed: list[str],
+        *,
+        asset_class: str = "stock",
     ) -> None:
         """Check risk/reward ratio."""
+        if asset_class == "option":
+            passed.append("rr_ratio (deferred until live contract economics)")
+            return
+
         # Use swing R/R if in swing-only mode (PDT close to limit)
         if risk_state.swing_only_mode:
             min_rr = settings.signals.min_rr_ratio_swing
@@ -291,8 +326,14 @@ class SignalGate:
         signal: Signal,
         passed: list[str],
         failed: list[str],
+        *,
+        asset_class: str = "stock",
     ) -> None:
         """Check expected return ≥ 2x execution cost (Rule 4)."""
+        if asset_class == "option":
+            passed.append("edge_threshold (deferred until live contract economics)")
+            return
+
         if signal.passes_edge_threshold:
             passed.append("edge_threshold")
         else:
@@ -490,6 +531,8 @@ class SignalGate:
         risk_state: RiskState,
         passed: list[str],
         failed: list[str],
+        *,
+        mechanical_approval_mode: bool = False,
     ) -> None:
         """Check PDT counter allows the trade."""
         from risk.pdt_counter import pdt_counter
@@ -504,6 +547,9 @@ class SignalGate:
                 )
         elif pdt_counter.caution_mode:
             # 1 slot remaining — only allow high-conviction setups
+            if mechanical_approval_mode:
+                passed.append("pdt_caution_skipped_mechanical_mode")
+                return
             threshold = settings.signals.high_confidence_override
             if signal.ml_confidence < threshold:
                 failed.append(

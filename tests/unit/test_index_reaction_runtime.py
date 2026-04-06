@@ -4,6 +4,7 @@ from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -139,6 +140,7 @@ async def test_runtime_builds_and_loads_snapshot_artifact(tmp_path: Path):
             "SPY": BrokerSnapshot(symbol="SPY", last=510.0, bid=509.9, ask=510.1, volume=1_000_000)
         }
     )
+    broker.get_bars = AsyncMock()
     uw_client = AsyncMock()
     uw_client.get_market_tide = AsyncMock(return_value=[])
     runtime = IndexReactionRuntime(
@@ -170,6 +172,7 @@ async def test_runtime_builds_and_loads_snapshot_artifact(tmp_path: Path):
     assert "SPY" in built
     assert "SPY" in loaded
     assert loaded["SPY"].state == built["SPY"].state
+    assert loaded["SPY"].resistance_zones
     uw_client.get_flow_alerts.assert_not_called()
 
 
@@ -218,6 +221,110 @@ async def test_runtime_builds_spy_snapshot_from_spx_context_rows(tmp_path: Path)
     assert built["SPY"].source_flow_count == 1
     assert built["SPY"].bearish_flow_score > 0
     assert any(abs(zone.level - 505.0) < 0.25 for zone in built["SPY"].support_zones)
+
+
+@pytest.mark.asyncio
+async def test_runtime_filters_postmarket_rows_from_snapshot_build(tmp_path: Path):
+    cfg = IndexReactionConfig(
+        symbols=("SPY",),
+        snapshot_directory=str(tmp_path),
+        min_flow_premium=100_000.0,
+        snapshot_actionable_sessions=("regular",),
+    )
+    broker = AsyncMock()
+    broker.get_snapshots = AsyncMock(
+        return_value={
+            "SPY": BrokerSnapshot(symbol="SPY", last=510.0, bid=509.9, ask=510.1, volume=1_000_000)
+        }
+    )
+    broker.get_bars = AsyncMock(return_value=[])
+    uw_client = AsyncMock()
+    uw_client.get_market_tide = AsyncMock(return_value=[])
+    runtime = IndexReactionRuntime(
+        config=cfg,
+        broker=broker,
+        uw_client=uw_client,
+        shared_flow_hydrator=AsyncMock(return_value=0),
+    )
+    persist_index_flow_records(
+        [
+            {
+                "ticker": "SPY",
+                "type": "call",
+                "strike": 512.0,
+                "total_premium": 500_000.0,
+                "side": "ask",
+                "volume": 3000,
+                "open_interest": 1000,
+                "expiration": "2026-04-04",
+                "created_at": "2026-03-31T20:30:00Z",
+            }
+        ],
+        config=cfg,
+    )
+
+    built = await runtime.build_and_persist_snapshots(now=datetime(2026, 3, 31, 21, 0, tzinfo=UTC))
+
+    assert "SPY" in built
+    assert built["SPY"].source_rows_considered == 0
+    assert built["SPY"].source_flow_count == 0
+    assert built["SPY"].support_zones == ()
+    assert built["SPY"].resistance_zones == ()
+    assert built["SPY"].state == "neutral"
+
+
+@pytest.mark.asyncio
+async def test_runtime_applies_fallback_structure_when_no_flow_zones(tmp_path: Path):
+    cfg = IndexReactionConfig(
+        symbols=("QQQ",),
+        snapshot_directory=str(tmp_path),
+        min_flow_premium=5_000_000.0,
+    )
+    broker = AsyncMock()
+    broker.get_snapshots = AsyncMock(
+        return_value={
+            "QQQ": BrokerSnapshot(symbol="QQQ", last=440.0, bid=439.9, ask=440.1, volume=900_000)
+        }
+    )
+    broker.get_bars = AsyncMock(
+        return_value=[
+            BrokerBar(
+                symbol="QQQ",
+                timestamp=datetime(2026, 3, 28, 20, 0, tzinfo=UTC),
+                open=432.0,
+                high=438.0,
+                low=430.0,
+                close=436.0,
+                volume=1_000_000,
+            ),
+            BrokerBar(
+                symbol="QQQ",
+                timestamp=datetime(2026, 3, 30, 20, 0, tzinfo=UTC),
+                open=436.0,
+                high=445.0,
+                low=434.0,
+                close=441.0,
+                volume=1_200_000,
+            ),
+        ]
+    )
+    uw_client = AsyncMock()
+    uw_client.get_market_tide = AsyncMock(return_value=[])
+    runtime = IndexReactionRuntime(
+        config=cfg,
+        broker=broker,
+        uw_client=uw_client,
+        shared_flow_hydrator=AsyncMock(return_value=0),
+    )
+
+    built = await runtime.build_and_persist_snapshots(now=datetime(2026, 3, 31, 13, 30, tzinfo=UTC))
+
+    assert "QQQ" in built
+    assert built["QQQ"].state == "compression"
+    assert built["QQQ"].support_zones
+    assert built["QQQ"].resistance_zones
+    assert any(abs(zone.level - 434.0) < 0.25 for zone in built["QQQ"].support_zones)
+    assert any(abs(zone.level - 445.0) < 0.25 for zone in built["QQQ"].resistance_zones)
 
 
 @pytest.mark.asyncio
@@ -369,7 +476,7 @@ async def test_runtime_logs_no_trade_reasons_for_neutral_spy(tmp_path: Path, cap
 
     assert decisions == []
     assert "No trade SPY" in caplog.text
-    assert "volume_ratio=" in caplog.text
+    assert "volume_confirm_failed(" in caplog.text
 
 
 @pytest.mark.asyncio
@@ -695,6 +802,24 @@ def test_runtime_runs_only_one_snapshot_per_intraday_window(tmp_path: Path):
 
     runtime._completed_intraday_snapshot_slots.add("2026-03-31:13:30")
     assert runtime._should_run_intraday_snapshot(third_window) is False
+
+
+def test_runtime_entry_window_starts_15_minutes_after_open(tmp_path: Path):
+    cfg = IndexReactionConfig(
+        symbols=("SPY",),
+        snapshot_directory=str(tmp_path),
+    )
+    runtime = IndexReactionRuntime(
+        config=cfg,
+        broker=AsyncMock(),
+        uw_client=AsyncMock(),
+    )
+    et = ZoneInfo("America/New_York")
+    before_window = datetime(2026, 3, 31, 9, 40, tzinfo=et)
+    at_window = datetime(2026, 3, 31, 9, 45, tzinfo=et)
+
+    assert runtime._is_entry_window(before_window) is False
+    assert runtime._is_entry_window(at_window) is True
 
 
 def test_runtime_overlays_shared_intraday_alert_rows(tmp_path: Path):
