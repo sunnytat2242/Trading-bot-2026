@@ -34,6 +34,7 @@ from zoneinfo import ZoneInfo
 
 import anthropic
 import telegram
+import yfinance as yf
 
 from config.settings import settings
 from core.ai_budget import check_daily_budget, compute_cost, log_api_usage
@@ -371,6 +372,121 @@ async def _phase_system_health() -> dict:
 # ══════════════════════════════════════════════════════════════════
 
 
+def _read_vix_cache(vix_path: Path, *, today: date) -> tuple[float, bool, str | None]:
+    """Read the cached VIX file and return (value, is_stale, as_of_date)."""
+    if not vix_path.exists():
+        return 0.0, True, None
+
+    csv_text = vix_path.read_text(encoding="utf-8")
+    reader = csv.DictReader(csv_text.splitlines())
+    rows = list(reader)
+    last_row = rows[-1] if rows else None
+    if not last_row or "close" not in last_row:
+        return 0.0, True, None
+
+    try:
+        vix_raw = float(last_row["close"])
+    except (TypeError, ValueError):
+        return 0.0, True, None
+
+    vix_date_str = str(last_row.get("date", "") or "").strip()
+    if not vix_date_str:
+        return vix_raw, False, None
+
+    try:
+        vix_date = date.fromisoformat(vix_date_str)
+    except ValueError:
+        return vix_raw, False, vix_date_str
+
+    days_old = (today - vix_date).days
+    return vix_raw, days_old > 4, vix_date_str
+
+
+def _refresh_vix_cache_from_yfinance(vix_path: Path, *, today: date) -> bool:
+    """Download recent VIX history and refresh the local cache."""
+    start = today - timedelta(days=400)
+    end = today + timedelta(days=1)
+    vix_df = yf.download(
+        "^VIX",
+        start=start.isoformat(),
+        end=end.isoformat(),
+        progress=False,
+        auto_adjust=False,
+        threads=False,
+    )
+    if vix_df.empty:
+        return False
+
+    if hasattr(vix_df.columns, "levels") and len(vix_df.columns.levels) > 1:
+        vix_df.columns = vix_df.columns.get_level_values(0)
+
+    output_lines = ["date,close"]
+    for idx, row_data in vix_df.iterrows():
+        try:
+            close = float(row_data["Close"])
+        except (TypeError, ValueError, KeyError):
+            continue
+        output_lines.append(f"{idx.strftime('%Y-%m-%d')},{close:.2f}")
+
+    if len(output_lines) <= 1:
+        return False
+
+    vix_path.parent.mkdir(parents=True, exist_ok=True)
+    vix_path.write_text("\n".join(output_lines) + "\n", encoding="utf-8")
+    return True
+
+
+async def _load_or_refresh_vix_value(vix_path: Path, *, today: date) -> tuple[float, bool]:
+    """Return a fresh-enough VIX close, refreshing the cache when needed."""
+    try:
+        vix, vix_stale, vix_date_str = await asyncio.to_thread(
+            _read_vix_cache, vix_path, today=today
+        )
+    except Exception as exc:
+        logger.warning(f"Phase 2 — VIX read failed: {exc}")
+        vix, vix_stale, vix_date_str = 0.0, True, None
+
+    if not vix_stale and vix > 0.0:
+        return vix, False
+
+    if vix_date_str:
+        logger.warning(
+            "Phase 2 — VIX CSV is stale (%s), attempting refresh from yfinance",
+            vix_date_str,
+        )
+    else:
+        logger.warning(
+            "Phase 2 — VIX cache missing or unreadable, attempting refresh from yfinance"
+        )
+
+    try:
+        refreshed = await asyncio.to_thread(_refresh_vix_cache_from_yfinance, vix_path, today=today)
+    except Exception as exc:
+        logger.warning(f"Phase 2 — VIX refresh failed: {exc}")
+        refreshed = False
+
+    if not refreshed:
+        return vix, True
+
+    try:
+        refreshed_vix, refreshed_stale, refreshed_date = await asyncio.to_thread(
+            _read_vix_cache, vix_path, today=today
+        )
+    except Exception as exc:
+        logger.warning(f"Phase 2 — VIX reread after refresh failed: {exc}")
+        return vix, True
+
+    if refreshed_stale or refreshed_vix <= 0.0:
+        if refreshed_date:
+            logger.warning(
+                "Phase 2 — VIX refresh completed but cache still stale at %s", refreshed_date
+            )
+        return refreshed_vix, True
+
+    logger.info("Phase 2 — VIX cache refreshed successfully (%s)", refreshed_date or "latest")
+    return refreshed_vix, False
+
+
 async def _phase_macro_context() -> dict:
     """
     Check FOMC, early close, VIX level, and fetch index futures
@@ -381,39 +497,8 @@ async def _phase_macro_context() -> dict:
     fomc_today = macro_filter._is_fomc_day(today)
     early_close = market_clock.is_early_close(today)
 
-    # Read VIX from last row of data/vix_history.csv
-    # Guard: if the CSV is stale (>2 calendar days old) treat it as unavailable
-    # so we don't show last week's VIX as today's reading.
-    vix = 0.0
-    vix_stale = False
     vix_path = PROJECT_ROOT / "data" / "vix_history.csv"
-    try:
-        csv_text = await asyncio.to_thread(vix_path.read_text, encoding="utf-8")
-        reader = csv.DictReader(csv_text.splitlines())
-        rows = list(reader)
-        last_row = rows[-1] if rows else None
-        if last_row and "close" in last_row:
-            vix_raw = float(last_row["close"])
-            # Check freshness: compare CSV date to today
-            vix_date_str = last_row.get("date", "")
-            if vix_date_str:
-                try:
-                    vix_date = date.fromisoformat(vix_date_str)
-                    days_old = (today - vix_date).days
-                    if days_old <= 4:  # allow up to 4 calendar days (covers long weekends)
-                        vix = vix_raw
-                    else:
-                        vix_stale = True
-                        logger.warning(
-                            f"Phase 2 — VIX CSV is {days_old} days old ({vix_date_str}), "
-                            f"marking stale (last value: {vix_raw:.1f})"
-                        )
-                except ValueError:
-                    vix = vix_raw
-            else:
-                vix = vix_raw
-    except Exception as e:
-        logger.warning(f"Phase 2 — VIX read failed: {e}")
+    vix, vix_stale = await _load_or_refresh_vix_value(vix_path, today=today)
 
     # Fetch index futures from IBKR
     futures = {}

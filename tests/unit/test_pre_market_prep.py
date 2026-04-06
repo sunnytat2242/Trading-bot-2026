@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from itertools import chain, repeat
 from unittest.mock import AsyncMock
 
@@ -240,3 +240,39 @@ def test_build_stale_data_report_collects_vix_watchlist_and_uw_flags():
     assert "VIX CSV stale" in stale["items"]
     assert any("watchlist stale: AAPL, MSFT, NVDA (+1)" == item for item in stale["items"])
     assert any("UW flow aging/stale: SPY, QQQ" == item for item in stale["items"])
+
+
+def test_read_vix_cache_marks_old_rows_stale(tmp_path):
+    import scripts.pre_market_prep as pmp
+
+    vix_path = tmp_path / "vix_history.csv"
+    vix_path.write_text("date,close\n2026-03-31,28.57\n", encoding="utf-8")
+
+    value, stale, as_of = pmp._read_vix_cache(vix_path, today=date(2026, 4, 6))
+
+    assert value == 28.57
+    assert stale is True
+    assert as_of == "2026-03-31"
+
+
+@pytest.mark.asyncio
+async def test_load_or_refresh_vix_value_refreshes_stale_cache(monkeypatch, tmp_path):
+    import scripts.pre_market_prep as pmp
+
+    vix_path = tmp_path / "vix_history.csv"
+    vix_path.write_text("date,close\n2026-03-31,28.57\n", encoding="utf-8")
+
+    refresh_calls = {"count": 0}
+
+    def fake_refresh(path, *, today):
+        refresh_calls["count"] += 1
+        path.write_text("date,close\n2026-04-02,24.12\n", encoding="utf-8")
+        return True
+
+    monkeypatch.setattr(pmp, "_refresh_vix_cache_from_yfinance", fake_refresh)
+
+    value, stale = await pmp._load_or_refresh_vix_value(vix_path, today=date(2026, 4, 6))
+
+    assert refresh_calls["count"] == 1
+    assert value == 24.12
+    assert stale is False
