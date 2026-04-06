@@ -28,6 +28,7 @@ import logging
 import re as _re
 import socket
 import time as time_module
+import urllib.request
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -56,6 +57,7 @@ logger = logging.getLogger(__name__)
 ET = ZoneInfo("US/Eastern")
 PROJECT_ROOT = Path(__file__).parent.parent
 _READINESS_MAX_BAR_AGE_DAYS = 10
+_CBOE_VIX_HISTORY_URL = "https://cdn.cboe.com/api/global/us_indices/daily_prices/VIX_History.csv"
 
 # ── Ticker → company name fragments for headline relevance filtering ──────────
 # Polygon's news API sometimes returns tangentially-related articles that are
@@ -393,9 +395,14 @@ def _read_vix_cache(vix_path: Path, *, today: date) -> tuple[float, bool, str | 
     if not vix_date_str:
         return vix_raw, False, None
 
-    try:
-        vix_date = date.fromisoformat(vix_date_str)
-    except ValueError:
+    vix_date: date | None = None
+    for parser in (date.fromisoformat, lambda value: datetime.strptime(value, "%m/%d/%Y").date()):
+        try:
+            vix_date = parser(vix_date_str)
+            break
+        except ValueError:
+            continue
+    if vix_date is None:
         return vix_raw, False, vix_date_str
 
     days_old = (today - vix_date).days
@@ -436,6 +443,32 @@ def _refresh_vix_cache_from_yfinance(vix_path: Path, *, today: date) -> bool:
     return True
 
 
+def _refresh_vix_cache_from_cboe(vix_path: Path) -> bool:
+    """Download the official Cboe VIX historical CSV and rewrite the local cache."""
+    with urllib.request.urlopen(_CBOE_VIX_HISTORY_URL, timeout=20) as resp:  # noqa: S310
+        raw_csv = resp.read().decode("utf-8")
+
+    reader = csv.DictReader(raw_csv.splitlines())
+    output_lines = ["date,close"]
+    for row in reader:
+        date_value = str(row.get("DATE", "") or row.get("date", "")).strip()
+        close_value = row.get("CLOSE", row.get("close"))
+        if not date_value or close_value in (None, ""):
+            continue
+        try:
+            close = float(close_value)
+        except (TypeError, ValueError):
+            continue
+        output_lines.append(f"{date_value},{close:.2f}")
+
+    if len(output_lines) <= 1:
+        return False
+
+    vix_path.parent.mkdir(parents=True, exist_ok=True)
+    vix_path.write_text("\n".join(output_lines) + "\n", encoding="utf-8")
+    return True
+
+
 async def _load_or_refresh_vix_value(vix_path: Path, *, today: date) -> tuple[float, bool]:
     """Return a fresh-enough VIX close, refreshing the cache when needed."""
     try:
@@ -464,6 +497,14 @@ async def _load_or_refresh_vix_value(vix_path: Path, *, today: date) -> tuple[fl
     except Exception as exc:
         logger.warning(f"Phase 2 — VIX refresh failed: {exc}")
         refreshed = False
+
+    if not refreshed:
+        logger.warning("Phase 2 — yfinance VIX refresh failed, trying official Cboe CSV fallback")
+        try:
+            refreshed = await asyncio.to_thread(_refresh_vix_cache_from_cboe, vix_path)
+        except Exception as exc:
+            logger.warning(f"Phase 2 — Cboe VIX refresh failed: {exc}")
+            refreshed = False
 
     if not refreshed:
         return vix, True

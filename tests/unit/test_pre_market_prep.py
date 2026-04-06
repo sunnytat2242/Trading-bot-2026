@@ -255,6 +255,19 @@ def test_read_vix_cache_marks_old_rows_stale(tmp_path):
     assert as_of == "2026-03-31"
 
 
+def test_read_vix_cache_accepts_cboe_date_format(tmp_path):
+    import scripts.pre_market_prep as pmp
+
+    vix_path = tmp_path / "vix_history.csv"
+    vix_path.write_text("date,close\n04/02/2026,23.87\n", encoding="utf-8")
+
+    value, stale, as_of = pmp._read_vix_cache(vix_path, today=date(2026, 4, 6))
+
+    assert value == 23.87
+    assert stale is False
+    assert as_of == "04/02/2026"
+
+
 @pytest.mark.asyncio
 async def test_load_or_refresh_vix_value_refreshes_stale_cache(monkeypatch, tmp_path):
     import scripts.pre_market_prep as pmp
@@ -275,4 +288,27 @@ async def test_load_or_refresh_vix_value_refreshes_stale_cache(monkeypatch, tmp_
 
     assert refresh_calls["count"] == 1
     assert value == 24.12
+    assert stale is False
+
+
+@pytest.mark.asyncio
+async def test_load_or_refresh_vix_value_uses_cboe_when_yfinance_fails(monkeypatch, tmp_path):
+    import scripts.pre_market_prep as pmp
+
+    vix_path = tmp_path / "vix_history.csv"
+    vix_path.write_text("date,close\n2026-03-31,28.57\n", encoding="utf-8")
+
+    def fake_yfinance_refresh(path, *, today):
+        return False
+
+    def fake_cboe_refresh(path):
+        path.write_text("date,close\n2026-04-06,23.44\n", encoding="utf-8")
+        return True
+
+    monkeypatch.setattr(pmp, "_refresh_vix_cache_from_yfinance", fake_yfinance_refresh)
+    monkeypatch.setattr(pmp, "_refresh_vix_cache_from_cboe", fake_cboe_refresh)
+
+    value, stale = await pmp._load_or_refresh_vix_value(vix_path, today=date(2026, 4, 6))
+
+    assert value == 23.44
     assert stale is False
