@@ -338,6 +338,48 @@ class ZeroDTEPersistence:
                 now,
             )
 
+    async def save_position_legs(
+        self,
+        *,
+        trade_id: str,
+        legs: list[dict],
+    ) -> None:
+        """Write executed legs to zero_dte_position_legs (upsert by trade_id + leg_id)."""
+        if not legs:
+            return
+        await self.ensure_schema()
+        now = datetime.now(UTC)
+        async with db.acquire() as conn:
+            await conn.executemany(
+                """
+                INSERT INTO zero_dte_position_legs (
+                    trade_id, leg_id, action, right_type, strike, expiry,
+                    quantity, entry_price, status, metadata, created_at, updated_at
+                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11, $12)
+                ON CONFLICT (trade_id, leg_id) DO UPDATE
+                    SET entry_price = EXCLUDED.entry_price,
+                        quantity    = EXCLUDED.quantity,
+                        updated_at  = EXCLUDED.updated_at
+                """,
+                [
+                    (
+                        trade_id,
+                        leg["leg_id"],
+                        leg["action"],
+                        leg["right_type"],
+                        leg["strike"],
+                        leg["expiry"],
+                        leg["quantity"],
+                        leg.get("entry_price"),
+                        "open",
+                        "{}",
+                        now,
+                        now,
+                    )
+                    for leg in legs
+                ],
+            )
+
     async def save_position_close(
         self,
         *,

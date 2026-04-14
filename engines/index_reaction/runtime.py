@@ -77,7 +77,7 @@ from strategy.options_policy import resolve_options_policy
 logger = logging.getLogger(__name__)
 ET = ZoneInfo("America/New_York")
 CORRIDOR_PROFIT_TARGET_PCT = 0.50
-CORRIDOR_STOP_LOSS_MULTIPLE = 2.0
+CORRIDOR_STOP_LOSS_MULTIPLE = 1.5  # 1:1 risk:reward at 50% profit target
 
 
 def _snapshot_dir(config: IndexReactionConfig) -> Path:
@@ -511,9 +511,10 @@ class IndexReactionRuntime:
         source_symbol: str,
         candidate: StrategyCandidate,
         contracts: int,
-    ) -> float | None:
+    ) -> tuple[float, list[dict]] | None:
         total_credit = 0.0
         placed_legs: list[Any] = []
+        placed_leg_records: list[dict] = []
         leg_priority = {
             "long_put": 0,
             "long_call": 1,
@@ -571,6 +572,17 @@ class IndexReactionRuntime:
             sign = 1.0 if leg.action == "SELL" else -1.0
             total_credit += sign * fill * 100.0 * quantity
             placed_legs.append(leg)
+            placed_leg_records.append(
+                {
+                    "leg_id": leg.leg_id,
+                    "action": leg.action,
+                    "right_type": leg.right,
+                    "strike": leg.strike,
+                    "expiry": leg.expiry,
+                    "quantity": quantity,
+                    "entry_price": round(fill, 4),
+                }
+            )
             logger.info(
                 "[index_reaction] Corridor leg placed source=%s exec=%s leg=%s side=%s strike=%.2f qty=%s limit=%.2f status=%s order=%s",
                 source_symbol,
@@ -586,7 +598,7 @@ class IndexReactionRuntime:
 
         if total_credit <= 0.0:
             total_credit = candidate.entry_net_credit * 100.0 * contracts
-        return round(total_credit, 2)
+        return round(total_credit, 2), placed_leg_records
 
     async def _execute_iron_corridor_candidate(
         self,
@@ -653,7 +665,7 @@ class IndexReactionRuntime:
             0.0,
         )
         contracts = int(risk_budget // per_contract_risk) if risk_budget > 0.0 else 0
-        contracts = min(contracts, 3) if contracts > 0 else contracts
+        contracts = min(contracts, 10) if contracts > 0 else contracts
         budget_used_pct = round(
             ((contracts * per_contract_risk) / max(account_equity, 1.0)) * 100.0,
             4,
@@ -715,12 +727,12 @@ class IndexReactionRuntime:
             )
             return True
 
-        filled_credit = await self._place_corridor_legs(
+        place_result = await self._place_corridor_legs(
             source_symbol=source_symbol,
             candidate=candidate,
             contracts=contracts,
         )
-        if filled_credit is None:
+        if place_result is None:
             logger.error(
                 "[index_reaction] Corridor execution failed source=%s exec=%s",
                 source_symbol,
@@ -728,11 +740,16 @@ class IndexReactionRuntime:
             )
             return True
 
+        filled_credit, placed_leg_records = place_result
         try:
             await zero_dte_persistence.save_position_open(
                 candidate=candidate,
                 filled_credit=filled_credit,
                 opened_at=now_utc,
+            )
+            await zero_dte_persistence.save_position_legs(
+                trade_id=candidate.trade_id,
+                legs=placed_leg_records,
             )
         except Exception as exc:
             logger.warning(
@@ -893,7 +910,28 @@ class IndexReactionRuntime:
     ) -> bool:
         legs = candidate_data.get("legs") if isinstance(candidate_data, dict) else None
         if not isinstance(legs, list) or not legs:
-            return False
+            # No leg data available — treat as phantom: close in DB without broker orders.
+            entry_credit = float(position_row.get("entry_credit") or 0.0)
+            exit_debit = float(
+                estimated_debit_to_close
+                if estimated_debit_to_close is not None
+                else position_row.get("current_debit_to_close") or 0.0
+            )
+            realized_pnl = round(entry_credit - (exit_debit * 100.0), 2)
+            logger.warning(
+                "[index_reaction] Corridor close no legs trade=%s — phantom DB close pnl=%+.2f reason=%s",
+                str(position_row.get("trade_id") or "")[:8],
+                realized_pnl,
+                exit_decision.action.value,
+            )
+            await zero_dte_persistence.save_position_close(
+                trade_id=str(position_row.get("trade_id") or ""),
+                exit_debit=exit_debit,
+                realized_pnl=realized_pnl,
+                exit_reason=exit_decision.action.value,
+                closed_at=now_utc,
+            )
+            return True
 
         ordered_legs = self._corridor_close_ordered_legs(legs)
         use_market_order = bool(getattr(settings, "is_paper", False))
@@ -1046,6 +1084,10 @@ class IndexReactionRuntime:
 
         legs = candidate_data.get("legs") if isinstance(candidate_data, dict) else None
         if not isinstance(legs, list) or not legs:
+            logger.warning(
+                "[index_reaction] Corridor monitor no legs trade=%s — skipping mark",
+                str(position_row.get("trade_id") or "")[:8],
+            )
             return False
         chain_map = self._corridor_chain_map(candidate_data=candidate_data, raw_chain=raw_chain)
         debit_to_close = self._corridor_debit_to_close(legs=legs, chain_map=chain_map)
