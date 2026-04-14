@@ -97,12 +97,18 @@ class AlpacaBroker(BrokerBase):
 
     Delegates all HTTP calls to the AlpacaConnector singleton.
     This class handles translation of Alpaca JSON into unified types.
+
+    Pass an explicit ``connector`` to route orders to a different Alpaca
+    account (e.g. a dedicated index-reaction paper account).
     """
 
-    def __init__(self):
-        from data.alpaca_connector import alpaca as _alpaca
+    def __init__(self, connector=None):
+        if connector is not None:
+            self._alpaca = connector
+        else:
+            from data.alpaca_connector import alpaca as _alpaca
 
-        self._alpaca = _alpaca
+            self._alpaca = _alpaca
 
     # ── Lifecycle ─────────────────────────────────────────────────────────────
 
@@ -607,7 +613,12 @@ class AlpacaBroker(BrokerBase):
         # format: {underlying}{YYMMDD}{C/P}{strike*1000 padded to 8 digits}
         exp_str = expiry.strftime("%y%m%d")
         strike_int = int(strike * 1000)
-        option_symbol = f"{symbol}{exp_str}{right.upper()}{strike_int:08d}"
+        normalized_right = str(right or "").strip().upper()
+        if normalized_right == "CALL":
+            normalized_right = "C"
+        elif normalized_right == "PUT":
+            normalized_right = "P"
+        option_symbol = f"{symbol}{exp_str}{normalized_right}{strike_int:08d}"
 
         payload: dict = {
             "symbol": option_symbol,
@@ -624,6 +635,20 @@ class AlpacaBroker(BrokerBase):
         try:
             client = await self._alpaca.api_client()
             resp = await client.post("/orders", json=payload)
+            if not resp.is_success:
+                body = ""
+                try:
+                    body = resp.text
+                except Exception:
+                    pass
+                logger.error(
+                    "place_option_order Alpaca HTTP %s: symbol=%s side=%s qty=%s body=%s",
+                    resp.status_code,
+                    payload.get("symbol"),
+                    payload.get("side"),
+                    payload.get("qty"),
+                    body,
+                )
             resp.raise_for_status()
             raw = resp.json()
             order = _order_from_alpaca(raw)

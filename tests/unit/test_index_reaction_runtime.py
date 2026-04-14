@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -8,10 +9,17 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
+import engines.index_reaction.runtime as runtime_module
 from config.settings import IndexReactionConfig
-from data.brokers.base import BrokerBar, BrokerSnapshot, OptionContract, OptionSnapshot
+from data.brokers.base import (
+    BrokerBar,
+    BrokerPosition,
+    BrokerSnapshot,
+    OptionContract,
+    OptionSnapshot,
+)
 from engines.index_reaction.gamma_regime import classify_gamma_regime
-from engines.index_reaction.models import PriceZone, SessionPositioningSnapshot
+from engines.index_reaction.models import IndexEntryDecision, PriceZone, SessionPositioningSnapshot
 from engines.index_reaction.runtime import IndexReactionRuntime
 from engines.options.models import OptionCandidate
 from services.uw_alert_artifact import persist_index_flow_records
@@ -96,22 +104,39 @@ def _make_bar_at(base_time: datetime, close: float, volume: int, minutes_ago: in
 
 
 def _make_candidate() -> OptionCandidate:
+    return _make_candidate_contract(strike=510.0, expiry_days=14, score=0.85)
+
+
+def _make_candidate_contract(
+    *,
+    strike: float,
+    expiry_days: int,
+    score: float = 0.85,
+    right: str = "C",
+    bid: float | None = None,
+    ask: float | None = None,
+    delta: float = 0.42,
+    volume: int = 800,
+) -> OptionCandidate:
     contract = OptionContract(
         underlying="SPY",
-        contract_id="SPY260417C00510000",
-        expiry=date.today() + timedelta(days=14),
-        strike=510.0,
-        right="C",
+        contract_id=(
+            f"SPY{(date.today() + timedelta(days=expiry_days)).strftime('%y%m%d')}"
+            f"{right}{int(strike * 1000):08d}"
+        ),
+        expiry=date.today() + timedelta(days=expiry_days),
+        strike=strike,
+        right=right,
     )
     snapshot = OptionSnapshot(
         contract=contract,
         timestamp=datetime.now(UTC),
-        bid=4.8,
-        ask=5.0,
+        bid=4.8 if bid is None else bid,
+        ask=5.0 if ask is None else ask,
         last=4.9,
-        volume=800,
+        volume=volume,
         open_interest=2000,
-        delta=0.42,
+        delta=delta,
         gamma=0.03,
         theta=-0.08,
         vega=0.12,
@@ -122,9 +147,111 @@ def _make_candidate() -> OptionCandidate:
         contract=contract,
         snapshot=snapshot,
         underlying_price=510.6,
-        score=0.85,
+        score=score,
         reasons=["bullish_breakout_confirmed"],
     )
+
+
+def _make_chain_snapshot(
+    *,
+    underlying: str,
+    expiry: date,
+    strike: float,
+    right: str,
+    bid: float,
+    ask: float,
+    delta: float,
+) -> OptionSnapshot:
+    contract = OptionContract(
+        underlying=underlying,
+        contract_id=f"{underlying}{expiry.strftime('%y%m%d')}{right}{int(strike * 1000):08d}",
+        expiry=expiry,
+        strike=strike,
+        right=right,
+    )
+    return OptionSnapshot(
+        contract=contract,
+        timestamp=datetime(2026, 3, 31, 14, 0, tzinfo=UTC),
+        bid=bid,
+        ask=ask,
+        last=round((bid + ask) / 2.0, 2),
+        volume=1200,
+        open_interest=2500,
+        delta=delta,
+        gamma=0.02,
+        theta=-0.04,
+        vega=0.08,
+        iv=0.18,
+    )
+
+
+def _make_open_corridor_candidate_data(
+    *,
+    symbol: str = "SPY",
+    expiry: date = date(2026, 4, 13),
+) -> dict:
+    return {
+        "candidate": {
+            "trade_id": "index_reaction_trade_1",
+            "symbol": symbol,
+            "metadata": {
+                "engine": "index_reaction",
+                "source_symbol": "SPY",
+            },
+        },
+        "legs": [
+            {
+                "leg_id": "short_put",
+                "action": "SELL",
+                "right_type": "PUT",
+                "strike": 677.0,
+                "expiry": expiry,
+                "quantity": 3,
+                "option_symbol": f"{symbol}{expiry.strftime('%y%m%d')}P00677000",
+            },
+            {
+                "leg_id": "long_put",
+                "action": "BUY",
+                "right_type": "PUT",
+                "strike": 675.0,
+                "expiry": expiry,
+                "quantity": 3,
+                "option_symbol": f"{symbol}{expiry.strftime('%y%m%d')}P00675000",
+            },
+            {
+                "leg_id": "short_call",
+                "action": "SELL",
+                "right_type": "CALL",
+                "strike": 684.0,
+                "expiry": expiry,
+                "quantity": 3,
+                "option_symbol": f"{symbol}{expiry.strftime('%y%m%d')}C00684000",
+            },
+            {
+                "leg_id": "long_call",
+                "action": "BUY",
+                "right_type": "CALL",
+                "strike": 686.0,
+                "expiry": expiry,
+                "quantity": 3,
+                "option_symbol": f"{symbol}{expiry.strftime('%y%m%d')}C00686000",
+            },
+        ],
+    }
+
+
+def _make_open_corridor_position_row(*, symbol: str = "SPY") -> dict:
+    return {
+        "trade_id": "index_reaction_trade_1",
+        "candidate_id": "index_reaction_candidate_1",
+        "symbol": symbol,
+        "strategy_type": "iron_condor_0dte",
+        "status": "open",
+        "opened_at": datetime(2026, 4, 13, 15, 0, tzinfo=UTC),
+        "entry_credit": 48.0,
+        "current_debit_to_close": None,
+        "current_pnl": None,
+    }
 
 
 @pytest.mark.asyncio
@@ -323,20 +450,24 @@ async def test_runtime_applies_fallback_structure_when_no_flow_zones(tmp_path: P
     assert built["QQQ"].state == "compression"
     assert built["QQQ"].support_zones
     assert built["QQQ"].resistance_zones
-    assert any(abs(zone.level - 434.0) < 0.25 for zone in built["QQQ"].support_zones)
-    assert any(abs(zone.level - 445.0) < 0.25 for zone in built["QQQ"].resistance_zones)
+    # pd_low=434.0 and S1=435.0 merge to ~434.5; pd_high=445.0 and R1=446.0 merge to ~445.5
+    assert any(abs(zone.level - 434.0) < 0.75 for zone in built["QQQ"].support_zones)
+    assert any(abs(zone.level - 445.0) < 0.75 for zone in built["QQQ"].resistance_zones)
 
 
 @pytest.mark.asyncio
 async def test_runtime_run_cycle_executes_dry_run_entry(tmp_path: Path):
+    # Use QQQ (no corridor policy) so this test exercises the single-leg
+    # directional path.  SPY now exclusively uses the iron corridor route.
     cfg = IndexReactionConfig(
-        symbols=("SPY",),
+        symbols=("QQQ",),
         snapshot_directory=str(tmp_path),
         allow_trading_without_gamma=False,
         gamma_provider="none",
         dry_run=True,
         entry_start_time="09:30",
         entry_end_time="15:30",
+        intraday_snapshot_times=(),
     )
     runtime = IndexReactionRuntime(
         config=cfg,
@@ -344,7 +475,7 @@ async def test_runtime_run_cycle_executes_dry_run_entry(tmp_path: Path):
         uw_client=AsyncMock(),
         gamma_provider=_StaticGammaProvider(
             classify_gamma_regime(
-                symbol="SPY",
+                symbol="QQQ",
                 price=510.6,
                 flip_level=509.0,
                 gex_sign="negative",
@@ -360,7 +491,7 @@ async def test_runtime_run_cycle_executes_dry_run_entry(tmp_path: Path):
     persist_index_flow_records(
         [
             {
-                "ticker": "SPY",
+                "ticker": "QQQ",
                 "type": "call",
                 "strike": 510.0,
                 "total_premium": 12_000_000.0,
@@ -380,13 +511,13 @@ async def test_runtime_run_cycle_executes_dry_run_entry(tmp_path: Path):
     runtime._broker.get_snapshots = AsyncMock(
         side_effect=[
             {
-                "SPY": BrokerSnapshot(
-                    symbol="SPY", last=509.5, bid=509.4, ask=509.6, volume=1_200_000
+                "QQQ": BrokerSnapshot(
+                    symbol="QQQ", last=509.5, bid=509.4, ask=509.6, volume=1_200_000
                 )
             },
             {
-                "SPY": BrokerSnapshot(
-                    symbol="SPY", last=510.6, bid=510.5, ask=510.7, volume=1_500_000
+                "QQQ": BrokerSnapshot(
+                    symbol="QQQ", last=510.6, bid=510.5, ask=510.7, volume=1_500_000
                 )
             },
         ]
@@ -405,6 +536,131 @@ async def test_runtime_run_cycle_executes_dry_run_entry(tmp_path: Path):
 
     assert len(decisions) == 1
     assert decisions[0].option_type == "call"
+
+
+@pytest.mark.asyncio
+async def test_runtime_prefers_uw_aligned_candidate_for_contract_selection(tmp_path: Path):
+    cfg = IndexReactionConfig(
+        symbols=("SPY",),
+        snapshot_directory=str(tmp_path),
+        min_flow_premium=5_000_000.0,
+    )
+    runtime = IndexReactionRuntime(
+        config=cfg,
+        broker=AsyncMock(),
+        uw_client=AsyncMock(),
+        candidate_selector=AsyncMock(
+            return_value=[
+                _make_candidate_contract(strike=670.0, expiry_days=18, score=0.74, delta=0.35),
+                _make_candidate_contract(strike=665.0, expiry_days=7, score=0.70, delta=0.37),
+            ]
+        ),
+        shared_flow_hydrator=AsyncMock(return_value=0),
+    )
+    persist_index_flow_records(
+        [
+            {
+                "ticker": "SPY",
+                "type": "call",
+                "strike": 665.0,
+                "total_premium": 18_000_000.0,
+                "side": "ask",
+                "volume": 2600,
+                "open_interest": 1200,
+                "expiration": "2026-04-13",
+                "created_at": "2026-04-06T13:35:00Z",
+            },
+            {
+                "ticker": "SPY",
+                "type": "call",
+                "strike": 670.0,
+                "total_premium": 10_000_000.0,
+                "side": "ask",
+                "volume": 1400,
+                "open_interest": 900,
+                "expiration": "2026-04-24",
+                "created_at": "2026-04-06T13:30:00Z",
+            },
+        ],
+        config=cfg,
+    )
+    decision = IndexEntryDecision(
+        symbol="SPY",
+        decision="enter",
+        reason="bullish_breakout_confirmed",
+        option_type="call",
+        reference_level=658.0,
+        snapshot_state="compression",
+        gamma_regime="trend",
+        confidence=0.72,
+    )
+
+    candidate, flow_target = await runtime._select_candidate_for_decision(
+        decision=decision,
+        price=658.5,
+        now_utc=datetime(2026, 4, 6, 14, 32, tzinfo=UTC),
+    )
+
+    assert candidate is not None
+    assert candidate.contract.strike == 665.0
+    assert flow_target is not None
+    assert flow_target.level_price == 665.0
+    assert flow_target.expiry_bucket == "4_14d"
+
+
+@pytest.mark.asyncio
+async def test_runtime_requires_same_day_uw_target_for_contract_selection(tmp_path: Path):
+    cfg = IndexReactionConfig(
+        symbols=("SPY",),
+        snapshot_directory=str(tmp_path),
+        min_flow_premium=5_000_000.0,
+    )
+    runtime = IndexReactionRuntime(
+        config=cfg,
+        broker=AsyncMock(),
+        uw_client=AsyncMock(),
+        candidate_selector=AsyncMock(
+            return_value=[
+                _make_candidate_contract(strike=665.0, expiry_days=7, score=0.70, delta=0.37),
+            ]
+        ),
+        shared_flow_hydrator=AsyncMock(return_value=0),
+    )
+    persist_index_flow_records(
+        [
+            {
+                "ticker": "SPY",
+                "type": "call",
+                "strike": 665.0,
+                "total_premium": 18_000_000.0,
+                "side": "ask",
+                "volume": 2600,
+                "open_interest": 1200,
+                "expiration": "2026-04-13",
+                "created_at": "2026-04-03T13:35:00Z",
+            }
+        ],
+        config=cfg,
+    )
+    decision = IndexEntryDecision(
+        symbol="SPY",
+        decision="enter",
+        reason="bullish_breakout_confirmed",
+        option_type="call",
+        reference_level=658.0,
+        snapshot_state="compression",
+        gamma_regime="trend",
+        confidence=0.72,
+    )
+
+    candidate, flow_target = await runtime._select_candidate_for_decision(
+        decision=decision,
+        price=658.5,
+        now_utc=datetime(2026, 4, 6, 14, 32, tzinfo=UTC),
+    )
+
+    assert candidate is None
+    assert flow_target is None
 
 
 @pytest.mark.asyncio
@@ -476,7 +732,781 @@ async def test_runtime_logs_no_trade_reasons_for_neutral_spy(tmp_path: Path, cap
 
     assert decisions == []
     assert "No trade SPY" in caplog.text
-    assert "volume_confirm_failed(" in caplog.text
+    # SPY now exclusively routes through the iron corridor path; when no viable
+    # corridor candidate is built the runtime logs corridor_no_candidate rather
+    # than falling through to the single-leg volume_confirm_failed path.
+    assert "corridor_no_candidate" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_runtime_skips_duplicate_symbol_when_open_position_exists(tmp_path: Path):
+    cfg = IndexReactionConfig(
+        symbols=("SPY",),
+        snapshot_directory=str(tmp_path),
+        allow_trading_without_gamma=False,
+        gamma_provider="none",
+        dry_run=True,
+        entry_start_time="09:30",
+        entry_end_time="15:30",
+        intraday_snapshot_times=(),
+    )
+    runtime = IndexReactionRuntime(
+        config=cfg,
+        broker=AsyncMock(),
+        uw_client=AsyncMock(),
+        gamma_provider=_StaticGammaProvider(
+            classify_gamma_regime(
+                symbol="SPY",
+                price=510.6,
+                flip_level=509.0,
+                gex_sign="negative",
+                gex_magnitude=4.0,
+                nearest_wall=520.0,
+                as_of=datetime(2026, 3, 31, 14, 0, tzinfo=UTC),
+                config=cfg,
+            )
+        ),
+        candidate_selector=AsyncMock(return_value=_make_candidate()),
+        shared_flow_hydrator=AsyncMock(return_value=0),
+    )
+    persist_index_flow_records(
+        [
+            {
+                "ticker": "SPY",
+                "type": "call",
+                "strike": 510.0,
+                "total_premium": 12_000_000.0,
+                "side": "ask",
+                "volume": 3000,
+                "open_interest": 1000,
+                "expiration": "2026-04-04",
+                "created_at": "2026-03-31T08:15:00Z",
+            }
+        ],
+        config=cfg,
+    )
+    runtime._uw_client.get_market_tide = AsyncMock(return_value=[])
+    runtime._broker.get_account = AsyncMock(
+        return_value=type("Account", (), {"equity": 50_000.0})()
+    )
+    runtime._broker.get_positions = AsyncMock(
+        return_value=[
+            BrokerPosition(
+                symbol="SPY260417C00510000",
+                qty=2,
+                avg_entry_price=5.0,
+                market_value=1_000.0,
+                unrealized_pl=0.0,
+                unrealized_plpc=0.0,
+                asset_class="us_option",
+            )
+        ]
+    )
+    runtime._broker.get_snapshots = AsyncMock(
+        side_effect=[
+            {
+                "SPY": BrokerSnapshot(
+                    symbol="SPY", last=509.5, bid=509.4, ask=509.6, volume=1_200_000
+                )
+            },
+            {
+                "SPY": BrokerSnapshot(
+                    symbol="SPY", last=510.6, bid=510.5, ask=510.7, volume=1_500_000
+                )
+            },
+        ]
+    )
+    runtime._broker.get_bars = AsyncMock(
+        return_value=[
+            _make_bar_at(datetime(2026, 3, 31, 14, 0, tzinfo=UTC), 509.7, 1000, 3),
+            _make_bar_at(datetime(2026, 3, 31, 14, 0, tzinfo=UTC), 509.8, 1200, 2),
+            _make_bar_at(datetime(2026, 3, 31, 14, 0, tzinfo=UTC), 510.2, 2200, 1),
+            _make_bar_at(datetime(2026, 3, 31, 14, 0, tzinfo=UTC), 510.5, 2600, 0),
+        ]
+    )
+
+    await runtime.build_and_persist_snapshots(now=datetime(2026, 3, 31, 13, 30, tzinfo=UTC))
+    runtime._broker.get_bars.reset_mock()
+    decisions = await runtime.run_cycle(now=datetime(2026, 3, 31, 14, 0, tzinfo=UTC), dry_run=True)
+
+    assert decisions == []
+    assert "SPY" in runtime._entered_symbols
+    runtime._candidate_selector.assert_not_awaited()
+    runtime._broker.get_bars.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_runtime_logs_spx_iron_corridor_candidate_preview(
+    tmp_path: Path, caplog, monkeypatch
+):
+    cfg = IndexReactionConfig(
+        symbols=("SPY",),
+        snapshot_directory=str(tmp_path),
+        allow_trading_without_gamma=False,
+        gamma_provider="none",
+        dry_run=True,
+        entry_start_time="09:30",
+        entry_end_time="15:30",
+        intraday_snapshot_times=(),
+    )
+    runtime = IndexReactionRuntime(
+        config=cfg,
+        broker=AsyncMock(),
+        uw_client=AsyncMock(),
+        gamma_provider=_StaticGammaProvider(
+            classify_gamma_regime(
+                symbol="SPY",
+                price=510.2,
+                flip_level=509.0,
+                gex_sign="negative",
+                gex_magnitude=4.0,
+                nearest_wall=515.0,
+                as_of=datetime(2026, 3, 31, 14, 0, tzinfo=UTC),
+                config=cfg,
+            )
+        ),
+        candidate_selector=AsyncMock(return_value=_make_candidate()),
+        shared_flow_hydrator=AsyncMock(return_value=0),
+    )
+    monkeypatch.setattr(
+        runtime_module.zero_dte_persistence,
+        "save_candidate",
+        AsyncMock(),
+    )
+    monkeypatch.setattr(
+        runtime_module.zero_dte_persistence,
+        "save_risk_decision",
+        AsyncMock(),
+    )
+    persist_index_flow_records(
+        [
+            {
+                "ticker": "SPY",
+                "type": "put",
+                "strike": 508.0,
+                "total_premium": 11_000_000.0,
+                "side": "ask",
+                "volume": 2800,
+                "open_interest": 1200,
+                "expiration": "2026-03-31",
+                "created_at": "2026-03-31T13:20:00Z",
+            },
+            {
+                "ticker": "SPY",
+                "type": "call",
+                "strike": 512.0,
+                "total_premium": 12_500_000.0,
+                "side": "ask",
+                "volume": 3100,
+                "open_interest": 1400,
+                "expiration": "2026-03-31",
+                "created_at": "2026-03-31T13:24:00Z",
+            },
+        ],
+        config=cfg,
+    )
+    runtime._uw_client.get_market_tide = AsyncMock(return_value=[])
+    runtime._broker.get_account = AsyncMock(
+        return_value=type("Account", (), {"equity": 200_000.0})()
+    )
+    runtime._broker.get_snapshots = AsyncMock(
+        side_effect=[
+            {
+                "SPY": BrokerSnapshot(
+                    symbol="SPY",
+                    last=510.0,
+                    bid=509.9,
+                    ask=510.1,
+                    volume=1_200_000,
+                )
+            },
+            {
+                "SPY": BrokerSnapshot(
+                    symbol="SPY",
+                    last=510.2,
+                    bid=510.1,
+                    ask=510.3,
+                    volume=1_350_000,
+                )
+            },
+        ]
+    )
+    runtime._broker.get_bars = AsyncMock(
+        return_value=[
+            _make_bar_at(datetime(2026, 3, 31, 14, 0, tzinfo=UTC), 509.9, 900, 3),
+            _make_bar_at(datetime(2026, 3, 31, 14, 0, tzinfo=UTC), 510.0, 950, 2),
+            _make_bar_at(datetime(2026, 3, 31, 14, 0, tzinfo=UTC), 510.1, 920, 1),
+            _make_bar_at(datetime(2026, 3, 31, 14, 0, tzinfo=UTC), 510.2, 910, 0),
+        ]
+    )
+    runtime._broker.get_option_chain = AsyncMock(
+        return_value=[
+            # Wing width is now $5 (raised from $2 to ensure liquid strikes).
+            # short put=507, long put=502 (507-5); short call=513, long call=518 (513+5)
+            _make_chain_snapshot(
+                underlying="SPY",
+                expiry=date(2026, 3, 31),
+                strike=507.0,
+                right="P",
+                bid=1.10,
+                ask=1.25,
+                delta=-0.22,
+            ),
+            _make_chain_snapshot(
+                underlying="SPY",
+                expiry=date(2026, 3, 31),
+                strike=502.0,
+                right="P",
+                bid=0.45,
+                ask=0.55,
+                delta=-0.15,
+            ),
+            _make_chain_snapshot(
+                underlying="SPY",
+                expiry=date(2026, 3, 31),
+                strike=513.0,
+                right="C",
+                bid=1.05,
+                ask=1.20,
+                delta=0.21,
+            ),
+            _make_chain_snapshot(
+                underlying="SPY",
+                expiry=date(2026, 3, 31),
+                strike=518.0,
+                right="C",
+                bid=0.40,
+                ask=0.50,
+                delta=0.14,
+            ),
+        ]
+    )
+
+    await runtime.build_and_persist_snapshots(now=datetime(2026, 3, 31, 13, 30, tzinfo=UTC))
+
+    with caplog.at_level("INFO"):
+        decisions = await runtime.run_cycle(
+            now=datetime(2026, 3, 31, 14, 0, tzinfo=UTC),
+            dry_run=True,
+        )
+
+    assert decisions == []
+    assert "Iron corridor candidate SPY exec=SPY" in caplog.text
+    assert "DRY RUN corridor entry source=SPY exec=SPY" in caplog.text
+    assert "SPY" in runtime._last_corridor_plan_by_symbol
+    assert runtime._last_corridor_candidate_by_symbol["SPY"].symbol == "SPY"
+    runtime._candidate_selector.assert_not_awaited()
+    runtime._broker.get_option_chain.assert_awaited_once_with("SPY")
+
+
+@pytest.mark.asyncio
+async def test_runtime_executes_spxw_corridor_entry_for_spy(tmp_path: Path, monkeypatch):
+    cfg = IndexReactionConfig(
+        symbols=("SPY",),
+        snapshot_directory=str(tmp_path),
+        allow_trading_without_gamma=False,
+        gamma_provider="none",
+        dry_run=False,
+        entry_start_time="09:30",
+        entry_end_time="15:30",
+        intraday_snapshot_times=(),
+    )
+    runtime = IndexReactionRuntime(
+        config=cfg,
+        broker=AsyncMock(),
+        uw_client=AsyncMock(),
+        gamma_provider=_StaticGammaProvider(
+            classify_gamma_regime(
+                symbol="SPY",
+                price=510.2,
+                flip_level=509.0,
+                gex_sign="negative",
+                gex_magnitude=4.0,
+                nearest_wall=515.0,
+                as_of=datetime(2026, 3, 31, 14, 0, tzinfo=UTC),
+                config=cfg,
+            )
+        ),
+        candidate_selector=AsyncMock(return_value=_make_candidate()),
+        shared_flow_hydrator=AsyncMock(return_value=0),
+    )
+    save_candidate = AsyncMock()
+    save_risk_decision = AsyncMock()
+    save_position_open = AsyncMock()
+    monkeypatch.setattr(runtime_module.zero_dte_persistence, "save_candidate", save_candidate)
+    monkeypatch.setattr(
+        runtime_module.zero_dte_persistence,
+        "save_risk_decision",
+        save_risk_decision,
+    )
+    monkeypatch.setattr(
+        runtime_module.zero_dte_persistence,
+        "save_position_open",
+        save_position_open,
+    )
+    persist_index_flow_records(
+        [
+            {
+                "ticker": "SPY",
+                "type": "put",
+                "strike": 508.0,
+                "total_premium": 11_000_000.0,
+                "side": "ask",
+                "volume": 2800,
+                "open_interest": 1200,
+                "expiration": "2026-03-31",
+                "created_at": "2026-03-31T13:20:00Z",
+            },
+            {
+                "ticker": "SPY",
+                "type": "call",
+                "strike": 512.0,
+                "total_premium": 12_500_000.0,
+                "side": "ask",
+                "volume": 3100,
+                "open_interest": 1400,
+                "expiration": "2026-03-31",
+                "created_at": "2026-03-31T13:24:00Z",
+            },
+        ],
+        config=cfg,
+    )
+    runtime._uw_client.get_market_tide = AsyncMock(return_value=[])
+    runtime._broker.get_positions = AsyncMock(return_value=[])
+    runtime._broker.get_account = AsyncMock(
+        return_value=type("Account", (), {"equity": 200_000.0})()
+    )
+    runtime._broker.get_snapshots = AsyncMock(
+        side_effect=[
+            {
+                "SPY": BrokerSnapshot(
+                    symbol="SPY",
+                    last=510.0,
+                    bid=509.9,
+                    ask=510.1,
+                    volume=1_200_000,
+                )
+            },
+            {
+                "SPY": BrokerSnapshot(
+                    symbol="SPY",
+                    last=510.2,
+                    bid=510.1,
+                    ask=510.3,
+                    volume=1_350_000,
+                )
+            },
+        ]
+    )
+    runtime._broker.get_bars = AsyncMock(
+        return_value=[
+            _make_bar_at(datetime(2026, 3, 31, 14, 0, tzinfo=UTC), 509.9, 900, 3),
+            _make_bar_at(datetime(2026, 3, 31, 14, 0, tzinfo=UTC), 510.0, 950, 2),
+            _make_bar_at(datetime(2026, 3, 31, 14, 0, tzinfo=UTC), 510.1, 920, 1),
+            _make_bar_at(datetime(2026, 3, 31, 14, 0, tzinfo=UTC), 510.2, 910, 0),
+        ]
+    )
+    # Wing width is now $5 (raised from $2); update long strikes accordingly.
+    # short put=507, long put=502 (507-5); short call=513, long call=518 (513+5)
+    runtime._broker.get_option_chain = AsyncMock(
+        return_value=[
+            _make_chain_snapshot(
+                underlying="SPY",
+                expiry=date(2026, 3, 31),
+                strike=507.0,
+                right="P",
+                bid=1.10,
+                ask=1.25,
+                delta=-0.22,
+            ),
+            _make_chain_snapshot(
+                underlying="SPY",
+                expiry=date(2026, 3, 31),
+                strike=502.0,
+                right="P",
+                bid=0.45,
+                ask=0.55,
+                delta=-0.15,
+            ),
+            _make_chain_snapshot(
+                underlying="SPY",
+                expiry=date(2026, 3, 31),
+                strike=513.0,
+                right="C",
+                bid=1.05,
+                ask=1.20,
+                delta=0.21,
+            ),
+            _make_chain_snapshot(
+                underlying="SPY",
+                expiry=date(2026, 3, 31),
+                strike=518.0,
+                right="C",
+                bid=0.40,
+                ask=0.50,
+                delta=0.14,
+            ),
+        ]
+    )
+    runtime._broker.place_option_order = AsyncMock(
+        side_effect=[
+            type("Order", (), {"filled_avg_price": 1.10, "status": "filled", "order_id": "o1"})(),
+            type("Order", (), {"filled_avg_price": 0.55, "status": "filled", "order_id": "o2"})(),
+            type("Order", (), {"filled_avg_price": 1.05, "status": "filled", "order_id": "o3"})(),
+            type("Order", (), {"filled_avg_price": 0.50, "status": "filled", "order_id": "o4"})(),
+        ]
+    )
+
+    await runtime.build_and_persist_snapshots(now=datetime(2026, 3, 31, 13, 30, tzinfo=UTC))
+    decisions = await runtime.run_cycle(
+        now=datetime(2026, 3, 31, 14, 0, tzinfo=UTC),
+        dry_run=False,
+    )
+
+    assert decisions == []
+    assert runtime._broker.place_option_order.await_count == 4
+    first_call = runtime._broker.place_option_order.await_args_list[0].kwargs
+    assert first_call["symbol"] == "SPY"
+    assert first_call["position_intent"] == "buy_to_open"
+    assert "SPY" in runtime._entered_symbols
+    runtime._candidate_selector.assert_not_awaited()
+    save_candidate.assert_awaited()
+    save_risk_decision.assert_awaited()
+    save_position_open.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_open_position_underlyings_maps_spxw_back_to_spy(tmp_path: Path):
+    cfg = IndexReactionConfig(
+        symbols=("SPY", "QQQ"),
+        snapshot_directory=str(tmp_path),
+        intraday_snapshot_times=(),
+    )
+    runtime = IndexReactionRuntime(
+        config=cfg,
+        broker=AsyncMock(),
+        uw_client=AsyncMock(),
+        gamma_provider=_StaticGammaProvider(None),
+        candidate_selector=AsyncMock(),
+        shared_flow_hydrator=AsyncMock(return_value=0),
+    )
+    runtime._broker.get_positions = AsyncMock(
+        return_value=[
+            BrokerPosition(
+                symbol="SPXW260331P05075000",
+                qty=-1,
+                avg_entry_price=4.5,
+                market_value=-450.0,
+                unrealized_pl=0.0,
+                unrealized_plpc=0.0,
+                asset_class="us_option",
+            )
+        ]
+    )
+
+    blocked = await runtime._open_position_underlyings()
+
+    assert blocked == {"SPY"}
+
+
+@pytest.mark.asyncio
+async def test_runtime_manages_open_corridor_take_profit_outside_entry_window(
+    tmp_path: Path,
+    monkeypatch,
+):
+    cfg = IndexReactionConfig(
+        symbols=("SPY",),
+        snapshot_directory=str(tmp_path),
+        gamma_provider="none",
+        entry_start_time="09:30",
+        entry_end_time="10:00",
+        intraday_snapshot_times=(),
+    )
+    runtime = IndexReactionRuntime(
+        config=cfg,
+        broker=AsyncMock(),
+        uw_client=AsyncMock(),
+        gamma_provider=_StaticGammaProvider(None),
+        candidate_selector=AsyncMock(),
+        shared_flow_hydrator=AsyncMock(return_value=0),
+    )
+    open_positions = AsyncMock(return_value=[_make_open_corridor_position_row()])
+    candidate_for_trade = AsyncMock(return_value=_make_open_corridor_candidate_data())
+    save_mark = AsyncMock()
+    save_close = AsyncMock()
+    monkeypatch.setattr(runtime_module.zero_dte_persistence, "get_open_positions", open_positions)
+    monkeypatch.setattr(
+        runtime_module.zero_dte_persistence,
+        "get_candidate_for_trade",
+        candidate_for_trade,
+    )
+    monkeypatch.setattr(runtime_module.zero_dte_persistence, "save_position_mark", save_mark)
+    monkeypatch.setattr(runtime_module.zero_dte_persistence, "save_position_close", save_close)
+    monkeypatch.setattr(runtime_module.asyncio, "sleep", AsyncMock())
+    runtime._broker.get_orders = AsyncMock(return_value=[])
+    runtime._broker.get_option_chain = AsyncMock(
+        return_value=[
+            _make_chain_snapshot(
+                underlying="SPY",
+                expiry=date(2026, 4, 13),
+                strike=677.0,
+                right="P",
+                bid=0.07,
+                ask=0.09,
+                delta=-0.20,
+            ),
+            _make_chain_snapshot(
+                underlying="SPY",
+                expiry=date(2026, 4, 13),
+                strike=675.0,
+                right="P",
+                bid=0.01,
+                ask=0.03,
+                delta=-0.08,
+            ),
+            _make_chain_snapshot(
+                underlying="SPY",
+                expiry=date(2026, 4, 13),
+                strike=684.0,
+                right="C",
+                bid=0.07,
+                ask=0.09,
+                delta=0.16,
+            ),
+            _make_chain_snapshot(
+                underlying="SPY",
+                expiry=date(2026, 4, 13),
+                strike=686.0,
+                right="C",
+                bid=0.01,
+                ask=0.02,
+                delta=0.07,
+            ),
+        ]
+    )
+    runtime._broker.place_option_order = AsyncMock(
+        side_effect=[
+            type("Order", (), {"status": "pending_new", "order_id": "c1"})(),
+            type("Order", (), {"status": "pending_new", "order_id": "c2"})(),
+            type("Order", (), {"status": "pending_new", "order_id": "c3"})(),
+            type("Order", (), {"status": "pending_new", "order_id": "c4"})(),
+        ]
+    )
+    runtime._broker.get_positions = AsyncMock(return_value=[])
+
+    decisions = await runtime.run_cycle(
+        now=datetime(2026, 4, 13, 18, 0, tzinfo=UTC),
+        dry_run=False,
+    )
+
+    assert decisions == []
+    save_mark.assert_awaited_once()
+    save_close.assert_awaited_once()
+    assert runtime._broker.place_option_order.await_count == 4
+    first_close = runtime._broker.place_option_order.await_args_list[0].kwargs
+    assert first_close["side"] == "buy"
+    assert first_close["position_intent"] == "buy_to_close"
+    assert first_close["strike"] == 677.0
+
+
+@pytest.mark.asyncio
+async def test_runtime_force_flats_open_corridor_in_force_flat_window(
+    tmp_path: Path,
+    monkeypatch,
+):
+    cfg = IndexReactionConfig(
+        symbols=("SPY",),
+        snapshot_directory=str(tmp_path),
+        gamma_provider="none",
+        entry_start_time="09:30",
+        entry_end_time="10:00",
+        intraday_snapshot_times=(),
+    )
+    runtime = IndexReactionRuntime(
+        config=cfg,
+        broker=AsyncMock(),
+        uw_client=AsyncMock(),
+        gamma_provider=_StaticGammaProvider(None),
+        candidate_selector=AsyncMock(),
+        shared_flow_hydrator=AsyncMock(return_value=0),
+    )
+    monkeypatch.setattr(
+        runtime_module.zero_dte_persistence,
+        "get_open_positions",
+        AsyncMock(return_value=[_make_open_corridor_position_row()]),
+    )
+    monkeypatch.setattr(
+        runtime_module.zero_dte_persistence,
+        "get_candidate_for_trade",
+        AsyncMock(return_value=_make_open_corridor_candidate_data()),
+    )
+    monkeypatch.setattr(
+        runtime_module.zero_dte_persistence,
+        "save_position_mark",
+        AsyncMock(),
+    )
+    save_close = AsyncMock()
+    monkeypatch.setattr(runtime_module.zero_dte_persistence, "save_position_close", save_close)
+    monkeypatch.setattr(runtime_module.asyncio, "sleep", AsyncMock())
+    runtime._broker.get_orders = AsyncMock(return_value=[])
+    runtime._broker.get_option_chain = AsyncMock()
+    runtime._broker.place_option_order = AsyncMock(
+        side_effect=[
+            type("Order", (), {"status": "pending_new", "order_id": "f1"})(),
+            type("Order", (), {"status": "pending_new", "order_id": "f2"})(),
+            type("Order", (), {"status": "pending_new", "order_id": "f3"})(),
+            type("Order", (), {"status": "pending_new", "order_id": "f4"})(),
+        ]
+    )
+    runtime._broker.get_positions = AsyncMock(return_value=[])
+
+    decisions = await runtime.run_cycle(
+        now=datetime(2026, 4, 13, 18, 45, tzinfo=UTC),
+        dry_run=False,
+    )
+
+    assert decisions == []
+    runtime._broker.get_option_chain.assert_not_called()
+    save_close.assert_awaited_once()
+    assert runtime._broker.place_option_order.await_count == 4
+    first_close = runtime._broker.place_option_order.await_args_list[0].kwargs
+    assert first_close["order_type"] == "market"
+    assert first_close["side"] == "buy"
+    assert first_close["strike"] == 677.0
+
+
+@pytest.mark.asyncio
+async def test_runtime_blocks_trade_without_same_day_actionable_uw_flow(tmp_path: Path, caplog):
+    # Use QQQ (no corridor policy) so the single-leg UW flow filter is exercised.
+    # SPY now exclusively routes through the iron corridor path.
+    cfg = IndexReactionConfig(
+        symbols=("QQQ",),
+        snapshot_directory=str(tmp_path),
+        allow_trading_without_gamma=False,
+        gamma_provider="none",
+        dry_run=True,
+        entry_start_time="09:30",
+        entry_end_time="15:30",
+        intraday_snapshot_times=(),
+    )
+    runtime = IndexReactionRuntime(
+        config=cfg,
+        broker=AsyncMock(),
+        uw_client=AsyncMock(),
+        gamma_provider=_StaticGammaProvider(
+            classify_gamma_regime(
+                symbol="QQQ",
+                price=510.6,
+                flip_level=509.0,
+                gex_sign="negative",
+                gex_magnitude=4.0,
+                nearest_wall=520.0,
+                as_of=datetime(2026, 4, 6, 14, 0, tzinfo=UTC),
+                config=cfg,
+            )
+        ),
+        candidate_selector=AsyncMock(return_value=_make_candidate()),
+        shared_flow_hydrator=AsyncMock(return_value=0),
+    )
+    persist_index_flow_records(
+        [
+            {
+                "ticker": "QQQ",
+                "type": "call",
+                "strike": 510.0,
+                "total_premium": 12_000_000.0,
+                "side": "ask",
+                "volume": 3000,
+                "open_interest": 1000,
+                "expiration": "2026-04-04",
+                "created_at": "2026-04-03T15:15:00Z",
+            }
+        ],
+        config=cfg,
+    )
+    runtime._uw_client.get_market_tide = AsyncMock(return_value=[])
+    runtime._broker.get_account = AsyncMock(
+        return_value=type("Account", (), {"equity": 50_000.0})()
+    )
+    runtime._broker.get_positions = AsyncMock(return_value=[])
+    runtime._broker.get_snapshots = AsyncMock(
+        side_effect=[
+            {
+                "QQQ": BrokerSnapshot(
+                    symbol="QQQ", last=509.5, bid=509.4, ask=509.6, volume=1_200_000
+                )
+            },
+            {
+                "QQQ": BrokerSnapshot(
+                    symbol="QQQ", last=510.6, bid=510.5, ask=510.7, volume=1_500_000
+                )
+            },
+        ]
+    )
+    runtime._broker.get_bars = AsyncMock(
+        return_value=[
+            _make_bar_at(datetime(2026, 4, 6, 14, 0, tzinfo=UTC), 509.7, 1000, 3),
+            _make_bar_at(datetime(2026, 4, 6, 14, 0, tzinfo=UTC), 509.8, 1200, 2),
+            _make_bar_at(datetime(2026, 4, 6, 14, 0, tzinfo=UTC), 510.2, 2200, 1),
+            _make_bar_at(datetime(2026, 4, 6, 14, 0, tzinfo=UTC), 510.5, 2600, 0),
+        ]
+    )
+
+    snapshot_path = tmp_path / "session_snapshot_20260406.json"
+    snapshot_path.write_text(
+        json.dumps(
+            {
+                "generated_at": "2026-04-06T13:30:00+00:00",
+                "snapshots": {
+                    "QQQ": {
+                        "symbol": "QQQ",
+                        "created_at": "2026-04-06T13:30:00+00:00",
+                        "valid_until": "2026-04-06T20:00:00+00:00",
+                        "state": "bullish_pressure",
+                        "confidence": 0.72,
+                        "pressure_score": 5.0,
+                        "bullish_flow_score": 6.0,
+                        "bearish_flow_score": 1.0,
+                        "support_zones": [
+                            {
+                                "level": 508.0,
+                                "strength": 0.6,
+                                "score": 3.0,
+                                "hit_count": 1,
+                                "kind": "support",
+                                "dominant_bias": "bullish",
+                            }
+                        ],
+                        "resistance_zones": [
+                            {
+                                "level": 510.0,
+                                "strength": 0.8,
+                                "score": 4.5,
+                                "hit_count": 2,
+                                "kind": "resistance",
+                                "dominant_bias": "bullish",
+                            }
+                        ],
+                        "actionable_flow_count": 2,
+                        "bullish_flow_count": 2,
+                        "bearish_flow_count": 0,
+                    }
+                },
+            },
+            indent=2,
+            sort_keys=True,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    with caplog.at_level("INFO"):
+        decisions = await runtime.run_cycle(
+            now=datetime(2026, 4, 6, 14, 0, tzinfo=UTC), dry_run=True
+        )
+
+    assert decisions == []
+    assert "uw_same_day_flow_missing" in caplog.text
+    runtime._candidate_selector.assert_not_awaited()
 
 
 @pytest.mark.asyncio

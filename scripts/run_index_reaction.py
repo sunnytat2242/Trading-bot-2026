@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import json
 import logging
+import os
 import sys
 from pathlib import Path
 
@@ -12,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 from app.process_bootstrap import configure_process_logging, install_process_guards
 from config.settings import settings
 from data.execution import execution_broker
+from db.connection import db
 from engines.index_reaction.gamma_regime import (
     describe_gamma_snapshot_source,
     refresh_gamma_snapshot_from_uw,
@@ -53,6 +55,25 @@ def _build_status_payload() -> dict[str, object]:
     }
 
 
+def _build_index_broker():
+    """Return a dedicated AlpacaBroker for the index account if configured, else None."""
+    idx_key = os.environ.get("ALPACA_INDEX_API_KEY", "").strip()
+    idx_secret = os.environ.get("ALPACA_INDEX_API_SECRET", "").strip()
+    idx_base = os.environ.get("ALPACA_INDEX_BASE_URL", "").strip()
+    if not (idx_key and idx_secret):
+        return None
+    from data.alpaca_connector import AlpacaConnector
+    from data.brokers.alpaca import AlpacaBroker
+
+    connector = AlpacaConnector(
+        api_key=idx_key,
+        api_secret=idx_secret,
+        base_url=idx_base or settings.alpaca.base_url,
+        data_url=settings.alpaca.data_url,
+    )
+    return AlpacaBroker(connector=connector)
+
+
 async def _run(args: argparse.Namespace) -> int:
     if not settings.index_reaction.enabled or not settings.index_reaction.runtime_enabled:
         logger.error("index_reaction.enabled and runtime_enabled must both be true")
@@ -72,13 +93,30 @@ async def _run(args: argparse.Namespace) -> int:
         ),
     )
 
-    if not await execution_broker.connect():
-        logger.error("Failed to connect execution broker")
-        return 1
+    if not db.is_initialized:
+        await db.init()
+
+    # Build a dedicated broker for index-reaction trades when separate account
+    # credentials are configured (ALPACA_INDEX_API_KEY / SECRET / BASE_URL).
+    # Falls back to the shared execution_broker when env vars are absent/empty.
+    index_broker = _build_index_broker()
+    if index_broker is not None:
+        if not await index_broker.connect():
+            logger.error("Failed to connect index reaction broker (ALPACA_INDEX_* account)")
+            return 1
+        logger.info("[index_reaction] Using dedicated index paper account for order routing")
+    else:
+        if not await execution_broker.connect():
+            logger.error("Failed to connect execution broker")
+            return 1
+        index_broker = execution_broker
+        logger.info(
+            "[index_reaction] No dedicated index account configured — sharing primary broker"
+        )
 
     runtime: IndexReactionRuntime | None = None
     try:
-        runtime = IndexReactionRuntime()
+        runtime = IndexReactionRuntime(broker=index_broker)
         if args.refresh_gamma:
             refreshed = await refresh_gamma_snapshot_from_uw(
                 uw_client=runtime._uw_client,
@@ -105,7 +143,9 @@ async def _run(args: argparse.Namespace) -> int:
     finally:
         if runtime is not None:
             await runtime.close()
-        await execution_broker.disconnect()
+        await index_broker.disconnect()
+        if db.is_initialized:
+            await db.close()
 
 
 def main() -> int:

@@ -6,6 +6,7 @@ import logging
 from collections import Counter
 from dataclasses import asdict, replace
 from datetime import UTC, date, datetime, time, timedelta
+from math import ceil
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -15,6 +16,11 @@ from core.clock import market_clock
 from core.models import Direction, OptionType, Regime
 from data.execution import execution_broker
 from engine.whale_engine import whale_engine
+from engines.index_reaction.corridor_engine import (
+    IndexCorridorPolicy,
+    build_index_iron_corridor_plan,
+    build_iron_corridor_candidate,
+)
 from engines.index_reaction.gamma_regime import (
     GammaProvider,
     build_gamma_provider,
@@ -24,19 +30,36 @@ from engines.index_reaction.gamma_regime import (
 from engines.index_reaction.models import (
     GammaRegimeSnapshot,
     IndexEntryDecision,
+    IndexIronCorridorPlan,
+    InterestLevel,
     PriceZone,
     SessionPositioningSnapshot,
 )
-from engines.index_reaction.snapshot_builder import build_session_positioning_snapshot
+from engines.index_reaction.snapshot_builder import (
+    build_interest_levels,
+    build_session_positioning_snapshot,
+)
 from engines.index_reaction.trigger_engine import explain_index_entry_trigger
-from engines.options.live_selection import select_top_option_candidate
+from engines.options.live_selection import select_top_option_candidates
 from engines.options.models import (
     DirectionDecision,
+    FilterThresholds,
     MarketBias,
+    OptionCandidate,
     build_option_quote_from_candidate,
     build_signal_from_candidate,
 )
+from engines.zero_dte.models import (
+    ExitAction,
+    ExitDecision,
+    OptionChainQuote,
+    RiskDecision,
+    RiskSeverity,
+    StrategyCandidate,
+)
+from engines.zero_dte.timing import zero_dte_timing_engine
 from execution.models import ExecutionIntent
+from execution.reconciliation import broker_identity
 from execution.service import execution_service
 from risk.position_sizer import calculate_position_size, max_premium_check
 from services.unusual_whales_client import unusual_whales
@@ -46,10 +69,13 @@ from services.uw_alert_artifact import (
     summarize_index_flow_artifact,
 )
 from services.uw_parsers import extract_ticker, resolve_strike, row_timestamp
+from services.zero_dte.persistence import zero_dte_persistence
 from strategy.options_policy import resolve_options_policy
 
 logger = logging.getLogger(__name__)
 ET = ZoneInfo("America/New_York")
+CORRIDOR_PROFIT_TARGET_PCT = 0.50
+CORRIDOR_STOP_LOSS_MULTIPLE = 2.0
 
 
 def _snapshot_dir(config: IndexReactionConfig) -> Path:
@@ -59,6 +85,22 @@ def _snapshot_dir(config: IndexReactionConfig) -> Path:
 def _parse_time_string(value: str) -> tuple[int, int]:
     hour_str, minute_str = str(value).split(":", 1)
     return int(hour_str), int(minute_str)
+
+
+def _bar_interval_minutes(timeframe: str) -> int:
+    normalized = str(timeframe or "").strip().lower()
+    digits = "".join(ch for ch in normalized if ch.isdigit())
+    value = int(digits) if digits else 1
+    if "hour" in normalized:
+        return value * 60
+    return value
+
+
+def _bar_fetch_limit(config: IndexReactionConfig) -> int:
+    interval_minutes = max(_bar_interval_minutes(config.bar_timeframe), 1)
+    lookback_bars = ceil(config.bar_lookback_minutes / interval_minutes)
+    volume_bars = config.volume_lookback_bars + config.confirmation_bars
+    return max(lookback_bars + 2, volume_bars, 10)
 
 
 def _snapshot_path(config: IndexReactionConfig, trading_day: date) -> Path:
@@ -238,7 +280,7 @@ class IndexReactionRuntime:
         self._broker = broker or execution_broker
         self._uw_client = uw_client or unusual_whales
         self._execution_service = execution_service_obj or execution_service
-        self._candidate_selector = candidate_selector or select_top_option_candidate
+        self._candidate_selector = candidate_selector or select_top_option_candidates
         self._shared_flow_hydrator = (
             shared_flow_hydrator or whale_engine.hydrate_index_flow_artifact
         )
@@ -251,6 +293,8 @@ class IndexReactionRuntime:
         self._last_no_trade_signature: dict[str, tuple[str, ...]] = {}
         self._last_gamma_warning_signature: dict[str, str] = {}
         self._last_gamma_refresh_attempt_at: datetime | None = None
+        self._last_corridor_plan_by_symbol: dict[str, IndexIronCorridorPlan] = {}
+        self._last_corridor_candidate_by_symbol: dict[str, StrategyCandidate] = {}
 
     async def close(self) -> None:
         gamma_close = getattr(self._gamma_provider, "close", None)
@@ -269,6 +313,884 @@ class IndexReactionRuntime:
     def symbols(self) -> tuple[str, ...]:
         return self.config.symbols
 
+    def _corridor_policy_for_symbol(self, symbol: str) -> IndexCorridorPolicy | None:
+        normalized = str(symbol or "").strip().upper()
+        if normalized == "SPY":
+            if str(settings.broker or "").strip().lower() == "alpaca":
+                return IndexCorridorPolicy(
+                    execution_symbol="SPY",
+                    execution_price_multiplier=1.0,
+                    same_day_only=True,
+                    wing_width_points=5.0,  # wider wings → more liquid strikes, fewer unfilled legs
+                    min_credit=0.25,  # raised from $0.15: enforce meaningful credit before risking 4-leg fill slippage
+                )
+            return IndexCorridorPolicy(
+                execution_symbol="SPXW",
+                execution_price_multiplier=10.0,
+                same_day_only=True,
+            )
+        if normalized in {"SPX", "SPXW"}:
+            return IndexCorridorPolicy(
+                execution_symbol=normalized,
+                execution_price_multiplier=1.0,
+                same_day_only=True,
+            )
+        return None
+
+    def _option_chain_quotes_from_snapshots(self, raw_chain: Any) -> list[OptionChainQuote]:
+        if not isinstance(raw_chain, list):
+            return []
+        quotes: list[OptionChainQuote] = []
+        for snap in raw_chain:
+            contract = getattr(snap, "contract", None)
+            if contract is None:
+                continue
+            expiry = getattr(contract, "expiry", None)
+            right = str(getattr(contract, "right", "") or "").upper()
+            if expiry is None or right not in {"C", "P", "CALL", "PUT"}:
+                continue
+            bid = getattr(snap, "bid", None)
+            ask = getattr(snap, "ask", None)
+            if bid is None or ask is None or ask <= 0 or ask < bid:
+                continue
+            quotes.append(
+                OptionChainQuote(
+                    option_symbol=str(getattr(contract, "contract_id", "") or "") or None,
+                    right="CALL" if right in {"C", "CALL"} else "PUT",
+                    strike=float(getattr(contract, "strike", 0.0) or 0.0),
+                    expiry=expiry,
+                    bid=float(bid),
+                    ask=float(ask),
+                    delta=(float(snap.delta) if getattr(snap, "delta", None) is not None else None),
+                )
+            )
+        return quotes
+
+    def _tracked_position_aliases(self, ticker: str) -> set[str]:
+        normalized = str(ticker or "").strip().upper()
+        if not normalized:
+            return set()
+        tracked = {symbol.upper() for symbol in self.symbols}
+        aliases: set[str] = set()
+        if normalized in tracked:
+            aliases.add(normalized)
+        if normalized in {"SPX", "SPXW"} and "SPY" in tracked:
+            aliases.add("SPY")
+        return aliases
+
+    def _corridor_owner_symbols(
+        self,
+        *,
+        source_symbol: str,
+        execution_symbol: str,
+    ) -> set[str]:
+        owners = {str(source_symbol or "").strip().upper()}
+        owners.update(self._tracked_position_aliases(execution_symbol))
+        owners.discard("")
+        return owners
+
+    def _corridor_limit_price(self, leg: Any) -> float | None:
+        raw_price = leg.bid if leg.action == "SELL" else leg.ask
+        if raw_price is None or float(raw_price or 0.0) <= 0.0:
+            raw_price = leg.mid
+        if raw_price is None or float(raw_price or 0.0) <= 0.0:
+            return None
+        return round(float(raw_price), 2)
+
+    async def _persist_corridor_candidate(
+        self,
+        *,
+        source_symbol: str,
+        candidate: StrategyCandidate,
+        plan: IndexIronCorridorPlan,
+        gamma: GammaRegimeSnapshot | None,
+        price: float,
+    ) -> None:
+        metadata = {
+            "engine": "index_reaction",
+            "source_symbol": source_symbol,
+            "execution_symbol": candidate.symbol,
+            "projected_range": {
+                "lower_bound": plan.lower_bound,
+                "upper_bound": plan.upper_bound,
+                "midpoint": plan.midpoint,
+                "directional_bias": plan.directional_bias,
+                "confidence": plan.confidence,
+            },
+            "gamma_regime": gamma.regime if gamma is not None else "unavailable",
+            "underlying_price": round(float(price or 0.0), 2),
+        }
+        try:
+            await zero_dte_persistence.save_candidate(
+                candidate=candidate,
+                metadata=metadata,
+            )
+        except Exception as exc:
+            logger.warning(
+                "[index_reaction] Unable to persist corridor candidate %s: %s",
+                candidate.trade_id,
+                exc,
+            )
+
+    async def _persist_corridor_risk(
+        self,
+        *,
+        candidate: StrategyCandidate,
+        approved: bool,
+        position_size: int,
+        risk_budget_used_pct: float,
+        reason_codes: list[str],
+        metadata: dict[str, Any] | None = None,
+    ) -> None:
+        try:
+            await zero_dte_persistence.save_risk_decision(
+                candidate_id=candidate.candidate_id,
+                decision=RiskDecision(
+                    approved=approved,
+                    position_size=position_size,
+                    risk_budget_used_pct=risk_budget_used_pct,
+                    risk_reason_codes=reason_codes,
+                ),
+                trade_id=candidate.trade_id,
+                scope="candidate",
+                metadata=metadata or {"engine": "index_reaction"},
+            )
+        except Exception as exc:
+            logger.warning(
+                "[index_reaction] Unable to persist corridor risk decision %s: %s",
+                candidate.trade_id,
+                exc,
+            )
+
+    async def _rollback_corridor_legs(
+        self,
+        *,
+        candidate: StrategyCandidate,
+        contracts: int,
+        placed_legs: list[Any],
+    ) -> None:
+        for leg in reversed(placed_legs):
+            close_side = "buy" if leg.action == "SELL" else "sell"
+            raw_close_price = leg.ask if close_side == "buy" else leg.bid
+            if raw_close_price is None or float(raw_close_price or 0.0) <= 0.0:
+                raw_close_price = leg.mid
+            close_price = round(float(raw_close_price or 0.0), 2)
+            try:
+                await self._broker.place_option_order(
+                    symbol=candidate.symbol,
+                    right=leg.right,
+                    expiry=leg.expiry,
+                    strike=leg.strike,
+                    qty=max(int(contracts * leg.quantity), 1),
+                    side=close_side,
+                    order_type="limit" if close_price > 0 else "market",
+                    limit_price=close_price if close_price > 0 else None,
+                    position_intent="buy_to_close" if close_side == "buy" else "sell_to_close",
+                )
+                logger.warning(
+                    "[index_reaction] Corridor rollback %s %s %.0f qty=%s",
+                    candidate.symbol,
+                    leg.right,
+                    leg.strike,
+                    max(int(contracts * leg.quantity), 1),
+                )
+            except Exception as exc:
+                logger.error(
+                    "[index_reaction] Corridor rollback failed %s %s %.0f: %s",
+                    candidate.symbol,
+                    leg.right,
+                    leg.strike,
+                    exc,
+                )
+
+    async def _place_corridor_legs(
+        self,
+        *,
+        source_symbol: str,
+        candidate: StrategyCandidate,
+        contracts: int,
+    ) -> float | None:
+        total_credit = 0.0
+        placed_legs: list[Any] = []
+        leg_priority = {
+            "long_put": 0,
+            "long_call": 1,
+            "short_put": 2,
+            "short_call": 3,
+        }
+        ordered_legs = sorted(
+            candidate.legs,
+            key=lambda leg: (leg_priority.get(str(leg.leg_id), 99), str(leg.leg_id)),
+        )
+
+        for leg in ordered_legs:
+            side = "sell" if leg.action == "SELL" else "buy"
+            limit_price = self._corridor_limit_price(leg)
+            quantity = max(int(contracts * leg.quantity), 1)
+            use_market_order = (
+                side == "sell"
+                and str(settings.broker or "").strip().lower() == "alpaca"
+                and bool(getattr(settings, "is_paper", False))
+            )
+            try:
+                order = await self._broker.place_option_order(
+                    symbol=candidate.symbol,
+                    right=leg.right,
+                    expiry=leg.expiry,
+                    strike=leg.strike,
+                    qty=quantity,
+                    side=side,
+                    order_type="market"
+                    if use_market_order
+                    else "limit"
+                    if limit_price is not None
+                    else "market",
+                    limit_price=None if use_market_order else limit_price,
+                    position_intent="sell_to_open" if side == "sell" else "buy_to_open",
+                )
+            except Exception as exc:
+                logger.error(
+                    "[index_reaction] Corridor leg failed source=%s exec=%s leg=%s qty=%s: %s",
+                    source_symbol,
+                    candidate.symbol,
+                    leg.leg_id,
+                    quantity,
+                    exc,
+                )
+                if placed_legs:
+                    await self._rollback_corridor_legs(
+                        candidate=candidate,
+                        contracts=contracts,
+                        placed_legs=placed_legs,
+                    )
+                return None
+
+            fill = float(getattr(order, "filled_avg_price", 0.0) or limit_price or leg.mid or 0.0)
+            sign = 1.0 if leg.action == "SELL" else -1.0
+            total_credit += sign * fill * 100.0 * quantity
+            placed_legs.append(leg)
+            logger.info(
+                "[index_reaction] Corridor leg placed source=%s exec=%s leg=%s side=%s strike=%.2f qty=%s limit=%.2f status=%s order=%s",
+                source_symbol,
+                candidate.symbol,
+                leg.leg_id,
+                side,
+                leg.strike,
+                quantity,
+                float(limit_price or 0.0),
+                getattr(order, "status", ""),
+                getattr(order, "order_id", ""),
+            )
+
+        if total_credit <= 0.0:
+            total_credit = candidate.entry_net_credit * 100.0 * contracts
+        return round(total_credit, 2)
+
+    async def _execute_iron_corridor_candidate(
+        self,
+        *,
+        source_symbol: str,
+        candidate: StrategyCandidate,
+        plan: IndexIronCorridorPlan,
+        gamma: GammaRegimeSnapshot | None,
+        price: float,
+        now_utc: datetime,
+        dry_run: bool | None = None,
+    ) -> bool:
+        is_dry_run = self.config.dry_run if dry_run is None else dry_run
+        owner_symbols = self._corridor_owner_symbols(
+            source_symbol=source_symbol,
+            execution_symbol=candidate.symbol,
+        )
+        if self._entered_trade_count >= self.config.max_trades_per_day:
+            logger.info(
+                "[index_reaction] Corridor blocked %s max_trades_per_day_reached",
+                source_symbol,
+            )
+            return True
+        if any(symbol in self._entered_symbols for symbol in owner_symbols):
+            logger.info(
+                "[index_reaction] Corridor blocked %s already_entered owners=%s",
+                source_symbol,
+                sorted(owner_symbols),
+            )
+            return True
+
+        await self._persist_corridor_candidate(
+            source_symbol=source_symbol,
+            candidate=candidate,
+            plan=plan,
+            gamma=gamma,
+            price=price,
+        )
+
+        policy = resolve_options_policy(settings_obj=settings)
+        now_et = market_clock.to_et(now_utc)
+        mode_multiplier = self.config.after_2pm_size_mult if now_et.hour >= 14 else 1.0
+        per_contract_risk = max(float(candidate.max_loss or 0.0), 0.01)
+        account_equity = 0.0
+        get_account = getattr(self._broker, "get_account", None)
+        if callable(get_account):
+            try:
+                account = await get_account()
+                account_equity = float(getattr(account, "equity", 0.0) or 0.0)
+            except Exception as exc:
+                if not is_dry_run:
+                    logger.error(
+                        "[index_reaction] Corridor account lookup failed %s exec=%s: %s",
+                        source_symbol,
+                        candidate.symbol,
+                        exc,
+                    )
+                    return True
+        risk_budget = max(
+            account_equity
+            * float(policy.max_risk_per_trade_pct)
+            * float(policy.position_size_multiplier)
+            * float(mode_multiplier),
+            0.0,
+        )
+        contracts = int(risk_budget // per_contract_risk) if risk_budget > 0.0 else 0
+        contracts = min(contracts, 3) if contracts > 0 else contracts
+        budget_used_pct = round(
+            ((contracts * per_contract_risk) / max(account_equity, 1.0)) * 100.0,
+            4,
+        )
+        if is_dry_run and contracts <= 0:
+            contracts = 1
+            budget_used_pct = 0.0
+        if contracts <= 0:
+            await self._persist_corridor_risk(
+                candidate=candidate,
+                approved=False,
+                position_size=0,
+                risk_budget_used_pct=0.0,
+                reason_codes=["corridor_risk_budget_too_small"],
+                metadata={
+                    "engine": "index_reaction",
+                    "source_symbol": source_symbol,
+                    "execution_symbol": candidate.symbol,
+                    "risk_budget": risk_budget,
+                    "candidate_max_loss": per_contract_risk,
+                },
+            )
+            logger.info(
+                "[index_reaction] Corridor size blocked %s exec=%s equity=%.2f risk_budget=%.2f max_loss=%.2f",
+                source_symbol,
+                candidate.symbol,
+                account_equity,
+                risk_budget,
+                per_contract_risk,
+            )
+            return True
+
+        await self._persist_corridor_risk(
+            candidate=candidate,
+            approved=True,
+            position_size=contracts,
+            risk_budget_used_pct=budget_used_pct,
+            reason_codes=["corridor_risk_approved"],
+            metadata={
+                "engine": "index_reaction",
+                "source_symbol": source_symbol,
+                "execution_symbol": candidate.symbol,
+                "risk_budget": risk_budget,
+                "candidate_max_loss": per_contract_risk,
+            },
+        )
+
+        if is_dry_run:
+            self._entered_symbols.update(owner_symbols)
+            self._entered_trade_count += 1
+            logger.info(
+                "[index_reaction] DRY RUN corridor entry source=%s exec=%s qty=%s credit=%.2f max_loss=%.2f owners=%s",
+                source_symbol,
+                candidate.symbol,
+                contracts,
+                candidate.entry_net_credit,
+                candidate.max_loss,
+                sorted(owner_symbols),
+            )
+            return True
+
+        filled_credit = await self._place_corridor_legs(
+            source_symbol=source_symbol,
+            candidate=candidate,
+            contracts=contracts,
+        )
+        if filled_credit is None:
+            logger.error(
+                "[index_reaction] Corridor execution failed source=%s exec=%s",
+                source_symbol,
+                candidate.symbol,
+            )
+            return True
+
+        try:
+            await zero_dte_persistence.save_position_open(
+                candidate=candidate,
+                filled_credit=filled_credit,
+                opened_at=now_utc,
+            )
+        except Exception as exc:
+            logger.warning(
+                "[index_reaction] Unable to persist opened corridor %s: %s",
+                candidate.trade_id,
+                exc,
+            )
+
+        self._entered_symbols.update(owner_symbols)
+        self._entered_trade_count += 1
+        logger.info(
+            "[index_reaction] Corridor position opened source=%s exec=%s qty=%s filled_credit=%.2f owners=%s",
+            source_symbol,
+            candidate.symbol,
+            contracts,
+            filled_credit,
+            sorted(owner_symbols),
+        )
+        return True
+
+    def _is_index_reaction_corridor_candidate_data(
+        self, candidate_data: dict[str, Any] | None
+    ) -> bool:
+        if not isinstance(candidate_data, dict):
+            return False
+        candidate_row = candidate_data.get("candidate")
+        if not isinstance(candidate_row, dict):
+            return False
+        metadata = candidate_row.get("metadata")
+        if isinstance(metadata, str):
+            try:
+                metadata = json.loads(metadata)
+            except Exception:
+                metadata = {}
+        if not isinstance(metadata, dict):
+            metadata = {}
+        return str(metadata.get("engine") or "").strip().lower() == "index_reaction"
+
+    def _candidate_trade_source_symbol(
+        self,
+        candidate_data: dict[str, Any] | None,
+        *,
+        fallback_symbol: str,
+    ) -> str:
+        candidate_row = (
+            candidate_data.get("candidate") if isinstance(candidate_data, dict) else None
+        )
+        metadata = candidate_row.get("metadata") if isinstance(candidate_row, dict) else None
+        if isinstance(metadata, str):
+            try:
+                metadata = json.loads(metadata)
+            except Exception:
+                metadata = {}
+        if isinstance(metadata, dict):
+            source_symbol = str(metadata.get("source_symbol") or "").strip().upper()
+            if source_symbol:
+                return source_symbol
+        return str(fallback_symbol or "").strip().upper()
+
+    def _corridor_leg_symbol_set(self, legs: list[dict[str, Any]]) -> set[str]:
+        return {
+            str(leg.get("option_symbol") or "").strip().upper()
+            for leg in legs
+            if str(leg.get("option_symbol") or "").strip()
+        }
+
+    async def _candidate_has_open_broker_orders(self, candidate_data: dict[str, Any]) -> bool:
+        get_orders = getattr(self._broker, "get_orders", None)
+        if not callable(get_orders):
+            return False
+        legs = candidate_data.get("legs") if isinstance(candidate_data, dict) else None
+        if not isinstance(legs, list) or not legs:
+            return False
+        leg_symbols = self._corridor_leg_symbol_set(legs)
+        if not leg_symbols:
+            return False
+        try:
+            orders = await get_orders(status="open")
+        except Exception:
+            return False
+        if not isinstance(orders, list):
+            return False
+        for order in orders:
+            symbol = str(getattr(order, "symbol", "") or "").strip().upper()
+            if symbol in leg_symbols:
+                return True
+        return False
+
+    def _corridor_chain_map(
+        self,
+        *,
+        candidate_data: dict[str, Any],
+        raw_chain: list[Any],
+    ) -> dict[tuple[str, float], Any]:
+        legs = candidate_data.get("legs") if isinstance(candidate_data, dict) else None
+        if not isinstance(legs, list) or not legs:
+            return {}
+        expiries = {leg.get("expiry") for leg in legs if leg.get("expiry") is not None}
+        chain_map: dict[tuple[str, float], Any] = {}
+        for snap in raw_chain:
+            contract = getattr(snap, "contract", None)
+            if contract is None or getattr(contract, "expiry", None) not in expiries:
+                continue
+            right = str(getattr(contract, "right", "") or "").upper()
+            normalized_right = "CALL" if right in {"C", "CALL"} else "PUT"
+            chain_map[
+                (normalized_right, round(float(getattr(contract, "strike", 0.0) or 0.0), 4))
+            ] = snap
+        return chain_map
+
+    def _corridor_debit_to_close(
+        self,
+        *,
+        legs: list[dict[str, Any]],
+        chain_map: dict[tuple[str, float], Any],
+    ) -> float | None:
+        total = 0.0
+        for leg in legs:
+            right = str(leg.get("right_type") or "").strip().upper()
+            strike = round(float(leg.get("strike") or 0.0), 4)
+            snap = chain_map.get((right, strike))
+            if snap is None:
+                return None
+            bid = getattr(snap, "bid", None)
+            ask = getattr(snap, "ask", None)
+            if bid is None or ask is None:
+                return None
+            mid = (float(bid) + float(ask)) / 2.0
+            if str(leg.get("action") or "").strip().upper() == "SELL":
+                total += mid
+            else:
+                total -= mid
+        return round(max(total, 0.0), 4)
+
+    def _corridor_close_ordered_legs(self, legs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        priority = {
+            "short_put": 0,
+            "short_call": 1,
+            "long_put": 2,
+            "long_call": 3,
+        }
+        return sorted(
+            legs,
+            key=lambda leg: (
+                priority.get(str(leg.get("leg_id") or ""), 99),
+                str(leg.get("leg_id") or ""),
+            ),
+        )
+
+    async def _close_open_corridor_position(
+        self,
+        *,
+        position_row: dict[str, Any],
+        candidate_data: dict[str, Any],
+        exit_decision: ExitDecision,
+        now_utc: datetime,
+        estimated_debit_to_close: float | None = None,
+    ) -> bool:
+        legs = candidate_data.get("legs") if isinstance(candidate_data, dict) else None
+        if not isinstance(legs, list) or not legs:
+            return False
+
+        ordered_legs = self._corridor_close_ordered_legs(legs)
+        use_market_order = bool(getattr(settings, "is_paper", False))
+        for leg in ordered_legs:
+            close_side = "buy" if str(leg.get("action") or "").strip().upper() == "SELL" else "sell"
+            try:
+                order = await self._broker.place_option_order(
+                    symbol=str(position_row.get("symbol") or ""),
+                    right=str(leg.get("right_type") or ""),
+                    expiry=leg["expiry"],
+                    strike=float(leg["strike"]),
+                    qty=int(leg.get("quantity") or 0),
+                    side=close_side,
+                    order_type="market" if use_market_order else "limit",
+                    limit_price=None,
+                    position_intent="buy_to_close" if close_side == "buy" else "sell_to_close",
+                )
+                logger.info(
+                    "[index_reaction] Corridor close leg trade=%s leg=%s side=%s strike=%.2f qty=%s status=%s order=%s",
+                    str(position_row.get("trade_id") or "")[:8],
+                    leg.get("leg_id"),
+                    close_side,
+                    float(leg.get("strike") or 0.0),
+                    int(leg.get("quantity") or 0),
+                    getattr(order, "status", ""),
+                    getattr(order, "order_id", ""),
+                )
+            except Exception as exc:
+                logger.error(
+                    "[index_reaction] Corridor close failed trade=%s leg=%s: %s",
+                    str(position_row.get("trade_id") or "")[:8],
+                    leg.get("leg_id"),
+                    exc,
+                )
+                return False
+
+        await asyncio.sleep(1.0)
+        if await self._candidate_has_open_broker_orders(candidate_data):
+            logger.info(
+                "[index_reaction] Corridor close pending trade=%s reason=%s",
+                str(position_row.get("trade_id") or "")[:8],
+                exit_decision.action.value,
+            )
+            return False
+
+        get_positions = getattr(self._broker, "get_positions", None)
+        if callable(get_positions):
+            try:
+                broker_positions = await get_positions()
+            except Exception:
+                broker_positions = []
+            leg_symbols = self._corridor_leg_symbol_set(legs)
+            for broker_position in broker_positions if isinstance(broker_positions, list) else []:
+                broker_symbol = str(getattr(broker_position, "symbol", "") or "").strip().upper()
+                if (
+                    broker_symbol in leg_symbols
+                    and int(getattr(broker_position, "qty", 0) or 0) != 0
+                ):
+                    logger.info(
+                        "[index_reaction] Corridor close still working trade=%s position=%s qty=%s",
+                        str(position_row.get("trade_id") or "")[:8],
+                        broker_symbol,
+                        int(getattr(broker_position, "qty", 0) or 0),
+                    )
+                    return False
+
+        entry_credit = float(position_row.get("entry_credit") or 0.0)
+        exit_debit = float(
+            estimated_debit_to_close
+            if estimated_debit_to_close is not None
+            else position_row.get("current_debit_to_close") or 0.0
+        )
+        realized_pnl = round(entry_credit - (exit_debit * 100.0), 2)
+        await zero_dte_persistence.save_position_close(
+            trade_id=str(position_row.get("trade_id") or ""),
+            exit_debit=exit_debit,
+            realized_pnl=realized_pnl,
+            exit_reason=exit_decision.action.value,
+            closed_at=now_utc,
+        )
+        logger.info(
+            "[index_reaction] Corridor closed trade=%s reason=%s exit_debit=%.2f realized_pnl=%+.2f",
+            str(position_row.get("trade_id") or "")[:8],
+            exit_decision.action.value,
+            exit_debit,
+            realized_pnl,
+        )
+        return True
+
+    async def _monitor_open_corridor_position(
+        self,
+        *,
+        position_row: dict[str, Any],
+        candidate_data: dict[str, Any],
+        now_utc: datetime,
+    ) -> bool:
+        if await self._candidate_has_open_broker_orders(candidate_data):
+            logger.info(
+                "[index_reaction] Corridor order still pending trade=%s",
+                str(position_row.get("trade_id") or "")[:8],
+            )
+            return False
+
+        phase = zero_dte_timing_engine.get_phase(now_utc)
+        if zero_dte_timing_engine.should_force_flat(now_utc):
+            exit_decision = ExitDecision(
+                action=ExitAction.FORCE_FLAT,
+                reason_codes=["force_flat_time"],
+                severity=RiskSeverity.WARNING,
+            )
+            return await self._close_open_corridor_position(
+                position_row=position_row,
+                candidate_data=candidate_data,
+                exit_decision=exit_decision,
+                now_utc=now_utc,
+            )
+
+        try:
+            raw_chain = await self._broker.get_option_chain(str(position_row.get("symbol") or ""))
+        except Exception as exc:
+            logger.warning(
+                "[index_reaction] Corridor monitor chain fetch failed trade=%s: %s",
+                str(position_row.get("trade_id") or "")[:8],
+                exc,
+            )
+            return False
+
+        legs = candidate_data.get("legs") if isinstance(candidate_data, dict) else None
+        if not isinstance(legs, list) or not legs:
+            return False
+        chain_map = self._corridor_chain_map(candidate_data=candidate_data, raw_chain=raw_chain)
+        debit_to_close = self._corridor_debit_to_close(legs=legs, chain_map=chain_map)
+        if debit_to_close is None:
+            logger.info(
+                "[index_reaction] Corridor mark unavailable trade=%s reason=insufficient_chain_data",
+                str(position_row.get("trade_id") or "")[:8],
+            )
+            return False
+
+        entry_credit = float(position_row.get("entry_credit") or 0.0)
+        current_pnl = round(entry_credit - (debit_to_close * 100.0), 2)
+        profit_capture = current_pnl / entry_credit if entry_credit > 0 else 0.0
+        await zero_dte_persistence.save_position_mark(
+            trade_id=str(position_row.get("trade_id") or ""),
+            debit_to_close=debit_to_close,
+            pnl=current_pnl,
+            phase=phase.value,
+        )
+        logger.info(
+            "[index_reaction] Corridor mark trade=%s debit=%.2f pnl=%+.2f capture=%.0f%%",
+            str(position_row.get("trade_id") or "")[:8],
+            debit_to_close,
+            current_pnl,
+            profit_capture * 100.0,
+        )
+
+        if profit_capture >= CORRIDOR_PROFIT_TARGET_PCT:
+            return await self._close_open_corridor_position(
+                position_row=position_row,
+                candidate_data=candidate_data,
+                exit_decision=ExitDecision(
+                    action=ExitAction.TAKE_PROFIT,
+                    reason_codes=[f"profit_capture_{profit_capture:.0%}"],
+                ),
+                now_utc=now_utc,
+                estimated_debit_to_close=debit_to_close,
+            )
+        if debit_to_close * 100.0 >= entry_credit * CORRIDOR_STOP_LOSS_MULTIPLE:
+            return await self._close_open_corridor_position(
+                position_row=position_row,
+                candidate_data=candidate_data,
+                exit_decision=ExitDecision(
+                    action=ExitAction.STOP_OUT,
+                    reason_codes=["stop_loss_2x_credit"],
+                    severity=RiskSeverity.WARNING,
+                ),
+                now_utc=now_utc,
+                estimated_debit_to_close=debit_to_close,
+            )
+        return False
+
+    async def _manage_open_corridor_positions(self, *, now_utc: datetime) -> set[str]:
+        try:
+            open_positions = await zero_dte_persistence.get_open_positions()
+        except Exception as exc:
+            logger.warning("[index_reaction] Failed loading open corridor positions: %s", exc)
+            return set()
+        if not isinstance(open_positions, list) or not open_positions:
+            return set()
+
+        managed_symbols: set[str] = set()
+        for position_row in open_positions:
+            if not isinstance(position_row, dict):
+                continue
+            trade_id = str(position_row.get("trade_id") or "").strip()
+            if not trade_id:
+                continue
+            candidate_data = await zero_dte_persistence.get_candidate_for_trade(trade_id)
+            if not self._is_index_reaction_corridor_candidate_data(candidate_data):
+                continue
+            source_symbol = self._candidate_trade_source_symbol(
+                candidate_data,
+                fallback_symbol=str(position_row.get("symbol") or ""),
+            )
+            managed_symbols.update(
+                self._corridor_owner_symbols(
+                    source_symbol=source_symbol,
+                    execution_symbol=str(position_row.get("symbol") or ""),
+                )
+            )
+            await self._monitor_open_corridor_position(
+                position_row=position_row,
+                candidate_data=candidate_data,
+                now_utc=now_utc,
+            )
+        return managed_symbols
+
+    async def _preview_iron_corridor_candidate(
+        self,
+        *,
+        symbol: str,
+        price: float,
+        positioning: SessionPositioningSnapshot,
+        gamma: GammaRegimeSnapshot | None,
+        now_utc: datetime,
+    ) -> None:
+        policy = self._corridor_policy_for_symbol(symbol)
+        if policy is None:
+            return
+
+        plan, reasons = build_index_iron_corridor_plan(
+            symbol=symbol,
+            price=price,
+            positioning=positioning,
+            gamma=gamma,
+            as_of=now_utc,
+            policy=policy,
+        )
+        if plan is None:
+            logger.info(
+                "[index_reaction] Iron corridor skipped %s exec=%s reasons=%s",
+                symbol,
+                policy.execution_symbol,
+                reasons,
+            )
+            self._last_corridor_plan_by_symbol.pop(symbol, None)
+            self._last_corridor_candidate_by_symbol.pop(symbol, None)
+            return
+
+        self._last_corridor_plan_by_symbol[symbol] = plan
+
+        try:
+            raw_chain = await self._broker.get_option_chain(plan.execution_symbol)
+            chain = self._option_chain_quotes_from_snapshots(raw_chain)
+            candidate = build_iron_corridor_candidate(
+                plan=plan,
+                chain=chain,
+                snapshot_time=now_utc,
+                policy=policy,
+                reason_codes=[f"source_symbol={symbol}"],
+            )
+        except Exception as exc:
+            logger.info(
+                "[index_reaction] Iron corridor plan %s exec=%s bias=%s range=%.2f-%.2f "
+                "support=%.2f resistance=%.2f gamma=%s confidence=%.2f candidate_unavailable=%s",
+                symbol,
+                plan.execution_symbol,
+                plan.directional_bias,
+                plan.lower_bound,
+                plan.upper_bound,
+                plan.support_reference or 0.0,
+                plan.resistance_reference or 0.0,
+                plan.gamma_regime,
+                plan.confidence,
+                exc,
+            )
+            self._last_corridor_candidate_by_symbol.pop(symbol, None)
+            return
+
+        self._last_corridor_candidate_by_symbol[symbol] = candidate
+        short_put = next((leg for leg in candidate.legs if leg.leg_id == "short_put"), None)
+        short_call = next((leg for leg in candidate.legs if leg.leg_id == "short_call"), None)
+        logger.info(
+            "[index_reaction] Iron corridor candidate %s exec=%s bias=%s range=%.2f-%.2f "
+            "short_put=%.2f short_call=%.2f credit=%.2f width=%.2f gamma=%s confidence=%.2f reasons=%s",
+            symbol,
+            candidate.symbol,
+            plan.directional_bias,
+            plan.lower_bound,
+            plan.upper_bound,
+            float(short_put.strike) if short_put is not None else 0.0,
+            float(short_call.strike) if short_call is not None else 0.0,
+            candidate.entry_net_credit,
+            candidate.width_points,
+            plan.gamma_regime,
+            plan.confidence,
+            candidate.reason_codes,
+        )
+
     def _reset_daily_state_if_needed(self, now_utc: datetime) -> None:
         trading_day = market_clock.to_et(now_utc).date()
         if self._state_trading_day == trading_day:
@@ -282,6 +1204,8 @@ class IndexReactionRuntime:
         self._last_no_trade_signature.clear()
         self._last_gamma_warning_signature.clear()
         self._last_gamma_refresh_attempt_at = None
+        self._last_corridor_plan_by_symbol.clear()
+        self._last_corridor_candidate_by_symbol.clear()
 
     async def _refresh_gamma_snapshot_if_needed(self, now_utc: datetime) -> bool:
         if self.config.gamma_provider != "file":
@@ -333,6 +1257,334 @@ class IndexReactionRuntime:
                 if candidate and candidate not in ordered:
                     ordered.append(candidate)
         return tuple(ordered)
+
+    def _selector_thresholds(self) -> FilterThresholds:
+        return FilterThresholds()
+
+    def _rows_for_symbol(
+        self,
+        *,
+        symbol: str,
+        now_utc: datetime,
+        same_day_only: bool = False,
+    ) -> list[dict[str, Any]]:
+        rows = load_index_flow_records(
+            config=self.config,
+            symbols=self._flow_source_symbols(symbol),
+            newer_than=now_utc - timedelta(hours=self.config.snapshot_lookback_hours),
+        )
+        if not same_day_only:
+            return rows
+
+        trading_day = market_clock.to_et(now_utc).date()
+        same_day_rows: list[dict[str, Any]] = []
+        for row in rows:
+            timestamp = row_timestamp(row)
+            if timestamp is None:
+                continue
+            if timestamp.astimezone(ET).date() == trading_day:
+                same_day_rows.append(row)
+        return same_day_rows
+
+    def _normalize_candidate_selection(
+        self,
+        selected: Any,
+    ) -> list[OptionCandidate]:
+        if selected is None:
+            return []
+        if isinstance(selected, tuple) and selected:
+            primary = selected[0]
+            if isinstance(primary, list):
+                return [item for item in primary if isinstance(item, OptionCandidate)]
+        if isinstance(selected, list):
+            return [item for item in selected if isinstance(item, OptionCandidate)]
+        if isinstance(selected, OptionCandidate):
+            return [selected]
+        return []
+
+    def _expiry_bucket_matches_candidate(self, *, dte: int, expiry_bucket: str) -> float:
+        bucket = str(expiry_bucket or "").strip().lower()
+        if bucket in {"", "unknown", "dark_pool"}:
+            return 0.5
+        if bucket == "0_3d":
+            if dte <= 3:
+                return 1.0
+            if dte <= 7:
+                return 0.5
+            return 0.0
+        if bucket == "4_14d":
+            if 4 <= dte <= 14:
+                return 1.0
+            if 15 <= dte <= 21:
+                return 0.6
+            if dte <= 3:
+                return 0.3
+            return 0.0
+        if bucket == "15d_plus":
+            if dte >= 15:
+                return 1.0
+            if 10 <= dte <= 14:
+                return 0.5
+            return 0.0
+        return 0.5
+
+    def _directional_level_weight(self, level: InterestLevel, *, option_type: str) -> float:
+        directional_premium = (
+            float(level.call_premium or 0.0)
+            if option_type == "call"
+            else float(level.put_premium or 0.0)
+        )
+        total_premium = max(float(level.total_premium or 0.0), 1.0)
+        return directional_premium / total_premium
+
+    def _select_flow_target_level(
+        self,
+        *,
+        levels: tuple[InterestLevel, ...],
+        option_type: str,
+        price: float,
+    ) -> InterestLevel | None:
+        if price <= 0:
+            return None
+
+        preferred: list[tuple[float, InterestLevel]] = []
+        fallback: list[tuple[float, InterestLevel]] = []
+        for level in levels:
+            directional_weight = self._directional_level_weight(level, option_type=option_type)
+            if directional_weight <= 0.0:
+                continue
+            distance_pct = abs(level.level_price - price) / price
+            if distance_pct > 0.05:
+                continue
+            score = float(level.importance_score or 0.0) * (0.55 + (0.45 * directional_weight))
+            score /= 1.0 + (distance_pct * 18.0)
+            if option_type == "call":
+                if level.level_price >= price * 0.9975:
+                    preferred.append((score * 1.1, level))
+                else:
+                    fallback.append((score, level))
+            else:
+                if level.level_price <= price * 1.0025:
+                    preferred.append((score * 1.1, level))
+                else:
+                    fallback.append((score, level))
+
+        ranked = preferred or fallback
+        if not ranked:
+            return None
+        return max(ranked, key=lambda item: item[0])[1]
+
+    def _rerank_candidates_to_flow(
+        self,
+        *,
+        candidates: list[OptionCandidate],
+        option_type: str,
+        target_level: InterestLevel | None,
+        price: float,
+    ) -> OptionCandidate | None:
+        if not candidates:
+            return None
+        if target_level is None or price <= 0:
+            return max(candidates, key=lambda item: item.score)
+
+        reranked: list[tuple[float, OptionCandidate]] = []
+        strike_span = max(price * 0.03, 1.0)
+        for candidate in candidates:
+            strike_distance = abs(
+                float(candidate.contract.strike or 0.0) - target_level.level_price
+            )
+            strike_fit = max(0.0, 1.0 - (strike_distance / strike_span))
+            expiry_fit = self._expiry_bucket_matches_candidate(
+                dte=int(candidate.dte or 0),
+                expiry_bucket=target_level.expiry_bucket,
+            )
+            directional_fit = self._directional_level_weight(target_level, option_type=option_type)
+            blended_score = (
+                (candidate.score * 0.45)
+                + (strike_fit * 0.35)
+                + (expiry_fit * 0.15)
+                + (directional_fit * 0.05)
+            )
+            reranked.append((round(blended_score, 6), candidate))
+        return max(reranked, key=lambda item: item[0])[1]
+
+    def _load_interest_levels(
+        self,
+        *,
+        symbol: str,
+        price: float,
+        now_utc: datetime,
+        flow_rows: list[dict[str, Any]] | None = None,
+        same_day_only: bool = False,
+    ) -> tuple[InterestLevel, ...]:
+        rows = (
+            flow_rows
+            if flow_rows is not None
+            else self._rows_for_symbol(symbol=symbol, now_utc=now_utc, same_day_only=same_day_only)
+        )
+        return build_interest_levels(
+            symbol=symbol,
+            flow_rows=rows,
+            source_symbols=self._flow_source_symbols(symbol),
+            underlying_price=price,
+            as_of=now_utc,
+            config=self.config,
+            top_n=max(self.config.zone_top_n * 3, 6),
+        )
+
+    def _build_flow_backed_positioning(
+        self,
+        *,
+        symbol: str,
+        price: float,
+        now_utc: datetime,
+        flow_rows: list[dict[str, Any]],
+    ) -> SessionPositioningSnapshot:
+        return build_session_positioning_snapshot(
+            symbol=symbol,
+            flow_rows=flow_rows,
+            source_symbols=self._flow_source_symbols(symbol),
+            underlying_price=price,
+            market_tide_rows=None,
+            as_of=now_utc,
+            config=self.config,
+        )
+
+    def _directional_flow_is_supported(
+        self,
+        *,
+        positioning: SessionPositioningSnapshot,
+        option_type: str,
+    ) -> bool:
+        bullish_score = max(float(positioning.bullish_flow_score or 0.0), 0.0)
+        bearish_score = max(float(positioning.bearish_flow_score or 0.0), 0.0)
+        bullish_count = int(positioning.bullish_flow_count or 0)
+        bearish_count = int(positioning.bearish_flow_count or 0)
+        if positioning.actionable_flow_count <= 0:
+            return False
+        if option_type == "call":
+            if bullish_score <= 0.0 and bullish_count <= 0:
+                return False
+            if bullish_score < bearish_score:
+                return False
+            return bullish_score > bearish_score or bullish_count > bearish_count
+        if bearish_score <= 0.0 and bearish_count <= 0:
+            return False
+        if bearish_score < bullish_score:
+            return False
+        return bearish_score > bullish_score or bearish_count > bullish_count
+
+    def _evaluate_uw_trade_support(
+        self,
+        *,
+        decision: IndexEntryDecision,
+        price: float,
+        now_utc: datetime,
+    ) -> tuple[InterestLevel | None, list[str]]:
+        same_day_rows = self._rows_for_symbol(
+            symbol=decision.symbol,
+            now_utc=now_utc,
+            same_day_only=True,
+        )
+        if not same_day_rows:
+            return None, ["uw_same_day_flow_missing"]
+
+        same_day_positioning = self._build_flow_backed_positioning(
+            symbol=decision.symbol,
+            price=price,
+            now_utc=now_utc,
+            flow_rows=same_day_rows,
+        )
+        if same_day_positioning.actionable_flow_count <= 0:
+            return None, ["uw_actionable_flow_missing"]
+        if not self._directional_flow_is_supported(
+            positioning=same_day_positioning,
+            option_type=decision.option_type,
+        ):
+            return None, [f"uw_{decision.option_type}_bias_missing"]
+
+        interest_levels = self._load_interest_levels(
+            symbol=decision.symbol,
+            price=price,
+            now_utc=now_utc,
+            flow_rows=same_day_rows,
+        )
+        target_level = self._select_flow_target_level(
+            levels=interest_levels,
+            option_type=decision.option_type,
+            price=price,
+        )
+        if target_level is None:
+            return None, [f"uw_{decision.option_type}_target_missing"]
+        return target_level, []
+
+    async def _select_candidate_for_decision(
+        self,
+        *,
+        decision: IndexEntryDecision,
+        price: float,
+        now_utc: datetime,
+        flow_target: InterestLevel | None = None,
+    ) -> tuple[OptionCandidate | None, InterestLevel | None]:
+        raw_candidates = await self._candidate_selector(
+            broker=self._broker,
+            ticker=decision.symbol,
+            option_type=OptionType.CALL if decision.option_type == "call" else OptionType.PUT,
+            underlying_price=price,
+            setup_score=max(decision.confidence, 0.55),
+            setup_reasons=[decision.reason],
+            max_candidates=5,
+            thresholds=self._selector_thresholds(),
+        )
+        candidates = self._normalize_candidate_selection(raw_candidates)
+        if not candidates:
+            return None, None
+
+        target_level = flow_target
+        if target_level is None:
+            interest_levels = self._load_interest_levels(
+                symbol=decision.symbol,
+                price=price,
+                now_utc=now_utc,
+                same_day_only=True,
+            )
+            target_level = self._select_flow_target_level(
+                levels=interest_levels,
+                option_type=decision.option_type,
+                price=price,
+            )
+        if target_level is None:
+            return None, None
+        return (
+            self._rerank_candidates_to_flow(
+                candidates=candidates,
+                option_type=decision.option_type,
+                target_level=target_level,
+                price=price,
+            ),
+            target_level,
+        )
+
+    async def _open_position_underlyings(self) -> set[str]:
+        get_positions = getattr(self._broker, "get_positions", None)
+        if not callable(get_positions):
+            return set()
+        try:
+            positions = await get_positions()
+        except Exception:
+            return set()
+        if not isinstance(positions, list):
+            return set()
+
+        underlyings: set[str] = set()
+        for position in positions:
+            identity = broker_identity(position)
+            if identity is None:
+                continue
+            if int(getattr(position, "qty", 0) or 0) == 0:
+                continue
+            underlyings.update(self._tracked_position_aliases(str(identity.ticker or "")))
+        return underlyings
 
     def _is_material_intraday_row(
         self,
@@ -442,8 +1694,15 @@ class IndexReactionRuntime:
                 continue
             prior_completed_bar = bar
         if prior_completed_bar is not None:
-            support_levels.append(float(prior_completed_bar.low))
-            resistance_levels.append(float(prior_completed_bar.high))
+            pd_high = float(prior_completed_bar.high)
+            pd_low = float(prior_completed_bar.low)
+            pd_close = float(prior_completed_bar.close)
+            support_levels.append(pd_low)
+            resistance_levels.append(pd_high)
+            # Classic floor pivot levels — give the engine tighter intraday reference points
+            pivot = (pd_high + pd_low + pd_close) / 3.0
+            support_levels.append(round(2 * pivot - pd_high, 4))  # S1
+            resistance_levels.append(round(2 * pivot - pd_low, 4))  # R1
 
         if market_clock.is_market_open(now_et):
             session_start_et = datetime.combine(now_et.date(), time(9, 30), tzinfo=now_et.tzinfo)
@@ -947,7 +2206,7 @@ class IndexReactionRuntime:
             timeframe,
             start,
             now_utc,
-            limit=max(self.config.volume_lookback_bars + self.config.confirmation_bars, 10),
+            limit=_bar_fetch_limit(self.config),
         )
 
     def _build_direction_decision(self, option_type: str, confidence: float) -> DirectionDecision:
@@ -976,6 +2235,7 @@ class IndexReactionRuntime:
         positioning: SessionPositioningSnapshot,
         gamma: GammaRegimeSnapshot | None,
         price: float,
+        flow_target: InterestLevel | None = None,
         now: datetime | None = None,
         dry_run: bool | None = None,
     ) -> bool:
@@ -986,13 +2246,11 @@ class IndexReactionRuntime:
         if decision.symbol in self._entered_symbols:
             return False
 
-        candidate = await self._candidate_selector(
-            broker=self._broker,
-            ticker=decision.symbol,
-            option_type=OptionType.CALL if decision.option_type == "call" else OptionType.PUT,
-            underlying_price=price,
-            setup_score=max(decision.confidence, 0.55),
-            setup_reasons=[decision.reason],
+        candidate, flow_target = await self._select_candidate_for_decision(
+            decision=decision,
+            price=price,
+            now_utc=current_time,
+            flow_target=flow_target,
         )
         return await self._execute_with_candidate(
             candidate=candidate,
@@ -1000,6 +2258,7 @@ class IndexReactionRuntime:
             positioning=positioning,
             gamma=gamma,
             price=price,
+            flow_target=flow_target,
             now=now,
             dry_run=dry_run,
         )
@@ -1012,6 +2271,7 @@ class IndexReactionRuntime:
         positioning: SessionPositioningSnapshot,
         gamma: GammaRegimeSnapshot | None,
         price: float,
+        flow_target: InterestLevel | None = None,
         now: datetime | None = None,
         dry_run: bool | None = None,
     ) -> bool:
@@ -1038,6 +2298,18 @@ class IndexReactionRuntime:
                 "underlying_price": price,
             }
         )
+        if flow_target is not None:
+            signal.fingerprint.update(
+                {
+                    "uw_target_level": flow_target.level_price,
+                    "uw_target_expiry_bucket": flow_target.expiry_bucket,
+                    "uw_target_total_premium": flow_target.total_premium,
+                    "uw_target_call_premium": flow_target.call_premium,
+                    "uw_target_put_premium": flow_target.put_premium,
+                    "uw_target_importance_score": flow_target.importance_score,
+                    "uw_target_source_mix": list(flow_target.source_mix),
+                }
+            )
 
         quote = build_option_quote_from_candidate(candidate)
         policy = resolve_options_policy(settings_obj=settings)
@@ -1115,6 +2387,9 @@ class IndexReactionRuntime:
         now_utc = now or datetime.now(UTC)
         self._reset_daily_state_if_needed(now_utc)
         now_et = market_clock.to_et(now_utc)
+        managed_symbols = await self._manage_open_corridor_positions(now_utc=now_utc)
+        if managed_symbols:
+            self._entered_symbols.update(managed_symbols)
         if not self._is_entry_window(now_et):
             return []
         await self._refresh_gamma_snapshot_if_needed(now_utc)
@@ -1134,11 +2409,23 @@ class IndexReactionRuntime:
                 positioning_map = await self.build_and_persist_snapshots(now=now_utc)
 
         stock_snapshots = await self._broker.get_snapshots(list(self.symbols))
+        blocked_symbols = await self._open_position_underlyings()
+        blocked_symbols.update(managed_symbols)
+        self._entered_symbols.update(blocked_symbols)
         decisions: list[IndexEntryDecision] = []
         for symbol in self.symbols:
             positioning = positioning_map.get(symbol)
             snapshot = stock_snapshots.get(symbol) if isinstance(stock_snapshots, dict) else None
             if positioning is None or snapshot is None or float(snapshot.last or 0.0) <= 0:
+                continue
+            if symbol in blocked_symbols:
+                self._log_no_trade_reasons(
+                    symbol=symbol,
+                    reasons=["open_position_exists"],
+                    price=float(snapshot.last),
+                    positioning=positioning,
+                    gamma=None,
+                )
                 continue
             positioning = self._overlay_shared_intraday_alerts(
                 symbol=symbol,
@@ -1166,6 +2453,41 @@ class IndexReactionRuntime:
                     gamma=gamma,
                 )
                 continue
+            await self._preview_iron_corridor_candidate(
+                symbol=symbol,
+                price=float(snapshot.last),
+                positioning=positioning,
+                gamma=gamma,
+                now_utc=now_utc,
+            )
+            corridor_candidate = self._last_corridor_candidate_by_symbol.get(symbol)
+            corridor_plan = self._last_corridor_plan_by_symbol.get(symbol)
+            corridor_policy = self._corridor_policy_for_symbol(symbol)
+            if corridor_candidate is not None and corridor_plan is not None:
+                await self._execute_iron_corridor_candidate(
+                    source_symbol=symbol,
+                    candidate=corridor_candidate,
+                    plan=corridor_plan,
+                    gamma=gamma,
+                    price=float(snapshot.last),
+                    now_utc=now_utc,
+                    dry_run=dry_run,
+                )
+                continue
+            # Gap 1+3: if this symbol has a corridor policy but no viable candidate was
+            # built (chain failure, credit floor miss, gamma not trend, etc.), do NOT fall
+            # through to the single-leg directional trigger.  Corridor symbols are intended
+            # as non-directional trades; a single-leg bet in range/pin gamma is exactly the
+            # regime mismatch we are trying to avoid.
+            if corridor_policy is not None:
+                self._log_no_trade_reasons(
+                    symbol=symbol,
+                    reasons=[*gamma_reasons, "corridor_no_candidate"],
+                    price=float(snapshot.last),
+                    positioning=positioning,
+                    gamma=gamma,
+                )
+                continue
             decision, trigger_reasons = explain_index_entry_trigger(
                 positioning=positioning,
                 gamma=gamma,
@@ -1182,12 +2504,37 @@ class IndexReactionRuntime:
                     gamma=gamma,
                 )
                 continue
+            # Price-action fallback: skip UW trade support check when no actionable flow
+            # and fallback is enabled — decision was already approved via zone break + volume.
+            _is_price_action_fallback = (
+                getattr(self.config, "allow_price_action_fallback", False)
+                and positioning.actionable_flow_count <= 0
+            )
+            if _is_price_action_fallback:
+                flow_target = None
+                flow_reasons = []
+            else:
+                flow_target, flow_reasons = self._evaluate_uw_trade_support(
+                    decision=decision,
+                    price=float(snapshot.last),
+                    now_utc=now_utc,
+                )
+            if flow_target is None and not _is_price_action_fallback:
+                self._log_no_trade_reasons(
+                    symbol=symbol,
+                    reasons=[*gamma_reasons, *flow_reasons] or ["uw_trade_support_missing"],
+                    price=float(snapshot.last),
+                    positioning=positioning,
+                    gamma=gamma,
+                )
+                continue
             self._last_no_trade_signature.pop(symbol, None)
             executed = await self.execute_decision(
                 decision=decision,
                 positioning=positioning,
                 gamma=gamma,
                 price=float(snapshot.last),
+                flow_target=flow_target,
                 now=now_utc,
                 dry_run=dry_run,
             )

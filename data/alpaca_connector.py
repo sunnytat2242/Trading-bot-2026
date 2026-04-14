@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Optional
 
 import httpx
 
@@ -25,11 +24,28 @@ logger = logging.getLogger(__name__)
 
 
 class AlpacaConnector:
-    """Lightweight async REST client for Alpaca paper trading."""
+    """Lightweight async REST client for Alpaca paper trading.
 
-    def __init__(self):
-        self._client: Optional[httpx.AsyncClient] = None
-        self._data_client: Optional[httpx.AsyncClient] = None
+    When constructed without arguments, credentials are pulled from
+    ``settings.alpaca`` at connect-time.  Pass explicit credentials to
+    create a second connector for a different Alpaca account (e.g. a
+    dedicated index-reaction paper account).
+    """
+
+    def __init__(
+        self,
+        *,
+        api_key: str | None = None,
+        api_secret: str | None = None,
+        base_url: str | None = None,
+        data_url: str | None = None,
+    ):
+        self._api_key = api_key
+        self._api_secret = api_secret
+        self._base_url = base_url
+        self._data_url = data_url
+        self._client: httpx.AsyncClient | None = None
+        self._data_client: httpx.AsyncClient | None = None
         self._connect_lock = asyncio.Lock()
         self.connected: bool = False
         self.account_id: str = ""
@@ -49,11 +65,7 @@ class AlpacaConnector:
     async def connect(self) -> bool:
         """Verify Alpaca credentials by calling GET /v2/account."""
         async with self._connect_lock:
-            if (
-                self.connected
-                and self._client is not None
-                and self._data_client is not None
-            ):
+            if self.connected and self._client is not None and self._data_client is not None:
                 return True
 
             try:
@@ -63,17 +75,17 @@ class AlpacaConnector:
                     await self._data_client.aclose()
 
                 headers = {
-                    "APCA-API-KEY-ID": settings.alpaca.api_key,
-                    "APCA-API-SECRET-KEY": settings.alpaca.api_secret,
+                    "APCA-API-KEY-ID": self._api_key or settings.alpaca.api_key,
+                    "APCA-API-SECRET-KEY": self._api_secret or settings.alpaca.api_secret,
                 }
 
                 self._client = httpx.AsyncClient(
-                    base_url=settings.alpaca.base_url,
+                    base_url=self._base_url or settings.alpaca.base_url,
                     headers=headers,
                     timeout=30.0,
                 )
                 self._data_client = httpx.AsyncClient(
-                    base_url=settings.alpaca.data_url,
+                    base_url=self._data_url or settings.alpaca.data_url,
                     headers=headers,
                     timeout=30.0,
                 )
@@ -218,7 +230,7 @@ class AlpacaConnector:
         qty: int,
         side: str = "buy",
         order_type: str = "market",
-        limit_price: Optional[float] = None,
+        limit_price: float | None = None,
         time_in_force: str = "day",
     ) -> dict:
         """
@@ -242,8 +254,10 @@ class AlpacaConnector:
         if order_type == "limit" and limit_price:
             payload["limit_price"] = str(round(limit_price, 2))
 
-        logger.info(f"Alpaca order: {side} {qty} {symbol} @ {order_type} "
-                     f"{'$'+str(limit_price) if limit_price else ''}")
+        logger.info(
+            f"Alpaca order: {side} {qty} {symbol} @ {order_type} "
+            f"{'$'+str(limit_price) if limit_price else ''}"
+        )
 
         client = await self.api_client()
         resp = await client.post("/orders", json=payload)
@@ -272,9 +286,7 @@ class AlpacaConnector:
         logger.warning(f"Alpaca cancel failed: {resp.status_code} {resp.text[:200]}")
         return False
 
-    async def wait_for_fill(
-        self, order_id: str, timeout_sec: float = 30
-    ) -> tuple[bool, float]:
+    async def wait_for_fill(self, order_id: str, timeout_sec: float = 30) -> tuple[bool, float]:
         """
         Poll order until filled or timeout.
 

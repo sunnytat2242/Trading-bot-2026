@@ -1400,17 +1400,19 @@ def _classify_block_category(
         or "option economics" in normalized_reason
     ):
         return "option_economics"
+    if stage in {"freshness_gate"} or "freshness" in normalized_reason:
+        return "freshness_gate"
     if (
-        stage in {"freshness_gate", "signal_gate", "ai_approval"}
+        stage in {"signal_gate"}
         or "stage2" in normalized_reason
         or "stage4" in normalized_reason
         or "rr_ratio" in normalized_reason
-        or "freshness" in normalized_reason
         or "same bar" in normalized_reason
         or "underlying_quality" in normalized_reason
-        or "timeout -> reject" in normalized_reason
     ):
-        return "timing_uncertainty"
+        return "signal_quality"
+    if stage in {"ai_approval"} or "timeout -> reject" in normalized_reason:
+        return "ai_quality"
     return "catastrophic_risk"
 
 
@@ -1770,9 +1772,7 @@ def _apply_whale_filter_to_macro_passed(
                 stage="whale_filter",
                 reason=str(whale_result.reason or "whale filter block"),
                 category=(
-                    "event_risk"
-                    if whale_result.reason == "event_risk_flow"
-                    else "timing_uncertainty"
+                    "event_risk" if whale_result.reason == "event_risk_flow" else "whale_filter"
                 ),
             )
             continue
@@ -3592,21 +3592,6 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
             if str(ticker or "").strip()
         )
     )
-    if (
-        settings.is_paper
-        and settings.dealer_tape_flow.enabled
-        and settings.dealer_tape_flow.ticker_source == "manual"
-        and settings.dealer_tape_flow.tickers
-    ):
-        focused = set(settings.dealer_tape_flow.tickers)
-        before_focus = len(merged)
-        merged = [ticker for ticker in merged if ticker in focused]
-        logger.info(
-            "Paper focus universe active: %s -> %s candidates (%s)",
-            before_focus,
-            len(merged),
-            ", ".join(sorted(focused)),
-        )
     raw_merged_count = len(merged)
     filtered_symbols: list[str] = []
     if settings.trade_mode == "options":
@@ -4911,6 +4896,28 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
     signals_with_data = []
     for candidate in qualified:
         ticker = candidate["snap"]["ticker"]
+
+        # Block non-reversal directional index ETF entries in HIGH_VOL / CRISIS regimes.
+        # These produced -$9,785 over 9 trades (2026-04-13 review): regime mismatch is the
+        # dominant failure mode for directional index bets during elevated-vol environments.
+        if (
+            ticker in INDEX_ETF_TICKERS
+            and current_regime in {Regime.HIGH_VOL, Regime.CRISIS}
+            and not candidate.get("is_reversal_trade", False)
+        ):
+            logger.info(
+                "  REGIME BLOCK: %s — directional index ETF entry blocked in %s regime",
+                ticker,
+                current_regime.value,
+            )
+            _record_hard_block(
+                scan_summary,
+                stage="regime_guard",
+                reason=f"index_etf_directional_blocked_{current_regime.value}",
+                category="regime_risk",
+            )
+            continue
+
         price = candidate["snap"].get("last", 0.0)
         features = candidate["features"]
         _sig_closes = [b.close for b in candidate["bars"]]
