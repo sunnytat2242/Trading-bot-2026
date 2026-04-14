@@ -57,9 +57,17 @@ def _build_status_payload() -> dict[str, object]:
 
 def _build_index_broker():
     """Return a dedicated AlpacaBroker for the index account if configured, else None."""
-    idx_key = os.environ.get("ALPACA_INDEX_API_KEY", "").strip()
-    idx_secret = os.environ.get("ALPACA_INDEX_API_SECRET", "").strip()
-    idx_base = os.environ.get("ALPACA_INDEX_BASE_URL", "").strip()
+    # Read from secrets.env first (same loader settings.py uses), then fall back to OS env.
+    from config.settings import _load_secrets
+
+    _secrets = _load_secrets()
+
+    def _get(key: str) -> str:
+        return _secrets.get(key, os.environ.get(key, "")).strip()
+
+    idx_key = _get("ALPACA_INDEX_API_KEY")
+    idx_secret = _get("ALPACA_INDEX_API_SECRET")
+    idx_base = _get("ALPACA_INDEX_BASE_URL")
     if not (idx_key and idx_secret):
         return None
     from data.alpaca_connector import AlpacaConnector

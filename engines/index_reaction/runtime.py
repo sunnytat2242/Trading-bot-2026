@@ -11,6 +11,8 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
+import httpx
+
 from config.settings import IndexReactionConfig, settings
 from core.clock import market_clock
 from core.models import Direction, OptionType, Regime
@@ -919,6 +921,29 @@ class IndexReactionRuntime:
                     getattr(order, "status", ""),
                     getattr(order, "order_id", ""),
                 )
+            except httpx.HTTPStatusError as http_exc:
+                # 422 "position intent mismatch" means the position doesn't exist in
+                # this broker account (e.g. opened on a different account before the
+                # index-account split).  Treat it as a phantom close — the position is
+                # already gone from the broker's perspective; clean it up in the DB.
+                if (
+                    http_exc.response.status_code == 422
+                    and "position intent" in http_exc.response.text.lower()
+                ):
+                    logger.warning(
+                        "[index_reaction] Corridor close 422 phantom trade=%s leg=%s "
+                        "— position not found in this account, marking closed",
+                        str(position_row.get("trade_id") or "")[:8],
+                        leg.get("leg_id"),
+                    )
+                    break  # skip remaining legs and fall through to DB close
+                logger.error(
+                    "[index_reaction] Corridor close failed trade=%s leg=%s: %s",
+                    str(position_row.get("trade_id") or "")[:8],
+                    leg.get("leg_id"),
+                    http_exc,
+                )
+                return False
             except Exception as exc:
                 logger.error(
                     "[index_reaction] Corridor close failed trade=%s leg=%s: %s",
