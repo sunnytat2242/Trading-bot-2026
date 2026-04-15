@@ -36,7 +36,7 @@ SEED_INSTRUMENTS: list[tuple[str, str, str, str]] = [
     ("V",     "Visa Inc.",                     "Financials",              "Transaction Processing"),
     ("MA",    "Mastercard Inc.",               "Financials",              "Transaction Processing"),
     ("PYPL",  "PayPal Holdings",               "Financials",              "Transaction Processing"),
-    ("SQ",    "Block Inc.",                    "Financials",              "Transaction Processing"),
+    ("XYZ",   "Block Inc.",                    "Financials",              "Transaction Processing"),
     ("COIN",  "Coinbase Global",               "Financials",              "Financial Exchanges"),
 
     # ── Communication Services ──
