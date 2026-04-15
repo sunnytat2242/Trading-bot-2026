@@ -595,10 +595,9 @@ async def _phase_macro_context() -> dict:
                 prev = await polygon.get_previous_close(etf)
                 if prev and prev.get("close"):
                     prev_close = float(prev["close"])
-                    prev_open = float(prev.get("open", prev_close))
-                    day_change_pct = (
-                        ((prev_close - prev_open) / prev_open * 100) if prev_open > 0 else 0.0
-                    )
+                    # Use close-to-close change (yesterday vs day before) so the
+                    # briefing reflects actual session performance, not intraday gap.
+                    day_change_pct = float(prev.get("close_to_close_pct", 0.0))
                     etf_context[etf] = {
                         "close": round(prev_close, 2),
                         "change_pct": round(day_change_pct, 2),

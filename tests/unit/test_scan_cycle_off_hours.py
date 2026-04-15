@@ -68,13 +68,16 @@ def _temporary_option_ev_overrides(**overrides):
 def _temporary_external_flow_disabled():
     original_uw_enabled = settings.unusual_whales.enabled
     original_whale_engine_enabled = settings.whale_engine.enabled
+    original_dealer_tape_enabled = settings.dealer_tape_flow.enabled
     settings.unusual_whales.enabled = False
     settings.whale_engine.enabled = False
+    settings.dealer_tape_flow.enabled = False
     try:
         yield
     finally:
         settings.unusual_whales.enabled = original_uw_enabled
         settings.whale_engine.enabled = original_whale_engine_enabled
+        settings.dealer_tape_flow.enabled = original_dealer_tape_enabled
 
 
 def _make_bar_rows(instrument_id: int, count: int) -> list[dict]:
@@ -866,6 +869,7 @@ async def test_scan_cycle_skips_live_execution_when_allow_execution_is_false():
             stack.enter_context(
                 _temporary_trade_settings(trade_mode="options", options_mode="aggressive")
             )
+            stack.enter_context(_temporary_dealer_tape_settings(enabled=False))
             stack.enter_context(
                 patch.object(
                     sc.market_data_provider,
@@ -1396,6 +1400,7 @@ async def test_scan_cycle_paper_aggressive_uses_ai_verdict_in_all_modes():
             stack.enter_context(
                 _temporary_trade_settings(trade_mode="options", options_mode="aggressive")
             )
+            stack.enter_context(_temporary_dealer_tape_settings(enabled=False))
             stack.enter_context(
                 patch.object(
                     sc.market_data_provider,
@@ -2224,7 +2229,7 @@ async def test_scan_cycle_normalized_option_precheck_passes_before_exact_size_re
         build_risk_state=AsyncMock(
             return_value=RiskState(account_value=100000.0, account_peak=100000.0)
         ),
-        fetch_live_option_quote=AsyncMock(return_value=_make_option_quote(implied_vol=0.30)),
+        fetch_live_option_quote=AsyncMock(return_value=_make_option_quote(implied_vol=0.0)),
         logger=logger,
         et=UTC,
         allow_execution=True,
@@ -2321,6 +2326,10 @@ async def test_scan_cycle_normalized_option_precheck_passes_before_exact_size_re
                     "get_account",
                     AsyncMock(return_value=SimpleNamespace(equity=100000.0)),
                 )
+            )
+            stack.enter_context(
+                # Force DB fallback so bars come from the mocked db.fetch (not live broker)
+                patch.object(sc.execution_broker, "get_bars", AsyncMock(return_value=[]))
             )
             mock_signal_gate = stack.enter_context(
                 patch.object(

@@ -56,10 +56,10 @@ async def test_exit_trade_sends_alert_when_execution_fails():
 
 
 @pytest.mark.asyncio
-async def test_collect_db_only_open_trade_ids_returns_stale_rows():
+async def test_collect_unmanaged_open_trade_ids_returns_stale_rows():
     import scripts.run_paper as run_paper
 
-    run_paper._logged_db_only_open_trade_ids.clear()
+    run_paper._logged_unmanaged_open_trade_ids.clear()
     items = [
         SimpleNamespace(
             issue_type="db_only_open_trade",
@@ -73,21 +73,21 @@ async def test_collect_db_only_open_trade_ids_returns_stale_rows():
         ),
     ]
 
-    trade_ids = run_paper._collect_db_only_open_trade_ids(
+    trade_ids = run_paper._collect_unmanaged_open_trade_ids(
         items,
         source="runtime_reconciliation",
     )
 
     assert trade_ids == {3, 4}
-    run_paper._logged_db_only_open_trade_ids.clear()
+    run_paper._logged_unmanaged_open_trade_ids.clear()
 
 
 @pytest.mark.asyncio
-async def test_collect_db_only_open_trade_ids_is_noop_without_db_only_rows():
+async def test_collect_unmanaged_open_trade_ids_is_noop_without_db_only_rows():
     import scripts.run_paper as run_paper
 
-    run_paper._logged_db_only_open_trade_ids.clear()
-    trade_ids = run_paper._collect_db_only_open_trade_ids(
+    run_paper._logged_unmanaged_open_trade_ids.clear()
+    trade_ids = run_paper._collect_unmanaged_open_trade_ids(
         [SimpleNamespace(issue_type="broker_only_position", db_trade_id=None)],
         source="runtime_reconciliation",
     )
@@ -96,10 +96,10 @@ async def test_collect_db_only_open_trade_ids_is_noop_without_db_only_rows():
 
 
 @pytest.mark.asyncio
-async def test_collect_db_only_open_trade_ids_logs_each_trade_once_per_process():
+async def test_collect_unmanaged_open_trade_ids_logs_each_trade_once_per_process():
     import scripts.run_paper as run_paper
 
-    run_paper._logged_db_only_open_trade_ids.clear()
+    run_paper._logged_unmanaged_open_trade_ids.clear()
     items = [
         SimpleNamespace(
             issue_type="db_only_open_trade",
@@ -114,11 +114,11 @@ async def test_collect_db_only_open_trade_ids_logs_each_trade_once_per_process()
     ]
 
     with patch.object(run_paper.logger, "warning") as mock_warning:
-        first_ids = run_paper._collect_db_only_open_trade_ids(
+        first_ids = run_paper._collect_unmanaged_open_trade_ids(
             items,
             source="runtime_reconciliation",
         )
-        second_ids = run_paper._collect_db_only_open_trade_ids(
+        second_ids = run_paper._collect_unmanaged_open_trade_ids(
             items,
             source="runtime_reconciliation",
         )
@@ -126,7 +126,7 @@ async def test_collect_db_only_open_trade_ids_logs_each_trade_once_per_process()
     assert first_ids == {3, 4}
     assert second_ids == {3, 4}
     assert mock_warning.call_count == 2
-    run_paper._logged_db_only_open_trade_ids.clear()
+    run_paper._logged_unmanaged_open_trade_ids.clear()
 
 
 @pytest.mark.asyncio
@@ -172,14 +172,14 @@ async def test_run_startup_reconciliation_reports_unmanaged_db_only_count():
     ):
         summary = await run_paper._run_startup_reconciliation()
 
-    assert summary["db_only_unmanaged_count"] == 1
+    assert summary["unmanaged_count"] == 1
 
 
 @pytest.mark.asyncio
 async def test_monitor_open_positions_skips_db_only_open_trades():
     import scripts.run_paper as run_paper
 
-    run_paper._logged_db_only_open_trade_ids.clear()
+    run_paper._logged_unmanaged_open_trade_ids.clear()
     fake_runtime_report = SimpleNamespace(
         items=[
             SimpleNamespace(
@@ -225,14 +225,14 @@ async def test_monitor_open_positions_skips_db_only_open_trades():
         await run_paper._monitor_open_positions()
 
     mock_snapshots.assert_not_awaited()
-    run_paper._logged_db_only_open_trade_ids.clear()
+    run_paper._logged_unmanaged_open_trade_ids.clear()
 
 
 @pytest.mark.asyncio
 async def test_monitor_open_positions_only_warns_once_for_repeated_db_only_rows():
     import scripts.run_paper as run_paper
 
-    run_paper._logged_db_only_open_trade_ids.clear()
+    run_paper._logged_unmanaged_open_trade_ids.clear()
     fake_runtime_report = SimpleNamespace(
         items=[
             SimpleNamespace(
@@ -280,7 +280,7 @@ async def test_monitor_open_positions_only_warns_once_for_repeated_db_only_rows(
         await run_paper._monitor_open_positions()
 
     assert mock_warning.call_count == 2
-    run_paper._logged_db_only_open_trade_ids.clear()
+    run_paper._logged_unmanaged_open_trade_ids.clear()
 
 
 @pytest.mark.asyncio

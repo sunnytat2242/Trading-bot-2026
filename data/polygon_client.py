@@ -15,8 +15,6 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from datetime import datetime, timezone
-from typing import Optional
 
 import aiohttp
 
@@ -29,7 +27,7 @@ class PolygonClient:
     """Polygon.io API client with rate limiting."""
 
     def __init__(self):
-        self._session: Optional[aiohttp.ClientSession] = None
+        self._session: aiohttp.ClientSession | None = None
         self._last_call_time: float = 0.0
         self._min_interval: float = 60.0 / max(settings.polygon.rate_limit_per_min, 1)
 
@@ -49,7 +47,9 @@ class PolygonClient:
 
         session = await self._get_session()
         self._last_call_time = time.time()
-        logger.info(f"Polygon request start: {url} params={{{', '.join(sorted(k for k in params.keys() if k != 'apiKey'))}}}")
+        logger.info(
+            f"Polygon request start: {url} params={{{', '.join(sorted(k for k in params.keys() if k != 'apiKey'))}}}"
+        )
 
         async with session.get(url, params=params) as resp:
             if resp.status == 200:
@@ -85,24 +85,64 @@ class PolygonClient:
 
         # Fallback: keyword-based sentiment from titles/descriptions
         POSITIVE = {
-            "surge", "soar", "rally", "gain", "beat", "upgrade", "bullish",
-            "growth", "record", "profit", "strong", "outperform", "buy",
-            "breakout", "momentum", "raise", "exceed", "optimism", "boom",
-            "upside", "positive", "recovery", "high", "jump", "advance",
+            "surge",
+            "soar",
+            "rally",
+            "gain",
+            "beat",
+            "upgrade",
+            "bullish",
+            "growth",
+            "record",
+            "profit",
+            "strong",
+            "outperform",
+            "buy",
+            "breakout",
+            "momentum",
+            "raise",
+            "exceed",
+            "optimism",
+            "boom",
+            "upside",
+            "positive",
+            "recovery",
+            "high",
+            "jump",
+            "advance",
         }
         NEGATIVE = {
-            "drop", "fall", "crash", "loss", "miss", "downgrade", "bearish",
-            "decline", "weak", "underperform", "sell", "warning", "cut",
-            "plunge", "risk", "fear", "concern", "slump", "lawsuit", "recall",
-            "downside", "negative", "recession", "low", "tumble", "retreat",
+            "drop",
+            "fall",
+            "crash",
+            "loss",
+            "miss",
+            "downgrade",
+            "bearish",
+            "decline",
+            "weak",
+            "underperform",
+            "sell",
+            "warning",
+            "cut",
+            "plunge",
+            "risk",
+            "fear",
+            "concern",
+            "slump",
+            "lawsuit",
+            "recall",
+            "downside",
+            "negative",
+            "recession",
+            "low",
+            "tumble",
+            "retreat",
         }
 
         keyword_scores = []
         for article in news:
-            text = (
-                (article.get("title", "") + " " + article.get("description", ""))
-                .lower()
-            )
+            text = (article.get("title", "") + " " + article.get("description", "")).lower()
             words = set(text.split())
             pos = len(words & POSITIVE)
             neg = len(words & NEGATIVE)
@@ -117,12 +157,15 @@ class PolygonClient:
     async def get_news(self, ticker: str, limit: int = 10) -> list[dict]:
         """Fetch recent news articles for a ticker."""
         url = f"{settings.polygon.base_url}/v2/reference/news"
-        data = await self._rate_limited_get(url, {
-            "ticker": ticker,
-            "limit": limit,
-            "order": "desc",
-            "sort": "published_utc",
-        })
+        data = await self._rate_limited_get(
+            url,
+            {
+                "ticker": ticker,
+                "limit": limit,
+                "order": "desc",
+                "sort": "published_utc",
+            },
+        )
         return data.get("results", [])
 
     async def get_sentiment_score(self, ticker: str) -> float:
@@ -153,30 +196,61 @@ class PolygonClient:
             f"{settings.polygon.base_url}/v2/aggs/ticker/{ticker}"
             f"/range/{multiplier}/{span}/{start}/{end}"
         )
-        data = await self._rate_limited_get(url, {
-            "adjusted": "true",
-            "sort": "asc",
-            "limit": 50000,
-        })
+        data = await self._rate_limited_get(
+            url,
+            {
+                "adjusted": "true",
+                "sort": "asc",
+                "limit": 50000,
+            },
+        )
         return data.get("results", [])
 
     async def get_previous_close(self, ticker: str) -> dict:
         """
-        Get previous day's close price for a ticker.
+        Get previous day's OHLCV and the close-to-close change vs the day before.
 
-        Returns dict with: {"close": float, "open": float, "high": float, "low": float, "volume": int}
+        Returns dict with:
+            close, open, high, low, volume  — yesterday's bar
+            prev_prev_close                 — the day before yesterday's close
+            close_to_close_pct              — (close / prev_prev_close - 1) * 100
         """
-        url = f"{settings.polygon.base_url}/v2/aggs/ticker/{ticker}/prev"
-        data = await self._rate_limited_get(url, {"adjusted": "true"})
+        from datetime import date, timedelta
+
+        # Fetch the last 2 trading-day bars to compute close-to-close change.
+        today = date.today()
+        start = (today - timedelta(days=7)).isoformat()  # wide enough to cross weekends
+        end = today.isoformat()
+        url = f"{settings.polygon.base_url}/v2/aggs/ticker/{ticker}/range/1/day/{start}/{end}"
+        data = await self._rate_limited_get(url, {"adjusted": "true", "sort": "asc", "limit": "10"})
         results = data.get("results", [])
-        if results:
+        if len(results) >= 2:
+            prev = results[-1]
+            prev_prev = results[-2]
+            prev_close = float(prev.get("c", 0.0))
+            prev_prev_close = float(prev_prev.get("c", 0.0))
+            close_to_close_pct = (
+                ((prev_close / prev_prev_close) - 1.0) * 100.0 if prev_prev_close > 0 else 0.0
+            )
+            return {
+                "close": prev_close,
+                "open": float(prev.get("o", 0.0)),
+                "high": float(prev.get("h", 0.0)),
+                "low": float(prev.get("l", 0.0)),
+                "volume": int(prev.get("v", 0)),
+                "prev_prev_close": prev_prev_close,
+                "close_to_close_pct": round(close_to_close_pct, 2),
+            }
+        if len(results) == 1:
             r = results[0]
             return {
-                "close": r.get("c", 0.0),
-                "open": r.get("o", 0.0),
-                "high": r.get("h", 0.0),
-                "low": r.get("l", 0.0),
-                "volume": r.get("v", 0),
+                "close": float(r.get("c", 0.0)),
+                "open": float(r.get("o", 0.0)),
+                "high": float(r.get("h", 0.0)),
+                "low": float(r.get("l", 0.0)),
+                "volume": int(r.get("v", 0)),
+                "prev_prev_close": 0.0,
+                "close_to_close_pct": 0.0,
             }
         return {}
 
