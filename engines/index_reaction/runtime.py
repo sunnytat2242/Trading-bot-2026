@@ -742,14 +742,16 @@ class IndexReactionRuntime:
 
         filled_credit, placed_leg_records = place_result
         try:
+            # Save legs BEFORE marking position open so the monitoring loop never
+            # sees an open position with empty legs (which triggers qty=1 closes).
+            await zero_dte_persistence.save_position_legs(
+                trade_id=candidate.trade_id,
+                legs=placed_leg_records,
+            )
             await zero_dte_persistence.save_position_open(
                 candidate=candidate,
                 filled_credit=filled_credit,
                 opened_at=now_utc,
-            )
-            await zero_dte_persistence.save_position_legs(
-                trade_id=candidate.trade_id,
-                legs=placed_leg_records,
             )
         except Exception as exc:
             logger.warning(
@@ -877,11 +879,13 @@ class IndexReactionRuntime:
             ask = getattr(snap, "ask", None)
             if bid is None or ask is None:
                 return None
-            mid = (float(bid) + float(ask)) / 2.0
+            quantity = int(leg.get("quantity") or 0)
+            if quantity <= 0:
+                return None
             if str(leg.get("action") or "").strip().upper() == "SELL":
-                total += mid
+                total += float(ask) * quantity
             else:
-                total -= mid
+                total -= float(bid) * quantity
         return round(max(total, 0.0), 4)
 
     def _corridor_close_ordered_legs(self, legs: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -935,27 +939,45 @@ class IndexReactionRuntime:
 
         ordered_legs = self._corridor_close_ordered_legs(legs)
         use_market_order = bool(getattr(settings, "is_paper", False))
+        actual_exit_debit = 0.0
+        actual_fill_count = 0
         for leg in ordered_legs:
             close_side = "buy" if str(leg.get("action") or "").strip().upper() == "SELL" else "sell"
+            quantity = int(leg.get("quantity") or 0)
+            if quantity <= 0:
+                logger.error(
+                    "[index_reaction] Corridor close invalid quantity trade=%s leg=%s qty=%s",
+                    str(position_row.get("trade_id") or "")[:8],
+                    leg.get("leg_id"),
+                    quantity,
+                )
+                return False
             try:
                 order = await self._broker.place_option_order(
                     symbol=str(position_row.get("symbol") or ""),
                     right=str(leg.get("right_type") or ""),
                     expiry=leg["expiry"],
                     strike=float(leg["strike"]),
-                    qty=int(leg.get("quantity") or 0),
+                    qty=quantity,
                     side=close_side,
                     order_type="market" if use_market_order else "limit",
                     limit_price=None,
                     position_intent="buy_to_close" if close_side == "buy" else "sell_to_close",
                 )
+                fill_price = float(getattr(order, "filled_avg_price", 0.0) or 0.0)
+                if fill_price > 0.0:
+                    actual_fill_count += 1
+                    if close_side == "buy":
+                        actual_exit_debit += fill_price * quantity
+                    else:
+                        actual_exit_debit -= fill_price * quantity
                 logger.info(
                     "[index_reaction] Corridor close leg trade=%s leg=%s side=%s strike=%.2f qty=%s status=%s order=%s",
                     str(position_row.get("trade_id") or "")[:8],
                     leg.get("leg_id"),
                     close_side,
                     float(leg.get("strike") or 0.0),
-                    int(leg.get("quantity") or 0),
+                    quantity,
                     getattr(order, "status", ""),
                     getattr(order, "order_id", ""),
                 )
@@ -1022,10 +1044,15 @@ class IndexReactionRuntime:
                     return False
 
         entry_credit = float(position_row.get("entry_credit") or 0.0)
-        exit_debit = float(
-            estimated_debit_to_close
-            if estimated_debit_to_close is not None
-            else position_row.get("current_debit_to_close") or 0.0
+        use_actual_exit_debit = actual_fill_count == len(ordered_legs) and len(ordered_legs) > 0
+        exit_debit = (
+            round(max(actual_exit_debit, 0.0), 4)
+            if use_actual_exit_debit
+            else float(
+                estimated_debit_to_close
+                if estimated_debit_to_close is not None
+                else position_row.get("current_debit_to_close") or 0.0
+            )
         )
         realized_pnl = round(entry_credit - (exit_debit * 100.0), 2)
         await zero_dte_persistence.save_position_close(
