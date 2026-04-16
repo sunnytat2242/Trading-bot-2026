@@ -177,10 +177,12 @@ class ZeroDTELiveSession:
             candidate.max_loss,
         )
 
-        filled_credit = await self._place_condor_legs(broker, candidate)
-        if filled_credit is None:
+        place_result = await self._place_condor_legs(broker, candidate)
+        if place_result is None:
             logger.warning("[0DTE] Order placement failed — no position opened")
             return None
+
+        filled_credit, placed_leg_records = place_result
 
         position = PositionState(
             trade_id=candidate.trade_id,
@@ -191,6 +193,12 @@ class ZeroDTELiveSession:
             entry_credit=filled_credit,
         )
 
+        # Save legs BEFORE marking position open so the monitoring loop never
+        # sees an open position with empty legs (which would cause qty=1 closes).
+        await zero_dte_persistence.save_position_legs(
+            trade_id=candidate.trade_id,
+            legs=placed_leg_records,
+        )
         await zero_dte_persistence.save_position_open(
             candidate=candidate,
             filled_credit=filled_credit,
@@ -204,11 +212,17 @@ class ZeroDTELiveSession:
         )
         return position
 
-    async def _place_condor_legs(self, broker: AlpacaBroker, candidate) -> float | None:
+    async def _place_condor_legs(
+        self, broker: AlpacaBroker, candidate
+    ) -> tuple[float, list[dict]] | None:
         """Place each leg as an individual limit order at mid-price.
-        Returns total net credit received (dollars) or None on any failure.
+
+        Returns (total_net_credit_dollars, placed_leg_records) or None on failure.
+        Credit is scaled by each leg's quantity so multi-contract entries are
+        correctly accounted for.
         """
         total_credit = 0.0
+        placed_leg_records: list[dict] = []
 
         for leg in candidate.legs:
             mid = leg.mid if leg.mid is not None else (((leg.bid or 0) + (leg.ask or 0)) / 2.0)
@@ -226,13 +240,25 @@ class ZeroDTELiveSession:
                 )
                 fill = float(order.filled_avg_price or mid or 0)
                 sign = 1.0 if leg.action == "SELL" else -1.0
-                total_credit += sign * fill * 100  # per contract
+                total_credit += sign * fill * 100.0 * leg.quantity
+                placed_leg_records.append(
+                    {
+                        "leg_id": leg.leg_id,
+                        "action": leg.action,
+                        "right_type": leg.right,
+                        "strike": leg.strike,
+                        "expiry": leg.expiry,
+                        "quantity": leg.quantity,
+                        "entry_price": round(fill, 4),
+                    }
+                )
                 logger.info(
-                    "[0DTE] Leg %s (%s %s %.0f) → order=%s fill=%.2f",
+                    "[0DTE] Leg %s (%s %s %.0f qty=%s) → order=%s fill=%.2f",
                     leg.leg_id,
                     side,
                     leg.right,
                     leg.strike,
+                    leg.quantity,
                     order.order_id,
                     fill,
                 )
@@ -242,9 +268,10 @@ class ZeroDTELiveSession:
 
         # Fall back to model credit if fills are suspicious
         if total_credit <= 0:
-            total_credit = candidate.entry_net_credit * 100.0
+            contracts = max(leg.quantity for leg in candidate.legs) if candidate.legs else 1
+            total_credit = candidate.entry_net_credit * 100.0 * contracts
 
-        return total_credit
+        return total_credit, placed_leg_records
 
     # ── Monitoring ────────────────────────────────────────────────────────────
 
@@ -367,21 +394,22 @@ class ZeroDTELiveSession:
         if candidate_data and candidate_data.get("legs"):
             for leg in candidate_data["legs"]:
                 close_side = "buy" if leg["action"].upper() == "SELL" else "sell"
+                qty = int(leg.get("quantity") or 1)
                 try:
                     order = await broker.place_option_order(
                         symbol=position.symbol,
                         right=leg["right_type"],
                         expiry=leg["expiry"],
                         strike=float(leg["strike"]),
-                        qty=leg["quantity"],
+                        qty=qty,
                         side=close_side,
                         order_type=order_type,
                     )
                     fill = float(order.filled_avg_price or 0)
                     if close_side == "buy":
-                        exit_debit_dollars += fill * 100.0
+                        exit_debit_dollars += fill * 100.0 * qty
                     else:
-                        exit_debit_dollars -= fill * 100.0
+                        exit_debit_dollars -= fill * 100.0 * qty
                 except Exception as exc:
                     logger.error("[0DTE] Close leg failed: %s", exc)
 

@@ -240,7 +240,7 @@ def _make_open_corridor_candidate_data(
     }
 
 
-def _make_open_corridor_position_row(*, symbol: str = "SPY") -> dict:
+def _make_open_corridor_position_row(*, symbol: str = "SPY", entry_credit: float = 48.0) -> dict:
     return {
         "trade_id": "index_reaction_trade_1",
         "candidate_id": "index_reaction_candidate_1",
@@ -248,7 +248,7 @@ def _make_open_corridor_position_row(*, symbol: str = "SPY") -> dict:
         "strategy_type": "iron_condor_0dte",
         "status": "open",
         "opened_at": datetime(2026, 4, 13, 15, 0, tzinfo=UTC),
-        "entry_credit": 48.0,
+        "entry_credit": entry_credit,
         "current_debit_to_close": None,
         "current_pnl": None,
     }
@@ -1033,6 +1033,7 @@ async def test_runtime_executes_spxw_corridor_entry_for_spy(tmp_path: Path, monk
     save_candidate = AsyncMock()
     save_risk_decision = AsyncMock()
     save_position_open = AsyncMock()
+    save_position_legs = AsyncMock()
     monkeypatch.setattr(runtime_module.zero_dte_persistence, "save_candidate", save_candidate)
     monkeypatch.setattr(
         runtime_module.zero_dte_persistence,
@@ -1043,6 +1044,11 @@ async def test_runtime_executes_spxw_corridor_entry_for_spy(tmp_path: Path, monk
         runtime_module.zero_dte_persistence,
         "save_position_open",
         save_position_open,
+    )
+    monkeypatch.setattr(
+        runtime_module.zero_dte_persistence,
+        "save_position_legs",
+        save_position_legs,
     )
     persist_index_flow_records(
         [
@@ -1172,6 +1178,7 @@ async def test_runtime_executes_spxw_corridor_entry_for_spy(tmp_path: Path, monk
     runtime._candidate_selector.assert_not_awaited()
     save_candidate.assert_awaited()
     save_risk_decision.assert_awaited()
+    save_position_legs.assert_awaited_once()
     save_position_open.assert_awaited_once()
 
 
@@ -1230,7 +1237,7 @@ async def test_runtime_manages_open_corridor_take_profit_outside_entry_window(
         candidate_selector=AsyncMock(),
         shared_flow_hydrator=AsyncMock(return_value=0),
     )
-    open_positions = AsyncMock(return_value=[_make_open_corridor_position_row()])
+    open_positions = AsyncMock(return_value=[_make_open_corridor_position_row(entry_credit=144.0)])
     candidate_for_trade = AsyncMock(return_value=_make_open_corridor_candidate_data())
     save_mark = AsyncMock()
     save_close = AsyncMock()
@@ -1300,13 +1307,78 @@ async def test_runtime_manages_open_corridor_take_profit_outside_entry_window(
     )
 
     assert decisions == []
-    save_mark.assert_awaited_once()
+    save_mark.assert_awaited_once_with(
+        trade_id="index_reaction_trade_1",
+        debit_to_close=0.48,
+        pnl=96.0,
+        phase="reduction_window",
+    )
     save_close.assert_awaited_once()
     assert runtime._broker.place_option_order.await_count == 4
     first_close = runtime._broker.place_option_order.await_args_list[0].kwargs
     assert first_close["side"] == "buy"
     assert first_close["position_intent"] == "buy_to_close"
+    assert first_close["qty"] == 3
     assert first_close["strike"] == 677.0
+
+
+@pytest.mark.asyncio
+async def test_runtime_corridor_close_persists_actual_fill_debit_over_estimate(
+    tmp_path: Path,
+    monkeypatch,
+):
+    cfg = IndexReactionConfig(
+        symbols=("SPY",),
+        snapshot_directory=str(tmp_path),
+        gamma_provider="none",
+        intraday_snapshot_times=(),
+    )
+    runtime = IndexReactionRuntime(
+        config=cfg,
+        broker=AsyncMock(),
+        uw_client=AsyncMock(),
+        gamma_provider=_StaticGammaProvider(None),
+        candidate_selector=AsyncMock(),
+        shared_flow_hydrator=AsyncMock(return_value=0),
+    )
+    position_row = _make_open_corridor_position_row(entry_credit=144.0)
+    candidate_data = _make_open_corridor_candidate_data()
+    save_close = AsyncMock()
+    monkeypatch.setattr(runtime_module.zero_dte_persistence, "save_position_close", save_close)
+    monkeypatch.setattr(runtime_module.asyncio, "sleep", AsyncMock())
+    runtime._broker.get_orders = AsyncMock(return_value=[])
+    runtime._broker.get_positions = AsyncMock(return_value=[])
+    runtime._broker.place_option_order = AsyncMock(
+        side_effect=[
+            type("Order", (), {"filled_avg_price": 0.11, "status": "filled", "order_id": "c1"})(),
+            type("Order", (), {"filled_avg_price": 0.11, "status": "filled", "order_id": "c2"})(),
+            type("Order", (), {"filled_avg_price": 0.02, "status": "filled", "order_id": "c3"})(),
+            type("Order", (), {"filled_avg_price": 0.02, "status": "filled", "order_id": "c4"})(),
+        ]
+    )
+
+    closed = await runtime._close_open_corridor_position(
+        position_row=position_row,
+        candidate_data=candidate_data,
+        exit_decision=runtime_module.ExitDecision(
+            action=runtime_module.ExitAction.TAKE_PROFIT,
+            reason_codes=["profit_capture_67%"],
+        ),
+        now_utc=datetime(2026, 4, 13, 18, 0, tzinfo=UTC),
+        estimated_debit_to_close=0.48,
+    )
+
+    assert closed is True
+    assert runtime._broker.place_option_order.await_count == 4
+    first_close = runtime._broker.place_option_order.await_args_list[0].kwargs
+    assert first_close["qty"] == 3
+    save_close.assert_awaited_once_with(
+        trade_id="index_reaction_trade_1",
+        exit_debit=0.54,
+        realized_pnl=90.0,
+        exit_reason="take_profit",
+        closed_at=datetime(2026, 4, 13, 18, 0, tzinfo=UTC),
+    )
 
 
 @pytest.mark.asyncio
