@@ -431,22 +431,22 @@ class PortfolioRisk:
                     for field in required_fields
                     if field in candidate_option_exposure.missing_fields
                 ]
-                if fail_closed_on_missing_option_greeks and (
-                    current_greek_snapshot.missing_positions or missing_candidate_fields
-                ):
-                    missing_parts = []
-                    if current_greek_snapshot.missing_positions:
-                        missing_parts.append(
-                            "open book missing Greeks for "
-                            + ", ".join(sorted(current_greek_snapshot.missing_positions))
-                        )
-                    if missing_candidate_fields:
-                        missing_parts.append(
-                            f"candidate missing Greeks ({', '.join(sorted(missing_candidate_fields))})"
-                        )
+                # Warn on stale/missing open-book Greeks (common for near-expiry 0DTE
+                # contracts where the broker chain omits Greeks) but do NOT hard-block.
+                # Those positions are already in the book — we can't unwind them by
+                # refusing new entries. Block only when the *candidate* Greeks are
+                # unknown, since that means we can't measure what we're about to buy.
+                if current_greek_snapshot.missing_positions:
+                    import logging as _logging
+
+                    _logging.getLogger(__name__).warning(
+                        "open book missing Greeks for %s — Greek cap checks understated, proceeding",
+                        ", ".join(sorted(current_greek_snapshot.missing_positions)),
+                    )
+                if fail_closed_on_missing_option_greeks and missing_candidate_fields:
                     return PortfolioCheckResult(
                         allowed=False,
-                        reason="; ".join(missing_parts),
+                        reason=f"candidate missing Greeks ({', '.join(sorted(missing_candidate_fields))})",
                         sector_count=sector_count,
                         portfolio_beta=current_beta,
                         portfolio_greek_snapshot=current_greek_snapshot,

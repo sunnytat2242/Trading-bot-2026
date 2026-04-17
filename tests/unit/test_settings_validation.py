@@ -360,7 +360,7 @@ class TestSettingsSingleton:
         assert config.symbols == ("SPY", "QQQ")
         assert config.spy_context_symbols == ("SPX", "SPXW")
         assert config.premarket_snapshot_times == ("08:00", "09:20")
-        assert config.intraday_snapshot_times == ("11:00", "13:30")
+        assert config.intraday_snapshot_times == ("10:00", "11:00", "13:30")
         assert config.snapshot_actionable_sessions == ("premarket", "regular")
         assert config.snapshot_aggregate_window_minutes == 5
         assert config.snapshot_allow_context_inference is False

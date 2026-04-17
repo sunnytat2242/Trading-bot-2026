@@ -18,6 +18,7 @@ from engine.scan_cycle import (
     _evaluate_macro_momentum_thesis,
     _format_reversal_status_line,
     _record_mega_cap_same_bar_override_pass_if_needed,
+    _resolve_dealer_tape_discovery_tickers,
     run_full_scan_cycle,
 )
 from engine.whale_engine import WhaleReversalResult
@@ -502,6 +503,22 @@ async def test_evaluate_dealer_tape_flow_thesis_matches_breakdown_continuation()
     assert result["flow_primary_direction"] == "bearish"
 
 
+def test_resolve_dealer_tape_discovery_tickers_includes_fresh_alert_tickers():
+    with _temporary_dealer_tape_settings(
+        enabled=True,
+        tickers=("SPY", "TSLA"),
+    ):
+        with patch("engine.scan_cycle._should_use_dealer_tape_flow", return_value=True):
+            result = _resolve_dealer_tape_discovery_tickers(
+                flow_rows_by_ticker={
+                    "TSLA": [{"ticker": "TSLA"}],
+                    "AVGO": [{"ticker": "AVGO"}],
+                }
+            )
+
+    assert result == ["SPY", "TSLA", "AVGO"]
+
+
 @pytest.mark.asyncio
 async def test_evaluate_dealer_tape_flow_thesis_matches_capitulation_reversal():
     bars = _make_gate_uptrend_bars("MU", n=40)
@@ -614,6 +631,105 @@ async def test_evaluate_dealer_tape_flow_thesis_matches_capitulation_reversal():
     assert result["option_type"] == OptionType.CALL
     assert result["setup_type"] == "capitulation_reversal"
     assert result["thesis_size_multiplier"] == pytest.approx(expected_size_multiplier)
+
+
+@pytest.mark.asyncio
+async def test_evaluate_dealer_tape_flow_thesis_allows_fresh_alert_ticker_outside_allowlist():
+    bars = _make_gate_uptrend_bars("AVGO", n=40)
+    for index, bar in enumerate(bars[-20:]):
+        close = 120.0 - index
+        bar.open = close + 0.5
+        bar.high = close + 1.0
+        bar.low = close - 2.0
+        bar.close = close
+        bar.volume = 5_000_000
+    bars[-1].low = 96.0
+    bars[-1].close = 100.0
+    snap = {"last": 94.0, "vwap": 95.0}
+    now_et = datetime(2026, 3, 30, 10, 5, tzinfo=ET)
+    session_bars = [
+        SimpleNamespace(
+            timestamp=now_et - timedelta(minutes=20),
+            open=97.4,
+            high=97.8,
+            low=96.8,
+            close=97.1,
+            volume=900.0,
+            vwap=97.2,
+        ),
+        SimpleNamespace(
+            timestamp=now_et - timedelta(minutes=15),
+            open=97.0,
+            high=97.3,
+            low=96.2,
+            close=96.5,
+            volume=1_000.0,
+            vwap=96.8,
+        ),
+        SimpleNamespace(
+            timestamp=now_et - timedelta(minutes=10),
+            open=96.4,
+            high=96.5,
+            low=95.4,
+            close=95.8,
+            volume=1_100.0,
+            vwap=96.1,
+        ),
+        SimpleNamespace(
+            timestamp=now_et - timedelta(minutes=5),
+            open=95.5,
+            high=95.6,
+            low=93.7,
+            close=94.0,
+            volume=2_800.0,
+            vwap=94.5,
+        ),
+    ]
+    flow_rows = [
+        {
+            "ticker": "AVGO",
+            "type": "put",
+            "side": "ask",
+            "total_premium": 500_000.0,
+            "volume": 2_000,
+            "open_interest": 800,
+            "expiry": (now_et.date() + timedelta(days=21)).isoformat(),
+            "strike": 90.0,
+        }
+    ]
+
+    with _temporary_trade_settings(trade_mode="options", options_mode="aggressive"):
+        with _temporary_dealer_tape_settings(
+            enabled=True,
+            tickers=("MU",),
+            require_gamma_alignment=False,
+        ):
+            with (
+                patch(
+                    "engine.scan_cycle._load_regular_session_intraday_bars",
+                    AsyncMock(return_value=session_bars),
+                ),
+                patch(
+                    "engine.scan_cycle.evaluate_primary_flow_signal",
+                    return_value=SimpleNamespace(
+                        direction="bearish", confidence=0.82, premium=500000.0
+                    ),
+                ),
+            ):
+                result = await _evaluate_dealer_tape_flow_thesis(
+                    ticker="AVGO",
+                    bars=bars,
+                    snap=snap,
+                    now_et=now_et,
+                    avg_dollar_volume_20=500_000_000.0,
+                    intraday_bar_cache={},
+                    gamma_cache={},
+                    flow_rows=flow_rows,
+                )
+
+    assert result is not None and result["matched"] is True
+    assert result["option_type"] == OptionType.PUT
+    assert result["setup_type"] == "breakdown_continuation"
 
 
 @pytest.mark.asyncio

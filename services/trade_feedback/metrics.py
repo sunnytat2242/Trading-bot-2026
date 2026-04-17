@@ -4,6 +4,7 @@ from collections import Counter
 from typing import Any
 
 from services.trade_feedback.options_analytics import (
+    summarize_freshness_path_performance,
     summarize_hard_block_audit,
     summarize_option_exit_quality,
     summarize_option_profitability,
@@ -142,6 +143,7 @@ def build_feedback_snapshot(
         "order_summary": summarize_order_attempts(order_attempts),
         "scan_summary": summarize_scan_cycles(scan_cycles),
         "option_profitability": summarize_option_profitability(closed_option_trades),
+        "freshness_path_performance": summarize_freshness_path_performance(closed_option_trades),
         "trade_funnel": summarize_trade_funnel(scan_cycles),
         "exit_quality": summarize_option_exit_quality(option_exit_attempts),
         "hard_block_audit": summarize_hard_block_audit(scan_cycles),

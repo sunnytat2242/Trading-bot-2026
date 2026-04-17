@@ -265,11 +265,60 @@ class ZeroDTEPersistence:
         )
         if row is None:
             return None
-        legs = await db.fetch(
+        candidate_legs = await db.fetch(
             "SELECT * FROM zero_dte_candidate_legs WHERE candidate_id = $1 ORDER BY candidate_leg_id",
             row["candidate_id"],
         )
-        return {"candidate": dict(row), "legs": [dict(leg) for leg in legs]}
+        position_legs = await db.fetch(
+            "SELECT * FROM zero_dte_position_legs WHERE trade_id = $1 ORDER BY position_leg_id",
+            trade_id,
+        )
+        return {
+            "candidate": dict(row),
+            "legs": self._merge_trade_legs(
+                candidate_legs=[dict(leg) for leg in candidate_legs],
+                position_legs=[dict(leg) for leg in position_legs],
+            ),
+        }
+
+    def _merge_trade_legs(
+        self,
+        *,
+        candidate_legs: list[dict[str, Any]],
+        position_legs: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Overlay executed position legs onto candidate legs.
+
+        Candidate legs retain contract metadata such as option symbols. Executed
+        position legs carry the broker-filled quantity and prices. Monitoring and
+        close flows must use the executed quantity once the trade is open.
+        """
+        if not position_legs:
+            return candidate_legs
+
+        candidate_by_leg_id = {
+            str(leg.get("leg_id") or ""): dict(leg)
+            for leg in candidate_legs
+            if str(leg.get("leg_id") or "")
+        }
+        merged: list[dict[str, Any]] = []
+        merged_leg_ids: set[str] = set()
+
+        for position_leg in position_legs:
+            leg_id = str(position_leg.get("leg_id") or "")
+            base_leg = dict(candidate_by_leg_id.get(leg_id, {}))
+            base_leg.update(position_leg)
+            merged.append(base_leg)
+            if leg_id:
+                merged_leg_ids.add(leg_id)
+
+        for candidate_leg in candidate_legs:
+            leg_id = str(candidate_leg.get("leg_id") or "")
+            if leg_id and leg_id in merged_leg_ids:
+                continue
+            merged.append(dict(candidate_leg))
+
+        return merged
 
     async def save_position_open(
         self,

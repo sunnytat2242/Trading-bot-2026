@@ -1203,7 +1203,14 @@ class TestPostFillRegistration:
 class TestExitStrategy:
     """ExitStrategy.decide covers all exit branches."""
 
-    def _snapshot(self, pnl_pct=0.0, dte=21, spread_pct=0.05, trend_reversal=False):
+    def _snapshot(
+        self,
+        pnl_pct=0.0,
+        dte=21,
+        spread_pct=0.05,
+        trend_reversal=False,
+        thesis_failure_reason=None,
+    ):
         from engines.options.models import MonitoredPosition
         from engines.options.models import OptionType as OT
 
@@ -1222,6 +1229,7 @@ class TestExitStrategy:
             dte=dte,
             spread_pct=spread_pct,
             trend_reversal=trend_reversal,
+            thesis_failure_reason=thesis_failure_reason,
         )
 
     def _exit_strategy(self):
@@ -1266,6 +1274,14 @@ class TestExitStrategy:
         decision = es.decide(self._snapshot(pnl_pct=0.40, trend_reversal=True))
         assert decision.action == "exit"
         assert decision.reason == "trend_reversal"
+
+    def test_thesis_failure_fires_exit(self):
+        es = self._exit_strategy()
+        decision = es.decide(
+            self._snapshot(pnl_pct=-0.05, thesis_failure_reason="thesis_failed_breakout")
+        )
+        assert decision.action == "exit"
+        assert decision.reason == "thesis_failed_breakout"
 
     def test_spread_widening_gives_review(self):
         es = self._exit_strategy()
@@ -1351,6 +1367,47 @@ class TestTrendReversalDetection:
         bars = self._build_15min_bars([100.0] * 10)  # only 10 bars, need 20
         result = _detect_underlying_trend_reversal(option_type=OptionType.CALL, bars=bars)
         assert result is False
+
+    def test_index_etf_requires_4_bars_not_2(self):
+        """SPY PUT: 2-bar bounce should NOT trigger reversal — needs 4 consecutive bars."""
+        from core.models import OptionType
+        from scripts.run_paper import _detect_underlying_trend_reversal
+
+        # Falling trend (PUT thesis), last 2 bars bounce above EMA — stock trend
+        base = [120.0 - i * 0.5 for i in range(25)]  # falling
+        base[-1] = 135.0  # spike above EMA
+        base[-2] = 134.0
+        bars = self._build_15min_bars(base)
+
+        # Non-index: 2 bars sufficient → True
+        result_stock = _detect_underlying_trend_reversal(
+            option_type=OptionType.PUT, bars=bars, ticker="AAPL"
+        )
+        assert result_stock is True, "Stock should exit on 2-bar reversal"
+
+        # Index ETF: 2 bars NOT sufficient → False (needs 4)
+        result_spy = _detect_underlying_trend_reversal(
+            option_type=OptionType.PUT, bars=bars, ticker="SPY"
+        )
+        assert result_spy is False, "SPY PUT should NOT exit on a 2-bar bounce — needs 4 bars"
+
+    def test_index_etf_exits_on_4_consecutive_reversal_bars(self):
+        """SPY PUT: 4 consecutive bars above EMA20 triggers exit."""
+        from core.models import OptionType
+        from scripts.run_paper import _detect_underlying_trend_reversal
+
+        # Falling trend, last 4 bars all spike above EMA
+        base = [120.0 - i * 0.5 for i in range(25)]  # falling
+        base[-1] = 135.0
+        base[-2] = 134.5
+        base[-3] = 134.0
+        base[-4] = 133.5
+        bars = self._build_15min_bars(base)
+
+        result = _detect_underlying_trend_reversal(
+            option_type=OptionType.PUT, bars=bars, ticker="SPY"
+        )
+        assert result is True, "SPY PUT should exit after 4 consecutive bars above EMA20"
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -2325,6 +2382,381 @@ class TestMinerviniGateBehavior:
         assert gated_signal.option_type == OptionType.CALL
         assert gated_signal.fingerprint["thesis_source"] == "macro_momentum"
         assert gated_signal.fingerprint["bypass_minervini_gate"] is True
+
+    @pytest.mark.asyncio
+    async def test_options_mode_macro_momentum_recovery_breakout_bypasses_freshness_gate(self):
+        from unit.test_scan_cycle_dry_run_scenarios import _temporary_trade_settings
+
+        import engine.scan_cycle as sc
+        from engine.scan_cycle import ScanCycleDependencies, run_full_scan_cycle
+
+        ticker = "TSLA"
+        bars_raw = list(
+            reversed(
+                [
+                    {
+                        "instrument_id": 1,
+                        "bar_time": datetime.now(ET) - timedelta(days=(251 - i)),
+                        "open": 180.0 + (i * 0.4) - 1.0,
+                        "high": 180.0 + (i * 0.4) + 1.0,
+                        "low": 180.0 + (i * 0.4) - 2.0,
+                        "close": 180.0 + (i * 0.4),
+                        "volume": 4_000_000,
+                    }
+                    for i in range(252)
+                ]
+            )
+        )
+
+        async def fetch_side(query, *args):
+            if "in_watchlist = true" in query:
+                return [{"ticker": ticker}]
+            if "instrument_id, ticker, gics_sector" in query:
+                return [
+                    {
+                        "instrument_id": 1,
+                        "ticker": ticker,
+                        "gics_sector": "Consumer Discretionary",
+                        "beta_to_spy": 1.9,
+                    }
+                ]
+            if "FROM bars WHERE instrument_id" in query:
+                return bars_raw
+            return []
+
+        async def fetchrow_side(query, *args):
+            if "COUNT(*) AS cnt, MAX(bar_time) AS last_bar" in query:
+                return {"cnt": 252, "last_bar": datetime.now(UTC)}
+            return None
+
+        mock_gate = AsyncMock(
+            return_value=SimpleNamespace(
+                passed=False, checks_passed=[], checks_failed=["test_fail"]
+            )
+        )
+
+        original_regime = sc.regime_classifier._current_regime
+        original_macro_enabled = sc.settings.macro_momentum.enabled
+        original_macro_tickers = sc.settings.macro_momentum.tickers
+        original_macro_move = sc.settings.macro_momentum.min_intraday_move_pct
+        original_freshness_source = sc.settings.freshness_gate.live_volume_source
+        original_reversal_enabled = sc.settings.reversal.enabled
+        try:
+            sc.settings.macro_momentum.enabled = True
+            sc.settings.macro_momentum.tickers = (ticker,)
+            sc.settings.macro_momentum.min_intraday_move_pct = 0.02
+            sc.settings.freshness_gate.live_volume_source = "alpaca"
+            sc.settings.reversal.enabled = False
+            with ExitStack() as stack:
+                stack.enter_context(
+                    _temporary_trade_settings(trade_mode="options", options_mode="aggressive")
+                )
+                stack.enter_context(
+                    patch.object(
+                        sc.market_data_provider,
+                        "stage0_scanner_discovery_details",
+                        AsyncMock(return_value={"tickers": [ticker], "source_bucket_counts": {}}),
+                    )
+                )
+                stack.enter_context(
+                    patch.object(
+                        sc.market_data_provider,
+                        "stage1_snapshot_scan",
+                        AsyncMock(
+                            return_value=[
+                                {
+                                    "ticker": ticker,
+                                    "last": 277.0,
+                                    "prev_close": 275.5,
+                                    "day_open": 274.8,
+                                    "volume": 18_000_000,
+                                    "vwap": 276.2,
+                                }
+                            ]
+                        ),
+                    )
+                )
+                stack.enter_context(patch.object(sc.db, "fetch", AsyncMock(side_effect=fetch_side)))
+                stack.enter_context(
+                    patch.object(sc.db, "fetchrow", AsyncMock(side_effect=fetchrow_side))
+                )
+                stack.enter_context(
+                    patch.object(sc, "check_stage2", return_value=(False, ["below_150ma"]))
+                )
+                stack.enter_context(
+                    patch.object(sc, "check_stage4", return_value=(False, ["above_150ma"]))
+                )
+                stack.enter_context(
+                    patch.object(
+                        sc,
+                        "compute_technical_features",
+                        return_value={"atr_14": 4.0, "rsi_14": 56.0, "adx_14": 23.0},
+                    )
+                )
+                stack.enter_context(
+                    patch.object(
+                        sc,
+                        "_passes_freshness_gate",
+                        side_effect=AssertionError("macro recovery should bypass freshness"),
+                    )
+                )
+                stack.enter_context(
+                    patch.object(
+                        sc,
+                        "_evaluate_intraday_recovery_breakout",
+                        AsyncMock(
+                            return_value=(
+                                True,
+                                "prior-day high + VWAP recovery breakout confirmed",
+                                {
+                                    "recovery_breakout_confirmed": True,
+                                    "recovery_breakout_reason": "prior_day_high_vwap_reclaim",
+                                    "recovery_breakout_prior_day_level": 276.0,
+                                    "recovery_breakout_vwap": 276.2,
+                                    "recovery_breakout_bar_volume_ratio": 1.4,
+                                    "recovery_breakout_bar_close_fraction": 0.82,
+                                },
+                            )
+                        ),
+                    )
+                )
+                stack.enter_context(patch.object(sc.signal_gate, "evaluate", mock_gate))
+                stack.enter_context(
+                    patch.object(sc.unusual_whales, "get_stock_ohlc", AsyncMock(return_value=[]))
+                )
+                stack.enter_context(
+                    patch.object(sc.execution_broker, "get_bars", AsyncMock(return_value=[]))
+                )
+                stack.enter_context(
+                    patch.object(sc.execution_broker, "get_positions", AsyncMock(return_value=[]))
+                )
+                stack.enter_context(
+                    patch.object(
+                        sc.execution_broker,
+                        "get_account",
+                        AsyncMock(return_value=SimpleNamespace(equity=100_000.0)),
+                    )
+                )
+                stack.enter_context(
+                    patch.object(sc.monitoring_state, "start_scan_cycle", AsyncMock(return_value=1))
+                )
+                stack.enter_context(
+                    patch.object(sc.monitoring_state, "finish_scan_cycle", AsyncMock())
+                )
+                stack.enter_context(
+                    patch.object(sc.telegram_alerter, "send_scan_summary", AsyncMock())
+                )
+                stack.enter_context(patch.object(sc.portfolio_risk, "update_positions", Mock()))
+                stack.enter_context(patch.object(sc.event_bus, "publish", AsyncMock()))
+
+                deps = ScanCycleDependencies(
+                    ensure_db_ready=AsyncMock(return_value=True),
+                    enrich_candidate=AsyncMock(),
+                    build_risk_state=AsyncMock(
+                        return_value=RiskState(account_value=100_000.0, account_peak=100_000.0)
+                    ),
+                    fetch_live_option_quote=AsyncMock(return_value=None),
+                    logger=Mock(),
+                    et=ET,
+                    allow_execution=False,
+                )
+                await run_full_scan_cycle(deps)
+        finally:
+            sc.regime_classifier._current_regime = original_regime
+            sc.settings.macro_momentum.enabled = original_macro_enabled
+            sc.settings.macro_momentum.tickers = original_macro_tickers
+            sc.settings.macro_momentum.min_intraday_move_pct = original_macro_move
+            sc.settings.freshness_gate.live_volume_source = original_freshness_source
+            sc.settings.reversal.enabled = original_reversal_enabled
+
+        mock_gate.assert_awaited_once()
+        gated_signal = mock_gate.await_args.args[0]
+        assert gated_signal.ticker == ticker
+        assert gated_signal.option_type == OptionType.CALL
+        assert gated_signal.fingerprint["thesis_source"] == "macro_momentum"
+        assert gated_signal.fingerprint["entry_lane"] == "recovery_breakout"
+        assert gated_signal.fingerprint["recovery_breakout_confirmed"] is True
+        assert gated_signal.fingerprint["recovery_breakout_reason"] == "prior_day_high_vwap_reclaim"
+
+    @pytest.mark.asyncio
+    async def test_options_mode_macro_momentum_continuation_can_pass_shared_freshness_gate(self):
+        from unit.test_scan_cycle_dry_run_scenarios import _temporary_trade_settings
+
+        import engine.scan_cycle as sc
+        from engine.scan_cycle import ScanCycleDependencies, run_full_scan_cycle
+
+        ticker = "TSLA"
+        chronological_bars = [
+            {
+                "instrument_id": 1,
+                "bar_time": datetime.now(ET) - timedelta(days=(251 - i)),
+                "open": 100.0,
+                "high": 101.0,
+                "low": 99.0,
+                "close": 100.0,
+                "volume": 1_000_000,
+            }
+            for i in range(252)
+        ]
+        chronological_bars[-10] = {
+            "instrument_id": 1,
+            "bar_time": chronological_bars[-10]["bar_time"],
+            "open": 110.0,
+            "high": 110.0,
+            "low": 109.0,
+            "close": 110.0,
+            "volume": 1_000_000,
+        }
+        for idx in range(-9, 0):
+            chronological_bars[idx] = {
+                "instrument_id": 1,
+                "bar_time": chronological_bars[idx]["bar_time"],
+                "open": 104.0,
+                "high": 104.5,
+                "low": 103.5,
+                "close": 104.0,
+                "volume": 1_000_000,
+            }
+        bars_raw = list(reversed(chronological_bars))
+
+        async def fetch_side(query, *args):
+            if "in_watchlist = true" in query:
+                return [{"ticker": ticker}]
+            if "instrument_id, ticker, gics_sector" in query:
+                return [
+                    {
+                        "instrument_id": 1,
+                        "ticker": ticker,
+                        "gics_sector": "Consumer Discretionary",
+                        "beta_to_spy": 1.9,
+                    }
+                ]
+            if "FROM bars WHERE instrument_id" in query:
+                return bars_raw
+            return []
+
+        async def fetchrow_side(query, *args):
+            if "COUNT(*) AS cnt, MAX(bar_time) AS last_bar" in query:
+                return {"cnt": 252, "last_bar": datetime.now(UTC)}
+            return None
+
+        mock_gate = AsyncMock(
+            return_value=SimpleNamespace(
+                passed=False, checks_passed=[], checks_failed=["test_fail"]
+            )
+        )
+
+        original_regime = sc.regime_classifier._current_regime
+        original_macro_enabled = sc.settings.macro_momentum.enabled
+        original_macro_tickers = sc.settings.macro_momentum.tickers
+        original_freshness_source = sc.settings.freshness_gate.live_volume_source
+        original_reversal_enabled = sc.settings.reversal.enabled
+        try:
+            sc.settings.macro_momentum.enabled = True
+            sc.settings.macro_momentum.tickers = (ticker,)
+            sc.settings.freshness_gate.live_volume_source = "alpaca"
+            sc.settings.reversal.enabled = False
+            with ExitStack() as stack:
+                stack.enter_context(
+                    _temporary_trade_settings(trade_mode="options", options_mode="aggressive")
+                )
+                stack.enter_context(
+                    patch.object(
+                        sc.market_data_provider,
+                        "stage0_scanner_discovery_details",
+                        AsyncMock(return_value={"tickers": [ticker], "source_bucket_counts": {}}),
+                    )
+                )
+                stack.enter_context(
+                    patch.object(
+                        sc.market_data_provider,
+                        "stage1_snapshot_scan",
+                        AsyncMock(
+                            return_value=[
+                                {
+                                    "ticker": ticker,
+                                    "last": 107.0,
+                                    "prev_close": 104.0,
+                                    "day_open": 104.5,
+                                    "volume": 1_500_000,
+                                    "vwap": 105.8,
+                                }
+                            ]
+                        ),
+                    )
+                )
+                stack.enter_context(patch.object(sc.db, "fetch", AsyncMock(side_effect=fetch_side)))
+                stack.enter_context(
+                    patch.object(sc.db, "fetchrow", AsyncMock(side_effect=fetchrow_side))
+                )
+                stack.enter_context(
+                    patch.object(sc, "check_stage2", return_value=(False, ["below_150ma"]))
+                )
+                stack.enter_context(
+                    patch.object(sc, "check_stage4", return_value=(False, ["above_150ma"]))
+                )
+                stack.enter_context(
+                    patch.object(
+                        sc,
+                        "compute_technical_features",
+                        return_value={"atr_14": 4.0, "rsi_14": 61.0, "adx_14": 25.0},
+                    )
+                )
+                stack.enter_context(patch.object(sc.signal_gate, "evaluate", mock_gate))
+                stack.enter_context(
+                    patch.object(sc.unusual_whales, "get_stock_ohlc", AsyncMock(return_value=[]))
+                )
+                stack.enter_context(
+                    patch.object(sc.execution_broker, "get_bars", AsyncMock(return_value=[]))
+                )
+                stack.enter_context(
+                    patch.object(sc.execution_broker, "get_positions", AsyncMock(return_value=[]))
+                )
+                stack.enter_context(
+                    patch.object(
+                        sc.execution_broker,
+                        "get_account",
+                        AsyncMock(return_value=SimpleNamespace(equity=100_000.0)),
+                    )
+                )
+                stack.enter_context(
+                    patch.object(sc.monitoring_state, "start_scan_cycle", AsyncMock(return_value=1))
+                )
+                stack.enter_context(
+                    patch.object(sc.monitoring_state, "finish_scan_cycle", AsyncMock())
+                )
+                stack.enter_context(
+                    patch.object(sc.telegram_alerter, "send_scan_summary", AsyncMock())
+                )
+                stack.enter_context(patch.object(sc.portfolio_risk, "update_positions", Mock()))
+                stack.enter_context(patch.object(sc.event_bus, "publish", AsyncMock()))
+
+                deps = ScanCycleDependencies(
+                    ensure_db_ready=AsyncMock(return_value=True),
+                    enrich_candidate=AsyncMock(),
+                    build_risk_state=AsyncMock(
+                        return_value=RiskState(account_value=100_000.0, account_peak=100_000.0)
+                    ),
+                    fetch_live_option_quote=AsyncMock(return_value=None),
+                    logger=Mock(),
+                    et=ET,
+                    allow_execution=False,
+                )
+                await run_full_scan_cycle(deps)
+        finally:
+            sc.regime_classifier._current_regime = original_regime
+            sc.settings.macro_momentum.enabled = original_macro_enabled
+            sc.settings.macro_momentum.tickers = original_macro_tickers
+            sc.settings.freshness_gate.live_volume_source = original_freshness_source
+            sc.settings.reversal.enabled = original_reversal_enabled
+
+        mock_gate.assert_awaited_once()
+        gated_signal = mock_gate.await_args.args[0]
+        assert gated_signal.ticker == ticker
+        assert gated_signal.option_type == OptionType.CALL
+        assert gated_signal.fingerprint["thesis_source"] == "macro_momentum"
+        assert gated_signal.fingerprint["entry_lane"] == "macro_momentum_continuation"
+        assert gated_signal.fingerprint["macro_momentum_continuation_exception_used"] is True
 
     @pytest.mark.asyncio
     async def test_options_mode_dealer_tape_flow_can_bypass_ambiguous_minervini_when_enabled(self):

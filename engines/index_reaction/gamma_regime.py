@@ -10,6 +10,8 @@ from typing import Any, Protocol
 from config.settings import IndexReactionConfig, settings
 from engines.index_reaction.models import GammaRegimeSnapshot
 
+_REFERENCE_LEVEL_SANITY_MAX_DISTANCE_PCT = 0.20
+
 
 def _coerce_float(value: Any) -> float | None:
     if value in {None, ""}:
@@ -132,6 +134,20 @@ def _resolve_flip_level(
     return round(float(nearest_wall), 4) if nearest_wall is not None else None
 
 
+def _sanitize_reference_level(
+    level: float | None,
+    *,
+    price: float | None,
+    max_distance_pct: float = _REFERENCE_LEVEL_SANITY_MAX_DISTANCE_PCT,
+) -> float | None:
+    if level is None or level <= 0 or price is None or price <= 0:
+        return level
+    distance_pct = abs(price - level) / price
+    if distance_pct > max_distance_pct:
+        return None
+    return level
+
+
 def build_gamma_snapshot_from_uw(
     *,
     symbol: str,
@@ -148,6 +164,8 @@ def build_gamma_snapshot_from_uw(
     price = next((value for value in price_candidates if value and value > 0), None)
     flip_level = _resolve_flip_level(strike_rows, price=price)
     nearest_wall = _resolve_nearest_wall(strike_rows, price=price)
+    flip_level = _sanitize_reference_level(flip_level, price=price)
+    nearest_wall = _sanitize_reference_level(nearest_wall, price=price)
     return {
         "symbol": symbol.upper(),
         "as_of": snapshot_time.isoformat(),
@@ -176,14 +194,19 @@ def classify_gamma_regime(
     if normalized_sign not in {"positive", "negative"}:
         normalized_sign = "unknown"
 
+    sane_flip_level = _sanitize_reference_level(flip_level, price=price)
+    sane_nearest_wall = _sanitize_reference_level(nearest_wall, price=price)
+
     flip_distance_pct = (
-        abs(price - flip_level) / flip_level if flip_level > 0 and price > 0 else float("inf")
+        abs(price - sane_flip_level) / sane_flip_level
+        if sane_flip_level is not None and sane_flip_level > 0 and price > 0
+        else float("inf")
     )
     wall_distance_pct = None
-    if nearest_wall is not None and nearest_wall > 0 and price > 0:
-        wall_distance_pct = abs(price - nearest_wall) / price
+    if sane_nearest_wall is not None and sane_nearest_wall > 0 and price > 0:
+        wall_distance_pct = abs(price - sane_nearest_wall) / price
 
-    if flip_level <= 0 or normalized_sign == "unknown":
+    if normalized_sign == "unknown":
         regime = "unavailable"
     elif normalized_sign == "negative":
         regime = "trend"
@@ -191,6 +214,8 @@ def classify_gamma_regime(
         regime = "unstable"
     elif wall_distance_pct is not None and wall_distance_pct <= cfg.gamma_near_wall_pct:
         regime = "pin"
+    elif sane_flip_level is None and sane_nearest_wall is None:
+        regime = "unavailable"
     else:
         regime = "range"
 
@@ -208,7 +233,7 @@ def classify_gamma_regime(
     return GammaRegimeSnapshot(
         symbol=symbol.upper(),
         as_of=snapshot_time,
-        flip_level=round(float(flip_level or 0.0), 4),
+        flip_level=round(float(sane_flip_level or 0.0), 4),
         price=round(float(price or 0.0), 4),
         distance_from_flip_pct=round(
             0.0 if flip_distance_pct == float("inf") else float(flip_distance_pct),
@@ -216,7 +241,9 @@ def classify_gamma_regime(
         ),
         gex_sign=normalized_sign,
         gex_magnitude=round(float(gex_magnitude or 0.0), 4),
-        nearest_wall=round(float(nearest_wall), 4) if nearest_wall is not None else None,
+        nearest_wall=(
+            round(float(sane_nearest_wall), 4) if sane_nearest_wall is not None else None
+        ),
         nearest_wall_distance_pct=(
             round(float(wall_distance_pct), 6) if wall_distance_pct is not None else None
         ),

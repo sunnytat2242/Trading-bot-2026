@@ -45,6 +45,7 @@ telegram:
 risk:
   max_risk_per_trade_pct: 0.10
   daily_loss_cap_pct: 0.05
+  kill_switch_on_trigger: block_only  # block_only = no new entries, let stops run | block_and_close = exit all positions immediately
   daily_protect_trigger_usd: 500
   max_open_positions: 5
   max_per_sector: 2
@@ -269,7 +270,7 @@ index_reaction:
   symbols: ["SPY", "QQQ"]
   spy_context_symbols: ["SPX", "SPXW"]
   premarket_snapshot_times: ["08:00", "09:20"]
-  intraday_snapshot_times: ["11:00", "13:30"]
+  intraday_snapshot_times: ["10:00", "11:00", "13:30"]
   snapshot_lookback_hours: 18
   snapshot_ttl_hours: 18
   snapshot_directory: "data/research/index_reaction"
@@ -298,11 +299,25 @@ index_reaction:
   volume_lookback_bars: 10
   volume_recent_bars: 3
   volume_confirm_multiple: 1.5
+  range_trend_lookback_bars: 20
+  range_trend_touch_tolerance_pct: 0.002
+  range_trend_ma_period: 20
+  range_trend_ma_slope_lookback_bars: 10
+  range_trend_ma_slope_threshold: 0.002
+  range_trend_atr_period: 14
+  range_trend_atr_avg_bars: 50
+  range_trend_atr_compression_threshold: 0.80
+  range_trend_breakout_threshold_pct: 0.002
+  crash_regime_drop_pct: 0.015      # session move >= 1.5% from day_open triggers crash regime
+  crash_volume_confirm_multiple: 0.85  # lower bar in crash: intraday baseline bars are already elevated
   breakout_max_distance_pct: 0.005
   late_entry_block_pct: 0.015
+  corridor_min_confidence: 0.50    # skip low-conviction corridors before option selection/execution
+  corridor_block_fallback_compression: true  # do not trade compression corridors built only from fallback price levels
   entry_start_time: "09:45"
   entry_end_time: "15:30"
   allow_neutral_dual_direction_in_trend: true
+  allow_price_action_fallback: true  # trade prior-day/OR level breaks when UW flow is absent
   max_trades_per_day: 2
   after_2pm_size_mult: 0.50
   dry_run: true
@@ -421,6 +436,8 @@ freshness_gate:
   high_momentum_continuation_cumulative_move_min: 0.010 # recent window must still move at least 1% in the thesis direction
   high_momentum_continuation_last_bar_move_min: 0.003 # latest completed bar must still be directional
   high_momentum_continuation_min_adv20: 50000000.0 # liquid names only for the first paper-trading rollout
+  intraday_crash_flip_enabled: true
+  intraday_crash_flip_min_pct: 0.02  # 2% intraday drop flips Stage 2 CALL → PUT evaluation
 
 # ---- Optional Macro Momentum Thesis Path ----
 # Disabled by default. When enabled, only these allowlisted names may bypass

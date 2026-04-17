@@ -453,6 +453,9 @@ class TestTriggerEngineScenarios:
             pressure_score=6.0,
             bullish_flow_score=8.0,
             bearish_flow_score=2.0,
+            actionable_flow_count=5,
+            bullish_flow_count=4,
+            bearish_flow_count=1,
             support_zones=(),
             resistance_zones=(
                 PriceZone(
@@ -498,6 +501,9 @@ class TestTriggerEngineScenarios:
             pressure_score=-6.0,
             bullish_flow_score=2.0,
             bearish_flow_score=8.0,
+            actionable_flow_count=5,
+            bullish_flow_count=1,
+            bearish_flow_count=4,
             support_zones=(
                 PriceZone(
                     level=505.0,
@@ -1129,6 +1135,7 @@ class TestEndToEndPipeline:
         runtime._broker.get_snapshots = AsyncMock(
             side_effect=[
                 {"SPY": _snap("SPY", 510.0), "QQQ": _snap("QQQ", 443.0)},
+                {"SPY": _snap("SPY", 512.3), "QQQ": _snap("QQQ", 445.3)},
                 {"SPY": _snap("SPY", 512.3), "QQQ": _snap("QQQ", 445.3)},
             ]
         )

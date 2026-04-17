@@ -34,6 +34,45 @@ async def _missing_seed_tickers() -> set[str]:
     return seeded - present
 
 
+async def _run_migrations() -> None:
+    """Apply additive schema migrations for tables added after initial schema creation."""
+    migrations = [
+        (
+            "trade_review_labels",
+            """
+            CREATE TABLE IF NOT EXISTS trade_review_labels (
+                review_id               SERIAL PRIMARY KEY,
+                trade_id                INTEGER NOT NULL REFERENCES trades(trade_id) ON DELETE CASCADE,
+                reviewed_at             TIMESTAMPTZ DEFAULT NOW(),
+                reviewer                TEXT NOT NULL DEFAULT 'human',
+                setup_family            TEXT NOT NULL,
+                entry_confirmation      TEXT NOT NULL,
+                direction_alignment     TEXT NOT NULL,
+                thesis_confirmed_3bars  BOOLEAN,
+                execution_quality       TEXT NOT NULL,
+                exit_quality            TEXT NOT NULL,
+                dominant_failure        TEXT,
+                lesson                  TEXT,
+                metadata                JSONB,
+                UNIQUE (trade_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_trade_review_labels_trade ON trade_review_labels(trade_id);
+            CREATE INDEX IF NOT EXISTS idx_trade_review_labels_date  ON trade_review_labels(reviewed_at DESC);
+            """,
+        ),
+    ]
+    for table_name, ddl in migrations:
+        already = await db.fetchval(
+            "SELECT EXISTS(SELECT FROM pg_tables WHERE tablename = $1)", table_name
+        )
+        if not already:
+            async with db.acquire() as conn:
+                await conn.execute(ddl)
+            logger.info("Migration applied: created table '%s'", table_name)
+        else:
+            logger.debug("Migration skip: table '%s' already exists", table_name)
+
+
 async def init_database():
     """Initialize database with schema and seed data."""
     await db.init()
@@ -47,11 +86,19 @@ async def init_database():
         count = await db.fetchval("SELECT COUNT(*) FROM instruments")
         logger.info(f"Database already initialized ({count} instruments)")
 
+        await _run_migrations()
+
         missing_tickers = await _missing_seed_tickers()
-        if missing_tickers:
+        seed_tickers = [t[0] for t in SEED_INSTRUMENTS]
+        unwatchlisted = await db.fetchval(
+            "SELECT COUNT(*) FROM instruments WHERE ticker = ANY($1::text[]) AND in_watchlist = false",
+            seed_tickers,
+        )
+        if missing_tickers or unwatchlisted:
             logger.info(
-                "Instruments table missing %s seeded tickers — seeding missing instruments...",
+                "Instruments table missing %s seeded tickers, %s with in_watchlist=false — re-seeding...",
                 len(missing_tickers),
+                unwatchlisted,
             )
             await _seed_instruments()
     else:
@@ -86,7 +133,11 @@ async def _seed_instruments():
         """
         INSERT INTO instruments (ticker, name, gics_sector, gics_industry, in_watchlist)
         VALUES ($1, $2, $3, $4, true)
-        ON CONFLICT (ticker) DO NOTHING
+        ON CONFLICT (ticker) DO UPDATE
+          SET in_watchlist = true,
+              name = EXCLUDED.name,
+              gics_sector = EXCLUDED.gics_sector,
+              gics_industry = EXCLUDED.gics_industry
         """,
         [(ticker, name, sector, industry) for ticker, name, sector, industry in SEED_INSTRUMENTS],
     )

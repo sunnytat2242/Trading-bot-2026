@@ -237,6 +237,9 @@ class RiskConfig(BaseModel):
     max_gross_gamma_1pct_dollars: float = Field(default=2000.0, ge=0)
     max_daily_slippage_pct: float = Field(default=0.005, ge=0, le=0.10)
     pdt_limit: int = Field(default=3, ge=0, le=3)
+    kill_switch_on_trigger: str = Field(
+        default="block_only", pattern="^(block_only|block_and_close)$"
+    )
     account_min_for_no_pdt: int = Field(default=25000, gt=0)
     max_hold_days_stocks: int = Field(default=20, gt=0)
     max_hold_days_options: int = Field(default=0, ge=0)  # 0 = use DTE/2 dynamically
@@ -547,7 +550,7 @@ class IndexReactionConfig(BaseModel):
     symbols: tuple[str, ...] = ("SPY", "QQQ")
     spy_context_symbols: tuple[str, ...] = ("SPX", "SPXW")
     premarket_snapshot_times: tuple[str, ...] = ("08:00", "09:20")
-    intraday_snapshot_times: tuple[str, ...] = ("11:00", "13:30")
+    intraday_snapshot_times: tuple[str, ...] = ("10:00", "11:00", "13:30")
     snapshot_actionable_sessions: tuple[str, ...] = ("premarket", "regular")
     snapshot_aggregate_window_minutes: int = Field(default=5, ge=0, le=60)
     snapshot_allow_context_inference: bool = False
@@ -571,6 +574,9 @@ class IndexReactionConfig(BaseModel):
     gamma_provider: Literal["none", "file"] = "none"
     gamma_snapshot_path: str = ""
     allow_trading_without_gamma: bool = False
+    allow_price_action_fallback: bool = (
+        True  # trade breakout/breakdown from prior-day/OR levels when UW flow is absent
+    )
     gamma_warn_age_hours: int = Field(default=8, ge=1, le=72)
     gamma_max_age_hours: int = Field(default=24, ge=1, le=168)
     gamma_near_flip_pct: float = Field(default=0.003, gt=0.0, le=0.05)
@@ -584,8 +590,21 @@ class IndexReactionConfig(BaseModel):
     volume_lookback_bars: int = Field(default=10, ge=3, le=50)
     volume_recent_bars: int = Field(default=3, ge=1, le=10)
     volume_confirm_multiple: float = Field(default=1.5, gt=1.0, le=10.0)
+    range_trend_lookback_bars: int = Field(default=20, ge=5, le=100)
+    range_trend_touch_tolerance_pct: float = Field(default=0.002, gt=0.0, le=0.02)
+    range_trend_ma_period: int = Field(default=20, ge=5, le=100)
+    range_trend_ma_slope_lookback_bars: int = Field(default=10, ge=1, le=50)
+    range_trend_ma_slope_threshold: float = Field(default=0.002, gt=0.0, le=0.05)
+    range_trend_atr_period: int = Field(default=14, ge=2, le=50)
+    range_trend_atr_avg_bars: int = Field(default=50, ge=10, le=200)
+    range_trend_atr_compression_threshold: float = Field(default=0.80, gt=0.0, le=3.0)
+    range_trend_breakout_threshold_pct: float = Field(default=0.002, gt=0.0, le=0.05)
+    crash_regime_drop_pct: float = Field(default=0.015, gt=0.0, le=0.10)
+    crash_volume_confirm_multiple: float = Field(default=0.85, gt=0.0, le=10.0)
     breakout_max_distance_pct: float = Field(default=0.005, gt=0.0, le=0.05)
     late_entry_block_pct: float = Field(default=0.015, gt=0.0, le=0.10)
+    corridor_min_confidence: float = Field(default=0.50, ge=0.0, le=1.0)
+    corridor_block_fallback_compression: bool = True
     entry_start_time: str = "09:45"
     entry_end_time: str = "15:30"
     max_trades_per_day: int = Field(default=2, ge=1, le=10)
@@ -861,6 +880,11 @@ class FreshnessGateConfig(BaseModel):
     call_continuation_break_distance_min: float = Field(default=0.010, gt=0.0, le=0.20)
     call_continuation_volume_ratio_min: float = Field(default=1.2, gt=0.0, le=10.0)
     call_continuation_intraday_follow_through_min: float = Field(default=0.0075, gt=0.0, le=0.10)
+    core_intraday_structure_override_enabled: bool = False
+    core_intraday_structure_volume_ratio_min: float = Field(default=1.1, gt=0.0, le=10.0)
+    core_intraday_structure_volume_lookback_bars: int = Field(default=3, ge=2, le=10)
+    core_intraday_structure_close_fraction_min: float = Field(default=0.65, ge=0.0, le=1.0)
+    core_intraday_structure_min_consecutive_closes: int = Field(default=1, ge=1, le=3)
     recovery_breakout_volume_ratio_min: float = Field(default=1.05, gt=0.0, le=10.0)
     recovery_breakout_volume_lookback_bars: int = Field(default=3, ge=2, le=10)
     recovery_breakout_close_fraction_min: float = Field(default=0.60, ge=0.0, le=1.0)
@@ -890,6 +914,11 @@ class FreshnessGateConfig(BaseModel):
     high_momentum_continuation_cumulative_move_min: float = Field(default=0.010, gt=0.0, le=0.20)
     high_momentum_continuation_last_bar_move_min: float = Field(default=0.003, gt=0.0, le=0.10)
     high_momentum_continuation_min_adv20: float = Field(default=50_000_000.0, ge=0.0)
+    # Intraday crash flip: when a Stage 2 (CALL) stock is freshness-blocked but has
+    # crashed >= this threshold intraday, flip to PUT momentum evaluation before skipping.
+    # A large earnings-day drop overrides the structural bull thesis.
+    intraday_crash_flip_enabled: bool = True
+    intraday_crash_flip_min_pct: float = Field(default=0.02, ge=0.01, le=0.30)
 
     model_config = {"frozen": False}
 

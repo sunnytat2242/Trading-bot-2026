@@ -37,6 +37,7 @@ class MonitoringEngine:
         trend_reversal: bool = False,
         is_reversal_trade: bool = False,
         entry_time: datetime | None = None,
+        thesis_failure_reason: str | None = None,
     ) -> MonitoredPosition:
         pnl_pct = 0.0
         if entry_price > 0:
@@ -64,4 +65,5 @@ class MonitoringEngine:
             trend_reversal=trend_reversal,
             is_reversal_trade=is_reversal_trade,
             holding_days=holding_days,
+            thesis_failure_reason=thesis_failure_reason,
         )

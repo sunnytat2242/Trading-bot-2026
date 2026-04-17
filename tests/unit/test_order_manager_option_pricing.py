@@ -85,6 +85,24 @@ def test_passive_option_limit_stays_at_mid():
     assert limit_price == 3.14
 
 
+def test_thesis_failure_exit_classifies_as_urgent_risk_exit():
+    om = OrderManager()
+
+    assert (
+        om._classify_option_exit_mode(reason="thesis_failed_breakout", is_partial=False)
+        == "urgent_risk_exit"
+    )
+
+
+def test_tape_conflict_exit_classifies_as_urgent_risk_exit():
+    om = OrderManager()
+
+    assert (
+        om._classify_option_exit_mode(reason="inherited_tape_conflict", is_partial=False)
+        == "urgent_risk_exit"
+    )
+
+
 def test_marketable_alpaca_option_entry_uses_market_in_aggressive_mode():
     om = OrderManager()
 
@@ -154,7 +172,7 @@ def _make_signal(
         option_type=option_type
         or (OptionType.CALL if direction == Direction.LONG else OptionType.PUT),
         strike=385.0,
-        expiry=date(2026, 4, 2),
+        expiry=date.today() + timedelta(days=14),
         dte=14,
         ml_confidence=0.75,
         confirming_indicators=["adx_14", "rsi_14"],
@@ -175,7 +193,7 @@ def _make_option_quote(*, bid: float, ask: float, option_type: OptionType) -> Op
         instrument_id=1,
         ticker="MSFT",
         snapshot_time=datetime.now(UTC),
-        expiry=date(2026, 4, 2),
+        expiry=date.today() + timedelta(days=14),
         strike=385.0,
         option_type=option_type,
         bid=bid,
@@ -633,6 +651,61 @@ async def test_execute_option_exit_urgent_uses_immediate_market_path(monkeypatch
     assert result.action_taken == "market"
     assert finalizations[-1]["payload_extra"]["exit_mode"] == "urgent_risk_exit"
     assert finalizations[-1]["payload_extra"]["final_execution_path"] == "market"
+
+
+@pytest.mark.asyncio
+async def test_execute_option_exit_thesis_failure_uses_immediate_market_path(monkeypatch):
+    import execution.order_manager as om_mod
+
+    om = OrderManager()
+    broker = AlpacaBroker()
+    placements: list[dict[str, object]] = []
+    finalizations: list[dict[str, object]] = []
+
+    async def fake_place_option_order(**kwargs):
+        placements.append(dict(kwargs))
+        return SimpleNamespace(order_id="exit-thesis-1")
+
+    async def fake_wait_for_fill(order_id, timeout_sec):
+        assert order_id == "exit-thesis-1"
+        return True, 5.88
+
+    async def fake_publish(*args, **kwargs):
+        return None
+
+    async def fake_create_exit_attempt(**kwargs):
+        return 43
+
+    async def fake_finalize_exit_attempt(*args, **kwargs):
+        finalizations.append(kwargs)
+        return None
+
+    async def fake_record_fill(**kwargs):
+        return None
+
+    monkeypatch.setattr(broker, "get_option_chain", lambda ticker: [])
+    monkeypatch.setattr(broker, "place_option_order", fake_place_option_order)
+    monkeypatch.setattr(om_mod, "execution_broker", broker)
+    monkeypatch.setattr(om_mod, "alpaca_conn", SimpleNamespace(wait_for_fill=fake_wait_for_fill))
+    monkeypatch.setattr(om_mod.event_bus, "publish", fake_publish)
+    monkeypatch.setattr(om_mod.fill_tracker, "record_fill", fake_record_fill)
+    monkeypatch.setattr(om, "_record_trade_exit", AsyncMock(return_value=True))
+    monkeypatch.setattr(om, "_create_exit_attempt", fake_create_exit_attempt)
+    monkeypatch.setattr(om, "_finalize_exit_attempt", fake_finalize_exit_attempt)
+    monkeypatch.setattr(om_mod.db, "fetchrow", AsyncMock(return_value=_make_open_trade_row()))
+
+    result = await om.execute_option_exit(
+        19,
+        contracts=2,
+        reason="thesis_failed_breakout",
+        is_partial=False,
+    )
+
+    assert result.success is True
+    assert placements[0]["order_type"] == "market"
+    assert placements[0]["limit_price"] is None
+    assert result.action_taken == "market"
+    assert finalizations[-1]["payload_extra"]["exit_mode"] == "urgent_risk_exit"
 
 
 @pytest.mark.asyncio

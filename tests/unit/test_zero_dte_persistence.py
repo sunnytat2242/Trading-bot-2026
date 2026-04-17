@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
+from datetime import UTC, datetime
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -68,7 +69,7 @@ def _leg(*, leg_id: str, action: str, right: str, strike: float) -> OptionLegQuo
         action=action,
         right=right,
         strike=strike,
-        expiry=datetime(2026, 3, 22, tzinfo=timezone.utc).date(),
+        expiry=datetime(2026, 3, 22, tzinfo=UTC).date(),
         quantity=1,
         bid=1.0,
         ask=1.2,
@@ -82,7 +83,7 @@ def _make_candidate() -> StrategyCandidate:
         trade_id="trade-1",
         strategy=StrategyType.IRON_CONDOR_0DTE,
         symbol="SPX",
-        snapshot_time=datetime.now(timezone.utc),
+        snapshot_time=datetime.now(UTC),
         session_phase=SessionPhase.PRIMARY_ENTRY_WINDOW,
         legs=[
             _leg(leg_id="sp", action="SELL", right="PUT", strike=5200),
@@ -162,7 +163,9 @@ async def test_save_candidate_persists_header_and_all_legs(monkeypatch):
     assert len(leg_rows) == 4
     assert leg_rows[0][0] == candidate.candidate_id
 
-    insert_args = next(args for query, args in conn.executed if "INSERT INTO zero_dte_candidates" in query)
+    insert_args = next(
+        args for query, args in conn.executed if "INSERT INTO zero_dte_candidates" in query
+    )
     assert insert_args[0] == "cand-1"
     assert insert_args[2] == "SPX"
     assert insert_args[11] == "neutral_balanced"
@@ -197,6 +200,66 @@ async def test_save_risk_decision_updates_candidate_and_writes_risk_events(monke
     assert risk_rows[0][3] == "cand-2"
     assert risk_rows[0][6] == "max_daily_loss_hit"
     assert json.loads(risk_rows[0][7]) == {"engine": "policy"}
+
+
+@pytest.mark.asyncio
+async def test_get_candidate_for_trade_merges_executed_position_legs(monkeypatch):
+    svc = ZeroDTEPersistence()
+
+    fetchrow = AsyncMock(return_value={"candidate_id": "cand-1", "trade_id": "trade-1"})
+    fetch = AsyncMock(
+        side_effect=[
+            [
+                {
+                    "candidate_leg_id": 1,
+                    "leg_id": "short_call",
+                    "action": "SELL",
+                    "right_type": "CALL",
+                    "strike": 684.0,
+                    "expiry": datetime(2026, 4, 13, tzinfo=UTC).date(),
+                    "quantity": 1,
+                    "option_symbol": "SPY260413C00684000",
+                }
+            ],
+            [
+                {
+                    "position_leg_id": 1,
+                    "leg_id": "short_call",
+                    "action": "SELL",
+                    "right_type": "CALL",
+                    "strike": 684.0,
+                    "expiry": datetime(2026, 4, 13, tzinfo=UTC).date(),
+                    "quantity": 9,
+                    "entry_price": 0.93,
+                    "status": "open",
+                }
+            ],
+        ]
+    )
+
+    monkeypatch.setattr("services.zero_dte.persistence.db.fetchrow", fetchrow)
+    monkeypatch.setattr("services.zero_dte.persistence.db.fetch", fetch)
+    monkeypatch.setattr(svc, "ensure_schema", _noop_async)
+
+    result = await svc.get_candidate_for_trade("trade-1")
+
+    assert result is not None
+    assert result["candidate"]["candidate_id"] == "cand-1"
+    assert result["legs"] == [
+        {
+            "candidate_leg_id": 1,
+            "leg_id": "short_call",
+            "action": "SELL",
+            "right_type": "CALL",
+            "strike": 684.0,
+            "expiry": datetime(2026, 4, 13, tzinfo=UTC).date(),
+            "quantity": 9,
+            "option_symbol": "SPY260413C00684000",
+            "position_leg_id": 1,
+            "entry_price": 0.93,
+            "status": "open",
+        }
+    ]
 
 
 async def _noop_async(*args, **kwargs):

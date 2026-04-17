@@ -25,8 +25,10 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
+from config.settings import settings
 from core.models import Bar, OptionType, Regime, Timeframe
 from engine.scan_cycle import (
+    _evaluate_core_intraday_structure_override,
     _evaluate_intraday_recovery_breakout,
     _has_intraday_confirmation_for_flow,
     _passes_freshness_gate,
@@ -453,6 +455,29 @@ def test_stale_call_captures_live_break_distance_for_flow_override():
     assert _has_intraday_confirmation_for_flow(option_type=OptionType.CALL, freshness_meta=meta)
 
 
+def test_stale_call_passes_when_macro_momentum_thesis_is_still_strong(monkeypatch):
+    monkeypatch.setattr(settings.macro_momentum, "enabled", True)
+
+    bars = _flat_bars(60, close=100.0)
+    bars[-10] = _make_bar(110.0, high=110.0, low=109.0)
+    for idx in range(-9, 0):
+        bars[idx] = _make_bar(104.0, high=104.5, low=103.5)
+
+    passed, reason, meta = _passes_freshness_gate(
+        "TSLA",
+        OptionType.CALL,
+        bars,
+        _snap(last=107.0, volume=1_500_000),
+        near_miss_context={"thesis_source": "macro_momentum"},
+    )
+
+    assert passed, reason
+    assert "macro momentum CALL continuation confirmed" in reason
+    assert meta["entry_lane"] == "macro_momentum_continuation"
+    assert meta["macro_momentum_continuation_exception_used"] is True
+    assert meta["price_vs_sma20_pct"] > 0.0
+
+
 def test_stale_call_records_uw_primary_context_in_near_miss(monkeypatch):
     captured: dict = {}
 
@@ -627,6 +652,29 @@ def test_mega_cap_same_bar_call_still_blocked():
     assert "mega-cap follow-through required" in reason
     assert meta["is_mega_cap"] is True
     assert meta["mega_cap_same_bar_override_used"] is False
+
+
+def test_stale_put_passes_when_macro_momentum_thesis_is_still_strong(monkeypatch):
+    monkeypatch.setattr(settings.macro_momentum, "enabled", True)
+
+    bars = _flat_bars(60, close=100.0)
+    bars[-10] = _make_bar(90.0, high=91.0, low=90.0)
+    for idx in range(-9, 0):
+        bars[idx] = _make_bar(96.0, high=96.5, low=95.5)
+
+    passed, reason, meta = _passes_freshness_gate(
+        "NVDA",
+        OptionType.PUT,
+        bars,
+        _snap(last=94.0, volume=1_500_000),
+        near_miss_context={"thesis_source": "macro_momentum"},
+    )
+
+    assert passed, reason
+    assert "macro momentum PUT continuation confirmed" in reason
+    assert meta["entry_lane"] == "macro_momentum_continuation"
+    assert meta["macro_momentum_continuation_exception_used"] is True
+    assert meta["price_vs_sma20_pct"] < 0.0
 
 
 def test_mega_cap_same_bar_call_passes_with_strong_override():
@@ -871,3 +919,143 @@ async def test_intraday_recovery_breakout_uses_session_vwap_when_snapshot_missin
     assert meta["recovery_breakout_confirmed"] is True
     assert meta["recovery_breakout_vwap"] == pytest.approx(103.1)
     assert meta["recovery_breakout_vwap_source"] == "latest_5m_bar"
+
+
+@pytest.mark.asyncio
+async def test_core_intraday_structure_override_confirms_bullish_5m_breakout(monkeypatch):
+    original_enabled = settings.freshness_gate.core_intraday_structure_override_enabled
+    settings.freshness_gate.core_intraday_structure_override_enabled = True
+    try:
+        bars = _flat_bars(60, close=100.0)
+        now_et = datetime(2026, 4, 1, 10, 5, tzinfo=ET)
+        intraday_bars = [
+            _intraday_bar(
+                datetime(2026, 4, 1, 13, 45, tzinfo=UTC),
+                open=100.4,
+                high=100.9,
+                low=100.2,
+                close=100.8,
+                volume=1000,
+                vwap=100.6,
+            ),
+            _intraday_bar(
+                datetime(2026, 4, 1, 13, 50, tzinfo=UTC),
+                open=100.8,
+                high=101.3,
+                low=100.7,
+                close=101.1,
+                volume=1050,
+                vwap=100.8,
+            ),
+            _intraday_bar(
+                datetime(2026, 4, 1, 13, 55, tzinfo=UTC),
+                open=101.0,
+                high=101.8,
+                low=100.95,
+                close=101.6,
+                volume=1200,
+                vwap=101.0,
+            ),
+            _intraday_bar(
+                datetime(2026, 4, 1, 14, 0, tzinfo=UTC),
+                open=101.5,
+                high=102.3,
+                low=101.4,
+                close=102.1,
+                volume=1500,
+                vwap=101.2,
+            ),
+        ]
+
+        async def _mock_get_bars(*args, **kwargs):
+            return intraday_bars
+
+        monkeypatch.setattr("engine.scan_cycle.execution_broker.get_bars", _mock_get_bars)
+
+        passed, reason, meta = await _evaluate_core_intraday_structure_override(
+            ticker="TSLA",
+            option_type=OptionType.CALL,
+            bars=bars,
+            snap={"last": 102.2, "vwap": 101.2},
+            now_et=now_et,
+            cache={},
+        )
+
+        assert passed, reason
+        assert meta["core_intraday_structure_confirmed"] is True
+        assert meta["core_intraday_structure_override_used"] is True
+        assert meta["entry_lane"] == "intraday_structure_continuation"
+        assert meta["core_intraday_structure_consecutive_closes"] >= 1
+    finally:
+        settings.freshness_gate.core_intraday_structure_override_enabled = original_enabled
+
+
+@pytest.mark.asyncio
+async def test_core_intraday_structure_override_rejects_weak_bearish_5m_bar(monkeypatch):
+    original_enabled = settings.freshness_gate.core_intraday_structure_override_enabled
+    settings.freshness_gate.core_intraday_structure_override_enabled = True
+    try:
+        bars = _flat_bars(60, close=100.0)
+        now_et = datetime(2026, 4, 1, 10, 5, tzinfo=ET)
+        intraday_bars = [
+            _intraday_bar(
+                datetime(2026, 4, 1, 13, 45, tzinfo=UTC),
+                open=99.8,
+                high=99.9,
+                low=99.3,
+                close=99.4,
+                volume=1000,
+                vwap=99.7,
+            ),
+            _intraday_bar(
+                datetime(2026, 4, 1, 13, 50, tzinfo=UTC),
+                open=99.5,
+                high=99.6,
+                low=99.0,
+                close=99.2,
+                volume=1100,
+                vwap=99.5,
+            ),
+            _intraday_bar(
+                datetime(2026, 4, 1, 13, 55, tzinfo=UTC),
+                open=99.2,
+                high=99.4,
+                low=98.8,
+                close=99.0,
+                volume=1200,
+                vwap=99.3,
+            ),
+            _intraday_bar(
+                datetime(2026, 4, 1, 14, 0, tzinfo=UTC),
+                open=98.9,
+                high=99.4,
+                low=98.8,
+                close=99.2,
+                volume=1500,
+                vwap=99.2,
+            ),
+        ]
+
+        async def _mock_get_bars(*args, **kwargs):
+            return intraday_bars
+
+        monkeypatch.setattr("engine.scan_cycle.execution_broker.get_bars", _mock_get_bars)
+
+        passed, reason, meta = await _evaluate_core_intraday_structure_override(
+            ticker="TSLA",
+            option_type=OptionType.PUT,
+            bars=bars,
+            snap={"last": 98.9, "vwap": 99.2},
+            now_et=now_et,
+            cache={},
+        )
+
+        assert not passed
+        assert (
+            "closed too weak" in reason
+            or "closed green" in reason
+            or "consecutive 5m closes" in reason
+        )
+        assert meta["core_intraday_structure_confirmed"] is False
+    finally:
+        settings.freshness_gate.core_intraday_structure_override_enabled = original_enabled

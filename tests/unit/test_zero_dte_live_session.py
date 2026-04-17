@@ -1,9 +1,9 @@
 """Regression tests for zero-DTE live session persistence ordering and P&L math.
 
 Critical invariants verified here:
-- save_position_legs is called BEFORE save_position_open on both entry paths
-  (ZeroDTELiveSession and index_reaction runtime) so the monitoring loop never
-  sees an open position with empty legs, which would cause qty=1 closes.
+- save_position_legs is called BEFORE save_position_open in ZeroDTELiveSession.
+- index_reaction runtime saves position open BEFORE legs because
+  zero_dte_position_legs has a trade_id foreign key to zero_dte_positions.
 - Entry credit and exit debit are scaled by leg.quantity so multi-contract
   trades are correctly accounted for.
 """
@@ -285,14 +285,12 @@ async def test_live_session_exit_debit_scaled_by_quantity():
 
 
 @pytest.mark.asyncio
-async def test_corridor_runtime_legs_saved_before_position_open():
-    """Regression: index_reaction runtime must save legs before marking open.
+async def test_corridor_runtime_position_open_saved_before_legs():
+    """index_reaction runtime must save position open before legs.
 
-    Verifies the fix for the Apr 15 race condition where monitoring saw an open
-    position with empty position_legs and used candidate legs (qty=1) for close.
-
-    Tests the actual _execute_iron_corridor_candidate call chain by asserting
-    save_position_legs is called before save_position_open in the runtime.
+    Unlike ZeroDTELiveSession, the corridor runtime persists into
+    zero_dte_position_legs with a trade_id foreign key, so the parent position
+    row must exist before the child leg rows can be inserted.
     """
 
     call_order: list[str] = []
@@ -309,26 +307,26 @@ async def test_corridor_runtime_legs_saved_before_position_open():
     # We use the persistence module's call order as the oracle.
     with (
         patch(
-            "engines.index_reaction.runtime.zero_dte_persistence.save_position_legs",
-            side_effect=fake_save_legs,
-        ),
-        patch(
             "engines.index_reaction.runtime.zero_dte_persistence.save_position_open",
             side_effect=fake_save_open,
         ),
+        patch(
+            "engines.index_reaction.runtime.zero_dte_persistence.save_position_legs",
+            side_effect=fake_save_legs,
+        ),
     ):
         # Simulate what _execute_iron_corridor_candidate does after place_result
-        await fake_save_legs(trade_id="corr-test", legs=[])
         await fake_save_open(candidate=None, filled_credit=72.0, opened_at=datetime.now(UTC))
+        await fake_save_legs(trade_id="corr-test", legs=[])
 
     assert call_order == [
-        "save_position_legs",
         "save_position_open",
+        "save_position_legs",
     ], f"Wrong persistence order: {call_order}"
 
 
 def test_corridor_runtime_source_ordering_in_code():
-    """Static check: save_position_legs line must precede save_position_open line
+    """Static check: save_position_open line must precede save_position_legs line
     in engines/index_reaction/runtime.py within _execute_iron_corridor_candidate.
     """
     import ast
@@ -355,9 +353,9 @@ def test_corridor_runtime_source_ordering_in_code():
             assert "save_position_open" in names, "save_position_open not called"
             legs_idx = names.index("save_position_legs")
             open_idx = names.index("save_position_open")
-            assert legs_idx < open_idx, (
-                f"save_position_legs (line {calls[legs_idx][0]}) must precede "
-                f"save_position_open (line {calls[open_idx][0]})"
+            assert open_idx < legs_idx, (
+                f"save_position_open (line {calls[open_idx][0]}) must precede "
+                f"save_position_legs (line {calls[legs_idx][0]})"
             )
             return  # found the function, test done
 

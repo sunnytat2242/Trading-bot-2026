@@ -71,6 +71,7 @@ async def _run_uw_primary_cycle(
     enable_override: bool,
     flow_rows: list[dict] | None,
     freshness_result: tuple[bool, str, dict],
+    core_intraday_structure_result: tuple[bool, str, dict] = (False, "", {}),
     recovery_breakout_result: tuple[bool, str, dict] = (False, "", {}),
     ai_conviction: int,
     expected_reason: str,
@@ -187,6 +188,7 @@ async def _run_uw_primary_cycle(
                     ai_verdict__paper_aggressive_mechanical_approval_enabled=False,
                     macro_momentum__enabled=False,
                     whale_engine__enabled=False,
+                    dealer_tape_flow__enabled=False,
                     **(extra_setting_overrides or {}),
                 )
             )
@@ -244,6 +246,12 @@ async def _run_uw_primary_cycle(
                 patch(
                     "engine.scan_cycle._evaluate_intraday_recovery_breakout",
                     AsyncMock(return_value=recovery_breakout_result),
+                )
+            )
+            stack.enter_context(
+                patch(
+                    "engine.scan_cycle._evaluate_core_intraday_structure_override",
+                    AsyncMock(return_value=core_intraday_structure_result),
                 )
             )
             stack.enter_context(
@@ -576,6 +584,7 @@ async def test_off_hours_dry_run_scenario_matrix(scenario):
             stack.enter_context(
                 _temporary_uw_primary_settings(
                     ai_verdict__paper_aggressive_mechanical_approval_enabled=False,
+                    dealer_tape_flow__enabled=False,
                 )
             )
             stack.enter_context(
@@ -1240,3 +1249,43 @@ async def test_uw_phase2_priority_does_not_rescue_freshness_rejects():
     mock_phase2.assert_not_called()
     result.mock_signal_gate.assert_not_awaited()
     result.mock_ai_evaluate.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_core_intraday_structure_override_can_rescue_stale_call():
+    freshness_meta = {
+        "intraday_chg": 0.004,
+        "break_distance_pct": -0.02,
+        "live_break_distance_pct": 0.012,
+        "volume_ratio": 1.0,
+    }
+
+    allowed = await _run_uw_primary_cycle(
+        enable_primary=False,
+        enable_override=False,
+        flow_rows=None,
+        freshness_result=(False, "late_after_breakout", freshness_meta),
+        core_intraday_structure_result=(
+            True,
+            "5m breakout structure confirmed",
+            {
+                "core_intraday_structure_confirmed": True,
+                "core_intraday_structure_override_used": True,
+                "core_intraday_structure_reason": "5m breakout structure confirmed",
+                "core_intraday_structure_consecutive_closes": 1,
+                "entry_lane": "intraday_structure_continuation",
+            },
+        ),
+        ai_conviction=72,
+        expected_reason="Execution disabled in off-hours test mode.",
+        expected_trades_allocated=1,
+        stage2_result=(True, []),
+        stage4_result=(False, ["not bearish"]),
+        extra_setting_overrides={"freshness_gate__core_intraday_structure_override_enabled": True},
+    )
+
+    allowed.mock_signal_gate.assert_awaited_once()
+    gated_signal = allowed.mock_signal_gate.await_args.args[0]
+    assert gated_signal.fingerprint["core_intraday_structure_confirmed"] is True
+    assert gated_signal.fingerprint["core_intraday_structure_override_used"] is True
+    assert gated_signal.fingerprint["entry_lane"] == "intraday_structure_continuation"

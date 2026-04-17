@@ -44,6 +44,13 @@ class ExitStrategy:
         return self._rules.stop_loss_pct
 
     def decide(self, position: MonitoredPosition) -> ExitDecision:
+        if position.thesis_failure_reason:
+            return ExitDecision(
+                action="exit",
+                reason=position.thesis_failure_reason,
+                confidence=0.96,
+            )
+
         if position.trend_reversal:
             return ExitDecision(action="exit", reason="trend_reversal", confidence=0.97)
 

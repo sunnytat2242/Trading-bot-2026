@@ -1,6 +1,7 @@
 """Tests for execution/stop_manager.py — dual ATR + premium decay stops."""
 
 import pytest
+
 from core.models import Direction, StopType
 from execution.stop_manager import StopManager, compute_atr_stop
 
@@ -23,8 +24,11 @@ class TestStopRegistration:
     def test_register_creates_stops(self):
         sm = StopManager()
         stop = sm.register_stop(
-            trade_id=1, direction=Direction.LONG,
-            entry_underlying=150.0, atr=3.0, entry_premium=5.00,
+            trade_id=1,
+            direction=Direction.LONG,
+            entry_underlying=150.0,
+            atr=3.0,
+            entry_premium=5.00,
         )
         assert stop.atr_stop_price == pytest.approx(144.0)
         assert stop.entry_premium == 5.00
@@ -33,8 +37,11 @@ class TestStopRegistration:
     def test_remove_stops(self):
         sm = StopManager()
         sm.register_stop(
-            trade_id=1, direction=Direction.LONG,
-            entry_underlying=150.0, atr=3.0, entry_premium=5.00,
+            trade_id=1,
+            direction=Direction.LONG,
+            entry_underlying=150.0,
+            atr=3.0,
+            entry_premium=5.00,
         )
         sm.remove_stops(1)
         assert sm.active_count == 0
@@ -45,8 +52,11 @@ class TestATRStopTrigger:
     def test_long_atr_triggered(self):
         sm = StopManager()
         sm.register_stop(
-            trade_id=1, direction=Direction.LONG,
-            entry_underlying=150.0, atr=3.0, entry_premium=5.00,
+            trade_id=1,
+            direction=Direction.LONG,
+            entry_underlying=150.0,
+            atr=3.0,
+            entry_premium=5.00,
         )
         # Price drops below stop (144.0)
         result = sm.check_stops(1, current_underlying=143.0, current_premium=4.00)
@@ -55,8 +65,11 @@ class TestATRStopTrigger:
     def test_long_atr_not_triggered(self):
         sm = StopManager()
         sm.register_stop(
-            trade_id=1, direction=Direction.LONG,
-            entry_underlying=150.0, atr=3.0, entry_premium=5.00,
+            trade_id=1,
+            direction=Direction.LONG,
+            entry_underlying=150.0,
+            atr=3.0,
+            entry_premium=5.00,
         )
         result = sm.check_stops(1, current_underlying=148.0, current_premium=4.50)
         assert result is None
@@ -64,8 +77,11 @@ class TestATRStopTrigger:
     def test_short_atr_triggered(self):
         sm = StopManager()
         sm.register_stop(
-            trade_id=1, direction=Direction.SHORT,
-            entry_underlying=150.0, atr=3.0, entry_premium=5.00,
+            trade_id=1,
+            direction=Direction.SHORT,
+            entry_underlying=150.0,
+            atr=3.0,
+            entry_premium=5.00,
         )
         # Price rises above stop (156.0)
         result = sm.check_stops(1, current_underlying=157.0, current_premium=4.00)
@@ -76,28 +92,37 @@ class TestPremiumDecayTrigger:
     def test_40pct_decay_triggers(self):
         sm = StopManager()
         sm.register_stop(
-            trade_id=1, direction=Direction.LONG,
-            entry_underlying=150.0, atr=3.0, entry_premium=5.00,
+            trade_id=1,
+            direction=Direction.LONG,
+            entry_underlying=150.0,
+            atr=3.0,
+            entry_premium=5.00,
         )
         # Premium drops 42% (5.00 → 2.90), underlying still above ATR stop
         result = sm.check_stops(1, current_underlying=148.0, current_premium=2.90)
         assert result == StopType.PREMIUM_DECAY
 
-    def test_39pct_decay_doesnt_trigger(self):
+    def test_19pct_decay_doesnt_trigger(self):
         sm = StopManager()
         sm.register_stop(
-            trade_id=1, direction=Direction.LONG,
-            entry_underlying=150.0, atr=3.0, entry_premium=5.00,
+            trade_id=1,
+            direction=Direction.LONG,
+            entry_underlying=150.0,
+            atr=3.0,
+            entry_premium=5.00,
         )
-        # Premium drops 38% (5.00 → 3.10), below threshold
-        result = sm.check_stops(1, current_underlying=148.0, current_premium=3.10)
+        # Premium drops 18% (5.00 → 4.10), below the 20% threshold
+        result = sm.check_stops(1, current_underlying=148.0, current_premium=4.10)
         assert result is None
 
     def test_zero_entry_premium_safe(self):
         sm = StopManager()
         sm.register_stop(
-            trade_id=1, direction=Direction.LONG,
-            entry_underlying=150.0, atr=3.0, entry_premium=0.0,
+            trade_id=1,
+            direction=Direction.LONG,
+            entry_underlying=150.0,
+            atr=3.0,
+            entry_premium=0.0,
         )
         result = sm.check_stops(1, current_underlying=148.0, current_premium=0.0)
         assert result is None  # shouldn't crash
@@ -105,8 +130,11 @@ class TestPremiumDecayTrigger:
     def test_short_option_adverse_premium_move_triggers(self):
         sm = StopManager()
         sm.register_stop(
-            trade_id=1, direction=Direction.SHORT,
-            entry_underlying=150.0, atr=3.0, entry_premium=5.00,
+            trade_id=1,
+            direction=Direction.SHORT,
+            entry_underlying=150.0,
+            atr=3.0,
+            entry_premium=5.00,
         )
         result = sm.check_stops(1, current_underlying=148.0, current_premium=7.10)
         assert result == StopType.PREMIUM_DECAY
@@ -117,8 +145,11 @@ class TestATRPriorityOverPremium:
         """When both stops trigger simultaneously, ATR is checked first."""
         sm = StopManager()
         sm.register_stop(
-            trade_id=1, direction=Direction.LONG,
-            entry_underlying=150.0, atr=3.0, entry_premium=5.00,
+            trade_id=1,
+            direction=Direction.LONG,
+            entry_underlying=150.0,
+            atr=3.0,
+            entry_premium=5.00,
         )
         # Both trigger: underlying at 140 (below 144 ATR stop),
         # premium at 2.50 (50% decay, above 40% threshold)
@@ -130,8 +161,11 @@ class TestTrailingStop:
     def test_trailing_raises_long_stop(self):
         sm = StopManager()
         sm.register_stop(
-            trade_id=1, direction=Direction.LONG,
-            entry_underlying=150.0, atr=3.0, entry_premium=5.00,
+            trade_id=1,
+            direction=Direction.LONG,
+            entry_underlying=150.0,
+            atr=3.0,
+            entry_premium=5.00,
         )
         initial_stop = sm.get_stop(1).atr_stop_price  # 144.0
 
@@ -144,8 +178,11 @@ class TestTrailingStop:
     def test_trailing_never_lowers_long_stop(self):
         sm = StopManager()
         sm.register_stop(
-            trade_id=1, direction=Direction.LONG,
-            entry_underlying=150.0, atr=3.0, entry_premium=5.00,
+            trade_id=1,
+            direction=Direction.LONG,
+            entry_underlying=150.0,
+            atr=3.0,
+            entry_premium=5.00,
         )
         sm.update_trailing(1, current_underlying=160.0)
         high_stop = sm.get_stop(1).atr_stop_price
@@ -157,8 +194,11 @@ class TestTrailingStop:
     def test_trailing_lowers_short_stop(self):
         sm = StopManager()
         sm.register_stop(
-            trade_id=1, direction=Direction.SHORT,
-            entry_underlying=150.0, atr=3.0, entry_premium=5.00,
+            trade_id=1,
+            direction=Direction.SHORT,
+            entry_underlying=150.0,
+            atr=3.0,
+            entry_premium=5.00,
         )
         initial_stop = sm.get_stop(1).atr_stop_price  # 156.0
 

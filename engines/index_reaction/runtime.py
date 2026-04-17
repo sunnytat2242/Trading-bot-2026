@@ -17,6 +17,7 @@ from config.settings import IndexReactionConfig, settings
 from core.clock import market_clock
 from core.models import Direction, OptionType, Regime
 from data.execution import execution_broker
+from engine.range_trend_regime import RangeTrendRegimeSnapshot, classify_range_trend_regime
 from engine.whale_engine import whale_engine
 from engines.index_reaction.corridor_engine import (
     IndexCorridorPolicy,
@@ -78,6 +79,8 @@ logger = logging.getLogger(__name__)
 ET = ZoneInfo("America/New_York")
 CORRIDOR_PROFIT_TARGET_PCT = 0.50
 CORRIDOR_STOP_LOSS_MULTIPLE = 1.5  # 1:1 risk:reward at 50% profit target
+CORRIDOR_ROLLBACK_RETRY_POLLS = 4
+CORRIDOR_ROLLBACK_RETRY_DELAY_SECONDS = 0.5
 
 
 def _snapshot_dir(config: IndexReactionConfig) -> Path:
@@ -107,6 +110,23 @@ def _bar_fetch_limit(config: IndexReactionConfig) -> int:
 
 def _snapshot_path(config: IndexReactionConfig, trading_day: date) -> Path:
     return _snapshot_dir(config) / f"session_snapshot_{trading_day.strftime('%Y%m%d')}.json"
+
+
+def _range_trend_regime_reason_codes(
+    regime: RangeTrendRegimeSnapshot,
+    *,
+    block_reason: str | None = None,
+) -> list[str]:
+    reasons = [
+        f"session_regime={regime.regime}",
+        f"ma_slope={regime.ma_slope:+.4f}",
+        f"atr_ratio={regime.atr_ratio:.2f}",
+        f"support_touches={regime.support_touches}",
+        f"resistance_touches={regime.resistance_touches}",
+    ]
+    if block_reason:
+        reasons.append(block_reason)
+    return reasons
 
 
 def _snapshot_row_session_label(row: dict[str, Any]) -> str:
@@ -339,6 +359,25 @@ class IndexReactionRuntime:
             )
         return None
 
+    def _corridor_pretrade_block_reason(
+        self,
+        *,
+        positioning: SessionPositioningSnapshot,
+        plan: IndexIronCorridorPlan,
+    ) -> str | None:
+        if plan.confidence < float(self.config.corridor_min_confidence):
+            return (
+                f"corridor_confidence_below_min="
+                f"{plan.confidence:.2f}<{float(self.config.corridor_min_confidence):.2f}"
+            )
+        if (
+            bool(self.config.corridor_block_fallback_compression)
+            and positioning.state == "compression"
+            and int(positioning.actionable_flow_count or 0) <= 0
+        ):
+            return "fallback_compression_without_actionable_flow"
+        return None
+
     def _option_chain_quotes_from_snapshots(self, raw_chain: Any) -> list[OptionChainQuote]:
         if not isinstance(raw_chain, list):
             return []
@@ -473,37 +512,69 @@ class IndexReactionRuntime:
     ) -> None:
         for leg in reversed(placed_legs):
             close_side = "buy" if leg.action == "SELL" else "sell"
-            raw_close_price = leg.ask if close_side == "buy" else leg.bid
-            if raw_close_price is None or float(raw_close_price or 0.0) <= 0.0:
-                raw_close_price = leg.mid
-            close_price = round(float(raw_close_price or 0.0), 2)
-            try:
-                await self._broker.place_option_order(
-                    symbol=candidate.symbol,
-                    right=leg.right,
-                    expiry=leg.expiry,
-                    strike=leg.strike,
-                    qty=max(int(contracts * leg.quantity), 1),
-                    side=close_side,
-                    order_type="limit" if close_price > 0 else "market",
-                    limit_price=close_price if close_price > 0 else None,
-                    position_intent="buy_to_close" if close_side == "buy" else "sell_to_close",
-                )
-                logger.warning(
-                    "[index_reaction] Corridor rollback %s %s %.0f qty=%s",
-                    candidate.symbol,
-                    leg.right,
-                    leg.strike,
-                    max(int(contracts * leg.quantity), 1),
-                )
-            except Exception as exc:
-                logger.error(
-                    "[index_reaction] Corridor rollback failed %s %s %.0f: %s",
-                    candidate.symbol,
-                    leg.right,
-                    leg.strike,
-                    exc,
-                )
+            option_symbol = self._corridor_option_symbol(
+                symbol=candidate.symbol,
+                right=leg.right,
+                expiry=leg.expiry,
+                strike=leg.strike,
+            )
+            quantity = max(int(contracts * leg.quantity), 1)
+            attempts_remaining = 2
+            while attempts_remaining > 0:
+                try:
+                    await self._broker.place_option_order(
+                        symbol=candidate.symbol,
+                        right=leg.right,
+                        expiry=leg.expiry,
+                        strike=leg.strike,
+                        qty=quantity,
+                        side=close_side,
+                        order_type="market",
+                        limit_price=None,
+                        position_intent="buy_to_close" if close_side == "buy" else "sell_to_close",
+                    )
+                    logger.warning(
+                        "[index_reaction] Corridor rollback %s %s %.0f qty=%s",
+                        candidate.symbol,
+                        leg.right,
+                        leg.strike,
+                        quantity,
+                    )
+                    break
+                except httpx.HTTPStatusError as http_exc:
+                    attempts_remaining -= 1
+                    if (
+                        http_exc.response.status_code == 422
+                        and "position intent" in http_exc.response.text.lower()
+                        and attempts_remaining > 0
+                    ):
+                        logger.warning(
+                            "[index_reaction] Corridor rollback waiting %s %s %.0f qty=%s "
+                            "for broker settlement before retry",
+                            candidate.symbol,
+                            leg.right,
+                            leg.strike,
+                            quantity,
+                        )
+                        if await self._wait_for_corridor_leg_closeable(option_symbol):
+                            continue
+                    logger.error(
+                        "[index_reaction] Corridor rollback failed %s %s %.0f: %s",
+                        candidate.symbol,
+                        leg.right,
+                        leg.strike,
+                        http_exc,
+                    )
+                    break
+                except Exception as exc:
+                    logger.error(
+                        "[index_reaction] Corridor rollback failed %s %s %.0f: %s",
+                        candidate.symbol,
+                        leg.right,
+                        leg.strike,
+                        exc,
+                    )
+                    break
 
     async def _place_corridor_legs(
         self,
@@ -515,6 +586,10 @@ class IndexReactionRuntime:
         total_credit = 0.0
         placed_legs: list[Any] = []
         placed_leg_records: list[dict] = []
+        # Longs are placed before shorts so Alpaca recognises a defined-risk
+        # spread before seeing the short leg — otherwise the broker requires
+        # full cash-secured-put margin (notional >> account equity).
+        # Rollback uses market orders, so any orphaned long is closed instantly.
         leg_priority = {
             "long_put": 0,
             "long_call": 1,
@@ -742,16 +817,18 @@ class IndexReactionRuntime:
 
         filled_credit, placed_leg_records = place_result
         try:
-            # Save legs BEFORE marking position open so the monitoring loop never
-            # sees an open position with empty legs (which triggers qty=1 closes).
-            await zero_dte_persistence.save_position_legs(
-                trade_id=candidate.trade_id,
-                legs=placed_leg_records,
-            )
+            # Save position first (satisfies FK), then legs immediately after.
+            # Both writes are in the same try block so a failure in either is
+            # caught and logged.  The monitoring loop runs on a ~2-minute cycle,
+            # so the sub-millisecond gap between the two awaits is not a race.
             await zero_dte_persistence.save_position_open(
                 candidate=candidate,
                 filled_credit=filled_credit,
                 opened_at=now_utc,
+            )
+            await zero_dte_persistence.save_position_legs(
+                trade_id=candidate.trade_id,
+                legs=placed_leg_records,
             )
         except Exception as exc:
             logger.warning(
@@ -817,6 +894,72 @@ class IndexReactionRuntime:
             for leg in legs
             if str(leg.get("option_symbol") or "").strip()
         }
+
+    def _corridor_option_symbol(
+        self,
+        *,
+        symbol: str,
+        right: str,
+        expiry: date,
+        strike: float,
+    ) -> str:
+        normalized_right = str(right or "").strip().upper()
+        if normalized_right == "CALL":
+            normalized_right = "C"
+        elif normalized_right == "PUT":
+            normalized_right = "P"
+        return (
+            f"{symbol}{expiry.strftime('%y%m%d')}"
+            f"{normalized_right}{int(float(strike) * 1000):08d}"
+        ).upper()
+
+    async def _corridor_leg_broker_state(self, option_symbol: str) -> tuple[bool, bool]:
+        has_position = False
+        get_positions = getattr(self._broker, "get_positions", None)
+        if callable(get_positions):
+            try:
+                positions = await get_positions()
+            except Exception:
+                positions = []
+            for broker_position in positions if isinstance(positions, list) else []:
+                broker_symbol = str(getattr(broker_position, "symbol", "") or "").strip().upper()
+                if (
+                    broker_symbol == option_symbol
+                    and int(getattr(broker_position, "qty", 0) or 0) != 0
+                ):
+                    has_position = True
+                    break
+
+        has_open_order = False
+        get_orders = getattr(self._broker, "get_orders", None)
+        if callable(get_orders):
+            try:
+                orders = await get_orders(status="open")
+            except Exception:
+                orders = []
+            for order in orders if isinstance(orders, list) else []:
+                broker_symbol = str(getattr(order, "symbol", "") or "").strip().upper()
+                if broker_symbol == option_symbol:
+                    has_open_order = True
+                    break
+
+        return has_position, has_open_order
+
+    async def _wait_for_corridor_leg_closeable(self, option_symbol: str) -> bool:
+        quiet_polls = 0
+        for poll_index in range(CORRIDOR_ROLLBACK_RETRY_POLLS):
+            has_position, has_open_order = await self._corridor_leg_broker_state(option_symbol)
+            if has_position:
+                return True
+            if not has_open_order:
+                quiet_polls += 1
+                if quiet_polls >= 2:
+                    return False
+            else:
+                quiet_polls = 0
+            if poll_index < CORRIDOR_ROLLBACK_RETRY_POLLS - 1:
+                await asyncio.sleep(CORRIDOR_ROLLBACK_RETRY_DELAY_SECONDS)
+        return False
 
     async def _candidate_has_open_broker_orders(self, candidate_data: dict[str, Any]) -> bool:
         get_orders = getattr(self._broker, "get_orders", None)
@@ -1230,6 +1373,18 @@ class IndexReactionRuntime:
                 symbol,
                 policy.execution_symbol,
                 reasons,
+            )
+            self._last_corridor_plan_by_symbol.pop(symbol, None)
+            self._last_corridor_candidate_by_symbol.pop(symbol, None)
+            return
+
+        block_reason = self._corridor_pretrade_block_reason(positioning=positioning, plan=plan)
+        if block_reason:
+            logger.info(
+                "[index_reaction] Iron corridor skipped %s exec=%s reasons=%s",
+                symbol,
+                policy.execution_symbol,
+                [*reasons, block_reason],
             )
             self._last_corridor_plan_by_symbol.pop(symbol, None)
             self._last_corridor_candidate_by_symbol.pop(symbol, None)
@@ -2528,6 +2683,19 @@ class IndexReactionRuntime:
                 now_utc=now_utc,
             )
             bars = await self._fetch_recent_bars(symbol, now_utc)
+            session_regime = classify_range_trend_regime(
+                bars=bars,
+                current_price=float(snapshot.last),
+                lookback_bars=self.config.range_trend_lookback_bars,
+                touch_tolerance_pct=self.config.range_trend_touch_tolerance_pct,
+                ma_period=self.config.range_trend_ma_period,
+                ma_slope_lookback_bars=self.config.range_trend_ma_slope_lookback_bars,
+                ma_slope_threshold=self.config.range_trend_ma_slope_threshold,
+                atr_period=self.config.range_trend_atr_period,
+                atr_avg_bars=self.config.range_trend_atr_avg_bars,
+                atr_compression_threshold=self.config.range_trend_atr_compression_threshold,
+                breakout_threshold_pct=self.config.range_trend_breakout_threshold_pct,
+            )
             gamma = await self._gamma_provider.get_snapshot(
                 symbol=symbol,
                 price=float(snapshot.last),
@@ -2547,36 +2715,71 @@ class IndexReactionRuntime:
                     gamma=gamma,
                 )
                 continue
-            await self._preview_iron_corridor_candidate(
-                symbol=symbol,
-                price=float(snapshot.last),
-                positioning=positioning,
-                gamma=gamma,
-                now_utc=now_utc,
-            )
-            corridor_candidate = self._last_corridor_candidate_by_symbol.get(symbol)
-            corridor_plan = self._last_corridor_plan_by_symbol.get(symbol)
             corridor_policy = self._corridor_policy_for_symbol(symbol)
-            if corridor_candidate is not None and corridor_plan is not None:
-                await self._execute_iron_corridor_candidate(
-                    source_symbol=symbol,
-                    candidate=corridor_candidate,
-                    plan=corridor_plan,
-                    gamma=gamma,
-                    price=float(snapshot.last),
-                    now_utc=now_utc,
-                    dry_run=dry_run,
-                )
-                continue
-            # Gap 1+3: if this symbol has a corridor policy but no viable candidate was
-            # built (chain failure, credit floor miss, gamma not trend, etc.), do NOT fall
-            # through to the single-leg directional trigger.  Corridor symbols are intended
-            # as non-directional trades; a single-leg bet in range/pin gamma is exactly the
-            # regime mismatch we are trying to avoid.
             if corridor_policy is not None:
+                if session_regime.regime == "transition":
+                    self._log_no_trade_reasons(
+                        symbol=symbol,
+                        reasons=[
+                            *gamma_reasons,
+                            *_range_trend_regime_reason_codes(
+                                session_regime,
+                                block_reason="transition_no_trade",
+                            ),
+                        ],
+                        price=float(snapshot.last),
+                        positioning=positioning,
+                        gamma=gamma,
+                    )
+                    continue
+                if session_regime.regime == "range":
+                    await self._preview_iron_corridor_candidate(
+                        symbol=symbol,
+                        price=float(snapshot.last),
+                        positioning=positioning,
+                        gamma=gamma,
+                        now_utc=now_utc,
+                    )
+                    corridor_candidate = self._last_corridor_candidate_by_symbol.get(symbol)
+                    corridor_plan = self._last_corridor_plan_by_symbol.get(symbol)
+                    if corridor_candidate is not None and corridor_plan is not None:
+                        await self._execute_iron_corridor_candidate(
+                            source_symbol=symbol,
+                            candidate=corridor_candidate,
+                            plan=corridor_plan,
+                            gamma=gamma,
+                            price=float(snapshot.last),
+                            now_utc=now_utc,
+                            dry_run=dry_run,
+                        )
+                        continue
+                    self._log_no_trade_reasons(
+                        symbol=symbol,
+                        reasons=[
+                            *gamma_reasons,
+                            *_range_trend_regime_reason_codes(session_regime),
+                            "corridor_no_candidate",
+                        ],
+                        price=float(snapshot.last),
+                        positioning=positioning,
+                        gamma=gamma,
+                    )
+                    continue
+            if session_regime.regime != "trend":
+                block_reason = (
+                    "transition_no_trade"
+                    if session_regime.regime == "transition"
+                    else "range_blocks_momentum"
+                )
                 self._log_no_trade_reasons(
                     symbol=symbol,
-                    reasons=[*gamma_reasons, "corridor_no_candidate"],
+                    reasons=[
+                        *gamma_reasons,
+                        *_range_trend_regime_reason_codes(
+                            session_regime,
+                            block_reason=block_reason,
+                        ),
+                    ],
                     price=float(snapshot.last),
                     positioning=positioning,
                     gamma=gamma,
@@ -2592,7 +2795,12 @@ class IndexReactionRuntime:
             if decision is None:
                 self._log_no_trade_reasons(
                     symbol=symbol,
-                    reasons=[*gamma_reasons, *trigger_reasons] or ["no_trigger"],
+                    reasons=[
+                        *gamma_reasons,
+                        *_range_trend_regime_reason_codes(session_regime),
+                        *trigger_reasons,
+                    ]
+                    or ["no_trigger"],
                     price=float(snapshot.last),
                     positioning=positioning,
                     gamma=gamma,
@@ -2616,7 +2824,12 @@ class IndexReactionRuntime:
             if flow_target is None and not _is_price_action_fallback:
                 self._log_no_trade_reasons(
                     symbol=symbol,
-                    reasons=[*gamma_reasons, *flow_reasons] or ["uw_trade_support_missing"],
+                    reasons=[
+                        *gamma_reasons,
+                        *_range_trend_regime_reason_codes(session_regime),
+                        *flow_reasons,
+                    ]
+                    or ["uw_trade_support_missing"],
                     price=float(snapshot.last),
                     positioning=positioning,
                     gamma=gamma,

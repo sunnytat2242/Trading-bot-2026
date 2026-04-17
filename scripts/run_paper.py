@@ -17,6 +17,7 @@ Startup sequence:
 """
 
 import asyncio
+import json
 import logging
 import os
 import signal
@@ -57,6 +58,7 @@ from engine.scan_cycle import ScanCycleDependencies
 from engine.scan_cycle import run_full_scan_cycle as run_canonical_scan_cycle
 from engines.options import options_orchestrator
 from engines.options.exits import ExitRules, ExitStrategy
+from engines.options.models import INDEX_ETF_TICKERS
 from engines.options.scanning import (
     infer_option_setup_type,
     resolve_setup_preferred_dte_window,
@@ -81,6 +83,9 @@ logger = logging.getLogger(__name__)
 
 ET = ZoneInfo("US/Eastern")
 
+_BREAKOUT_FAILURE_BUFFER_PCT = 0.003
+_BREAKOUT_FAILURE_CONFIRM_BARS = 2
+
 # Track shutdown state to prevent double-shutdown
 _shutdown_called = False
 
@@ -98,7 +103,7 @@ _EARNINGS_CACHE_TTL = timedelta(hours=4)
 
 # Current monitor sleep interval in seconds — updated each loop based on open DTEs.
 _current_monitor_interval: int = 60
-_logged_db_only_open_trade_ids: set[int] = set()
+_logged_unmanaged_open_trade_ids: set[int] = set()
 
 
 async def _ensure_db_ready(context: str) -> bool:
@@ -114,30 +119,53 @@ async def _ensure_db_ready(context: str) -> bool:
     return True
 
 
-def _collect_db_only_open_trade_ids(
+def _collect_unmanaged_open_trade_ids(
     reconciliation_items: list,
     *,
     source: str,
 ) -> set[int]:
-    """Collect DB-only open trade ids so runtime logic can avoid managing ghost positions."""
+    """Collect risky open-trade ids that runtime logic should not auto-manage."""
     trade_ids: set[int] = set()
 
     for item in reconciliation_items:
-        if getattr(item, "issue_type", None) != "db_only_open_trade":
-            continue
+        issue_type = getattr(item, "issue_type", None)
         trade_id = getattr(item, "db_trade_id", None)
         if trade_id is None:
             continue
         trade_id = int(trade_id)
-        if trade_id not in _logged_db_only_open_trade_ids:
-            identity = getattr(item, "identity", None)
+        identity = getattr(item, "identity", None)
+
+        message: str | None = None
+        if issue_type == "db_only_open_trade":
+            message = (
+                "[reconcile] Ignoring db-only open trade for live management: "
+                "trade_id=%s label=%s source=%s"
+            )
+        elif issue_type == "quantity_mismatch":
+            broker_qty = getattr(item, "broker_qty", None)
+            db_qty = getattr(item, "db_qty", None)
+            if (
+                broker_qty is not None
+                and db_qty is not None
+                and int(broker_qty) != 0
+                and int(db_qty) != 0
+                and ((int(broker_qty) > 0) != (int(db_qty) > 0))
+            ):
+                message = (
+                    "[reconcile] Ignoring sign-mismatched open trade for live management: "
+                    "trade_id=%s label=%s source=%s"
+                )
+
+        if message is None:
+            continue
+        if trade_id not in _logged_unmanaged_open_trade_ids:
             logger.warning(
-                "[reconcile] Ignoring db-only open trade for live management: trade_id=%s label=%s source=%s",
+                message,
                 trade_id,
                 identity.label() if identity is not None else f"trade_id={trade_id}",
                 source,
             )
-            _logged_db_only_open_trade_ids.add(trade_id)
+            _logged_unmanaged_open_trade_ids.add(trade_id)
         trade_ids.add(trade_id)
     return trade_ids
 
@@ -161,19 +189,24 @@ def _get_monitor_interval(open_trades: list) -> int:
     return 60
 
 
-def _detect_underlying_trend_reversal(*, option_type: OptionType, bars: list) -> bool:
+def _detect_underlying_trend_reversal(
+    *, option_type: OptionType, bars: list, ticker: str = ""
+) -> bool:
     """
     Exit if the stock trend reverses against the open option thesis.
 
     Evaluated every 60s using only fully closed 15-minute bars.
-    Trend reversal requires 2 consecutive closed bars against the thesis:
-    - CALL:
-      - close < EMA20
-      - EMA8 < EMA20
-    - PUT:
-      - close > EMA20
-      - EMA8 > EMA20
+    Trend reversal requires N consecutive closed bars against the thesis:
+    - CALL: close < EMA20 AND EMA8 < EMA20
+    - PUT:  close > EMA20 AND EMA8 > EMA20
+
+    N=2 (30 min) for stocks.
+    N=4 (1 hour) for index ETFs (SPY/QQQ/IWM/DIA/VTI/VOO) — a single
+    bounce hour on a volatile day is noise, not a genuine trend reversal.
     """
+    # Index ETFs need more confirmation to avoid exiting on intraday bounces
+    consecutive_bars_required = 4 if ticker.upper() in INDEX_ETF_TICKERS else 2
+
     if len(bars) < 20:
         return False
 
@@ -205,11 +238,93 @@ def _detect_underlying_trend_reversal(*, option_type: OptionType, bars: list) ->
 
     ema8 = _ema(closes, 8)
     ema20 = _ema(closes, 20)
-    last_two = list(zip(closes[-2:], ema8[-2:], ema20[-2:], strict=False))
+    last_n = list(
+        zip(
+            closes[-consecutive_bars_required:],
+            ema8[-consecutive_bars_required:],
+            ema20[-consecutive_bars_required:],
+            strict=False,
+        )
+    )
 
     if option_type == OptionType.CALL:
-        return all(close < e20 and e8 < e20 for close, e8, e20 in last_two)
-    return all(close > e20 and e8 > e20 for close, e8, e20 in last_two)
+        return all(close < e20 and e8 < e20 for close, e8, e20 in last_n)
+    return all(close > e20 and e8 > e20 for close, e8, e20 in last_n)
+
+
+def _trade_fingerprint_dict(trade_row) -> dict:
+    raw = _row_value(trade_row, "fingerprint", {})
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+        except Exception:
+            return {}
+        return parsed if isinstance(parsed, dict) else {}
+    return {}
+
+
+def _detect_thesis_failure(
+    *,
+    trade_row,
+    option_type: OptionType,
+    current_underlying: float,
+    recent_bars: list,
+) -> str | None:
+    fingerprint = _trade_fingerprint_dict(trade_row)
+    prior_level = float(fingerprint.get("prior_level") or 0.0)
+    if prior_level <= 0:
+        return None
+
+    entry_lane = str(fingerprint.get("entry_lane") or "").strip().lower()
+    setup_type = str(fingerprint.get("setup_type") or "").strip().lower()
+    first_bar_exception_used = bool(fingerprint.get("first_bar_exception_used"))
+
+    closes = [
+        float(getattr(bar, "close", 0.0) or 0.0)
+        for bar in recent_bars
+        if getattr(bar, "close", None) is not None
+    ]
+    if option_type == OptionType.CALL:
+        is_breakout_setup = entry_lane in {
+            "fresh_breakout",
+            "call_continuation",
+        } or setup_type in {"impulse", "continuation", "breakout"}
+        if not is_breakout_setup:
+            return None
+
+        failure_level = prior_level * (1.0 - _BREAKOUT_FAILURE_BUFFER_PCT)
+        confirmed_failure = len(closes) >= _BREAKOUT_FAILURE_CONFIRM_BARS and all(
+            close < failure_level for close in closes[-_BREAKOUT_FAILURE_CONFIRM_BARS:]
+        )
+        if first_bar_exception_used:
+            if current_underlying < failure_level or confirmed_failure:
+                return "thesis_failed_breakout"
+            return None
+        if confirmed_failure:
+            return "thesis_failed_breakout"
+        return None
+
+    is_breakdown_setup = entry_lane in {
+        "fresh_breakdown",
+        "put_continuation",
+        "grinding_put_continuation",
+    } or setup_type in {"breakdown_continuation", "continuation", "breakdown"}
+    if not is_breakdown_setup:
+        return None
+
+    failure_level = prior_level * (1.0 + _BREAKOUT_FAILURE_BUFFER_PCT)
+    confirmed_failure = len(closes) >= _BREAKOUT_FAILURE_CONFIRM_BARS and all(
+        close > failure_level for close in closes[-_BREAKOUT_FAILURE_CONFIRM_BARS:]
+    )
+    if first_bar_exception_used:
+        if current_underlying > failure_level or confirmed_failure:
+            return "thesis_failed_breakdown"
+        return None
+    if confirmed_failure:
+        return "thesis_failed_breakdown"
+    return None
 
 
 async def _close_all_open_positions(reason: str) -> None:
@@ -228,7 +343,7 @@ async def _close_all_open_positions(reason: str) -> None:
             return
         open_trades = await db.fetch(
             """
-            SELECT t.trade_id, i.ticker, t.contracts
+            SELECT t.trade_id, i.ticker, t.contracts, t.option_type, t.strike, t.expiry, t.direction
             FROM trades t
             JOIN instruments i ON t.instrument_id = i.instrument_id
             WHERE t.status = 'open'
@@ -285,15 +400,25 @@ async def _close_all_open_positions(reason: str) -> None:
 
 
 async def _on_kill_switch_triggered(event_data: dict) -> None:
-    """Event handler — runs when kill switch fires. Closes all open positions."""
+    """Event handler — runs when kill switch fires."""
     pnl = event_data.get("pnl", 0.0)
     cap = event_data.get("cap", 0.0)
-    logger.warning(
-        "[kill_switch] Event received — closing all open positions (pnl=%.2f cap=%.2f)",
-        pnl,
-        cap,
-    )
-    await _close_all_open_positions(reason="kill_switch")
+    on_trigger = settings.risk.kill_switch_on_trigger
+    if on_trigger == "block_and_close":
+        logger.warning(
+            "[kill_switch] Event received — closing all open positions (pnl=%.2f cap=%.2f)",
+            pnl,
+            cap,
+        )
+        await _close_all_open_positions(reason="kill_switch")
+    else:
+        logger.warning(
+            "[kill_switch] Event received — blocking new entries only, "
+            "letting existing stops run (pnl=%.2f cap=%.2f on_trigger=%s)",
+            pnl,
+            cap,
+            on_trigger,
+        )
 
 
 async def _exit_trade(trade_id: int, contracts: int, reason: str, is_partial: bool = False) -> bool:
@@ -673,8 +798,8 @@ async def _run_startup_reconciliation() -> dict:
     report = await startup_reconciliation_service.reconcile_startup_positions(live_positions)
 
     summary = report.summary()
-    summary["db_only_unmanaged_count"] = len(
-        _collect_db_only_open_trade_ids(
+    summary["unmanaged_count"] = len(
+        _collect_unmanaged_open_trade_ids(
             report.items,
             source="startup_reconciliation",
         )
@@ -688,7 +813,7 @@ async def _run_startup_reconciliation() -> dict:
         summary["qty_mismatch_count"],
         summary["repair_actions_count"],
         summary["unsupported_count"],
-        summary["db_only_unmanaged_count"],
+        summary["unmanaged_count"],
     )
 
     for item in report.items:
@@ -771,18 +896,18 @@ async def _monitor_open_option_positions() -> None:
         runtime_report = await startup_reconciliation_service.reconcile_runtime_positions(
             broker_positions
         )
-        logged_db_only_before = len(_logged_db_only_open_trade_ids)
-        ignored_db_only_trade_ids = _collect_db_only_open_trade_ids(
+        logged_unmanaged_before = len(_logged_unmanaged_open_trade_ids)
+        ignored_unmanaged_trade_ids = _collect_unmanaged_open_trade_ids(
             runtime_report.items,
             source="runtime_reconciliation",
         )
-        new_db_only_warnings = len(_logged_db_only_open_trade_ids) - logged_db_only_before
+        new_unmanaged_warnings = len(_logged_unmanaged_open_trade_ids) - logged_unmanaged_before
         non_db_only_items = [
             item
             for item in runtime_report.items
-            if getattr(item, "issue_type", None) != "db_only_open_trade"
+            if getattr(item, "issue_type", None) not in {"db_only_open_trade", "quantity_mismatch"}
         ]
-        if non_db_only_items or runtime_report.repair_actions_count or new_db_only_warnings > 0:
+        if non_db_only_items or runtime_report.repair_actions_count or new_unmanaged_warnings > 0:
             summary = runtime_report.summary()
             logger.warning(
                 "[monitor] Runtime reconciliation: matched=%s broker_only=%s db_only=%s "
@@ -793,14 +918,14 @@ async def _monitor_open_option_positions() -> None:
                 summary["qty_mismatch_count"],
                 summary["repair_actions_count"],
                 summary["unsupported_count"],
-                len(ignored_db_only_trade_ids),
+                len(ignored_unmanaged_trade_ids),
             )
         broker_position_map = _build_broker_position_map(broker_positions)
 
         open_trades = await db.fetch(
             """
             SELECT t.trade_id, i.ticker, t.direction, t.contracts, t.entry_price, t.option_type,
-                   t.strike, t.expiry, t.entry_time, t.is_reversal_trade,
+                   t.strike, t.expiry, t.entry_time, t.is_reversal_trade, t.fingerprint,
                    COALESCE((
                        SELECT SUM(tl.contracts)
                        FROM trade_legs tl
@@ -833,7 +958,7 @@ async def _monitor_open_option_positions() -> None:
         managed_open_trades = [
             trade_row
             for trade_row in option_trades
-            if trade_row["trade_id"] not in ignored_db_only_trade_ids
+            if trade_row["trade_id"] not in ignored_unmanaged_trade_ids
         ]
         if not managed_open_trades:
             _prune_monitor_state(set())
@@ -970,6 +1095,13 @@ async def _monitor_open_option_positions() -> None:
                 trend_reversal = _detect_underlying_trend_reversal(
                     option_type=option_type,
                     bars=recent_bars,
+                    ticker=ticker,
+                )
+                thesis_failure_reason = _detect_thesis_failure(
+                    trade_row=trade_row,
+                    option_type=option_type,
+                    current_underlying=current_underlying,
+                    recent_bars=recent_bars,
                 )
                 position_view = options_orchestrator.monitoring.build_snapshot(
                     trade_id=trade_id,
@@ -987,6 +1119,7 @@ async def _monitor_open_option_positions() -> None:
                     trend_reversal=trend_reversal,
                     is_reversal_trade=bool(trade_row["is_reversal_trade"]),
                     entry_time=trade_row["entry_time"],
+                    thesis_failure_reason=thesis_failure_reason,
                 )
                 exit_decision = _exit_strategy.decide(position_view)
                 if exit_decision.action == "exit":

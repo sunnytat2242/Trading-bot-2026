@@ -742,9 +742,14 @@ def _order_from_alpaca(raw: dict) -> BrokerOrder:
 
 
 def _position_from_alpaca(raw: dict) -> BrokerPosition:
-    qty = int(float(raw.get("qty", 0)))
-    # Alpaca: qty is always positive; side indicates direction
-    if raw.get("side", "long") == "short":
+    qty = int(float(raw.get("qty", 0) or 0))
+    # Alpaca can represent short options in two different ways depending on the
+    # endpoint/account state:
+    # - qty already signed negative with side="short"
+    # - qty positive with side="short"
+    # Preserve an already-signed quantity and only derive the sign from side
+    # when Alpaca gave us a positive absolute quantity.
+    if qty > 0 and raw.get("side", "long") == "short":
         qty = -qty
 
     return BrokerPosition(

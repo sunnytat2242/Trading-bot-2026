@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import date, datetime
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,3 +94,41 @@ class IndexEntryDecision:
     snapshot_state: str
     gamma_regime: str
     confidence: float
+
+
+@dataclass(frozen=True, slots=True)
+class IndexRangeEstimate:
+    symbol: str
+    as_of: datetime
+    price: float
+    lower_bound: float
+    upper_bound: float
+    midpoint: float
+    downside_buffer: float
+    upside_buffer: float
+    directional_bias: str
+    confidence: float
+    support_reference: float | None = None
+    resistance_reference: float | None = None
+    gamma_regime: str = "unavailable"
+    reasons: tuple[str, ...] = field(default_factory=tuple)
+
+
+@dataclass(frozen=True, slots=True)
+class IndexIronCorridorPlan:
+    underlying_symbol: str
+    execution_symbol: str
+    as_of: datetime
+    expiry: date
+    price: float
+    lower_bound: float
+    upper_bound: float
+    midpoint: float
+    directional_bias: str
+    confidence: float
+    wing_width_points: float
+    target_credit_floor: float
+    support_reference: float | None = None
+    resistance_reference: float | None = None
+    gamma_regime: str = "unavailable"
+    reasons: tuple[str, ...] = field(default_factory=tuple)

@@ -188,6 +188,55 @@ def _sort_grouped_stats(groups: dict[str, dict[str, Any]]) -> dict[str, dict[str
     return dict(ordered_items)
 
 
+def _resolve_freshness_path(row: dict[str, Any]) -> str:
+    fingerprint = _coerce_dict(row.get("fingerprint"))
+    flow_override_used = str(fingerprint.get("flow_primary_override_used") or "").strip().lower()
+
+    if bool(fingerprint.get("core_intraday_structure_override_used")):
+        return "core_intraday_structure_override"
+    if flow_override_used == "minervini+freshness":
+        return "stacked_flow_freshness_override"
+    if flow_override_used == "freshness":
+        return "flow_freshness_override"
+    if bool(fingerprint.get("recovery_breakout_confirmed")):
+        return "recovery_breakout"
+    if bool(fingerprint.get("macro_momentum_continuation_exception_used")):
+        return "macro_momentum_continuation"
+    return "ordinary_freshness_pass"
+
+
+def summarize_freshness_path_performance(
+    closed_option_trades: list[dict[str, Any]],
+) -> dict[str, Any]:
+    if not closed_option_trades:
+        return {
+            "trade_count": 0,
+            "by_freshness_path": {},
+            "override_vs_ordinary": {},
+        }
+
+    by_path: defaultdict[str, list[dict[str, Any]]] = defaultdict(list)
+    override_vs_ordinary: defaultdict[str, list[dict[str, Any]]] = defaultdict(list)
+
+    for row in closed_option_trades:
+        path = _resolve_freshness_path(row)
+        enriched_row = dict(row)
+        enriched_row["freshness_path"] = path
+        by_path[path].append(enriched_row)
+        bucket = "ordinary_freshness_pass" if path == "ordinary_freshness_pass" else "override_path"
+        override_vs_ordinary[bucket].append(enriched_row)
+
+    return {
+        "trade_count": len(closed_option_trades),
+        "by_freshness_path": _sort_grouped_stats(
+            {path: _trade_stats(rows) for path, rows in by_path.items()}
+        ),
+        "override_vs_ordinary": _sort_grouped_stats(
+            {bucket: _trade_stats(rows) for bucket, rows in override_vs_ordinary.items()}
+        ),
+    }
+
+
 def summarize_option_profitability(closed_option_trades: list[dict[str, Any]]) -> dict[str, Any]:
     if not closed_option_trades:
         return {

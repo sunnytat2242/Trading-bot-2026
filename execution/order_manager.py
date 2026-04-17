@@ -18,6 +18,7 @@ from datetime import UTC, date, datetime
 from types import SimpleNamespace
 from zlib import crc32
 
+import httpx
 from ib_insync import LimitOrder, MarketOrder, Option, Trade
 
 from config.settings import settings
@@ -258,6 +259,9 @@ class OrderManager:
             "earnings_proximity",
             "forced_risk",
             "risk_reduction",
+            "thesis_failed",
+            "tape_conflict",
+            "trend_reversal",
         )
         profit_markers = (
             "take_profit",
@@ -1699,17 +1703,53 @@ class OrderManager:
                     )
                     final_reference_price = float(current_quote.mid)
 
-                broker_order = await execution_broker.place_option_order(
-                    symbol=ticker,
-                    right=right,
-                    expiry=expiry_date,
-                    strike=strike,
-                    qty=contracts,
-                    side=side,
-                    order_type=plan.order_type,
-                    limit_price=limit_price,
-                    position_intent=position_intent,
-                )
+                try:
+                    broker_order = await execution_broker.place_option_order(
+                        symbol=ticker,
+                        right=right,
+                        expiry=expiry_date,
+                        strike=strike,
+                        qty=contracts,
+                        side=side,
+                        order_type=plan.order_type,
+                        limit_price=limit_price,
+                        position_intent=position_intent,
+                    )
+                except httpx.HTTPStatusError as http_err:
+                    if http_err.response.status_code == 422 and side in ("sell", "buy_to_close"):
+                        # 422 on a close order means Alpaca doesn't have this position
+                        # (expired, already settled, or paper-trading quirk).
+                        # Mark the trade closed at current mid so it doesn't loop forever.
+                        phantom_price = (
+                            current_mid if current_mid > 0 else float(row["entry_price"] or 0.0)
+                        )
+                        logger.warning(
+                            "422 on close order — phantom position: trade_id=%s %s %s $%s exp=%s "
+                            "Closing DB record at price=%.2f (broker has no position).",
+                            trade_id,
+                            ticker,
+                            right,
+                            strike,
+                            expiry_date,
+                            phantom_price,
+                        )
+                        if not is_partial:
+                            await self._record_trade_exit(
+                                trade_id, phantom_price, contracts, reason
+                            )
+                        return OrderResult(
+                            success=True,
+                            trade_id=trade_id,
+                            fill_price=phantom_price,
+                            contracts=contracts,
+                            slippage=0.0,
+                            action_taken="phantom_close",
+                            reason=f"422_phantom_position:{reason}",
+                            broker_order_id=None,
+                            requested_qty=contracts,
+                            filled_qty=contracts,
+                        )
+                    raise
                 order_id = broker_order.order_id
                 order_ids.append(order_id)
                 path_steps.append(plan.path_label)

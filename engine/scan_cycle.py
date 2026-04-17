@@ -148,14 +148,23 @@ def _should_use_dealer_tape_flow() -> bool:
     return bool(settings.unusual_whales.enabled) and bool(settings.unusual_whales.api_key)
 
 
-def _resolve_dealer_tape_discovery_tickers() -> list[str]:
+def _resolve_dealer_tape_discovery_tickers(
+    *,
+    flow_rows_by_ticker: dict[str, list[dict]] | None = None,
+) -> list[str]:
     if not _should_use_dealer_tape_flow():
         return []
-    return [
+    configured_tickers = [
         str(ticker or "").strip().upper()
         for ticker in settings.dealer_tape_flow.tickers
         if str(ticker or "").strip()
     ]
+    alert_tickers = [
+        str(ticker or "").strip().upper()
+        for ticker, rows in (flow_rows_by_ticker or {}).items()
+        if str(ticker or "").strip() and rows
+    ]
+    return list(dict.fromkeys(configured_tickers + alert_tickers))
 
 
 def _should_load_uw_flow_context() -> bool:
@@ -334,6 +343,105 @@ def _has_recovery_probe_continuation(*, option_type: OptionType, freshness_meta:
         live_break_distance >= cfg.call_continuation_break_distance_min
         and intraday_chg >= cfg.call_continuation_intraday_follow_through_min
         and volume_ratio >= cfg.call_continuation_volume_ratio_min
+    )
+
+
+def _resolve_macro_momentum_freshness_override(
+    *,
+    ticker: str,
+    option_type: OptionType,
+    bars: list[Bar],
+    snap_last: float,
+    intraday_chg: float,
+    volume_ratio: float,
+    near_miss_context: dict[str, float | str | bool | None],
+) -> tuple[bool, str, dict[str, float | bool | str | None]]:
+    """Allow accepted macro-momentum theses to count as a freshness catalyst.
+
+    This keeps macro momentum inside the shared freshness gate instead of
+    inventing a separate post-thesis lane. We only activate it for candidates
+    that already came through the macro-momentum thesis path.
+    """
+
+    if str(near_miss_context.get("thesis_source") or "") != "macro_momentum":
+        return False, "", {}
+
+    cfg = settings.macro_momentum
+    freshness_cfg = settings.freshness_gate
+    if not cfg.enabled or len(bars) < 20 or snap_last <= 0:
+        return False, "", {}
+
+    baseline_closes = [b.close for b in bars[-20:]]
+    sma20 = sum(baseline_closes) / 20.0 if baseline_closes else 0.0
+    if sma20 <= 0:
+        return False, "", {}
+
+    price_vs_sma20_pct = float(
+        near_miss_context.get("macro_momentum_price_vs_sma20_pct", (snap_last / sma20) - 1.0) or 0.0
+    )
+    setup_type = str(near_miss_context.get("macro_momentum_setup_type") or "continuation")
+
+    if option_type == OptionType.CALL:
+        required_intraday = max(
+            float(cfg.min_intraday_move_pct),
+            float(freshness_cfg.call_continuation_intraday_follow_through_min),
+        )
+        required_volume = max(
+            float(cfg.min_time_adjusted_relative_volume),
+            float(freshness_cfg.call_continuation_volume_ratio_min),
+        )
+        required_price_alignment = max(float(cfg.min_price_vs_sma20_pct), 0.0)
+        if (
+            intraday_chg < required_intraday
+            or volume_ratio < required_volume
+            or price_vs_sma20_pct < required_price_alignment
+        ):
+            return False, "", {}
+        return (
+            True,
+            (
+                f"macro momentum CALL continuation confirmed "
+                f"(intraday={intraday_chg:+.2%}, rv={volume_ratio:.2f}x, "
+                f"price_vs_sma20={price_vs_sma20_pct:+.2%})"
+            ),
+            {
+                "macro_momentum_continuation_exception_used": True,
+                "macro_momentum_freshness_override_used": True,
+                "macro_momentum_setup_type": setup_type,
+                "price_vs_sma20_pct": price_vs_sma20_pct,
+                "entry_lane": "macro_momentum_continuation",
+            },
+        )
+
+    required_intraday = max(
+        float(cfg.min_intraday_move_pct),
+        float(freshness_cfg.first_bar_put_intraday_follow_through_min),
+    )
+    required_volume = max(
+        float(cfg.min_time_adjusted_relative_volume),
+        float(freshness_cfg.put_continuation_volume_ratio_min),
+    )
+    required_price_alignment = max(float(cfg.min_price_vs_sma20_pct), 0.0)
+    if (
+        intraday_chg > -required_intraday
+        or volume_ratio < required_volume
+        or price_vs_sma20_pct > -required_price_alignment
+    ):
+        return False, "", {}
+    return (
+        True,
+        (
+            f"macro momentum PUT continuation confirmed "
+            f"(intraday={intraday_chg:+.2%}, rv={volume_ratio:.2f}x, "
+            f"price_vs_sma20={price_vs_sma20_pct:+.2%})"
+        ),
+        {
+            "macro_momentum_continuation_exception_used": True,
+            "macro_momentum_freshness_override_used": True,
+            "macro_momentum_setup_type": setup_type,
+            "price_vs_sma20_pct": price_vs_sma20_pct,
+            "entry_lane": "macro_momentum_continuation",
+        },
     )
 
 
@@ -527,6 +635,148 @@ def _build_latest_session_bar_metrics(
     }
 
 
+def _count_recent_structure_closes(
+    *,
+    session_bars: list[object],
+    level: float,
+    vwap: float,
+    option_type: OptionType,
+) -> int:
+    count = 0
+    for session_bar in reversed(session_bars):
+        close = _coerce_optional_float(getattr(session_bar, "close", None))
+        if close is None or close <= 0:
+            break
+        if option_type == OptionType.CALL:
+            if close > level and close > vwap:
+                count += 1
+                continue
+        else:
+            if close < level and close < vwap:
+                count += 1
+                continue
+        break
+    return count
+
+
+async def _evaluate_core_intraday_structure_override(
+    *,
+    ticker: str,
+    option_type: OptionType,
+    bars: list[Bar],
+    snap: dict[str, object],
+    now_et: datetime,
+    cache: dict[str, list[object] | None],
+) -> tuple[bool, str, dict[str, float | bool | str | None]]:
+    cfg = settings.freshness_gate
+    meta: dict[str, float | bool | str | None] = {
+        "core_intraday_structure_confirmed": False,
+        "core_intraday_structure_reason": "",
+    }
+    if not cfg.core_intraday_structure_override_enabled:
+        return False, "core intraday structure override disabled", meta
+    if len(bars) < 22:
+        return False, "insufficient daily bars for intraday structure check", meta
+    if not market_clock.is_market_open(now_et):
+        return False, "intraday structure override requires regular-session data", meta
+
+    snap_last = _coerce_optional_float(snap.get("last"))
+    snap_vwap = _coerce_optional_float(snap.get("vwap"))
+    if snap_last is None or snap_last <= 0:
+        return False, "snapshot last unavailable", meta
+
+    lows = [bar.low for bar in bars]
+    highs = [bar.high for bar in bars]
+    prior_low20 = min(lows[-21:-1])
+    prior_high20 = max(highs[-21:-1])
+    level = prior_high20 if option_type == OptionType.CALL else prior_low20
+
+    session_bars = await _load_regular_session_intraday_bars(
+        ticker=ticker,
+        now_et=now_et,
+        cache=cache,
+        lookback_days=2,
+    )
+    if not session_bars:
+        return False, "no regular-session 5m bars available", meta
+
+    resolved_vwap, vwap_source = _resolve_session_vwap(
+        session_bars=session_bars,
+        snap_vwap=snap_vwap,
+    )
+    if resolved_vwap is None or resolved_vwap <= 0:
+        return False, "session vwap unavailable", meta
+
+    latest_metrics = _build_latest_session_bar_metrics(
+        session_bars=session_bars,
+        lookback_bars=max(2, int(cfg.core_intraday_structure_volume_lookback_bars)),
+    )
+    if latest_metrics is None:
+        return False, "not enough recent 5m bars for intraday structure check", meta
+
+    latest_close = float(latest_metrics["latest_close"])
+    latest_open = float(latest_metrics["latest_open"])
+    volume_ratio = float(latest_metrics["volume_ratio"])
+    close_fraction = float(latest_metrics["close_fraction"])
+    consecutive_closes = _count_recent_structure_closes(
+        session_bars=session_bars,
+        level=level,
+        vwap=resolved_vwap,
+        option_type=option_type,
+    )
+
+    if volume_ratio < cfg.core_intraday_structure_volume_ratio_min:
+        return False, "latest 5m bar volume did not confirm structure", meta
+    if consecutive_closes < cfg.core_intraday_structure_min_consecutive_closes:
+        return False, "not enough consecutive 5m closes beyond trigger", meta
+
+    if option_type == OptionType.CALL:
+        if snap_last <= level:
+            return False, "live price has not cleared the breakout trigger", meta
+        if snap_last <= resolved_vwap:
+            return False, "live price is still below VWAP", meta
+        if latest_close <= level:
+            return False, "latest 5m close did not clear breakout trigger", meta
+        if latest_close <= resolved_vwap:
+            return False, "latest 5m close is still below VWAP", meta
+        if close_fraction < cfg.core_intraday_structure_close_fraction_min:
+            return False, "latest 5m breakout bar closed too weak", meta
+        if latest_close < latest_open:
+            return False, "latest 5m breakout bar closed red", meta
+        reason = "5m breakout structure confirmed"
+    else:
+        if snap_last >= level:
+            return False, "live price has not cleared the breakdown trigger", meta
+        if snap_last >= resolved_vwap:
+            return False, "live price is still above VWAP", meta
+        if latest_close >= level:
+            return False, "latest 5m close did not clear breakdown trigger", meta
+        if latest_close >= resolved_vwap:
+            return False, "latest 5m close is still above VWAP", meta
+        if close_fraction > (1.0 - cfg.core_intraday_structure_close_fraction_min):
+            return False, "latest 5m breakdown bar closed too weak", meta
+        if latest_close > latest_open:
+            return False, "latest 5m breakdown bar closed green", meta
+        reason = "5m breakdown structure confirmed"
+
+    meta.update(
+        {
+            "core_intraday_structure_confirmed": True,
+            "core_intraday_structure_override_used": True,
+            "core_intraday_structure_reason": reason,
+            "core_intraday_structure_level": level,
+            "core_intraday_structure_vwap": resolved_vwap,
+            "core_intraday_structure_vwap_source": vwap_source,
+            "core_intraday_structure_bar_close": latest_close,
+            "core_intraday_structure_bar_volume_ratio": volume_ratio,
+            "core_intraday_structure_bar_close_fraction": close_fraction,
+            "core_intraday_structure_consecutive_closes": consecutive_closes,
+            "entry_lane": "intraday_structure_continuation",
+        }
+    )
+    return True, reason, meta
+
+
 async def _resolve_dealer_gamma_context(
     *,
     ticker: str,
@@ -641,11 +891,12 @@ async def _evaluate_dealer_tape_flow_thesis(
             "primary_reason": "market_not_open",
             "reason": "dealer tape requires live regular-session evaluation",
         }
-    if cfg.tickers and ticker not in cfg.tickers:
+    has_fresh_flow_rows = bool(flow_rows)
+    if cfg.tickers and ticker not in cfg.tickers and not has_fresh_flow_rows:
         return {
             "matched": False,
             "primary_reason": "ticker_not_enabled",
-            "reason": f"{ticker} not in dealer_tape_flow allowlist",
+            "reason": f"{ticker} not in dealer_tape_flow allowlist and has no fresh alert flow",
         }
     if len(bars) < 20:
         return {
@@ -1158,15 +1409,19 @@ def _evaluate_macro_momentum_thesis(
     bars: list[Bar],
     snap: dict,
     now_et: datetime | None,
+    bypass_tickers_check: bool = False,
 ) -> dict[str, object] | None:
     """Return an optional macro-momentum thesis for configured high-beta names.
 
     This path is intentionally narrow and opt-in. It only activates when the
     feature is enabled and the ticker is explicitly allowlisted, so the default
     Minervini flow remains untouched.
+
+    bypass_tickers_check=True skips the allowlist/enabled check — used by the
+    intraday crash flip path when a large catalyst overrides Minervini stage.
     """
     cfg = settings.macro_momentum
-    if not cfg.enabled or ticker not in cfg.tickers:
+    if not bypass_tickers_check and (not cfg.enabled or ticker not in cfg.tickers):
         return None
     if len(bars) < 20:
         return {
@@ -1289,6 +1544,101 @@ def _evaluate_macro_momentum_thesis(
         "volume_curve_fraction": volume_curve_fraction,
         "reason": (
             f"{ticker} {option_type.value.upper()} macro momentum "
+            f"(intraday={intraday_chg:+.2%}, rv={volume_ratio:.2f}x, "
+            f"price_vs_sma20={price_vs_sma20_pct:+.2%})"
+        ),
+    }
+
+
+async def _evaluate_macro_momentum_recovery_thesis(
+    *,
+    ticker: str,
+    bars: list[Bar],
+    snap: dict[str, object],
+    now_et: datetime,
+    intraday_bar_cache: dict[str, list[object] | None],
+) -> dict[str, object] | None:
+    """Allow macro momentum names to enter on a confirmed repair rally.
+
+    This keeps the recovery logic inside the existing macro momentum lane rather
+    than adding a new thesis source. The trade is still long-only and still
+    requires time-adjusted volume support; the difference is that we accept a
+    prior-day-high + VWAP reclaim even before the 20-day breakout freshness path
+    would normally mark the move as "fresh".
+    """
+
+    cfg = settings.macro_momentum
+    if not cfg.enabled or ticker not in cfg.tickers:
+        return None
+    if len(bars) < 20:
+        return None
+
+    snap_last = float(snap.get("last") or 0.0)
+    snap_volume = float(snap.get("volume") or 0.0)
+    snapshot_prev_close = float(snap.get("prev_close") or 0.0)
+    closes = [b.close for b in bars]
+    volumes = [b.volume for b in bars]
+    baseline_closes = closes
+    baseline_volumes = volumes
+
+    if len(bars) >= 2:
+        try:
+            last_bar_et = bars[-1].bar_time.astimezone(now_et.tzinfo)
+            if last_bar_et.date() == now_et.date():
+                baseline_closes = closes[:-1]
+                baseline_volumes = volumes[:-1]
+        except Exception:
+            baseline_closes = closes
+            baseline_volumes = volumes
+
+    prev_close = snapshot_prev_close or (baseline_closes[-1] if baseline_closes else 0.0)
+    sma20 = sum(baseline_closes[-20:]) / 20.0 if len(baseline_closes) >= 20 else 0.0
+    avg_vol20 = sum(baseline_volumes[-20:]) / 20.0 if len(baseline_volumes) >= 20 else 0.0
+    if snap_last <= 0 or prev_close <= 0 or sma20 <= 0 or avg_vol20 <= 0:
+        return None
+
+    intraday_chg = (snap_last / prev_close) - 1.0
+    if intraday_chg <= 0:
+        return None
+
+    price_vs_sma20_pct = (snap_last / sma20) - 1.0
+    volume_ratio, expected_volume_now, volume_curve_fraction = _time_adjusted_relative_volume(
+        avg_daily_volume=avg_vol20,
+        intraday_volume=snap_volume,
+        now_et=now_et,
+    )
+    if volume_ratio < cfg.min_time_adjusted_relative_volume:
+        return None
+
+    (
+        recovery_breakout_ok,
+        _recovery_reason,
+        recovery_breakout_meta,
+    ) = await _evaluate_intraday_recovery_breakout(
+        ticker=ticker,
+        option_type=OptionType.CALL,
+        bars=bars,
+        snap=snap,
+        now_et=now_et,
+        cache=intraday_bar_cache,
+    )
+    if not recovery_breakout_ok:
+        return None
+
+    return {
+        "matched": True,
+        "direction": Direction.LONG,
+        "thesis_direction": Direction.LONG,
+        "option_type": OptionType.CALL,
+        "setup_type": "recovery_breakout",
+        "intraday_chg": intraday_chg,
+        "volume_ratio": volume_ratio,
+        "price_vs_sma20_pct": price_vs_sma20_pct,
+        "expected_volume_now": expected_volume_now,
+        "volume_curve_fraction": volume_curve_fraction,
+        "recovery_breakout_meta": dict(recovery_breakout_meta),
+        "reason": (
+            f"{ticker} CALL macro momentum recovery "
             f"(intraday={intraday_chg:+.2%}, rv={volume_ratio:.2f}x, "
             f"price_vs_sma20={price_vs_sma20_pct:+.2%})"
         ),
@@ -2383,6 +2733,7 @@ def _passes_freshness_gate(
             "is_index_etf": is_index_etf,
             "is_mega_cap": is_mega_cap,
             "mega_cap_same_bar_override_used": False,
+            "macro_momentum_continuation_exception_used": False,
             "high_vol_chop_window_widened": high_vol_chop_window_widened,
             "entry_lane": "fresh_breakout",
         }
@@ -2390,6 +2741,20 @@ def _passes_freshness_gate(
         # the 20-day low.  No breakdown = stock is just drifting in Stage 4.
         recent_closes = closes[-max_bars:]
         if not any(c <= prior_low20 for c in recent_closes):
+            macro_override_ok, macro_override_reason, macro_override_meta = (
+                _resolve_macro_momentum_freshness_override(
+                    ticker=ticker,
+                    option_type=option_type,
+                    bars=bars,
+                    snap_last=snap_last,
+                    intraday_chg=intraday_chg,
+                    volume_ratio=volume_ratio,
+                    near_miss_context=near_miss_context,
+                )
+            )
+            if macro_override_ok:
+                meta.update(macro_override_meta)
+                return True, macro_override_reason, meta
             has_live_continuation_break = (
                 live_break_distance >= cfg.put_continuation_break_distance_min
             )
@@ -2603,11 +2968,26 @@ def _passes_freshness_gate(
             "is_index_etf": is_index_etf,
             "is_mega_cap": is_mega_cap,
             "mega_cap_same_bar_override_used": False,
+            "macro_momentum_continuation_exception_used": False,
             "high_vol_chop_window_widened": high_vol_chop_window_widened,
             "entry_lane": "fresh_breakout",
         }
         recent_closes = closes[-max_bars:]
         if not any(c >= prior_high20 for c in recent_closes):
+            macro_override_ok, macro_override_reason, macro_override_meta = (
+                _resolve_macro_momentum_freshness_override(
+                    ticker=ticker,
+                    option_type=option_type,
+                    bars=bars,
+                    snap_last=snap_last,
+                    intraday_chg=intraday_chg,
+                    volume_ratio=volume_ratio,
+                    near_miss_context=near_miss_context,
+                )
+            )
+            if macro_override_ok:
+                meta.update(macro_override_meta)
+                return True, macro_override_reason, meta
             # CALL continuation exception — symmetric with PUT continuation above.
             # When no completed close reached the 20-day high, allow entry if the
             # *live* price is above the level with volume and upside direction.
@@ -3579,7 +3959,28 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
 
     db_rows = await db.fetch("SELECT ticker FROM instruments WHERE in_watchlist = true")
     db_tickers = [r["ticker"] for r in db_rows]
-    dealer_tape_tickers = _resolve_dealer_tape_discovery_tickers()
+    dealer_tape_seed_tickers = _resolve_dealer_tape_discovery_tickers()
+    uw_flow_rows_by_ticker: dict[str, list[dict]] = {}
+    uw_market_tide_rows: list[dict] = []
+    if _should_load_uw_flow_context():
+        initial_candidate_count = len(
+            {
+                str(ticker or "").strip().upper()
+                for ticker in db_tickers + scanner_tickers + dealer_tape_seed_tickers
+                if str(ticker or "").strip()
+            }
+        )
+        uw_flow_rows_by_ticker, uw_market_tide_rows = await _load_uw_flow_primary_context(
+            candidate_count=max(initial_candidate_count, 1)
+        )
+        logger.info(
+            "UW flow context: %s ticker rows, market_tide_samples=%s",
+            len(uw_flow_rows_by_ticker),
+            len(uw_market_tide_rows),
+        )
+    dealer_tape_tickers = _resolve_dealer_tape_discovery_tickers(
+        flow_rows_by_ticker=uw_flow_rows_by_ticker
+    )
     source_bucket_counts = dict(scan_summary["source_bucket_counts"])
     source_bucket_counts["db_watchlist"] = len(db_tickers)
     if dealer_tape_tickers:
@@ -3858,17 +4259,6 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
             prep_stats["backfill_errors"],
         )
 
-    uw_flow_rows_by_ticker: dict[str, list[dict]] = {}
-    uw_market_tide_rows: list[dict] = []
-    if _should_use_uw_flow_primary_mode():
-        uw_flow_rows_by_ticker, uw_market_tide_rows = await _load_uw_flow_primary_context(
-            candidate_count=len(snap_prices)
-        )
-        logger.info(
-            "UW flow primary context: %s ticker rows, market_tide_samples=%s",
-            len(uw_flow_rows_by_ticker),
-            len(uw_market_tide_rows),
-        )
     recovery_session_regime = classify_intraday_session_regime(
         snapshot_rows=list(snap_prices.values()),
         qualified_candidates=[],
@@ -4094,6 +4484,20 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                             snap=snap,
                             now_et=market_clock.now_et(),
                         )
+                        if macro_momentum_match is not None and not bool(
+                            macro_momentum_match.get("matched")
+                        ):
+                            macro_recovery_match = await _evaluate_macro_momentum_recovery_thesis(
+                                ticker=ticker,
+                                bars=bar_list,
+                                snap=snap,
+                                now_et=market_clock.now_et(),
+                                intraday_bar_cache=recovery_intraday_bar_cache,
+                            )
+                            if macro_recovery_match is not None and bool(
+                                macro_recovery_match.get("matched")
+                            ):
+                                macro_momentum_match = macro_recovery_match
                     if (
                         dealer_tape_match is None or not bool(dealer_tape_match.get("matched"))
                     ) and macro_momentum_match is None:
@@ -4354,6 +4758,44 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                     ticker,
                     str(dealer_tape_meta.get("setup_type") or "dealer_tape_flow"),
                 )
+            elif (
+                thesis_source == "macro_momentum"
+                and macro_momentum_match is not None
+                and str(macro_momentum_match.get("setup_type") or "") == "recovery_breakout"
+            ):
+                recovery_breakout_meta = dict(
+                    macro_momentum_match.get("recovery_breakout_meta") or {}
+                )
+                _fresh = True
+                _fresh_reason = str(
+                    macro_momentum_match.get("reason")
+                    or "macro momentum recovery breakout freshness confirmed"
+                )
+                _fresh_meta = {
+                    "entry_lane": "recovery_breakout",
+                    "setup_type": "recovery_breakout",
+                    "bars_since_event": 0,
+                    "intraday_chg": float(macro_momentum_match.get("intraday_chg", 0.0) or 0.0),
+                    "volume_ratio": float(macro_momentum_match.get("volume_ratio", 0.0) or 0.0),
+                    "expected_volume_now": float(
+                        macro_momentum_match.get("expected_volume_now", 0.0) or 0.0
+                    ),
+                    "volume_curve_fraction": float(
+                        macro_momentum_match.get("volume_curve_fraction", 0.0) or 0.0
+                    ),
+                    "prior_level": recovery_breakout_meta.get("recovery_breakout_prior_day_level"),
+                    "session_vwap": recovery_breakout_meta.get("recovery_breakout_vwap"),
+                    "macro_momentum_recovery_freshness_bypassed": True,
+                    **recovery_breakout_meta,
+                }
+                logger.info(
+                    "  %s: macro momentum recovery freshness bypass — event=%s",
+                    ticker,
+                    str(
+                        recovery_breakout_meta.get("recovery_breakout_reason")
+                        or "recovery_breakout"
+                    ),
+                )
             else:
                 if not _is_reversal_trade:
                     freshness_snap = await _apply_freshness_live_data_overrides(
@@ -4372,6 +4814,7 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                     market_regime=regime_classifier.current_regime,
                     session_regime_label=recovery_session_regime.label,
                     near_miss_context={
+                        "thesis_source": thesis_source,
                         "flow_primary_detected": bool(
                             flow_primary_result.qualifies
                             and flow_primary_result.option_type == option_type
@@ -4385,6 +4828,20 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                             near_miss_options_policy is not None
                             and avg_dollar_volume_20 >= liquid_adv_threshold
                         ),
+                        "macro_momentum_intraday_chg": float(
+                            macro_momentum_meta.get("intraday_chg", 0.0) or 0.0
+                        ),
+                        "macro_momentum_volume_ratio": float(
+                            macro_momentum_meta.get("volume_ratio", 0.0) or 0.0
+                        ),
+                        "macro_momentum_price_vs_sma20_pct": float(
+                            macro_momentum_meta.get("price_vs_sma20_pct", 0.0) or 0.0
+                        ),
+                        "macro_momentum_setup_type": (
+                            str(macro_momentum_match.get("setup_type") or "")
+                            if macro_momentum_match is not None
+                            else ""
+                        ),
                     },
                 )
                 if freshness_snap is not snap:
@@ -4392,6 +4849,47 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                     _fresh_meta["live_data_source"] = str(freshness_snap.get("source") or "")
             if not _is_reversal_trade and thesis_source != "dealer_tape_flow":
                 if not _fresh:
+                    if str(_fresh_reason).startswith(
+                        ("late_after_breakout", "late_after_breakdown")
+                    ):
+                        (
+                            core_structure_ok,
+                            core_structure_reason,
+                            core_structure_meta,
+                        ) = await _evaluate_core_intraday_structure_override(
+                            ticker=ticker,
+                            option_type=option_type,
+                            bars=bar_list,
+                            snap=freshness_snap,
+                            now_et=market_clock.now_et(),
+                            cache=recovery_intraday_bar_cache,
+                        )
+                        if core_structure_ok:
+                            _fresh = True
+                            _fresh_reason = core_structure_reason
+                            _fresh_meta.update(core_structure_meta)
+                            scan_summary["core_intraday_structure_override_count"] = (
+                                int(
+                                    scan_summary.get("core_intraday_structure_override_count", 0)
+                                    or 0
+                                )
+                                + 1
+                            )
+                            logger.info(
+                                "  %s: core intraday structure override — %s",
+                                ticker,
+                                core_structure_reason,
+                            )
+                        elif core_structure_meta:
+                            _fresh_meta.update(core_structure_meta)
+                    if _fresh:
+                        logger.debug("  %s: freshness gate passed — %s", ticker, _fresh_reason)
+                        continue_flow_override = False
+                    else:
+                        continue_flow_override = True
+                else:
+                    continue_flow_override = False
+                if continue_flow_override:
                     can_use_flow_freshness_override = False
                     flow_freshness_reason_code = ""
                     intraday_confirmation_ok = _has_intraday_confirmation_for_flow(
@@ -4561,15 +5059,90 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                                     else ""
                                 ),
                             )
-                        logger.info("  %s: freshness gate blocked — %s", ticker, _fresh_reason)
-                        _record_freshness_block(scan_summary, str(_fresh_reason))
-                        _record_hard_block(
-                            scan_summary,
-                            stage="freshness_gate",
-                            reason=str(_fresh_reason),
-                            reason_code=flow_reason_code if flow_freshness_reason_code else "",
-                        )
-                        continue
+                        # --- Intraday crash flip ---
+                        # A Stage 2 (CALL) stock that drops >= crash threshold intraday
+                        # has a live catalyst that overrides its structural bull thesis.
+                        # Re-evaluate for PUT momentum before discarding the ticker.
+                        _crash_intraday = float(_fresh_meta.get("intraday_chg", 0.0) or 0.0)
+                        _crash_flip_attempted = False
+                        if (
+                            settings.freshness_gate.intraday_crash_flip_enabled
+                            and thesis_source == "minervini"
+                            and option_type == OptionType.CALL
+                            and _crash_intraday
+                            <= -settings.freshness_gate.intraday_crash_flip_min_pct
+                        ):
+                            _crash_flip_attempted = True
+                            _flip_put_match = _evaluate_macro_momentum_thesis(
+                                ticker=ticker,
+                                bars=bar_list,
+                                snap=snap,
+                                now_et=market_clock.now_et(),
+                                bypass_tickers_check=True,
+                            )
+                            if (
+                                _flip_put_match is not None
+                                and bool(_flip_put_match.get("matched"))
+                                and _flip_put_match.get("option_type") == OptionType.PUT
+                            ):
+                                thesis_source = "macro_momentum"
+                                bypass_minervini_gate = True
+                                option_type = OptionType.PUT
+                                thesis_direction = Direction.SHORT
+                                _is_reversal_trade = False
+                                macro_momentum_match = _flip_put_match
+                                macro_momentum_meta = {
+                                    "intraday_chg": float(_flip_put_match["intraday_chg"]),
+                                    "volume_ratio": float(_flip_put_match["volume_ratio"]),
+                                    "price_vs_sma20_pct": float(
+                                        _flip_put_match["price_vs_sma20_pct"]
+                                    ),
+                                    "expected_volume_now": float(
+                                        _flip_put_match.get("expected_volume_now", 0.0)
+                                    ),
+                                    "volume_curve_fraction": float(
+                                        _flip_put_match.get("volume_curve_fraction", 0.0)
+                                    ),
+                                }
+                                _fresh = True
+                                _fresh_reason = (
+                                    f"intraday crash flip → PUT "
+                                    f"(crash={_crash_intraday:.1%}, "
+                                    f"rv={macro_momentum_meta['volume_ratio']:.2f}x)"
+                                )
+                                _fresh_meta["entry_lane"] = "intraday_crash_flip"
+                                _fresh_meta["intraday_crash_flip_used"] = True
+                                # Recompute HTF bias for PUT direction (price < SMA50)
+                                if _sma50 is not None:
+                                    _cur_price_flip = float(snap.get("last") or bar_list[-1].close)
+                                    _htf_bias_aligned = _cur_price_flip < _sma50
+                                scan_summary["intraday_crash_flip_count"] = (
+                                    int(scan_summary.get("intraday_crash_flip_count", 0) or 0) + 1
+                                )
+                                logger.info(
+                                    "  %s: intraday crash flip → PUT "
+                                    "(Stage 2 CALL blocked, crash=%s, rv=%.2fx)",
+                                    ticker,
+                                    f"{_crash_intraday:.1%}",
+                                    macro_momentum_meta["volume_ratio"],
+                                )
+                                # Fall through — do NOT continue; let ticker proceed as PUT
+
+                        if not _fresh:
+                            _block_reason_str = str(_fresh_reason)
+                            if _crash_flip_attempted:
+                                _block_reason_str += " (crash flip momentum unconfirmed)"
+                            logger.info(
+                                "  %s: freshness gate blocked — %s", ticker, _block_reason_str
+                            )
+                            _record_freshness_block(scan_summary, _block_reason_str)
+                            _record_hard_block(
+                                scan_summary,
+                                stage="freshness_gate",
+                                reason=_block_reason_str,
+                                reason_code=flow_reason_code if flow_freshness_reason_code else "",
+                            )
+                            continue
                 logger.debug("  %s: freshness gate passed — %s", ticker, _fresh_reason)
 
         qualified.append(
@@ -5000,6 +5573,9 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                 "entry_volume_ratio": _freshness_meta.get("volume_ratio", 0.0),
                 "break_distance_pct": _freshness_meta.get("break_distance_pct", 0.0),
                 "first_bar_exception_used": _freshness_meta.get("first_bar_exception_used", False),
+                "macro_momentum_continuation_exception_used": _freshness_meta.get(
+                    "macro_momentum_continuation_exception_used", False
+                ),
                 "is_index_etf": _freshness_meta.get("is_index_etf", False),
                 "is_mega_cap": _freshness_meta.get("is_mega_cap", False),
                 "mega_cap_same_bar_override_used": _freshness_meta.get(
@@ -5063,6 +5639,28 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                 ),
                 "recovery_breakout_bar_close_fraction": _freshness_meta.get(
                     "recovery_breakout_bar_close_fraction"
+                ),
+                "core_intraday_structure_confirmed": _freshness_meta.get(
+                    "core_intraday_structure_confirmed", False
+                ),
+                "core_intraday_structure_override_used": _freshness_meta.get(
+                    "core_intraday_structure_override_used", False
+                ),
+                "core_intraday_structure_reason": _freshness_meta.get(
+                    "core_intraday_structure_reason", ""
+                ),
+                "core_intraday_structure_level": _freshness_meta.get(
+                    "core_intraday_structure_level"
+                ),
+                "core_intraday_structure_vwap": _freshness_meta.get("core_intraday_structure_vwap"),
+                "core_intraday_structure_bar_volume_ratio": _freshness_meta.get(
+                    "core_intraday_structure_bar_volume_ratio"
+                ),
+                "core_intraday_structure_bar_close_fraction": _freshness_meta.get(
+                    "core_intraday_structure_bar_close_fraction"
+                ),
+                "core_intraday_structure_consecutive_closes": _freshness_meta.get(
+                    "core_intraday_structure_consecutive_closes", 0
                 ),
                 "flow_tide_bias_adjustment": candidate.get("flow_tide_bias_adjustment", 0.0),
                 "flow_tide_reason": candidate.get("flow_tide_reason", ""),

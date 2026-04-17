@@ -141,15 +141,35 @@ async def test_kill_switch_continues_after_single_exit_failure():
 
 
 @pytest.mark.asyncio
-async def test_on_kill_switch_triggered_event_handler_calls_close():
-    """Event handler passes pnl/cap and delegates to _close_all_open_positions."""
+async def test_on_kill_switch_triggered_block_and_close_calls_close():
+    """block_and_close mode: event handler delegates to _close_all_open_positions."""
     import scripts.run_paper as rp
+    from config.settings import settings
 
     close_all = AsyncMock()
-    with patch.object(rp, "_close_all_open_positions", close_all):
+    with (
+        patch.object(rp, "_close_all_open_positions", close_all),
+        patch.object(settings.risk, "kill_switch_on_trigger", "block_and_close"),
+    ):
         await rp._on_kill_switch_triggered({"pnl": -1500.0, "cap": -1400.0})
 
     close_all.assert_awaited_once_with(reason="kill_switch")
+
+
+@pytest.mark.asyncio
+async def test_on_kill_switch_triggered_block_only_does_not_close():
+    """block_only mode (default): event handler does NOT force-close positions."""
+    import scripts.run_paper as rp
+    from config.settings import settings
+
+    close_all = AsyncMock()
+    with (
+        patch.object(rp, "_close_all_open_positions", close_all),
+        patch.object(settings.risk, "kill_switch_on_trigger", "block_only"),
+    ):
+        await rp._on_kill_switch_triggered({"pnl": -1500.0, "cap": -1400.0})
+
+    close_all.assert_not_awaited()
 
 
 # ===========================================================================

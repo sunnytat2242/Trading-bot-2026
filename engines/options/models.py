@@ -175,6 +175,9 @@ class MonitoredPosition:
     # Calendar days since entry — populated from trades.entry_time.
     # Used by ExitStrategy for the time stop ("kill theta bleeders").
     holding_days: int = 0
+    # Set by the live monitor when the underlying invalidates the original
+    # setup thesis (for example, a fresh breakout losing the breakout level).
+    thesis_failure_reason: str | None = None
 
 
 @dataclass(frozen=True)

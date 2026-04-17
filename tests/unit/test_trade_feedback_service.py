@@ -168,6 +168,8 @@ def test_build_feedback_snapshot_includes_option_analytics_and_block_audit():
                     "setup_type": "impulse",
                     "bars_since_event": 0,
                     "htf_bias_aligned": True,
+                    "core_intraday_structure_override_used": True,
+                    "core_intraday_structure_confirmed": True,
                 },
                 "dte_at_entry": 7,
                 "entry_payload": {
@@ -212,6 +214,19 @@ def test_build_feedback_snapshot_includes_option_analytics_and_block_audit():
     assert snapshot["option_profitability"]["trade_count"] == 2
     assert snapshot["option_profitability"]["by_setup_type"]["impulse"]["trade_count"] == 1
     assert snapshot["option_profitability"]["by_setup_type"]["reversal"]["trade_count"] == 1
+    assert snapshot["freshness_path_performance"]["trade_count"] == 2
+    assert (
+        snapshot["freshness_path_performance"]["by_freshness_path"][
+            "core_intraday_structure_override"
+        ]["trade_count"]
+        == 1
+    )
+    assert (
+        snapshot["freshness_path_performance"]["override_vs_ordinary"]["override_path"][
+            "trade_count"
+        ]
+        == 1
+    )
     assert snapshot["trade_funnel"]["counts"]["candidates_found"] == 12
     assert snapshot["trade_funnel"]["counts"]["passed_portfolio_risk"] == 1
     assert snapshot["exit_quality"]["by_exit_mode"]["profit_harvest_exit"]["attempt_count"] == 1
@@ -253,7 +268,11 @@ def test_format_feedback_report_includes_option_analytics_sections():
                 "actual_pnl": 80.0,
                 "entry_time": now,
                 "exit_time": now.replace(hour=17),
-                "fingerprint": {"setup_type": "impulse", "bars_since_event": 0},
+                "fingerprint": {
+                    "setup_type": "impulse",
+                    "bars_since_event": 0,
+                    "core_intraday_structure_override_used": True,
+                },
                 "entry_payload": {
                     "quote": {"dte": 7, "delta": 0.40, "spread_pct": 0.03},
                     "option_economics": {"ev_proxy_ratio": 0.12},
@@ -304,6 +323,9 @@ def test_format_feedback_report_includes_option_analytics_sections():
     report = format_feedback_report(snapshot, [])
 
     assert "Option Attribution:" in report
+    assert "Freshness Path Performance:" in report
+    assert "Path core_intraday_structure_override" in report
+    assert "Override vs ordinary:" in report
     assert "Trade Funnel:" in report
     assert "Exit Quality:" in report
     assert "Hard Blocks:" in report

@@ -509,4 +509,39 @@ CREATE TABLE IF NOT EXISTS system_log (
     data            JSONB
 );
 CREATE INDEX IF NOT EXISTS idx_system_log_time ON system_log(log_time DESC);
+
+-- ------------------------------------------------------------
+-- TRADE REVIEW LABELS — human annotation layer for learning loop
+-- One row per trade (additive, never modified after insert)
+-- ------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS trade_review_labels (
+    review_id           SERIAL PRIMARY KEY,
+    trade_id            INTEGER NOT NULL REFERENCES trades(trade_id) ON DELETE CASCADE,
+    reviewed_at         TIMESTAMPTZ DEFAULT NOW(),
+    reviewer            TEXT NOT NULL DEFAULT 'human',
+
+    -- Setup classification
+    setup_family        TEXT NOT NULL,       -- trend_continuation | early_trend | confirmed_breakdown | confirmed_breakout | reversal | event_driven | other
+    entry_confirmation  TEXT NOT NULL,       -- strong | medium | weak
+    direction_alignment TEXT NOT NULL,       -- aligned | mixed | fighting_tape
+
+    -- Outcome classification
+    thesis_confirmed_3bars BOOLEAN,          -- did the thesis work within 3 bars of entry?
+    execution_quality   TEXT NOT NULL,       -- clean | acceptable | poor
+    exit_quality        TEXT NOT NULL,       -- good_cut | premature_cut | late_cut | good_take_profit | unclear
+
+    -- Failure attribution (null if trade was a winner)
+    dominant_failure    TEXT,               -- thesis_wrong | thesis_early | execution_friction | exit_logic | regime_mismatch | ticker_liquidity | infra_issue | none
+
+    -- Free-text lesson
+    lesson              TEXT,
+
+    -- Structured extras (spread, delta, DTE bucket, etc.)
+    metadata            JSONB,
+
+    UNIQUE (trade_id)   -- one review per trade
+);
+CREATE INDEX IF NOT EXISTS idx_trade_review_labels_trade ON trade_review_labels(trade_id);
+CREATE INDEX IF NOT EXISTS idx_trade_review_labels_date  ON trade_review_labels(reviewed_at DESC);
 CREATE INDEX IF NOT EXISTS idx_system_log_event ON system_log(event_type, log_time DESC);

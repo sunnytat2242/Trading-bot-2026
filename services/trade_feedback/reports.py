@@ -22,6 +22,7 @@ def format_feedback_report(snapshot: dict[str, Any], anomalies: list[str]) -> st
     order = snapshot["order_summary"]
     scan = snapshot["scan_summary"]
     option_profitability = snapshot.get("option_profitability", {})
+    freshness_path_performance = snapshot.get("freshness_path_performance", {})
     trade_funnel = snapshot.get("trade_funnel", {})
     exit_quality = snapshot.get("exit_quality", {})
     hard_block_audit = snapshot.get("hard_block_audit", {})
@@ -94,6 +95,32 @@ def format_feedback_report(snapshot: dict[str, Any], anomalies: list[str]) -> st
                 f"- DTE {bucket}: {stats['trade_count']} trades, "
                 f"expectancy ${stats['expectancy']:,.2f}"
             )
+
+    if freshness_path_performance.get("trade_count"):
+        lines.extend(["", "Freshness Path Performance:"])
+        for bucket, stats in _top_items(freshness_path_performance.get("by_freshness_path", {})):
+            lines.append(
+                f"- Path {bucket}: {stats['trade_count']} trades, "
+                f"win {_pct(stats['win_rate'])}, avg P&L ${stats['average_pnl']:,.2f}"
+            )
+        ordinary = freshness_path_performance.get("override_vs_ordinary", {}).get(
+            "ordinary_freshness_pass"
+        )
+        override = freshness_path_performance.get("override_vs_ordinary", {}).get("override_path")
+        if ordinary or override:
+            lines.append("- Override vs ordinary:")
+            if override:
+                lines.append(
+                    f"  override {override['trade_count']} trades, "
+                    f"expectancy ${override['expectancy']:,.2f}, "
+                    f"win {_pct(override['win_rate'])}"
+                )
+            if ordinary:
+                lines.append(
+                    f"  ordinary {ordinary['trade_count']} trades, "
+                    f"expectancy ${ordinary['expectancy']:,.2f}, "
+                    f"win {_pct(ordinary['win_rate'])}"
+                )
 
     if trade_funnel.get("counts"):
         lines.extend(["", "Trade Funnel:"])
