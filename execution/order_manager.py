@@ -267,13 +267,17 @@ class OrderManager:
             "take_profit",
             "profit_trim",
             "post_trim_giveback",
+            "profit_floor_breach",
+            "profit_protect",
             "premium_profit",
             "scale_out",
             "trim",
         )
+        if any(marker in normalized for marker in profit_markers):
+            return "profit_harvest_exit"
         if any(marker in normalized for marker in urgent_markers):
             return "urgent_risk_exit"
-        if is_partial or any(marker in normalized for marker in profit_markers):
+        if is_partial:
             return "profit_harvest_exit"
         return "normal_exit"
 

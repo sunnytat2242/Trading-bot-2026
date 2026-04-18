@@ -70,6 +70,7 @@ from risk.position_sizer import OPTIONS_MULTIPLIER, calculate_position_size, max
 from services.unusual_whales_client import unusual_whales
 from services.uw_parsers import coerce_float as _coerce_optional_float
 from strategy.ai_verdict import AIVerdictResult, ai_verdict, is_ai_trade_approved
+from strategy.entry_dte_floor import check_dte_floor
 from strategy.macro_filter import macro_filter
 from strategy.minervini_filter import check_stage2, check_stage4
 from strategy.options_policy import (
@@ -422,7 +423,7 @@ def _resolve_macro_momentum_freshness_override(
 
     required_intraday = max(
         float(cfg.min_intraday_move_pct),
-        float(freshness_cfg.first_bar_put_intraday_follow_through_min),
+        float(freshness_cfg.put_continuation_intraday_follow_through_min),
     )
     required_volume = max(
         float(cfg.min_time_adjusted_relative_volume),
@@ -1917,6 +1918,61 @@ def _record_freshness_block(scan_summary: dict[str, object], reason: str) -> Non
     grouped_reasons[bucket] = int(grouped_reasons.get(bucket, 0) or 0) + 1
 
 
+def _fmt_freshness_metric(
+    value: object,
+    *,
+    precision: int = 2,
+    scale: float = 1.0,
+    suffix: str = "",
+) -> str:
+    numeric = _coerce_optional_float(value)
+    if numeric is None:
+        return "n/a"
+    return f"{numeric * scale:.{precision}f}{suffix}"
+
+
+def _log_freshness_event(
+    *,
+    ticker: str,
+    option_type: OptionType,
+    event: str,
+    reason: str,
+    meta: dict[str, object] | None = None,
+) -> None:
+    payload = meta or {}
+    logger.info(
+        "  %s: %s option_type=%s reason=%s volume_ratio=%s close_fraction=%s "
+        "consecutive_closes=%s trigger_level=%s vwap=%s break_distance=%s intraday_change=%s",
+        ticker,
+        event,
+        option_type.name,
+        reason,
+        _fmt_freshness_metric(
+            payload.get("core_intraday_structure_bar_volume_ratio", payload.get("volume_ratio")),
+            precision=2,
+            suffix="x",
+        ),
+        _fmt_freshness_metric(
+            payload.get("core_intraday_structure_bar_close_fraction"),
+            precision=1,
+            scale=100.0,
+            suffix="%",
+        ),
+        int(payload.get("core_intraday_structure_consecutive_closes", 0) or 0),
+        _fmt_freshness_metric(
+            payload.get("core_intraday_structure_level", payload.get("prior_level")), precision=2
+        ),
+        _fmt_freshness_metric(payload.get("core_intraday_structure_vwap"), precision=2),
+        _fmt_freshness_metric(
+            payload.get("live_break_distance_pct", payload.get("break_distance_pct")),
+            precision=2,
+            scale=100.0,
+            suffix="%",
+        ),
+        _fmt_freshness_metric(payload.get("intraday_chg"), precision=2, scale=100.0, suffix="%"),
+    )
+
+
 def _format_top_reason_counts(reason_counts: dict[str, object], *, limit: int = 3) -> str:
     if not reason_counts:
         return "none"
@@ -2851,7 +2907,7 @@ def _passes_freshness_gate(
             )
             has_live_continuation_volume = volume_ratio >= cfg.put_continuation_volume_ratio_min
             has_live_continuation_intraday = (
-                intraday_chg <= -cfg.first_bar_put_intraday_follow_through_min
+                intraday_chg <= -cfg.put_continuation_intraday_follow_through_min
             )
             if (
                 has_live_continuation_break
@@ -2886,7 +2942,7 @@ def _passes_freshness_gate(
                     if not has_live_continuation_intraday:
                         missing_checks.append(
                             f"intraday={intraday_chg:.2%} > "
-                            f"{-cfg.first_bar_put_intraday_follow_through_min:.2%}"
+                            f"{-cfg.put_continuation_intraday_follow_through_min:.2%}"
                         )
                     reason = (
                         f"late_after_breakdown: no close at/below 20-day low within "
@@ -2902,7 +2958,7 @@ def _passes_freshness_gate(
                         rv_actual=volume_ratio,
                         rv_threshold=cfg.put_continuation_volume_ratio_min,
                         intraday_chg_actual=intraday_chg,
-                        intraday_chg_threshold=-cfg.first_bar_put_intraday_follow_through_min,
+                        intraday_chg_threshold=-cfg.put_continuation_intraday_follow_through_min,
                         break_distance_actual=live_break_distance,
                         break_distance_threshold=cfg.put_continuation_break_distance_min,
                         spot_price_actual=snap_last if snap_last > 0 else None,
@@ -3024,6 +3080,13 @@ def _passes_freshness_gate(
         if intraday_chg > 0.005:
             return False, (f"PUT freshness blocked: {ticker} up {intraday_chg:.1%} intraday"), meta
         if meta["put_continuation_exception_used"]:
+            _log_freshness_event(
+                ticker=ticker,
+                option_type=option_type,
+                event="PUT continuation exception passed",
+                reason="fresh PUT continuation confirmed",
+                meta=meta,
+            )
             return (
                 True,
                 (
@@ -3232,6 +3295,13 @@ def _passes_freshness_gate(
                 meta,
             )
         if meta.get("call_continuation_exception_used"):
+            _log_freshness_event(
+                ticker=ticker,
+                option_type=option_type,
+                event="CALL continuation exception passed",
+                reason="fresh CALL continuation confirmed",
+                meta=meta,
+            )
             return (
                 True,
                 (
@@ -3883,6 +3953,11 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
         "freshness_blocked": 0,
         "freshness_blocked_count": 0,
         "freshness_block_reasons": {},
+        "core_intraday_structure_override_evaluated_count": 0,
+        "core_intraday_structure_override_count": 0,
+        "core_intraday_structure_override_reject_count": 0,
+        "call_continuation_exception_passed_count": 0,
+        "put_continuation_exception_passed_count": 0,
         "orb_trigger_evaluated_count": 0,
         "orb_trigger_passed_count": 0,
         "orb_trigger_rejected_count": 0,
@@ -4919,6 +4994,7 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                             "orb_trigger_reason": orb_trigger.reason,
                             "orb_trigger_reason_code": orb_trigger.reason_code,
                             "orb_trigger_time_et": orb_trigger.trigger_time_et,
+                            "orb_flow_aligned": flow_aligned,
                             "orb_bypassed_freshness_gate": True,
                         }
                         scan_summary["orb_trigger_passed_count"] = (
@@ -5067,6 +5143,16 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                     if str(_fresh_reason).startswith(
                         ("late_after_breakout", "late_after_breakdown")
                     ):
+                        scan_summary["core_intraday_structure_override_evaluated_count"] = (
+                            int(
+                                scan_summary.get(
+                                    "core_intraday_structure_override_evaluated_count",
+                                    0,
+                                )
+                                or 0
+                            )
+                            + 1
+                        )
                         (
                             core_structure_ok,
                             core_structure_reason,
@@ -5090,13 +5176,33 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                                 )
                                 + 1
                             )
-                            logger.info(
-                                "  %s: core intraday structure override — %s",
-                                ticker,
-                                core_structure_reason,
+                            _log_freshness_event(
+                                ticker=ticker,
+                                option_type=option_type,
+                                event="core intraday structure override passed",
+                                reason=core_structure_reason,
+                                meta=_fresh_meta,
                             )
-                        elif core_structure_meta:
-                            _fresh_meta.update(core_structure_meta)
+                        else:
+                            scan_summary["core_intraday_structure_override_reject_count"] = (
+                                int(
+                                    scan_summary.get(
+                                        "core_intraday_structure_override_reject_count",
+                                        0,
+                                    )
+                                    or 0
+                                )
+                                + 1
+                            )
+                            if core_structure_meta:
+                                _fresh_meta.update(core_structure_meta)
+                            _log_freshness_event(
+                                ticker=ticker,
+                                option_type=option_type,
+                                event="core intraday structure override failed",
+                                reason=core_structure_reason,
+                                meta=_fresh_meta,
+                            )
                     if _fresh:
                         logger.debug("  %s: freshness gate passed — %s", ticker, _fresh_reason)
                         continue_flow_override = False
@@ -5372,8 +5478,12 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                                     uw_recovery_probe_override_enabled
                                 ),
                             )
-                            logger.info(
-                                "  %s: freshness gate blocked — %s", ticker, _block_reason_str
+                            _log_freshness_event(
+                                ticker=ticker,
+                                option_type=option_type,
+                                event="freshness_gate_blocked",
+                                reason=_block_reason_str,
+                                meta=_fresh_meta,
                             )
                             _record_freshness_block(scan_summary, _block_reason_str)
                             _record_hard_block(
@@ -5465,13 +5575,27 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
             scan_summary["freshness_passed_dealer_tape_count"] = (
                 int(scan_summary.get("freshness_passed_dealer_tape_count", 0) or 0) + 1
             )
-        elif flow_override_used == "freshness":
+        elif (
+            flow_override_used == "freshness"
+            or bool(_fresh_meta.get("core_intraday_structure_override_used", False))
+            or bool(_fresh_meta.get("call_continuation_exception_used", False))
+            or bool(_fresh_meta.get("put_continuation_exception_used", False))
+            or bool(_fresh_meta.get("put_grinding_continuation_exception_used", False))
+        ):
             scan_summary["freshness_passed_override_count"] = (
                 int(scan_summary.get("freshness_passed_override_count", 0) or 0) + 1
             )
         else:
             scan_summary["freshness_passed_clean_count"] = (
                 int(scan_summary.get("freshness_passed_clean_count", 0) or 0) + 1
+            )
+        if bool(_fresh_meta.get("call_continuation_exception_used", False)):
+            scan_summary["call_continuation_exception_passed_count"] = (
+                int(scan_summary.get("call_continuation_exception_passed_count", 0) or 0) + 1
+            )
+        if bool(_fresh_meta.get("put_continuation_exception_used", False)):
+            scan_summary["put_continuation_exception_passed_count"] = (
+                int(scan_summary.get("put_continuation_exception_passed_count", 0) or 0) + 1
             )
 
     session_regime = classify_intraday_session_regime(
@@ -5573,6 +5697,15 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
             logger.info(
                 "Step 2 freshness blockers: %s",
                 _format_top_reason_counts(freshness_block_reasons),
+            )
+        if int(scan_summary.get("core_intraday_structure_override_evaluated_count", 0) or 0) > 0:
+            logger.info(
+                "Step 2 freshness overrides: core_intraday_structure=%s/%s passed/rejected (evaluated=%s), CALL continuation=%s, PUT continuation=%s",
+                int(scan_summary.get("core_intraday_structure_override_count", 0) or 0),
+                int(scan_summary.get("core_intraday_structure_override_reject_count", 0) or 0),
+                int(scan_summary.get("core_intraday_structure_override_evaluated_count", 0) or 0),
+                int(scan_summary.get("call_continuation_exception_passed_count", 0) or 0),
+                int(scan_summary.get("put_continuation_exception_passed_count", 0) or 0),
             )
         if settings.freshness_gate.live_volume_source != "alpaca":
             logger.info(
@@ -5831,6 +5964,10 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                 "entry_intraday_chg": _freshness_meta.get("intraday_chg", 0.0),
                 "entry_volume_ratio": _freshness_meta.get("volume_ratio", 0.0),
                 "break_distance_pct": _freshness_meta.get("break_distance_pct", 0.0),
+                "orb_flow_aligned": _freshness_meta.get("orb_flow_aligned", False),
+                "orb_bypassed_freshness_gate": _freshness_meta.get(
+                    "orb_bypassed_freshness_gate", False
+                ),
                 "first_bar_exception_used": _freshness_meta.get("first_bar_exception_used", False),
                 "macro_momentum_continuation_exception_used": _freshness_meta.get(
                     "macro_momentum_continuation_exception_used", False
@@ -6804,6 +6941,64 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                         ),
                     )
                     continue
+
+                # DTE floor — entry filter only; holding positions are exempt.
+                # Disabled by default (settings.entry_dte_floor.enabled=False).
+                # ORB bypass requires all three: is_orb + flow confirmation + allow_short_dte_on_orb.
+                _is_orb_entry = sig.fingerprint.get("entry_lane") == "orb_trigger"
+                _orb_has_flow = bool(sig.fingerprint.get("orb_flow_aligned", False))
+                _dte_result = check_dte_floor(
+                    contract_dte=int(option_quote.dte),
+                    floor=settings.entry_dte_floor.min_dte_for_new_entries,
+                    filter_enabled=settings.entry_dte_floor.enabled,
+                    is_orb_entry=_is_orb_entry,
+                    orb_has_flow_confirmation=_orb_has_flow,
+                    allow_short_dte_on_orb=settings.entry_dte_floor.allow_short_dte_on_orb,
+                )
+                if not _dte_result.allowed:
+                    logger.info(
+                        "  SKIP %s: DTE floor — DTE %d < floor %d (entry_lane=%s)",
+                        sig.ticker,
+                        _dte_result.contract_dte,
+                        _dte_result.floor,
+                        sig.fingerprint.get("entry_lane", ""),
+                    )
+                    logger.info(
+                        "dte_floor_decision ticker=%s contract_dte=%d floor=%d "
+                        "reason=%s is_orb=%s orb_flow=%s",
+                        sig.ticker,
+                        _dte_result.contract_dte,
+                        _dte_result.floor,
+                        _dte_result.reason,
+                        _is_orb_entry,
+                        _orb_has_flow,
+                    )
+                    contract_blocked_items = scan_summary["contract_blocked"]
+                    assert isinstance(contract_blocked_items, list)
+                    contract_blocked_items.append(
+                        _build_learning_signal_item(
+                            sig,
+                            stage="dte_floor",
+                            reason=f"DTE {_dte_result.contract_dte} < floor {_dte_result.floor}",
+                            option_quote=option_quote,
+                            reason_code="dte_floor",
+                        )
+                    )
+                    _record_hard_block(
+                        scan_summary,
+                        stage="dte_floor",
+                        reason=f"DTE {_dte_result.contract_dte} < floor {_dte_result.floor}",
+                    )
+                    continue
+                elif settings.entry_dte_floor.enabled and _dte_result.reason == "orb_bypass":
+                    logger.info(
+                        "dte_floor_decision ticker=%s contract_dte=%d floor=%d "
+                        "reason=orb_bypass is_orb=True orb_flow=%s",
+                        sig.ticker,
+                        _dte_result.contract_dte,
+                        _dte_result.floor,
+                        _orb_has_flow,
+                    )
 
                 if deps.pre_execute_signal is not None:
                     allowed, reason = await deps.pre_execute_signal(sig, option_quote)

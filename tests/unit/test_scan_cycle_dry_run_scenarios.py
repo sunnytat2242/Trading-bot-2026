@@ -1286,6 +1286,98 @@ async def test_core_intraday_structure_override_can_rescue_stale_call():
 
     allowed.mock_signal_gate.assert_awaited_once()
     gated_signal = allowed.mock_signal_gate.await_args.args[0]
+    scan_summary = allowed.mock_finish_cycle.await_args.args[1]
     assert gated_signal.fingerprint["core_intraday_structure_confirmed"] is True
     assert gated_signal.fingerprint["core_intraday_structure_override_used"] is True
     assert gated_signal.fingerprint["entry_lane"] == "intraday_structure_continuation"
+    assert scan_summary["core_intraday_structure_override_evaluated_count"] == 1
+    assert scan_summary["core_intraday_structure_override_count"] == 1
+    assert scan_summary["core_intraday_structure_override_reject_count"] == 0
+    assert scan_summary["freshness_passed_override_count"] == 1
+    assert scan_summary["freshness_passed_clean_count"] == 0
+
+
+@pytest.mark.asyncio
+async def test_core_intraday_structure_override_can_rescue_stale_put():
+    freshness_meta = {
+        "intraday_chg": -0.004,
+        "break_distance_pct": -0.02,
+        "live_break_distance_pct": 0.012,
+        "volume_ratio": 1.0,
+    }
+
+    allowed = await _run_uw_primary_cycle(
+        enable_primary=False,
+        enable_override=False,
+        flow_rows=None,
+        freshness_result=(False, "late_after_breakdown", freshness_meta),
+        core_intraday_structure_result=(
+            True,
+            "5m breakdown structure confirmed",
+            {
+                "core_intraday_structure_confirmed": True,
+                "core_intraday_structure_override_used": True,
+                "core_intraday_structure_reason": "5m breakdown structure confirmed",
+                "core_intraday_structure_consecutive_closes": 2,
+                "entry_lane": "intraday_structure_continuation",
+            },
+        ),
+        ai_conviction=72,
+        expected_reason="Execution disabled in off-hours test mode.",
+        expected_trades_allocated=1,
+        stage2_result=(False, ["not bullish"]),
+        stage4_result=(True, []),
+        extra_setting_overrides={"freshness_gate__core_intraday_structure_override_enabled": True},
+    )
+
+    allowed.mock_signal_gate.assert_awaited_once()
+    gated_signal = allowed.mock_signal_gate.await_args.args[0]
+    scan_summary = allowed.mock_finish_cycle.await_args.args[1]
+    assert gated_signal.fingerprint["core_intraday_structure_confirmed"] is True
+    assert gated_signal.fingerprint["core_intraday_structure_override_used"] is True
+    assert gated_signal.fingerprint["entry_lane"] == "intraday_structure_continuation"
+    assert scan_summary["core_intraday_structure_override_evaluated_count"] == 1
+    assert scan_summary["core_intraday_structure_override_count"] == 1
+    assert scan_summary["core_intraday_structure_override_reject_count"] == 0
+    assert scan_summary["freshness_passed_override_count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_core_intraday_structure_override_failure_keeps_late_setup_blocked():
+    freshness_meta = {
+        "intraday_chg": 0.004,
+        "break_distance_pct": -0.02,
+        "live_break_distance_pct": 0.012,
+        "volume_ratio": 1.0,
+    }
+
+    blocked = await _run_uw_primary_cycle(
+        enable_primary=False,
+        enable_override=False,
+        flow_rows=None,
+        freshness_result=(False, "late_after_breakout", freshness_meta),
+        core_intraday_structure_result=(
+            False,
+            "latest 5m breakout bar closed too weak",
+            {
+                "core_intraday_structure_confirmed": False,
+                "core_intraday_structure_reason": "latest 5m breakout bar closed too weak",
+                "core_intraday_structure_bar_close_fraction": 0.45,
+                "core_intraday_structure_consecutive_closes": 0,
+            },
+        ),
+        ai_conviction=72,
+        expected_reason="No clear Minervini candidates survived the freshness gate.",
+        expected_trades_allocated=0,
+        stage2_result=(True, []),
+        stage4_result=(False, ["not bearish"]),
+        extra_setting_overrides={"freshness_gate__core_intraday_structure_override_enabled": True},
+    )
+
+    scan_summary = blocked.mock_finish_cycle.await_args.args[1]
+    blocked.mock_signal_gate.assert_not_awaited()
+    assert scan_summary["core_intraday_structure_override_evaluated_count"] == 1
+    assert scan_summary["core_intraday_structure_override_count"] == 0
+    assert scan_summary["core_intraday_structure_override_reject_count"] == 1
+    assert scan_summary["freshness_blocked_count"] == 1
+    assert scan_summary["freshness_block_reasons"]["late_after_breakout"] == 1

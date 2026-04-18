@@ -865,8 +865,9 @@ class FreshnessGateConfig(BaseModel):
     first_bar_put_relative_volume_ratio_min: float = Field(default=1.5, gt=0.0, le=10.0)
     first_bar_put_intraday_follow_through_min: float = Field(default=0.0075, gt=0.0, le=0.10)
     first_bar_put_strong_break_distance_min: float = Field(default=0.015, gt=0.0, le=0.20)
-    put_continuation_break_distance_min: float = Field(default=0.010, gt=0.0, le=0.20)
+    put_continuation_break_distance_min: float = Field(default=0.0075, gt=0.0, le=0.20)
     put_continuation_volume_ratio_min: float = Field(default=1.2, gt=0.0, le=10.0)
+    put_continuation_intraday_follow_through_min: float = Field(default=0.005, gt=0.0, le=0.10)
     mega_cap_put_same_bar_relative_volume_ratio_min: float = Field(default=1.8, gt=0.0, le=10.0)
     mega_cap_put_same_bar_break_distance_min: float = Field(default=0.020, gt=0.0, le=0.20)
     mega_cap_call_same_bar_relative_volume_ratio_min: float = Field(default=1.8, gt=0.0, le=10.0)
@@ -877,10 +878,10 @@ class FreshnessGateConfig(BaseModel):
     # CALL continuation exception — symmetric with put_continuation_* above.
     # When no completed close reached the 20-day high within max_bars, allow
     # entry if the *live* price is above the level with volume and direction.
-    call_continuation_break_distance_min: float = Field(default=0.010, gt=0.0, le=0.20)
+    call_continuation_break_distance_min: float = Field(default=0.0075, gt=0.0, le=0.20)
     call_continuation_volume_ratio_min: float = Field(default=1.2, gt=0.0, le=10.0)
-    call_continuation_intraday_follow_through_min: float = Field(default=0.0075, gt=0.0, le=0.10)
-    core_intraday_structure_override_enabled: bool = False
+    call_continuation_intraday_follow_through_min: float = Field(default=0.005, gt=0.0, le=0.10)
+    core_intraday_structure_override_enabled: bool = True
     core_intraday_structure_volume_ratio_min: float = Field(default=1.1, gt=0.0, le=10.0)
     core_intraday_structure_volume_lookback_bars: int = Field(default=3, ge=2, le=10)
     core_intraday_structure_close_fraction_min: float = Field(default=0.65, ge=0.0, le=1.0)
@@ -931,6 +932,30 @@ class IntradayTriggerConfig(BaseModel):
     require_flow_confirmation: bool = True
 
     model_config = {"frozen": False}
+
+
+class EntryDteFloorConfig(BaseModel):
+    """DTE floor for new options entries.
+
+    Rationale: exit_quality_20260418.csv analysis showed 0 wins across 7
+    short-DTE (≤14) trades (-$8,042). Disabled by default; flip `enabled`
+    in paper config after offline replay confirms blocked set is dominated
+    by the losing cohort.
+
+    See strategy/entry_dte_floor.py for filter logic.
+    """
+
+    enabled: bool = False
+    min_dte_for_new_entries: int = Field(default=15, ge=0, le=60)
+    allow_short_dte_on_orb: bool = False
+
+    model_config = {"frozen": False}
+
+    @model_validator(mode="after")
+    def check_floor_range(self):
+        if self.min_dte_for_new_entries > 60:
+            raise ValueError("min_dte_for_new_entries > 60 is probably a mistake")
+        return self
 
 
 class MacroMomentumConfig(BaseModel):
@@ -1251,6 +1276,7 @@ class Settings:
         self.reversal = ReversalConfig(**raw.get("reversal", {}))
         self.freshness_gate = FreshnessGateConfig(**raw.get("freshness_gate", {}))
         self.intraday_trigger = IntradayTriggerConfig(**raw.get("intraday_trigger", {}))
+        self.entry_dte_floor = EntryDteFloorConfig(**raw.get("entry_dte_floor", {}))
         self.macro_momentum = MacroMomentumConfig(**raw.get("macro_momentum", {}))
         self.dealer_tape_flow = DealerTapeFlowConfig(**raw.get("dealer_tape_flow", {}))
         self.whale_filter = WhaleFilterConfig(**raw.get("whale_filter", {}))

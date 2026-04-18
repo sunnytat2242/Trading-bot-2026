@@ -43,8 +43,13 @@ def test_default_aggressive_policy_matches_current_options_defaults():
     assert policy.volume_penalty_no_print == 2.0
     assert policy.position_size_multiplier == 1.0
     assert policy.min_remaining_dte_exit == 5
-    # Profit ladder (optimised)
-    assert policy.first_profit_trim_gain_pct == 0.30
+    # Profit ladder + early winner protection
+    assert policy.early_profit_protect_gain_pct == 0.10
+    assert policy.early_profit_floor_exit_pct == 0.00
+    assert policy.fresh_trade_early_profit_floor_exit_pct == 0.02
+    assert policy.low_dte_early_profit_floor_exit_pct == 0.05
+    assert policy.fresh_trade_first_profit_trim_gain_pct == 0.15
+    assert policy.first_profit_trim_gain_pct == 0.20
     assert policy.first_profit_trim_fraction == 0.25
     assert policy.second_profit_trim_gain_pct == 0.60
     assert policy.second_profit_trim_fraction == 0.25
@@ -91,7 +96,12 @@ def test_stable_policy_is_defined_but_not_defaulted():
     assert policy.volume_penalty_no_print == 4.0
     assert policy.position_size_multiplier == 0.85
     assert policy.min_remaining_dte_exit == 7
-    assert policy.first_profit_trim_gain_pct == 0.25
+    assert policy.early_profit_protect_gain_pct == 0.10
+    assert policy.early_profit_floor_exit_pct == 0.00
+    assert policy.fresh_trade_early_profit_floor_exit_pct == 0.02
+    assert policy.low_dte_early_profit_floor_exit_pct == 0.05
+    assert policy.fresh_trade_first_profit_trim_gain_pct == 0.15
+    assert policy.first_profit_trim_gain_pct == 0.20
     assert policy.first_profit_trim_fraction == 0.25
     assert policy.second_profit_trim_gain_pct == 0.50
     assert policy.second_profit_trim_fraction == 0.50

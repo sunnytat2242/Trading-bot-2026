@@ -103,6 +103,15 @@ def test_tape_conflict_exit_classifies_as_urgent_risk_exit():
     )
 
 
+def test_profit_protection_exit_classifies_as_profit_harvest_exit():
+    om = OrderManager()
+
+    assert (
+        om._classify_option_exit_mode(reason="profit_protect_trend_reversal", is_partial=False)
+        == "profit_harvest_exit"
+    )
+
+
 def test_marketable_alpaca_option_entry_uses_market_in_aggressive_mode():
     om = OrderManager()
 

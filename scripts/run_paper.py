@@ -95,6 +95,7 @@ _BROKER_NAME: str = settings.broker or ("alpaca" if settings.alpaca.enabled else
 _profit_targets_hit: dict[int, set] = {}
 _premium_quote_miss_counts: dict[int, int] = {}
 _runner_peak_pnl_pct: dict[int, float] = {}
+_MONITOR_PROFIT_STATE_KEY = "monitor_profit_state"
 
 # Earnings proximity cache — ticker → (nearest_earnings_date | None, fetched_at)
 # TTL: 4 hours. Prevents hammering Finnhub once per monitor loop iteration.
@@ -263,6 +264,75 @@ def _trade_fingerprint_dict(trade_row) -> dict:
             return {}
         return parsed if isinstance(parsed, dict) else {}
     return {}
+
+
+def _trade_monitor_profit_state(trade_row) -> dict:
+    fingerprint = _trade_fingerprint_dict(trade_row)
+    state = fingerprint.get(_MONITOR_PROFIT_STATE_KEY)
+    return state if isinstance(state, dict) else {}
+
+
+def _restore_runner_peak_state(trade_id: int, trade_row) -> float | None:
+    persisted_peak = _row_value(_trade_monitor_profit_state(trade_row), "runner_peak_pnl_pct")
+    if persisted_peak is None:
+        return _runner_peak_pnl_pct.get(trade_id)
+    try:
+        peak_value = float(persisted_peak)
+    except (TypeError, ValueError):
+        return _runner_peak_pnl_pct.get(trade_id)
+    if peak_value <= 0:
+        return _runner_peak_pnl_pct.get(trade_id)
+
+    restored_peak = max(_runner_peak_pnl_pct.get(trade_id, peak_value), peak_value)
+    _runner_peak_pnl_pct[trade_id] = restored_peak
+    return restored_peak
+
+
+async def _persist_runner_peak_state(
+    *,
+    trade_id: int,
+    trade_row,
+    peak_pnl_pct: float,
+    policy: "OptionsModePolicy",
+) -> None:
+    fingerprint = _trade_fingerprint_dict(trade_row)
+    existing_state = _trade_monitor_profit_state(trade_row)
+    persisted_peak = _row_value(existing_state, "runner_peak_pnl_pct")
+    try:
+        persisted_peak_value = float(persisted_peak) if persisted_peak is not None else None
+    except (TypeError, ValueError):
+        persisted_peak_value = None
+
+    rounded_peak = round(float(peak_pnl_pct), 6)
+    if rounded_peak <= 0:
+        return
+    if persisted_peak_value is not None and rounded_peak <= round(persisted_peak_value, 6):
+        return
+
+    monitor_state = {
+        "runner_peak_pnl_pct": rounded_peak,
+        "early_profit_armed": rounded_peak >= policy.early_profit_protect_gain_pct,
+        "updated_at": datetime.now(UTC).isoformat(),
+    }
+    await db.execute(
+        """
+        UPDATE trades
+        SET fingerprint = jsonb_set(
+            COALESCE(fingerprint, '{}'::jsonb),
+            '{monitor_profit_state}',
+            $2::jsonb,
+            true
+        )
+        WHERE trade_id = $1
+          AND status = 'open'
+        """,
+        trade_id,
+        json.dumps(monitor_state),
+    )
+
+    fingerprint[_MONITOR_PROFIT_STATE_KEY] = monitor_state
+    if isinstance(trade_row, dict):
+        trade_row["fingerprint"] = fingerprint
 
 
 def _detect_thesis_failure(
@@ -612,6 +682,7 @@ def _restore_profit_target_state(
     policy: "OptionsModePolicy",
 ) -> tuple[set[str], int, int]:
     state = _profit_targets_hit.setdefault(trade_id, set())
+    _restore_runner_peak_state(trade_id, trade_row)
     exited_contracts = int(_row_value(trade_row, "exited_contracts", 0) or 0)
     original_contracts = int(
         _row_value(trade_row, "original_contracts", remaining_contracts + exited_contracts)
@@ -639,10 +710,52 @@ def _runner_giveback_threshold(position_dte: int, policy: "OptionsModePolicy") -
     return policy.post_trim_giveback_exit_pct
 
 
+def _is_fresh_trade_session(trade_row, quote_time: datetime) -> bool:
+    entry_time = _row_value(trade_row, "entry_time")
+    if not isinstance(entry_time, datetime):
+        return False
+    entry_et = entry_time.astimezone(ET)
+    quote_et = quote_time.astimezone(ET)
+    return entry_et.date() == quote_et.date()
+
+
+def _first_profit_trim_threshold(
+    *,
+    trade_row,
+    quote_time: datetime,
+    policy: "OptionsModePolicy",
+) -> float:
+    if _is_fresh_trade_session(trade_row, quote_time):
+        return policy.fresh_trade_first_profit_trim_gain_pct
+    return policy.first_profit_trim_gain_pct
+
+
+def _early_profit_floor_exit_threshold(
+    *,
+    trade_row,
+    position_dte: int,
+    quote_time: datetime,
+    policy: "OptionsModePolicy",
+) -> float:
+    low_dte_threshold = max(policy.min_remaining_dte_exit + 1, 7)
+    if position_dte <= low_dte_threshold:
+        return policy.low_dte_early_profit_floor_exit_pct
+    if _is_fresh_trade_session(trade_row, quote_time):
+        return policy.fresh_trade_early_profit_floor_exit_pct
+    return policy.early_profit_floor_exit_pct
+
+
 def _update_runner_peak(trade_id: int, pnl_pct: float) -> float:
     peak = max(_runner_peak_pnl_pct.get(trade_id, pnl_pct), pnl_pct)
     _runner_peak_pnl_pct[trade_id] = peak
     return peak
+
+
+def _update_runner_peak_with_change(trade_id: int, pnl_pct: float) -> tuple[float, bool]:
+    prior_peak = _runner_peak_pnl_pct.get(trade_id)
+    peak = _update_runner_peak(trade_id, pnl_pct)
+    changed = prior_peak is None or round(peak, 6) > round(prior_peak, 6)
+    return peak, changed
 
 
 def _plan_profit_ladder_action(
@@ -652,6 +765,7 @@ def _plan_profit_ladder_action(
     remaining_contracts: int,
     position_view,
     policy: "OptionsModePolicy",
+    peak_pnl_pct: float,
 ) -> tuple[int, str, bool, set[str]] | None:
     if position_view.is_reversal_trade or remaining_contracts <= 0:
         return None
@@ -662,7 +776,14 @@ def _plan_profit_ladder_action(
         remaining_contracts=remaining_contracts,
         policy=policy,
     )
-    peak_pnl_pct = _update_runner_peak(trade_id, position_view.unrealized_pnl_pct)
+    early_profit_armed = peak_pnl_pct >= policy.early_profit_protect_gain_pct
+
+    if (
+        position_view.trend_reversal
+        and position_view.unrealized_pnl_pct > 0
+        and (early_profit_armed or "trim1" in state)
+    ):
+        return remaining_contracts, "profit_protect_trend_reversal", False, set()
 
     if "trim1" in state:
         giveback_exit_pct = _runner_giveback_threshold(position_view.dte, policy)
@@ -672,9 +793,24 @@ def _plan_profit_ladder_action(
         ):
             return remaining_contracts, "post_trim_giveback", False, set()
 
+    if early_profit_armed and "trim1" not in state:
+        profit_floor_exit_pct = _early_profit_floor_exit_threshold(
+            trade_row=trade_row,
+            position_dte=position_view.dte,
+            quote_time=position_view.quote_time,
+            policy=policy,
+        )
+        if position_view.unrealized_pnl_pct <= profit_floor_exit_pct:
+            return remaining_contracts, "profit_floor_breach", False, set()
+
     if remaining_contracts <= 1:
         return None
 
+    first_trim_gain_pct = _first_profit_trim_threshold(
+        trade_row=trade_row,
+        quote_time=position_view.quote_time,
+        policy=policy,
+    )
     first_target = _cumulative_trim_target(original_contracts, policy.first_profit_trim_fraction)
     second_target = _cumulative_trim_target(
         original_contracts,
@@ -693,9 +829,9 @@ def _plan_profit_ladder_action(
             return contracts_to_exit, "profit_trim_2", True, {"trim1", "trim2"}
 
     if (
-        policy.first_profit_trim_gain_pct > 0
+        first_trim_gain_pct > 0
         and "trim1" not in state
-        and position_view.unrealized_pnl_pct >= policy.first_profit_trim_gain_pct
+        and position_view.unrealized_pnl_pct >= first_trim_gain_pct
     ):
         contracts_to_exit = min(max(0, first_target - already_exited), remaining_room)
         if contracts_to_exit > 0:
@@ -1121,8 +1257,27 @@ async def _monitor_open_option_positions() -> None:
                     entry_time=trade_row["entry_time"],
                     thesis_failure_reason=thesis_failure_reason,
                 )
+                _restore_runner_peak_state(trade_id, trade_row)
+                peak_pnl_pct, peak_changed = _update_runner_peak_with_change(
+                    trade_id,
+                    position_view.unrealized_pnl_pct,
+                )
+                if peak_changed:
+                    try:
+                        await _persist_runner_peak_state(
+                            trade_id=trade_id,
+                            trade_row=trade_row,
+                            peak_pnl_pct=peak_pnl_pct,
+                            policy=_active_policy,
+                        )
+                    except Exception as exc:
+                        logger.warning(
+                            "[monitor] Failed to persist runner peak state for trade_id=%s: %s",
+                            trade_id,
+                            exc,
+                        )
                 exit_decision = _exit_strategy.decide(position_view)
-                if exit_decision.action == "exit":
+                if exit_decision.action == "exit" and exit_decision.reason != "trend_reversal":
                     logger.warning(
                         "[monitor] EXIT decision: trade_id=%s %s reason=%s pnl=%.1f%% dte=%s spread=%.1f%%",
                         trade_id,
@@ -1148,6 +1303,7 @@ async def _monitor_open_option_positions() -> None:
                     remaining_contracts=remaining_contracts,
                     position_view=position_view,
                     policy=_active_policy,
+                    peak_pnl_pct=peak_pnl_pct,
                 )
                 if ladder_action is not None:
                     contracts_to_exit, reason, is_partial, milestones = ladder_action
@@ -1170,8 +1326,41 @@ async def _monitor_open_option_positions() -> None:
                         if is_partial:
                             _profit_targets_hit.setdefault(trade_id, set()).update(milestones)
                             _runner_peak_pnl_pct[trade_id] = position_view.unrealized_pnl_pct
+                            try:
+                                await _persist_runner_peak_state(
+                                    trade_id=trade_id,
+                                    trade_row=trade_row,
+                                    peak_pnl_pct=position_view.unrealized_pnl_pct,
+                                    policy=_active_policy,
+                                )
+                            except Exception as exc:
+                                logger.warning(
+                                    "[monitor] Failed to persist post-trim runner peak for trade_id=%s: %s",
+                                    trade_id,
+                                    exc,
+                                )
                         else:
                             _clear_trade_monitor_state(trade_id)
+                    continue
+
+                if exit_decision.action == "exit":
+                    logger.warning(
+                        "[monitor] EXIT decision: trade_id=%s %s reason=%s pnl=%.1f%% dte=%s spread=%.1f%%",
+                        trade_id,
+                        ticker,
+                        exit_decision.reason,
+                        position_view.unrealized_pnl_pct * 100,
+                        position_view.dte,
+                        position_view.spread_pct * 100,
+                    )
+                    success = await _exit_trade(
+                        trade_id,
+                        remaining_contracts,
+                        exit_decision.reason,
+                        is_partial=False,
+                    )
+                    if success:
+                        _clear_trade_monitor_state(trade_id)
                     continue
 
                 if exit_decision.action == "review":
