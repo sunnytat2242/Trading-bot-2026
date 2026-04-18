@@ -469,7 +469,11 @@ def test_stale_call_captures_live_break_distance_for_flow_override():
     assert _has_intraday_confirmation_for_flow(option_type=OptionType.CALL, freshness_meta=meta)
 
 
-def test_stale_call_passes_at_relaxed_continuation_thresholds():
+def test_stale_call_blocked_while_continuation_exception_disabled():
+    # CALL continuation exception is disabled (fires 0/1964 times in 17d of data;
+    # unreachable at open-scan time). A live price above the 20d high no longer rescues
+    # stale breakout entries. Re-enable the exception in scan_cycle.py when intraday
+    # re-scans (11am, 1pm) exist — then remove this guard and restore the original test.
     bars = _flat_bars(60, close=100.0)
     passed, reason, meta = _passes_freshness_gate(
         "ROKU",
@@ -477,10 +481,9 @@ def test_stale_call_passes_at_relaxed_continuation_thresholds():
         bars,
         _snap(last=101.8, volume=1_200_000),
     )
-    assert passed, reason
-    assert "continuation" in reason
-    assert meta["call_continuation_exception_used"] is True
-    assert 0.0075 <= meta["live_break_distance_pct"] < 0.01
+    assert not passed
+    assert "late_after_breakout" in reason
+    assert meta["call_continuation_exception_used"] is False
 
 
 def test_stale_call_passes_when_macro_momentum_thesis_is_still_strong(monkeypatch):

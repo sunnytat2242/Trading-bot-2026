@@ -3152,69 +3152,72 @@ def _passes_freshness_gate(
             if macro_override_ok:
                 meta.update(macro_override_meta)
                 return True, macro_override_reason, meta
-            # CALL continuation exception — symmetric with PUT continuation above.
-            # When no completed close reached the 20-day high, allow entry if the
-            # *live* price is above the level with volume and upside direction.
-            has_live_continuation_break = (
-                live_break_distance >= cfg.call_continuation_break_distance_min
+            # CALL continuation exception — disabled.
+            # Fired 0/1964 times across 17 trading days (2026-03-27 to 2026-04-18).
+            # Root cause: live_break >= 1.0% above the 20-day high is unreachable
+            # at open-scan time (9:00-9:03 ET) because intraday momentum hasn't
+            # built yet.  Re-enable when intraday re-scans (11am, 1pm) exist.
+            #
+            # has_live_continuation_break = (
+            #     live_break_distance >= cfg.call_continuation_break_distance_min
+            # )
+            # has_live_continuation_volume = volume_ratio >= cfg.call_continuation_volume_ratio_min
+            # has_live_continuation_intraday = (
+            #     intraday_chg >= cfg.call_continuation_intraday_follow_through_min
+            # )
+            # if (
+            #     has_live_continuation_break
+            #     and has_live_continuation_volume
+            #     and has_live_continuation_intraday
+            # ):
+            #     meta["call_continuation_exception_used"] = True
+            #     meta["entry_lane"] = "call_continuation"
+            # else: (always reject)
+            missing_checks: list[str] = []
+            if live_break_distance < cfg.call_continuation_break_distance_min:
+                missing_checks.append(
+                    f"live_break={live_break_distance:.2%} < "
+                    f"{cfg.call_continuation_break_distance_min:.1%}"
+                )
+            if volume_ratio < cfg.call_continuation_volume_ratio_min:
+                missing_checks.append(
+                    f"rv={volume_ratio:.1f}x < {cfg.call_continuation_volume_ratio_min:.1f}x"
+                )
+            if intraday_chg < cfg.call_continuation_intraday_follow_through_min:
+                missing_checks.append(
+                    f"intraday={intraday_chg:.2%} < "
+                    f"{cfg.call_continuation_intraday_follow_through_min:.2%}"
+                )
+            reason = (
+                f"late_after_breakout: no close at/above 20-day high within "
+                f"{max_bars} bars ({etf_label})"
             )
-            has_live_continuation_volume = volume_ratio >= cfg.call_continuation_volume_ratio_min
-            has_live_continuation_intraday = (
-                intraday_chg >= cfg.call_continuation_intraday_follow_through_min
+            if missing_checks:
+                reason = f"{reason}; continuation unmet ({'; '.join(missing_checks)})"
+            near_miss_payload = _resolve_late_near_miss_payload(
+                symbol=ticker,
+                option_type=option_type,
+                now_et=now_et,
+                reason=reason,
+                rv_actual=volume_ratio,
+                rv_threshold=cfg.call_continuation_volume_ratio_min,
+                intraday_chg_actual=intraday_chg,
+                intraday_chg_threshold=cfg.call_continuation_intraday_follow_through_min,
+                break_distance_actual=live_break_distance,
+                break_distance_threshold=cfg.call_continuation_break_distance_min,
+                spot_price_actual=snap_last if snap_last > 0 else None,
+                near_miss_context=near_miss_context,
             )
-            if (
-                has_live_continuation_break
-                and has_live_continuation_volume
-                and has_live_continuation_intraday
-            ):
-                meta["call_continuation_exception_used"] = True
-                meta["entry_lane"] = "call_continuation"
-            else:
-                missing_checks: list[str] = []
-                if not has_live_continuation_break:
-                    missing_checks.append(
-                        f"live_break={live_break_distance:.2%} < "
-                        f"{cfg.call_continuation_break_distance_min:.1%}"
-                    )
-                if not has_live_continuation_volume:
-                    missing_checks.append(
-                        f"rv={volume_ratio:.1f}x < {cfg.call_continuation_volume_ratio_min:.1f}x"
-                    )
-                if not has_live_continuation_intraday:
-                    missing_checks.append(
-                        f"intraday={intraday_chg:.2%} < "
-                        f"{cfg.call_continuation_intraday_follow_through_min:.2%}"
-                    )
-                reason = (
-                    f"late_after_breakout: no close at/above 20-day high within "
-                    f"{max_bars} bars ({etf_label})"
+            meta["pending_near_miss"] = near_miss_payload
+            if not bool(near_miss_context.get("defer_near_miss_persistence")):
+                persist_stale_call_near_miss(
+                    **{key: value for key, value in near_miss_payload.items() if key != "side"}
                 )
-                if missing_checks:
-                    reason = f"{reason}; continuation unmet ({'; '.join(missing_checks)})"
-                near_miss_payload = _resolve_late_near_miss_payload(
-                    symbol=ticker,
-                    option_type=option_type,
-                    now_et=now_et,
-                    reason=reason,
-                    rv_actual=volume_ratio,
-                    rv_threshold=cfg.call_continuation_volume_ratio_min,
-                    intraday_chg_actual=intraday_chg,
-                    intraday_chg_threshold=cfg.call_continuation_intraday_follow_through_min,
-                    break_distance_actual=live_break_distance,
-                    break_distance_threshold=cfg.call_continuation_break_distance_min,
-                    spot_price_actual=snap_last if snap_last > 0 else None,
-                    near_miss_context=near_miss_context,
-                )
-                meta["pending_near_miss"] = near_miss_payload
-                if not bool(near_miss_context.get("defer_near_miss_persistence")):
-                    persist_stale_call_near_miss(
-                        **{key: value for key, value in near_miss_payload.items() if key != "side"}
-                    )
-                return (
-                    False,
-                    reason,
-                    meta,
-                )
+            return (
+                False,
+                reason,
+                meta,
+            )
         if bse == 0 and is_mega_cap:
             has_mega_cap_rel_vol = (
                 volume_ratio >= cfg.mega_cap_call_same_bar_relative_volume_ratio_min
@@ -3294,7 +3297,9 @@ def _passes_freshness_gate(
                 ),
                 meta,
             )
-        if meta.get("call_continuation_exception_used"):
+        # call_continuation_exception_used is never set while the exception is disabled;
+        # this branch is kept as a no-op so re-enabling the exception above suffices.
+        if meta.get("call_continuation_exception_used"):  # pragma: no cover
             _log_freshness_event(
                 ticker=ticker,
                 option_type=option_type,
