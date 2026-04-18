@@ -295,7 +295,7 @@ class MonitoringQueries:
 
     # ── System health ─────────────────────────────────────────────
 
-    async def get_system_health(self) -> dict[str, Any]:
+    async def get_system_health(self, service_name: str = "run_paper") -> dict[str, Any]:
         """Quick health check: DB responsive, pool stats, recent errors."""
         try:
             db_ok = await db.health_check()
@@ -308,28 +308,38 @@ class MonitoringQueries:
                 or 0
             )
             service_errors = (
-                await db.fetchval("""
+                await db.fetchval(
+                    """
                 SELECT count(*) FROM service_events
                 WHERE created_at >= now() - interval '1 hour'
+                AND service_name = $1
                 AND severity IN ('ERROR', 'CRITICAL')
-            """)
+            """,
+                    service_name,
+                )
                 or 0
             )
-            latest_status = await db.fetchrow("""
+            latest_status = await db.fetchrow(
+                """
                 SELECT status, pid, heartbeat_at, details
                 FROM service_heartbeats
-                WHERE service_name = 'run_paper'
+                WHERE service_name = $1
                 ORDER BY heartbeat_at DESC
                 LIMIT 1
-            """)
+            """,
+                service_name,
+            )
             try:
-                latest_reconciliation = await db.fetchrow("""
+                latest_reconciliation = await db.fetchrow(
+                    """
                     SELECT *
                     FROM position_reconciliations
-                    WHERE service_name = 'run_paper'
+                    WHERE service_name = $1
                     ORDER BY started_at DESC
                     LIMIT 1
-                """)
+                """,
+                    service_name,
+                )
             except Exception:
                 latest_reconciliation = None
 

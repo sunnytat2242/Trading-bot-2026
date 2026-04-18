@@ -49,6 +49,8 @@ overrides:
   freshness_gate:
     live_volume_source: unusual_whales
     core_intraday_structure_override_enabled: true
+  intraday_trigger:
+    orb_enabled: true
   index_reaction:
     enabled: true
     runtime_enabled: true

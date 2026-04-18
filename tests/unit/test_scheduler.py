@@ -129,10 +129,27 @@ def test_adopt_existing_runtime_returns_handle(monkeypatch):
     assert proc.pid == 88888
 
 
+@pytest.mark.asyncio
+async def test_launch_index_reaction_engine_adopts_existing_runtime(monkeypatch):
+    monkeypatch.setattr(scheduler, "_find_active_index_reaction_pid", lambda **_: 66666)
+    popen_mock = Mock()
+    monkeypatch.setattr(scheduler.subprocess, "Popen", popen_mock)
+
+    proc = await scheduler.launch_index_reaction_engine()
+
+    assert proc.pid == 66666
+    assert isinstance(proc, scheduler._AdoptedProcessHandle)
+    popen_mock.assert_not_called()
+
+
 def test_resolve_trading_launch_time_returns_now_during_market_hours(monkeypatch):
     now_et = datetime(2026, 3, 19, 15, 45, tzinfo=ET)
     monkeypatch.setattr(scheduler.market_clock, "is_trading_day", lambda d: True)
-    monkeypatch.setattr(scheduler.market_clock, "next_market_open", lambda now=None: datetime(2026, 3, 20, 9, 30, tzinfo=ET))
+    monkeypatch.setattr(
+        scheduler.market_clock,
+        "next_market_open",
+        lambda now=None: datetime(2026, 3, 20, 9, 30, tzinfo=ET),
+    )
 
     launch_time = scheduler._resolve_trading_launch_time(now_et)
 
@@ -142,7 +159,11 @@ def test_resolve_trading_launch_time_returns_now_during_market_hours(monkeypatch
 def test_resolve_trading_launch_time_returns_today_buffer_before_open(monkeypatch):
     now_et = datetime(2026, 3, 19, 8, 10, tzinfo=ET)
     monkeypatch.setattr(scheduler.market_clock, "is_trading_day", lambda d: True)
-    monkeypatch.setattr(scheduler.market_clock, "next_market_open", lambda now=None: datetime(2026, 3, 19, 9, 30, tzinfo=ET))
+    monkeypatch.setattr(
+        scheduler.market_clock,
+        "next_market_open",
+        lambda now=None: datetime(2026, 3, 19, 9, 30, tzinfo=ET),
+    )
 
     launch_time = scheduler._resolve_trading_launch_time(now_et)
 

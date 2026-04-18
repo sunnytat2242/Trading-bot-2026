@@ -18,15 +18,19 @@ import argparse
 import asyncio
 import json
 import logging
+import os
 import sys
 from collections import Counter
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 LOG_DIR = PROJECT_ROOT / "logs"
 
+from app.runtime_state import read_runtime_state
 from config.settings import settings
 from core.clock import market_clock
 from db.connection import db
@@ -41,6 +45,29 @@ class LogEvent:
     ticker: str = ""
     reason: str = ""
     raw: str = ""
+
+
+@dataclass
+class ServiceHealthSnapshot:
+    service_name: str
+    label: str
+    expected: bool
+    status: str = "unknown"
+    issue_code: str | None = None
+    issue_detail: str = ""
+    heartbeat_at: datetime | None = None
+    runtime_updated_at: datetime | None = None
+    details: dict[str, Any] | None = None
+
+    @property
+    def healthy(self) -> bool:
+        return self.issue_code is None
+
+    @property
+    def summary(self) -> str:
+        if self.healthy:
+            return self.status
+        return f"{self.status} ({self.issue_detail or self.issue_code})"
 
 
 class LogTail:
@@ -142,11 +169,13 @@ class MonitorAgent:
         self.log_tails = [
             LogTail(LOG_DIR / "run_paper.log"),
             LogTail(LOG_DIR / "scheduler.log"),
+            LogTail(LOG_DIR / "index_reaction.log"),
         ]
         self.traded = Counter()
         self.skipped = Counter()
         self.exited = Counter()
         self.warnings = 0
+        self._active_service_alerts: dict[str, str] = {}
 
     async def _send_message(self, text: str) -> None:
         print(text, flush=True)
@@ -175,11 +204,144 @@ class MonitorAgent:
                 elif event.kind == "warning":
                     self.warnings += 1
 
+    def _is_pid_running(self, pid: int | None) -> bool:
+        if pid is None:
+            return False
+        try:
+            os.kill(int(pid), 0)
+            return True
+        except OSError:
+            return False
+
+    def _parse_runtime_timestamp(self, value: Any) -> datetime | None:
+        text = str(value or "").strip()
+        if not text:
+            return None
+        try:
+            parsed = datetime.fromisoformat(text)
+        except ValueError:
+            return None
+        return parsed
+
+    def _service_expected(self, service_name: str, now_et: datetime) -> bool:
+        if service_name == "index_reaction":
+            return (
+                settings.index_reaction.enabled
+                and settings.index_reaction.runtime_enabled
+                and market_clock.is_market_open(now_et)
+            )
+        return market_clock.is_market_open(now_et)
+
+    def _stale_threshold_sec(self, service_name: str) -> int:
+        if service_name == "index_reaction":
+            return max(600, int(settings.index_reaction.poll_interval_sec or 120) * 4)
+        return max(1800, int(settings.regime.update_interval_min or 30) * 60 * 2)
+
+    async def _collect_service_health(self, service_name: str) -> ServiceHealthSnapshot:
+        now_et = market_clock.now_et()
+        expected = self._service_expected(service_name, now_et)
+        label = "Index reaction" if service_name == "index_reaction" else "Primary bot"
+        heartbeat = await self.queries.get_latest_service_heartbeat(service_name)
+        runtime_state = read_runtime_state(service_name=service_name) or {}
+
+        status = str(
+            (heartbeat["status"] if heartbeat else None) or runtime_state.get("status") or "unknown"
+        )
+        heartbeat_at = heartbeat["heartbeat_at"] if heartbeat else None
+        runtime_updated_at = self._parse_runtime_timestamp(runtime_state.get("updated_at"))
+        details = dict(runtime_state)
+        if heartbeat and "details" in heartbeat and isinstance(heartbeat["details"], dict):
+            details.update(heartbeat["details"])
+
+        issue_code: str | None = None
+        issue_detail = ""
+
+        if expected:
+            if status in {"failed", "stopping", "stopped"}:
+                issue_code = f"status_{status}"
+                issue_detail = status
+            else:
+                threshold_sec = self._stale_threshold_sec(service_name)
+                if heartbeat_at is not None:
+                    age_sec = max((now_et - heartbeat_at).total_seconds(), 0.0)
+                    if age_sec > threshold_sec:
+                        issue_code = "heartbeat_stale"
+                        issue_detail = f"heartbeat stale {age_sec / 60:.1f}m"
+                else:
+                    runtime_pid = runtime_state.get("pid")
+                    runtime_pid = int(runtime_pid) if str(runtime_pid).isdigit() else None
+                    runtime_age_sec = None
+                    if runtime_updated_at is not None:
+                        runtime_age_sec = max((now_et - runtime_updated_at).total_seconds(), 0.0)
+                    if not self._is_pid_running(runtime_pid):
+                        issue_code = "process_missing"
+                        issue_detail = "process not running"
+                    elif runtime_age_sec is None or runtime_age_sec > threshold_sec:
+                        issue_code = "runtime_state_stale"
+                        issue_detail = "runtime state stale"
+
+            gamma_expired = bool(details.get("gamma_snapshot_expired"))
+            if (
+                issue_code is None
+                and service_name == "index_reaction"
+                and gamma_expired
+                and not settings.index_reaction.allow_trading_without_gamma
+            ):
+                issue_code = "gamma_expired"
+                issue_detail = "gamma snapshot expired"
+            elif issue_code is None and status == "degraded":
+                issue_code = "degraded"
+                issue_detail = "service degraded"
+
+        return ServiceHealthSnapshot(
+            service_name=service_name,
+            label=label,
+            expected=expected,
+            status=status,
+            issue_code=issue_code,
+            issue_detail=issue_detail,
+            heartbeat_at=heartbeat_at,
+            runtime_updated_at=runtime_updated_at,
+            details=details,
+        )
+
+    async def _check_service_health(self) -> None:
+        services = ["run_paper"]
+        if settings.index_reaction.enabled and settings.index_reaction.runtime_enabled:
+            services.append("index_reaction")
+
+        snapshots = [await self._collect_service_health(name) for name in services]
+        for snapshot in snapshots:
+            previous_issue = self._active_service_alerts.get(snapshot.service_name)
+            current_issue = snapshot.issue_code
+
+            if current_issue and current_issue != previous_issue:
+                message = (
+                    "Engine Health Alert\n"
+                    f"Service: {snapshot.label}\n"
+                    f"Status: {snapshot.status}\n"
+                    f"Issue: {snapshot.issue_detail or current_issue}"
+                )
+                await self._send_message(message)
+                self._active_service_alerts[snapshot.service_name] = current_issue
+            elif current_issue is None and previous_issue:
+                message = (
+                    "Engine Health Recovered\n"
+                    f"Service: {snapshot.label}\n"
+                    f"Status: {snapshot.status}"
+                )
+                await self._send_message(message)
+                self._active_service_alerts.pop(snapshot.service_name, None)
+
     async def build_summary(self) -> str:
         daily = await self.queries.get_daily_summary()
         open_position_count = await self.queries.get_open_position_count()
-        health = await self.queries.get_system_health()
+        health = await self.queries.get_system_health("run_paper")
         latest_cycle = await self.queries.get_latest_scan_cycle()
+        primary_service = await self._collect_service_health("run_paper")
+        index_service = None
+        if settings.index_reaction.enabled and settings.index_reaction.runtime_enabled:
+            index_service = await self._collect_service_health("index_reaction")
 
         skipped_top = (
             ", ".join(f"{gate}={count}" for gate, count in self.skipped.most_common(3)) or "none"
@@ -202,7 +364,8 @@ class MonitorAgent:
 
         return (
             "Monitor Summary\n"
-            f"Service: {health.get('service_status', 'unknown')}\n"
+            f"Service: {primary_service.summary}\n"
+            f"Index reaction: {index_service.summary if index_service else 'disabled'}\n"
             f"Trades today: {daily.get('trade_count', 0)}\n"
             f"Open positions: {open_position_count}\n"
             f"Realized PnL: {daily.get('realized_pnl', 0)}\n"
@@ -241,6 +404,7 @@ class MonitorAgent:
             next_summary = asyncio.get_running_loop().time()
             while True:
                 await self.process_new_logs()
+                await self._check_service_health()
 
                 now = asyncio.get_running_loop().time()
                 if now >= next_summary:

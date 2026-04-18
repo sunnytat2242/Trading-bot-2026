@@ -31,10 +31,10 @@ def configure_process_logging(log_file: Path) -> None:
     )
 
 
-def install_process_guards() -> None:
+def install_process_guards(*, service_name: str = "run_paper") -> None:
     """Install atexit, fault, signal, and excepthook breadcrumbs."""
-    atexit.register(lambda: append_bootstrap_log("process: atexit"))
-    append_bootstrap_log("process: logging configured")
+    atexit.register(lambda: append_bootstrap_log("process: atexit", service_name=service_name))
+    append_bootstrap_log("process: logging configured", service_name=service_name)
     faulthandler.enable()
 
     def _bootstrap_signal_handler(signum, _frame):
@@ -42,7 +42,10 @@ def install_process_guards() -> None:
             signame = signal.Signals(signum).name
         except Exception:
             signame = str(signum)
-        append_bootstrap_log(f"process: received signal {signame}")
+        append_bootstrap_log(
+            f"process: received signal {signame}",
+            service_name=service_name,
+        )
         raise SystemExit(128 + signum)
 
     for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
@@ -50,7 +53,9 @@ def install_process_guards() -> None:
 
     def _bootstrap_excepthook(exc_type, exc_value, exc_tb):
         append_bootstrap_log(
-            "process: unhandled exception\n" + "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
+            "process: unhandled exception\n"
+            + "".join(traceback.format_exception(exc_type, exc_value, exc_tb)),
+            service_name=service_name,
         )
         sys.__excepthook__(exc_type, exc_value, exc_tb)
 

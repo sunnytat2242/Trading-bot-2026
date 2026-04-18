@@ -923,6 +923,16 @@ class FreshnessGateConfig(BaseModel):
     model_config = {"frozen": False}
 
 
+class IntradayTriggerConfig(BaseModel):
+    orb_enabled: bool = False
+    orb_bars: int = Field(default=3, ge=1, le=6)
+    orb_volume_multiple: float = Field(default=1.3, gt=0.0, le=10.0)
+    orb_latest_entry_min: int = Field(default=120, ge=15, le=390)
+    require_flow_confirmation: bool = True
+
+    model_config = {"frozen": False}
+
+
 class MacroMomentumConfig(BaseModel):
     """Optional macro/high-beta momentum thesis path for options scans.
 
@@ -1240,6 +1250,7 @@ class Settings:
         self.profit_taking = ProfitTakingConfig(**raw.get("profit_taking", {}))
         self.reversal = ReversalConfig(**raw.get("reversal", {}))
         self.freshness_gate = FreshnessGateConfig(**raw.get("freshness_gate", {}))
+        self.intraday_trigger = IntradayTriggerConfig(**raw.get("intraday_trigger", {}))
         self.macro_momentum = MacroMomentumConfig(**raw.get("macro_momentum", {}))
         self.dealer_tape_flow = DealerTapeFlowConfig(**raw.get("dealer_tape_flow", {}))
         self.whale_filter = WhaleFilterConfig(**raw.get("whale_filter", {}))

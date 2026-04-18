@@ -213,7 +213,7 @@ def classify_intraday_session_regime(
 def resolve_intraday_session_regime_size_multiplier(
     *,
     regime_label: str | None,
-    option_type: OptionType | None = None,
+    _option_type: OptionType | None = None,
 ) -> float:
     """Return the phase-2 sizing multiplier for the detected session regime.
 
@@ -221,10 +221,9 @@ def resolve_intraday_session_regime_size_multiplier(
     - chop: reduce size for all trades
     - trend_up / trend_down: neutral sizing
 
-    option_type is accepted so future side-aware regime sizing can stay in the
+    _option_type is accepted so future side-aware regime sizing can stay in the
     same helper without changing the call shape again.
     """
-    del option_type
     if regime_label == "chop":
         return settings.sizing_cascade.regime_chop_mult
     return 1.0

@@ -109,6 +109,16 @@ def test_append_near_miss_csv_migrates_existing_header(tmp_path):
         flow_primary_direction="bullish",
         flow_primary_confidence=0.8,
         flow_primary_reason_code="flow_override_minervini",
+        flow_freshness_qualifies=False,
+        flow_freshness_strong_premium=False,
+        flow_freshness_confidence=0.8,
+        flow_freshness_confidence_threshold=0.85,
+        intraday_confirmation_ok=False,
+        recovery_regime_active=False,
+        uw_flow_primary_mode_enabled=False,
+        uw_flow_override_enabled=False,
+        uw_recovery_probe_override_enabled=False,
+        flow_freshness_reason_code="uw_flow_primary_mode_disabled",
         avg_dollar_volume_20=125_000_000.0,
         liquid_adv_threshold=50_000_000.0,
         liquid_underlying=True,
@@ -124,6 +134,8 @@ def test_append_near_miss_csv_migrates_existing_header(tmp_path):
     assert rows[1]["symbol"] == "NEW"
     assert rows[1]["flow_primary_direction"] == "bullish"
     assert rows[1]["liquid_underlying"] == "True"
+    assert rows[1]["flow_freshness_reason_code"] == "uw_flow_primary_mode_disabled"
+    assert rows[1]["uw_flow_primary_mode_enabled"] == "False"
 
 
 def test_compute_forward_returns_from_bars_uses_bar_end_time():

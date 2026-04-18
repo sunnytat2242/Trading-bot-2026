@@ -55,7 +55,7 @@ async def test_build_summary_uses_authoritative_open_position_count():
         async def get_open_position_count(self):
             return 1
 
-        async def get_system_health(self):
+        async def get_system_health(self, service_name="run_paper"):
             return {"service_status": "ready", "recent_errors_1h": 0}
 
         async def get_latest_scan_cycle(self):
@@ -66,12 +66,57 @@ async def test_build_summary_uses_authoritative_open_position_count():
                 "trades_executed_count": 1,
             }
 
+        async def get_latest_service_heartbeat(self, service_name):
+            return None
+
     agent = MonitorAgent()
     agent.queries = StubQueries()
 
     summary = await agent.build_summary()
 
     assert "Open positions: 1" in summary
+    assert "Index reaction:" in summary
+
+
+@pytest.mark.asyncio
+async def test_check_service_health_alerts_on_index_gamma_expiry(monkeypatch):
+    import scripts.monitor_agent as monitor_agent
+
+    class StubQueries:
+        async def get_latest_service_heartbeat(self, service_name):
+            if service_name == "run_paper":
+                return {
+                    "status": "running",
+                    "heartbeat_at": datetime(2026, 3, 27, 10, 0, tzinfo=ZoneInfo("US/Eastern")),
+                    "details": {},
+                }
+            return {
+                "status": "degraded",
+                "heartbeat_at": datetime(2026, 3, 27, 10, 0, tzinfo=ZoneInfo("US/Eastern")),
+                "details": {"gamma_snapshot_expired": True},
+            }
+
+    agent = MonitorAgent()
+    agent.queries = StubQueries()
+    agent._send_message = AsyncMock()
+    original_allow_without_gamma = monitor_agent.settings.index_reaction.allow_trading_without_gamma
+    monitor_agent.settings.index_reaction.allow_trading_without_gamma = False
+
+    now_et = datetime(2026, 3, 27, 10, 1, tzinfo=ZoneInfo("US/Eastern"))
+    monkeypatch.setattr(monitor_agent.market_clock, "now_et", lambda: now_et)
+    monkeypatch.setattr(monitor_agent.market_clock, "is_market_open", lambda now=None: True)
+
+    try:
+        await agent._check_service_health()
+    finally:
+        monitor_agent.settings.index_reaction.allow_trading_without_gamma = (
+            original_allow_without_gamma
+        )
+
+    agent._send_message.assert_awaited_once()
+    sent_text = agent._send_message.await_args.args[0]
+    assert "Index reaction" in sent_text
+    assert "gamma snapshot expired" in sent_text
 
 
 @pytest.mark.asyncio

@@ -18,4 +18,11 @@ cd "$PROJECT_DIR"
     "${XPC_SERVICE_NAME:-}"
 } >> "$BOOT_LOG"
 
-exec "$PROJECT_DIR/.venv/bin/python3" "$PROJECT_DIR/scripts/run_index_reaction.py"
+"$PROJECT_DIR/.venv/bin/python3" "$PROJECT_DIR/scripts/run_index_reaction.py"
+STATUS=$?
+
+printf '[%s] index reaction exited status=%s\n' \
+  "$(date '+%Y-%m-%d %H:%M:%S')" \
+  "$STATUS" >> "$BOOT_LOG"
+
+exit "$STATUS"

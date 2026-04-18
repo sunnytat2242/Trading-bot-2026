@@ -33,6 +33,7 @@ from engine.intraday_session_regime import (
     classify_intraday_session_regime,
     resolve_intraday_session_regime_size_multiplier,
 )
+from engine.intraday_trigger import detect_orb_trigger
 from engine.mega_cap_override_tracker import persist_mega_cap_same_bar_override_pass
 from engine.near_miss import persist_same_bar_bearish_near_miss, persist_stale_call_near_miss
 from engine.whale_engine import whale_engine
@@ -67,6 +68,7 @@ from risk.portfolio_risk import (
 )
 from risk.position_sizer import OPTIONS_MULTIPLIER, calculate_position_size, max_premium_check
 from services.unusual_whales_client import unusual_whales
+from services.uw_parsers import coerce_float as _coerce_optional_float
 from strategy.ai_verdict import AIVerdictResult, ai_verdict, is_ai_trade_approved
 from strategy.macro_filter import macro_filter
 from strategy.minervini_filter import check_stage2, check_stage4
@@ -241,11 +243,16 @@ def _build_recovery_regime_diagnostics(session_regime=None) -> dict[str, object]
 
 def _sync_scan_summary_stage_counts(scan_summary: dict[str, object]) -> None:
     freshness_clean = int(scan_summary.get("freshness_passed_clean_count", 0) or 0)
+    freshness_orb = int(scan_summary.get("freshness_passed_orb_count", 0) or 0)
     freshness_dealer_tape = int(scan_summary.get("freshness_passed_dealer_tape_count", 0) or 0)
     freshness_override = int(scan_summary.get("freshness_passed_override_count", 0) or 0)
     freshness_stacked = int(scan_summary.get("freshness_passed_stacked_recovery_count", 0) or 0)
     scan_summary["freshness_passed_count"] = (
-        freshness_clean + freshness_dealer_tape + freshness_override + freshness_stacked
+        freshness_clean
+        + freshness_orb
+        + freshness_dealer_tape
+        + freshness_override
+        + freshness_stacked
     )
     funnel_counts = scan_summary.get("funnel_counts", {})
     if isinstance(funnel_counts, dict):
@@ -1926,13 +1933,97 @@ def _format_top_reason_counts(reason_counts: dict[str, object], *, limit: int = 
     return ", ".join(f"{reason}={count}" for reason, count in ranked[: max(int(limit), 1)])
 
 
-def _coerce_optional_float(value: object) -> float | None:
-    try:
-        if value is None or value == "":
-            return None
-        return float(value)
-    except (TypeError, ValueError):
-        return None
+def _resolve_late_near_miss_payload(
+    *,
+    symbol: str,
+    option_type: OptionType,
+    now_et: datetime,
+    reason: str,
+    rv_actual: float,
+    rv_threshold: float | None,
+    intraday_chg_actual: float,
+    intraday_chg_threshold: float | None,
+    break_distance_actual: float,
+    break_distance_threshold: float | None,
+    spot_price_actual: float | None,
+    near_miss_context: dict[str, object],
+) -> dict[str, object]:
+    return {
+        "timestamp": now_et,
+        "symbol": symbol,
+        "reject_stage": "freshness_gate",
+        "reject_reason": reason,
+        "rv_actual": rv_actual,
+        "rv_threshold": rv_threshold,
+        "intraday_chg_actual": intraday_chg_actual,
+        "intraday_chg_threshold": intraday_chg_threshold,
+        "break_distance_actual": break_distance_actual,
+        "break_distance_threshold": break_distance_threshold,
+        "spot_price_actual": spot_price_actual,
+        "flow_primary_detected": bool(near_miss_context.get("flow_primary_detected")),
+        "flow_primary_direction": str(near_miss_context.get("flow_primary_direction") or "")
+        or None,
+        "flow_primary_confidence": (
+            float(near_miss_context.get("flow_primary_confidence", 0.0) or 0.0)
+            if near_miss_context.get("flow_primary_confidence") is not None
+            else None
+        ),
+        "flow_primary_reason_code": str(near_miss_context.get("flow_primary_reason_code") or "")
+        or None,
+        "avg_dollar_volume_20": (
+            float(near_miss_context.get("avg_dollar_volume_20", 0.0) or 0.0)
+            if near_miss_context.get("avg_dollar_volume_20") is not None
+            else None
+        ),
+        "liquid_adv_threshold": (
+            float(near_miss_context.get("liquid_adv_threshold", 0.0) or 0.0)
+            if near_miss_context.get("liquid_adv_threshold") is not None
+            else None
+        ),
+        "liquid_underlying": bool(near_miss_context.get("liquid_underlying")),
+        "side": option_type.name,
+    }
+
+
+def _persist_late_near_miss_with_diagnostics(
+    *,
+    near_miss_payload: dict[str, object] | None,
+    flow_primary_result,
+    intraday_confirmation_ok: bool,
+    recovery_regime_active: bool,
+    flow_freshness_reason_code: str,
+    recovery_probe_min_confidence: float,
+    uw_flow_primary_mode_enabled: bool,
+    uw_flow_override_enabled: bool,
+    uw_recovery_probe_override_enabled: bool,
+) -> None:
+    if not near_miss_payload:
+        return
+
+    payload = dict(near_miss_payload)
+    payload.update(
+        {
+            "flow_freshness_qualifies": bool(getattr(flow_primary_result, "qualifies", False)),
+            "flow_freshness_strong_premium": bool(
+                getattr(flow_primary_result, "strong_premium", False)
+            ),
+            "flow_freshness_confidence": float(
+                getattr(flow_primary_result, "confidence", 0.0) or 0.0
+            ),
+            "flow_freshness_confidence_threshold": float(recovery_probe_min_confidence),
+            "intraday_confirmation_ok": bool(intraday_confirmation_ok),
+            "recovery_regime_active": bool(recovery_regime_active),
+            "uw_flow_primary_mode_enabled": bool(uw_flow_primary_mode_enabled),
+            "uw_flow_override_enabled": bool(uw_flow_override_enabled),
+            "uw_recovery_probe_override_enabled": bool(uw_recovery_probe_override_enabled),
+            "flow_freshness_reason_code": str(flow_freshness_reason_code or "") or None,
+        }
+    )
+    side = str(payload.pop("side", "") or "").upper()
+    if side == "PUT":
+        persist_same_bar_bearish_near_miss(**payload)
+    else:
+        persist_stale_call_near_miss(**payload)
 
 
 def _select_freshness_unusual_whales_row(
@@ -2803,11 +2894,11 @@ def _passes_freshness_gate(
                     )
                     if missing_checks:
                         reason = f"{reason}; continuation unmet ({'; '.join(missing_checks)})"
-                    persist_same_bar_bearish_near_miss(
-                        timestamp=now_et,
+                    near_miss_payload = _resolve_late_near_miss_payload(
                         symbol=ticker,
-                        reject_stage="freshness_gate",
-                        reject_reason=reason,
+                        option_type=option_type,
+                        now_et=now_et,
+                        reason=reason,
                         rv_actual=volume_ratio,
                         rv_threshold=cfg.put_continuation_volume_ratio_min,
                         intraday_chg_actual=intraday_chg,
@@ -2815,7 +2906,17 @@ def _passes_freshness_gate(
                         break_distance_actual=live_break_distance,
                         break_distance_threshold=cfg.put_continuation_break_distance_min,
                         spot_price_actual=snap_last if snap_last > 0 else None,
+                        near_miss_context=near_miss_context,
                     )
+                    meta["pending_near_miss"] = near_miss_payload
+                    if not bool(near_miss_context.get("defer_near_miss_persistence")):
+                        persist_same_bar_bearish_near_miss(
+                            **{
+                                key: value
+                                for key, value in near_miss_payload.items()
+                                if key != "side"
+                            }
+                        )
                     return (
                         False,
                         reason,
@@ -3027,11 +3128,11 @@ def _passes_freshness_gate(
                 )
                 if missing_checks:
                     reason = f"{reason}; continuation unmet ({'; '.join(missing_checks)})"
-                persist_stale_call_near_miss(
-                    timestamp=now_et,
+                near_miss_payload = _resolve_late_near_miss_payload(
                     symbol=ticker,
-                    reject_stage="freshness_gate",
-                    reject_reason=reason,
+                    option_type=option_type,
+                    now_et=now_et,
+                    reason=reason,
                     rv_actual=volume_ratio,
                     rv_threshold=cfg.call_continuation_volume_ratio_min,
                     intraday_chg_actual=intraday_chg,
@@ -3039,32 +3140,13 @@ def _passes_freshness_gate(
                     break_distance_actual=live_break_distance,
                     break_distance_threshold=cfg.call_continuation_break_distance_min,
                     spot_price_actual=snap_last if snap_last > 0 else None,
-                    flow_primary_detected=bool(near_miss_context.get("flow_primary_detected")),
-                    flow_primary_direction=str(
-                        near_miss_context.get("flow_primary_direction") or ""
-                    )
-                    or None,
-                    flow_primary_confidence=float(
-                        near_miss_context.get("flow_primary_confidence", 0.0) or 0.0
-                    )
-                    if near_miss_context.get("flow_primary_confidence") is not None
-                    else None,
-                    flow_primary_reason_code=str(
-                        near_miss_context.get("flow_primary_reason_code") or ""
-                    )
-                    or None,
-                    avg_dollar_volume_20=float(
-                        near_miss_context.get("avg_dollar_volume_20", 0.0) or 0.0
-                    )
-                    if near_miss_context.get("avg_dollar_volume_20") is not None
-                    else None,
-                    liquid_adv_threshold=float(
-                        near_miss_context.get("liquid_adv_threshold", 0.0) or 0.0
-                    )
-                    if near_miss_context.get("liquid_adv_threshold") is not None
-                    else None,
-                    liquid_underlying=bool(near_miss_context.get("liquid_underlying")),
+                    near_miss_context=near_miss_context,
                 )
+                meta["pending_near_miss"] = near_miss_payload
+                if not bool(near_miss_context.get("defer_near_miss_persistence")):
+                    persist_stale_call_near_miss(
+                        **{key: value for key, value in near_miss_payload.items() if key != "side"}
+                    )
                 return (
                     False,
                     reason,
@@ -3794,12 +3876,17 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
         "minervini_ambiguous_count": 0,
         "freshness_passed_count": 0,
         "freshness_passed_clean_count": 0,
+        "freshness_passed_orb_count": 0,
         "freshness_passed_override_count": 0,
         "freshness_passed_stacked_recovery_count": 0,
         "freshness_passed_dealer_tape_count": 0,
         "freshness_blocked": 0,
         "freshness_blocked_count": 0,
         "freshness_block_reasons": {},
+        "orb_trigger_evaluated_count": 0,
+        "orb_trigger_passed_count": 0,
+        "orb_trigger_rejected_count": 0,
+        "orb_trigger_reject_reasons": {},
         "step2_qualified_count": 0,
         "approval_mode": "ai",
         "ai_queue_count": 0,
@@ -4729,13 +4816,140 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
         # Reversal entries are deliberately counter-trend and bypass the block.
         _fresh_meta: dict = {}
         if settings.trade_mode == "options":
+            orb_now_et = market_clock.now_et()
             near_miss_options_policy = _resolve_active_options_policy()
             liquid_adv_threshold = float(
                 getattr(near_miss_options_policy, "min_underlying_adv20", 0.0) or 0.0
             )
             recovery_probe_active = False
             freshness_snap = snap
-            if thesis_source == "dealer_tape_flow":
+            orb_trigger = None
+            orb_bypass_freshness = False
+            if (
+                settings.intraday_trigger.orb_enabled
+                and not _is_reversal_trade
+                and (s2_pass or s4_pass)
+                and market_clock.is_market_open(orb_now_et)
+            ):
+                scan_summary["orb_trigger_evaluated_count"] = (
+                    int(scan_summary.get("orb_trigger_evaluated_count", 0) or 0) + 1
+                )
+                try:
+                    bars_5m = await _load_regular_session_intraday_bars(
+                        ticker=ticker,
+                        now_et=orb_now_et,
+                        cache=recovery_intraday_bar_cache,
+                        lookback_days=1,
+                    )
+                    orb_trigger = await detect_orb_trigger(
+                        ticker=ticker,
+                        bars_5m=bars_5m,
+                        stage2=s2_pass,
+                        stage4=s4_pass,
+                        now_et=orb_now_et,
+                        opening_range_bars=settings.intraday_trigger.orb_bars,
+                        volume_multiple=settings.intraday_trigger.orb_volume_multiple,
+                        latest_entry_minute=settings.intraday_trigger.orb_latest_entry_min,
+                    )
+                except Exception as exc:
+                    logger.warning("ORB trigger evaluation failed for %s: %s", ticker, exc)
+
+                orb_reject_reasons = scan_summary.get("orb_trigger_reject_reasons", {})
+                if not isinstance(orb_reject_reasons, dict):
+                    orb_reject_reasons = {}
+                    scan_summary["orb_trigger_reject_reasons"] = orb_reject_reasons
+
+                if orb_trigger is not None and orb_trigger.triggered:
+                    trigger_direction = "bullish" if orb_trigger.direction == "long" else "bearish"
+                    flow_aligned = (
+                        flow_primary_result.qualifies
+                        and flow_primary_result.direction == trigger_direction
+                    )
+                    if (not settings.intraday_trigger.require_flow_confirmation) or flow_aligned:
+                        prior_level = (
+                            orb_trigger.orb_high
+                            if orb_trigger.direction == "long"
+                            else orb_trigger.orb_low
+                        )
+                        intraday_chg = (
+                            ((float(snap.get("last") or 0.0) / bar_list[-1].close) - 1.0)
+                            if float(snap.get("last") or 0.0) > 0 and bar_list[-1].close > 0
+                            else 0.0
+                        )
+                        break_distance_pct = 0.0
+                        if prior_level > 0:
+                            if orb_trigger.direction == "long":
+                                break_distance_pct = (
+                                    orb_trigger.trigger_bar_close - prior_level
+                                ) / prior_level
+                            else:
+                                break_distance_pct = (
+                                    prior_level - orb_trigger.trigger_bar_close
+                                ) / prior_level
+                        orb_bypass_freshness = True
+                        _fresh = True
+                        _fresh_reason = orb_trigger.reason
+                        _fresh_meta = {
+                            "entry_lane": "orb_trigger",
+                            "setup_type": "orb_breakout",
+                            "prior_level": prior_level,
+                            "bars_since_event": 0,
+                            "intraday_chg": intraday_chg,
+                            "volume_ratio": orb_trigger.volume_ratio,
+                            "avg_vol_20": 0.0,
+                            "expected_volume_now": 0.0,
+                            "volume_curve_fraction": 0.0,
+                            "break_distance_pct": break_distance_pct,
+                            "live_break_distance_pct": break_distance_pct,
+                            "first_bar_exception_used": False,
+                            "call_first_bar_relaxed_exception_used": False,
+                            "call_continuation_exception_used": False,
+                            "put_continuation_exception_used": False,
+                            "put_grinding_continuation_exception_used": False,
+                            "is_index_etf": ticker in INDEX_ETF_TICKERS,
+                            "is_mega_cap": ticker in MEGA_CAP_TICKERS,
+                            "mega_cap_same_bar_override_used": False,
+                            "macro_momentum_continuation_exception_used": False,
+                            "high_vol_chop_window_widened": False,
+                            "orb_high": orb_trigger.orb_high,
+                            "orb_low": orb_trigger.orb_low,
+                            "orb_trigger_close": orb_trigger.trigger_bar_close,
+                            "orb_trigger_volume": orb_trigger.trigger_bar_volume,
+                            "orb_trigger_volume_avg": orb_trigger.orb_volume_avg,
+                            "orb_trigger_reason": orb_trigger.reason,
+                            "orb_trigger_reason_code": orb_trigger.reason_code,
+                            "orb_trigger_time_et": orb_trigger.trigger_time_et,
+                            "orb_bypassed_freshness_gate": True,
+                        }
+                        scan_summary["orb_trigger_passed_count"] = (
+                            int(scan_summary.get("orb_trigger_passed_count", 0) or 0) + 1
+                        )
+                        logger.info(
+                            "  %s: ORB trigger bypass — %s (direction=%s, volume_ratio=%.2fx)",
+                            ticker,
+                            orb_trigger.reason,
+                            orb_trigger.direction,
+                            orb_trigger.volume_ratio,
+                        )
+                    else:
+                        scan_summary["orb_trigger_rejected_count"] = (
+                            int(scan_summary.get("orb_trigger_rejected_count", 0) or 0) + 1
+                        )
+                        orb_reject_reasons["orb_flow_unaligned"] = (
+                            int(orb_reject_reasons.get("orb_flow_unaligned", 0) or 0) + 1
+                        )
+                elif orb_trigger is not None:
+                    scan_summary["orb_trigger_rejected_count"] = (
+                        int(scan_summary.get("orb_trigger_rejected_count", 0) or 0) + 1
+                    )
+                    reject_reason_code = str(orb_trigger.reason_code or "orb_not_triggered")
+                    orb_reject_reasons[reject_reason_code] = (
+                        int(orb_reject_reasons.get(reject_reason_code, 0) or 0) + 1
+                    )
+
+            if orb_bypass_freshness:
+                pass
+            elif thesis_source == "dealer_tape_flow":
                 _fresh = True
                 _fresh_reason = str(
                     dealer_tape_meta.get("reason") or "dealer tape event freshness confirmed"
@@ -4815,6 +5029,7 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                     session_regime_label=recovery_session_regime.label,
                     near_miss_context={
                         "thesis_source": thesis_source,
+                        "defer_near_miss_persistence": True,
                         "flow_primary_detected": bool(
                             flow_primary_result.qualifies
                             and flow_primary_result.option_type == option_type
@@ -4892,6 +5107,11 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                 if continue_flow_override:
                     can_use_flow_freshness_override = False
                     flow_freshness_reason_code = ""
+                    uw_flow_primary_mode_enabled = _should_use_uw_flow_primary_mode()
+                    uw_flow_override_enabled = bool(settings.uw.enable_flow_override)
+                    uw_recovery_probe_override_enabled = bool(
+                        settings.uw.enable_recovery_probe_override
+                    )
                     intraday_confirmation_ok = _has_intraday_confirmation_for_flow(
                         option_type=option_type,
                         freshness_meta=_fresh_meta,
@@ -4934,7 +5154,7 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                         and recovery_probe_intraday_ok
                     )
                     allows_stacked_recovery_override = (
-                        bool(settings.uw.enable_recovery_probe_override)
+                        uw_recovery_probe_override_enabled
                         and recovery_regime_active
                         and allows_bullish_stacked_override
                         and _has_recovery_probe_continuation(
@@ -4943,8 +5163,7 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                         )
                     )
                     if flow_primary_result.qualifies and (
-                        bool(settings.uw.enable_flow_override)
-                        or bool(settings.uw.enable_recovery_probe_override)
+                        uw_flow_override_enabled or uw_recovery_probe_override_enabled
                     ):
                         if not flow_primary_result.strong_premium:
                             flow_freshness_reason_code = "flow_override_insufficient_premium"
@@ -4954,7 +5173,7 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                             )
                         elif (
                             flow_override_used == "minervini"
-                            and bool(settings.uw.enable_recovery_probe_override)
+                            and uw_recovery_probe_override_enabled
                             and not allows_bullish_stacked_override
                         ):
                             if (
@@ -4973,7 +5192,7 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                             if allows_stacked_recovery_override:
                                 can_use_flow_freshness_override = True
                                 recovery_probe_active = True
-                            elif bool(settings.uw.enable_recovery_probe_override):
+                            elif uw_recovery_probe_override_enabled:
                                 if not recovery_regime_active:
                                     flow_freshness_reason_code = (
                                         "flow_override_recovery_regime_required"
@@ -4989,10 +5208,16 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                                         _fresh_meta["recovery_breakout_reason"] = (
                                             recovery_breakout_reason
                                         )
-                        elif bool(settings.uw.enable_flow_override):
+                        elif uw_flow_override_enabled:
                             can_use_flow_freshness_override = True
                         elif flow_override_used != "none":
                             flow_freshness_reason_code = "flow_override_multiple_required_blocked"
+                    elif not uw_flow_primary_mode_enabled:
+                        flow_freshness_reason_code = "uw_flow_primary_mode_disabled"
+                    elif not flow_primary_result.qualifies:
+                        flow_freshness_reason_code = "flow_primary_not_qualified"
+                    else:
+                        flow_freshness_reason_code = "flow_override_disabled"
 
                     if can_use_flow_freshness_override:
                         if recovery_probe_active:
@@ -5132,6 +5357,21 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                             _block_reason_str = str(_fresh_reason)
                             if _crash_flip_attempted:
                                 _block_reason_str += " (crash flip momentum unconfirmed)"
+                            _persist_late_near_miss_with_diagnostics(
+                                near_miss_payload=_fresh_meta.get("pending_near_miss"),
+                                flow_primary_result=flow_primary_result,
+                                intraday_confirmation_ok=intraday_confirmation_ok,
+                                recovery_regime_active=recovery_regime_active,
+                                flow_freshness_reason_code=flow_freshness_reason_code,
+                                recovery_probe_min_confidence=(
+                                    settings.uw.recovery_probe_min_confidence
+                                ),
+                                uw_flow_primary_mode_enabled=uw_flow_primary_mode_enabled,
+                                uw_flow_override_enabled=uw_flow_override_enabled,
+                                uw_recovery_probe_override_enabled=(
+                                    uw_recovery_probe_override_enabled
+                                ),
+                            )
                             logger.info(
                                 "  %s: freshness gate blocked — %s", ticker, _block_reason_str
                             )
@@ -5143,6 +5383,7 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                                 reason_code=flow_reason_code if flow_freshness_reason_code else "",
                             )
                             continue
+                _fresh_meta.pop("pending_near_miss", None)
                 logger.debug("  %s: freshness gate passed — %s", ticker, _fresh_reason)
 
         qualified.append(
@@ -5212,7 +5453,11 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                 "flow_primary_rank_score": flow_primary_rank_score,
             }
         )
-        if flow_override_used == "minervini+freshness":
+        if bool(_fresh_meta.get("orb_bypassed_freshness_gate", False)):
+            scan_summary["freshness_passed_orb_count"] = (
+                int(scan_summary.get("freshness_passed_orb_count", 0) or 0) + 1
+            )
+        elif flow_override_used == "minervini+freshness":
             scan_summary["freshness_passed_stacked_recovery_count"] = (
                 int(scan_summary.get("freshness_passed_stacked_recovery_count", 0) or 0) + 1
             )
@@ -5300,10 +5545,24 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                 _format_top_reason_counts(macro_reject_reasons),
             )
     if settings.trade_mode == "options":
+        if settings.intraday_trigger.orb_enabled:
+            logger.info(
+                "Step 2 ORB: %s evaluated, %s passed, %s rejected",
+                int(scan_summary.get("orb_trigger_evaluated_count", 0) or 0),
+                int(scan_summary.get("orb_trigger_passed_count", 0) or 0),
+                int(scan_summary.get("orb_trigger_rejected_count", 0) or 0),
+            )
+            orb_reject_reasons = scan_summary.get("orb_trigger_reject_reasons", {})
+            if isinstance(orb_reject_reasons, dict) and orb_reject_reasons:
+                logger.info(
+                    "Step 2 ORB blockers: %s",
+                    _format_top_reason_counts(orb_reject_reasons),
+                )
         logger.info(
-            "Step 2 freshness: %s passed (%s clean, %s dealer tape, %s override, %s stacked recovery), %s blocked",
+            "Step 2 freshness: %s passed (%s clean, %s ORB, %s dealer tape, %s override, %s stacked recovery), %s blocked",
             int(scan_summary.get("freshness_passed_count", 0) or 0),
             int(scan_summary.get("freshness_passed_clean_count", 0) or 0),
+            int(scan_summary.get("freshness_passed_orb_count", 0) or 0),
             int(scan_summary.get("freshness_passed_dealer_tape_count", 0) or 0),
             int(scan_summary.get("freshness_passed_override_count", 0) or 0),
             int(scan_summary.get("freshness_passed_stacked_recovery_count", 0) or 0),
@@ -6056,11 +6315,17 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
 
         ai_semaphore = asyncio.Semaphore(max(1, settings.ai_verdict.max_parallel_calls))
 
+        _enrich_timeout_sec = (settings.ai_verdict.max_latency_ms / 1000.0) * 5
+
         async def _evaluate_ai_candidate(sig, bars, features, gate_result):
             async with ai_semaphore:
-                enrichment = await deps.enrich_candidate(
-                    sig.ticker, bars[-1].close if bars else 0.0
-                )
+                try:
+                    enrichment = await asyncio.wait_for(
+                        deps.enrich_candidate(sig.ticker, bars[-1].close if bars else 0.0),
+                        timeout=_enrich_timeout_sec,
+                    )
+                except TimeoutError as exc:
+                    enrichment = exc
                 if isinstance(enrichment, Exception):
                     return ("enrichment_error", sig, enrichment)
                 verdict = await ai_verdict.evaluate(
@@ -6629,7 +6894,7 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                     _confirm_mult = 1.0
                 _session_regime_mult = resolve_intraday_session_regime_size_multiplier(
                     regime_label=session_regime.label,
-                    option_type=sig.option_type,
+                    _option_type=sig.option_type,
                 )
                 sig.fingerprint["intraday_session_regime_size_multiplier"] = _session_regime_mult
 

@@ -514,6 +514,39 @@ def test_stale_call_records_uw_primary_context_in_near_miss(monkeypatch):
     assert captured["liquid_underlying"] is True
 
 
+def test_stale_call_defers_near_miss_persistence_when_requested(monkeypatch):
+    captured: dict = {}
+
+    def _capture(**kwargs):
+        captured.update(kwargs)
+        return None
+
+    monkeypatch.setattr("engine.scan_cycle.persist_stale_call_near_miss", _capture)
+
+    bars = _flat_bars(60, close=100.0)
+    passed, reason, meta = _passes_freshness_gate(
+        "ROKU",
+        OptionType.CALL,
+        bars,
+        _snap(last=102.5),
+        now_et=datetime(2026, 3, 27, 10, 0, tzinfo=ET),
+        near_miss_context={
+            "defer_near_miss_persistence": True,
+            "flow_primary_detected": True,
+            "flow_primary_direction": "bullish",
+            "flow_primary_confidence": 0.82,
+            "flow_primary_reason_code": "flow_override_minervini",
+        },
+    )
+
+    assert not passed
+    assert "late_after_breakout" in reason
+    assert captured == {}
+    assert meta["pending_near_miss"]["symbol"] == "ROKU"
+    assert meta["pending_near_miss"]["flow_primary_direction"] == "bullish"
+    assert meta["pending_near_miss"]["side"] == "CALL"
+
+
 def test_fresh_call_breakout_3_bars_ago_passes():
     """
     Breakout at bars[-3] within the 4-bar stock window.

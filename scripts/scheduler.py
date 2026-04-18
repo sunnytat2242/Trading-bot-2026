@@ -28,10 +28,10 @@ from pathlib import Path
 PROJECT_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_DIR))
 
-from config.settings import settings
-from core.clock import market_clock, ET
 from app.runtime_state import read_runtime_state
 from app.service_lock import INSTANCE_LOCK_PATH
+from config.settings import settings
+from core.clock import market_clock
 from monitoring.telegram_text import sanitize_telegram_text
 
 logger = logging.getLogger("scheduler")
@@ -39,6 +39,7 @@ logger = logging.getLogger("scheduler")
 # ---- Global state for signal handling ----
 _shutdown_requested = False
 _trading_proc: subprocess.Popen | None = None
+_index_reaction_proc: subprocess.Popen | None = None
 _monitor_proc: subprocess.Popen | None = None
 _zero_dte_proc: subprocess.Popen | None = None
 
@@ -84,6 +85,7 @@ class _AdoptedProcessHandle:
 # Signal handling
 # ---------------------------------------------------------------------------
 
+
 def handle_sigterm(signum, frame):
     """Handle SIGTERM from launchd for graceful shutdown."""
     global _shutdown_requested
@@ -92,6 +94,9 @@ def handle_sigterm(signum, frame):
     if _trading_proc is not None and _trading_proc.poll() is None:
         logger.info("Terminating trading bot subprocess...")
         _trading_proc.terminate()
+    if _index_reaction_proc is not None and _index_reaction_proc.poll() is None:
+        logger.info("Terminating index reaction subprocess...")
+        _index_reaction_proc.terminate()
     if _monitor_proc is not None and _monitor_proc.poll() is None:
         logger.info("Terminating monitor agent subprocess...")
         _monitor_proc.terminate()
@@ -104,6 +109,7 @@ signal.signal(signal.SIGTERM, handle_sigterm)
 # Helper functions
 # ---------------------------------------------------------------------------
 
+
 async def send_telegram(text: str) -> None:
     """Send a message to Telegram. Fire-and-forget, don't crash on failure."""
     safe_text = sanitize_telegram_text(text)
@@ -112,6 +118,7 @@ async def send_telegram(text: str) -> None:
         return
     try:
         import telegram as tg
+
         bot = tg.Bot(token=settings.telegram.bot_token)
         await bot.send_message(chat_id=settings.telegram.chat_id, text=safe_text)
         logger.debug(f"Telegram sent: {safe_text[:80]}")
@@ -130,7 +137,10 @@ async def wait_until_et(time_str: str) -> None:
             return
         # Compute seconds until target
         target_dt = now.replace(
-            hour=hour, minute=minute, second=0, microsecond=0,
+            hour=hour,
+            minute=minute,
+            second=0,
+            microsecond=0,
         )
         remaining = (target_dt - now).total_seconds()
         if remaining <= 0:
@@ -193,7 +203,7 @@ async def check_ibkr_reachable() -> bool:
         writer.close()
         await writer.wait_closed()
         return True
-    except (OSError, asyncio.TimeoutError):
+    except (TimeoutError, OSError):
         return False
 
 
@@ -206,6 +216,14 @@ def _is_pid_running(pid: int) -> bool:
 
 
 def _looks_like_run_paper_process(pid: int) -> bool:
+    return _looks_like_script_process(pid, "scripts/run_paper.py")
+
+
+def _looks_like_index_reaction_process(pid: int) -> bool:
+    return _looks_like_script_process(pid, "scripts/run_index_reaction.py")
+
+
+def _looks_like_script_process(pid: int, script_fragment: str) -> bool:
     try:
         command = subprocess.check_output(
             ["ps", "-p", str(pid), "-o", "command="],
@@ -213,7 +231,7 @@ def _looks_like_run_paper_process(pid: int) -> bool:
         ).strip()
     except (subprocess.SubprocessError, OSError):
         return False
-    return "scripts/run_paper.py" in command
+    return script_fragment in command
 
 
 def _read_pid_from_lock_file() -> int | None:
@@ -246,11 +264,7 @@ def _find_active_trading_runtime_pid(*, exclude_pid: int | None = None) -> int |
             return pid
 
     lock_pid = _read_pid_from_lock_file()
-    if (
-        lock_pid is not None
-        and lock_pid != exclude_pid
-        and _looks_like_run_paper_process(lock_pid)
-    ):
+    if lock_pid is not None and lock_pid != exclude_pid and _looks_like_run_paper_process(lock_pid):
         return lock_pid
     return None
 
@@ -261,6 +275,37 @@ def _adopt_existing_runtime(*, exclude_pid: int | None = None) -> _AdoptedProces
         return None
     logger.warning(
         "Trading runtime already active (pid %s) — adopting existing instance",
+        active_pid,
+    )
+    return _AdoptedProcessHandle(active_pid)
+
+
+def _find_active_index_reaction_pid(*, exclude_pid: int | None = None) -> int | None:
+    state = read_runtime_state(service_name="index_reaction") or {}
+    state_pid = state.get("pid")
+    if (
+        isinstance(state_pid, int)
+        and state_pid != exclude_pid
+        and _is_pid_running(state_pid)
+        and _looks_like_index_reaction_process(state_pid)
+    ):
+        return state_pid
+    if isinstance(state_pid, str) and state_pid.isdigit():
+        pid = int(state_pid)
+        if pid != exclude_pid and _is_pid_running(pid) and _looks_like_index_reaction_process(pid):
+            return pid
+    return None
+
+
+def _adopt_existing_index_reaction_runtime(
+    *,
+    exclude_pid: int | None = None,
+) -> _AdoptedProcessHandle | None:
+    active_pid = _find_active_index_reaction_pid(exclude_pid=exclude_pid)
+    if active_pid is None:
+        return None
+    logger.warning(
+        "Index reaction runtime already active (pid %s) — adopting existing instance",
         active_pid,
     )
     return _AdoptedProcessHandle(active_pid)
@@ -284,8 +329,8 @@ async def launch_trading_bot() -> subprocess.Popen:
     logger.info(f"Launching: {python} {script}")
     logger.info(f"Log file: {log_file}")
 
-    fh = open(log_file, "a")
-    proc = subprocess.Popen(
+    fh = open(log_file, "a")  # noqa: ASYNC101
+    proc = subprocess.Popen(  # noqa: ASYNC101
         [str(python), str(script)],
         stdout=fh,
         stderr=subprocess.STDOUT,
@@ -293,6 +338,36 @@ async def launch_trading_bot() -> subprocess.Popen:
     )
     _trading_proc = proc
     logger.info(f"Trading bot started — PID {proc.pid}")
+    return proc
+
+
+async def launch_index_reaction_engine() -> subprocess.Popen:
+    """Launch the standalone index reaction runtime as a supervised subprocess."""
+    global _index_reaction_proc
+
+    proc = _adopt_existing_index_reaction_runtime()
+    if proc is not None:
+        _index_reaction_proc = proc  # type: ignore[assignment]
+        return proc  # type: ignore[return-value]
+
+    python = PROJECT_DIR / ".venv" / "bin" / "python"
+    script = PROJECT_DIR / "scripts" / "run_index_reaction.py"
+    log_dir = PROJECT_DIR / "logs"
+    log_dir.mkdir(exist_ok=True)
+    log_file = log_dir / "index_reaction.log"
+
+    logger.info(f"Launching: {python} {script}")
+    logger.info(f"Index reaction log file: {log_file}")
+
+    fh = open(log_file, "a")  # noqa: ASYNC101
+    proc = subprocess.Popen(  # noqa: ASYNC101
+        [str(python), str(script)],
+        stdout=fh,
+        stderr=subprocess.STDOUT,
+        cwd=str(PROJECT_DIR),
+    )
+    _index_reaction_proc = proc
+    logger.info(f"Index reaction runtime started — PID {proc.pid}")
     return proc
 
 
@@ -311,9 +386,12 @@ async def launch_zero_dte_session(*, dry_run: bool = True) -> subprocess.Popen:
     log_file = log_dir / "zero_dte_session.log"
 
     cmd = [
-        str(python), str(script),
-        "--symbols", "SPY,QQQ,IWM,TSLA,NVDA,AAPL,META,AMD,SOFI,SMCI,MU,COIN",
-        "--max-positions", "2",
+        str(python),
+        str(script),
+        "--symbols",
+        "SPY,QQQ,IWM,TSLA,NVDA,AAPL,META,AMD,SOFI,SMCI,MU,COIN",
+        "--max-positions",
+        "2",
     ]
     if dry_run:
         cmd.append("--dry-run")
@@ -321,8 +399,8 @@ async def launch_zero_dte_session(*, dry_run: bool = True) -> subprocess.Popen:
     logger.info(f"Launching 0DTE session: {' '.join(cmd)}")
     logger.info(f"0DTE log file: {log_file}")
 
-    fh = open(log_file, "a")
-    proc = subprocess.Popen(
+    fh = open(log_file, "a")  # noqa: ASYNC101
+    proc = subprocess.Popen(  # noqa: ASYNC101
         cmd,
         stdout=fh,
         stderr=subprocess.STDOUT,
@@ -346,8 +424,8 @@ async def launch_monitor_agent() -> subprocess.Popen:
     logger.info(f"Launching: {python} {script} --telegram")
     logger.info(f"Monitor log file: {log_file}")
 
-    fh = open(log_file, "a")
-    proc = subprocess.Popen(
+    fh = open(log_file, "a")  # noqa: ASYNC101
+    proc = subprocess.Popen(  # noqa: ASYNC101
         [str(python), str(script), "--telegram"],
         stdout=fh,
         stderr=subprocess.STDOUT,
@@ -375,6 +453,7 @@ def get_close_time() -> datetime:
 # Main orchestration
 # ---------------------------------------------------------------------------
 
+
 async def main() -> None:
     """Full daily lifecycle: check → prep → launch → monitor → shutdown."""
 
@@ -398,8 +477,9 @@ async def main() -> None:
     await send_telegram("\ud83d\udcca Running pre-market intelligence...")
     logger.info("Starting pre-market prep")
     try:
-        from scripts.pre_market_prep import run as pre_market_run, send_briefing
         from db.connection import db
+        from scripts.pre_market_prep import run as pre_market_run
+        from scripts.pre_market_prep import send_briefing
 
         await db.init()
         briefing = await pre_market_run()
@@ -436,12 +516,10 @@ async def main() -> None:
     if settings.broker == "ibkr":
         logger.info(f"Checking IBKR TWS at {settings.ibkr.host}:{settings.ibkr.port}")
         if not await check_ibkr_reachable():
-            await send_telegram(
-                "\ud83d\udea8 IBKR TWS not reachable! Start TWS manually."
-            )
+            await send_telegram("\ud83d\udea8 IBKR TWS not reachable! Start TWS manually.")
             logger.warning("IBKR TWS not reachable — retrying for 10 minutes")
             connected = False
-            for i in range(10):
+            for _ in range(10):
                 if _shutdown_requested:
                     return
                 await asyncio.sleep(60)
@@ -451,9 +529,7 @@ async def main() -> None:
                     connected = True
                     break
             if not connected:
-                await send_telegram(
-                    "\u274c IBKR TWS unreachable after 10 min. Aborting."
-                )
+                await send_telegram("\u274c IBKR TWS unreachable after 10 min. Aborting.")
                 logger.error("IBKR TWS unreachable — aborting")
                 return
         else:
@@ -467,14 +543,18 @@ async def main() -> None:
     if _shutdown_requested:
         return
 
-    # 7. Launch trading bot + read-only monitor agent + 0DTE session (dry-run)
+    # 7. Launch trading bot + index reaction runtime + read-only monitor agent + 0DTE session
     await send_telegram("\ud83d\ude80 Launching trading bot...")
     proc = await launch_trading_bot()
+    index_proc = None
+    if settings.index_reaction.enabled and settings.index_reaction.runtime_enabled:
+        index_proc = await launch_index_reaction_engine()
     monitor_proc = await launch_monitor_agent()
     zero_dte_proc = await launch_zero_dte_session(dry_run=False)
 
     # 8. Monitor subprocesses during market hours
     restart_count = 0
+    index_restart_count = 0
     while not _shutdown_requested:
         close_time = get_close_time()
         buffer_end = close_time + timedelta(minutes=settings.scheduler.post_close_buffer_min)
@@ -515,19 +595,57 @@ async def main() -> None:
                 logger.error(f"Trading bot crashed {restart_count} times — giving up")
                 break
 
+        if index_proc is not None and index_proc.poll() is not None:
+            exit_code = index_proc.returncode
+            adopted_index_proc = _adopt_existing_index_reaction_runtime(exclude_pid=index_proc.pid)
+            if adopted_index_proc is not None:
+                logger.warning(
+                    "Index reaction launcher exited with code %s — continuing with adopted "
+                    "runtime pid %s",
+                    exit_code,
+                    adopted_index_proc.pid,
+                )
+                index_proc = adopted_index_proc
+                continue
+            logger.warning("Index reaction runtime exited with code %s", exit_code)
+            if index_restart_count < settings.scheduler.max_restart_attempts:
+                index_restart_count += 1
+                await send_telegram(
+                    f"\u26a0\ufe0f Index reaction engine crashed (exit {exit_code}). "
+                    f"Restarting ({index_restart_count}/{settings.scheduler.max_restart_attempts})..."
+                )
+                logger.info(
+                    "Restarting index reaction engine (attempt %s)",
+                    index_restart_count,
+                )
+                await asyncio.sleep(15)
+                if _shutdown_requested:
+                    break
+                index_proc = await launch_index_reaction_engine()
+            else:
+                await send_telegram(
+                    f"\ud83d\udea8 Index reaction engine crashed {index_restart_count} times. "
+                    f"Leaving it offline."
+                )
+                logger.error(
+                    "Index reaction crashed %s times — leaving it offline",
+                    index_restart_count,
+                )
+                index_proc = subprocess.Popen(["/usr/bin/true"])  # noqa: ASYNC101
+
         if monitor_proc.poll() is not None:
             logger.warning(
                 "Monitor agent exited with code %s — continuing without monitor",
                 monitor_proc.returncode,
             )
-            monitor_proc = subprocess.Popen(["/usr/bin/true"])
+            monitor_proc = subprocess.Popen(["/usr/bin/true"])  # noqa: ASYNC101
 
         if zero_dte_proc.poll() is not None:
             logger.info(
                 "0DTE session exited with code %s (self-terminates after 15:30 ET)",
                 zero_dte_proc.returncode,
             )
-            zero_dte_proc = subprocess.Popen(["/usr/bin/true"])
+            zero_dte_proc = subprocess.Popen(["/usr/bin/true"])  # noqa: ASYNC101
 
         await asyncio.sleep(60)
 
@@ -543,6 +661,20 @@ async def main() -> None:
             logger.warning("Trading bot did not exit within 30s — killing")
             proc.kill()
             proc.wait()
+
+    if index_proc is not None and index_proc.poll() is None:
+        logger.info("Terminating index reaction subprocess")
+        index_proc.terminate()
+        try:
+            index_proc.wait(timeout=20)
+            logger.info(
+                "Index reaction exited cleanly (code %s)",
+                index_proc.returncode,
+            )
+        except subprocess.TimeoutExpired:
+            logger.warning("Index reaction did not exit within 20s — killing")
+            index_proc.kill()
+            index_proc.wait()
 
     if monitor_proc.poll() is None:
         logger.info("Terminating monitor agent subprocess")
@@ -575,6 +707,7 @@ async def main() -> None:
 # Logging setup
 # ---------------------------------------------------------------------------
 
+
 def setup_logging() -> None:
     """Configure logging with rotating file handler and stdout."""
     log_dir = PROJECT_DIR / "logs"
@@ -588,7 +721,9 @@ def setup_logging() -> None:
 
     # Rotating file handler: 5 MB, 3 backups
     file_handler = RotatingFileHandler(
-        log_file, maxBytes=5 * 1024 * 1024, backupCount=3,
+        log_file,
+        maxBytes=5 * 1024 * 1024,
+        backupCount=3,
     )
     file_handler.setFormatter(formatter)
     file_handler.setLevel(logging.DEBUG)

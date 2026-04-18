@@ -90,7 +90,7 @@ def test_classify_intraday_session_regime_returns_chop_when_inputs_mixed():
 def test_chop_regime_size_multiplier_reduces_size():
     multiplier = resolve_intraday_session_regime_size_multiplier(
         regime_label="chop",
-        option_type=OptionType.CALL,
+        _option_type=OptionType.CALL,
     )
 
     assert multiplier == pytest.approx(settings.sizing_cascade.regime_chop_mult)
@@ -100,7 +100,7 @@ def test_chop_regime_size_multiplier_reduces_size():
 def test_trend_up_regime_keeps_call_size_neutral():
     multiplier = resolve_intraday_session_regime_size_multiplier(
         regime_label="trend_up",
-        option_type=OptionType.CALL,
+        _option_type=OptionType.CALL,
     )
 
     assert multiplier == pytest.approx(1.0)
@@ -109,7 +109,7 @@ def test_trend_up_regime_keeps_call_size_neutral():
 def test_trend_down_regime_keeps_put_size_neutral():
     multiplier = resolve_intraday_session_regime_size_multiplier(
         regime_label="trend_down",
-        option_type=OptionType.PUT,
+        _option_type=OptionType.PUT,
     )
 
     assert multiplier == pytest.approx(1.0)
