@@ -11,6 +11,7 @@ from config.settings import settings
 from core.events import EventType
 from core.models import Direction, OptionQuote, OptionType, OrderAction, Regime, Signal
 from data.brokers.alpaca import AlpacaBroker
+from execution.models import StructuredExecutionLegPlan, StructuredExecutionPlan
 from execution.order_manager import OrderManager
 
 
@@ -138,6 +139,76 @@ def test_marketable_alpaca_option_entry_keeps_limit_in_stable_mode():
 
     assert order_type == "limit"
     assert limit_price == 5.63
+
+
+@pytest.mark.asyncio
+async def test_record_trade_entry_persists_structure_plan_when_present(monkeypatch):
+    om = OrderManager()
+    signal = _make_signal()
+    signal.instrument_id = 0
+    structure_plan = StructuredExecutionPlan(
+        family="debit_spread",
+        template_id="bull_call_debit",
+        execution_mode="deferred_multi_leg_candidate",
+        live_behavior="legacy_fallback",
+        legs=(
+            StructuredExecutionLegPlan(
+                leg_id="long_call",
+                action="BUY",
+                right="CALL",
+            ),
+        ),
+    )
+
+    persisted = {}
+
+    async def fake_persist_trade_structure_plan(*, trade_id, structure_plan):
+        persisted["trade_id"] = trade_id
+        persisted["structure_plan"] = structure_plan
+
+    monkeypatch.setattr(om, "_persist_trade_structure_plan", fake_persist_trade_structure_plan)
+    monkeypatch.setattr(
+        "execution.order_manager.db.fetchval",
+        AsyncMock(side_effect=[17, 101]),
+    )
+
+    trade_id = await om._record_trade_entry(
+        signal,
+        fill_price=5.25,
+        contracts=2,
+        slippage=0.03,
+        leg="entry_1",
+        structure_plan=structure_plan,
+    )
+
+    assert trade_id == 101
+    assert persisted["trade_id"] == 101
+    assert persisted["structure_plan"] is structure_plan
+
+
+@pytest.mark.asyncio
+async def test_record_trade_entry_without_structure_plan_skips_structure_persistence(monkeypatch):
+    om = OrderManager()
+    signal = _make_signal()
+    signal.instrument_id = 0
+
+    persist_mock = AsyncMock()
+    monkeypatch.setattr(om, "_persist_trade_structure_plan", persist_mock)
+    monkeypatch.setattr(
+        "execution.order_manager.db.fetchval",
+        AsyncMock(side_effect=[17, 102]),
+    )
+
+    trade_id = await om._record_trade_entry(
+        signal,
+        fill_price=5.25,
+        contracts=1,
+        slippage=0.01,
+        leg="entry_1",
+    )
+
+    assert trade_id == 102
+    persist_mock.assert_not_awaited()
 
 
 def test_passive_alpaca_option_entry_uses_market_in_aggressive_mode():

@@ -658,6 +658,49 @@ class AlpacaBroker(BrokerBase):
             logger.error(f"place_option_order Alpaca error: {e}")
             raise
 
+    async def place_credit_spread_order(
+        self,
+        symbol: str,
+        expiry: date,
+        right: str,
+        short_strike: float,
+        long_strike: float,
+        qty: int,
+        short_limit_price: float | None = None,
+        long_limit_price: float | None = None,
+    ) -> tuple[BrokerOrder, BrokerOrder]:
+        """
+        Place a two-leg credit spread: SELL short_strike + BUY long_strike.
+
+        For BULL_PUT_SPREAD: right="P", short_strike > long_strike (short is closer to ATM).
+        For BEAR_CALL_SPREAD: right="C", short_strike < long_strike.
+
+        Returns (short_order, long_order).
+        """
+        short_order = await self.place_option_order(
+            symbol=symbol,
+            right=right,
+            expiry=expiry,
+            strike=short_strike,
+            qty=qty,
+            side="sell",
+            order_type="limit" if short_limit_price else "market",
+            limit_price=short_limit_price,
+            position_intent="sell_to_open",
+        )
+        long_order = await self.place_option_order(
+            symbol=symbol,
+            right=right,
+            expiry=expiry,
+            strike=long_strike,
+            qty=qty,
+            side="buy",
+            order_type="limit" if long_limit_price else "market",
+            limit_price=long_limit_price,
+            position_intent="buy_to_open",
+        )
+        return short_order, long_order
+
     # ── P&L (derived) ─────────────────────────────────────────────────────────
 
     async def get_pnl(self) -> PnLResult:

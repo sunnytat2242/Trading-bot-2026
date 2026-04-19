@@ -13,7 +13,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, is_dataclass, replace
 from datetime import UTC, date, datetime
 from types import SimpleNamespace
 from zlib import crc32
@@ -38,6 +38,7 @@ from data.execution import execution_broker
 from data.ibkr_connector import ibkr
 from db.connection import db
 from execution.fill_tracker import fill_tracker
+from execution.models import StructuredExecutionPlan
 from strategy.options_policy import resolve_options_policy
 
 logger = logging.getLogger(__name__)
@@ -242,6 +243,164 @@ class OrderManager:
 
     def __init__(self) -> None:
         self._pending_orders: dict[int, dict] = {}  # permId -> order info
+        self._trade_structure_schema_ready = False
+
+    async def _ensure_trade_structure_schema(self) -> None:
+        if self._trade_structure_schema_ready:
+            return
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS trade_structures (
+                structure_id BIGSERIAL PRIMARY KEY,
+                trade_id INTEGER NOT NULL UNIQUE REFERENCES trades(trade_id) ON DELETE CASCADE,
+                family TEXT NOT NULL,
+                template_id TEXT NOT NULL,
+                execution_mode TEXT NOT NULL,
+                execution_ready BOOLEAN NOT NULL DEFAULT FALSE,
+                live_behavior TEXT NOT NULL DEFAULT 'legacy_fallback',
+                underlying_ticker TEXT,
+                state TEXT,
+                expression_type TEXT,
+                legacy_execution_fallback TEXT,
+                confidence NUMERIC(12,6),
+                target_dte_min INTEGER,
+                target_dte_max INTEGER,
+                reason_codes JSONB NOT NULL DEFAULT '[]'::jsonb,
+                metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+            """
+        )
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS trade_structure_legs (
+                structure_leg_id BIGSERIAL PRIMARY KEY,
+                structure_id BIGINT NOT NULL REFERENCES trade_structures(structure_id) ON DELETE CASCADE,
+                leg_id TEXT NOT NULL,
+                action TEXT NOT NULL,
+                right TEXT NOT NULL,
+                quantity_ratio INTEGER NOT NULL DEFAULT 1,
+                role TEXT,
+                target_delta NUMERIC(12,6),
+                target_width NUMERIC(12,6),
+                metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+            """
+        )
+        await db.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_trade_structures_trade
+                ON trade_structures(trade_id)
+            """
+        )
+        await db.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_trade_structure_legs_structure
+                ON trade_structure_legs(structure_id)
+            """
+        )
+        self._trade_structure_schema_ready = True
+
+    async def _persist_trade_structure_plan(
+        self,
+        *,
+        trade_id: int,
+        structure_plan: StructuredExecutionPlan,
+    ) -> None:
+        await self._ensure_trade_structure_schema()
+        structure_id = await db.fetchval(
+            """
+            INSERT INTO trade_structures (
+                trade_id, family, template_id, execution_mode, execution_ready,
+                live_behavior, underlying_ticker, state, expression_type,
+                legacy_execution_fallback, confidence, target_dte_min,
+                target_dte_max, reason_codes, metadata
+            ) VALUES (
+                $1, $2, $3, $4, $5,
+                $6, $7, $8, $9,
+                $10, $11, $12,
+                $13, $14::jsonb, $15::jsonb
+            )
+            ON CONFLICT (trade_id) DO UPDATE SET
+                family = EXCLUDED.family,
+                template_id = EXCLUDED.template_id,
+                execution_mode = EXCLUDED.execution_mode,
+                execution_ready = EXCLUDED.execution_ready,
+                live_behavior = EXCLUDED.live_behavior,
+                underlying_ticker = EXCLUDED.underlying_ticker,
+                state = EXCLUDED.state,
+                expression_type = EXCLUDED.expression_type,
+                legacy_execution_fallback = EXCLUDED.legacy_execution_fallback,
+                confidence = EXCLUDED.confidence,
+                target_dte_min = EXCLUDED.target_dte_min,
+                target_dte_max = EXCLUDED.target_dte_max,
+                reason_codes = EXCLUDED.reason_codes,
+                metadata = EXCLUDED.metadata,
+                updated_at = NOW()
+            RETURNING structure_id
+            """,
+            trade_id,
+            structure_plan.family,
+            structure_plan.template_id,
+            structure_plan.execution_mode,
+            structure_plan.execution_ready,
+            structure_plan.live_behavior,
+            structure_plan.underlying_ticker,
+            structure_plan.state,
+            structure_plan.expression_type,
+            structure_plan.legacy_execution_fallback,
+            structure_plan.confidence,
+            structure_plan.target_dte_min,
+            structure_plan.target_dte_max,
+            json.dumps(list(structure_plan.reason_codes)),
+            json.dumps(_serialize_plain_data(structure_plan.metadata)),
+        )
+        if not structure_id:
+            return
+        await db.execute(
+            "DELETE FROM trade_structure_legs WHERE structure_id = $1",
+            structure_id,
+        )
+        for leg in structure_plan.legs:
+            await db.execute(
+                """
+                INSERT INTO trade_structure_legs (
+                    structure_id, leg_id, action, right, quantity_ratio,
+                    role, target_delta, target_width, metadata
+                ) VALUES (
+                    $1, $2, $3, $4, $5,
+                    $6, $7, $8, $9::jsonb
+                )
+                """,
+                structure_id,
+                leg.leg_id,
+                leg.action,
+                leg.right,
+                leg.quantity_ratio,
+                leg.role,
+                leg.target_delta,
+                leg.target_width,
+                json.dumps(
+                    _serialize_plain_data(
+                        {
+                            key: value
+                            for key, value in asdict(leg).items()
+                            if key
+                            not in {
+                                "leg_id",
+                                "action",
+                                "right",
+                                "quantity_ratio",
+                                "role",
+                                "target_delta",
+                                "target_width",
+                            }
+                        }
+                    )
+                ),
+            )
 
     def _classify_option_exit_mode(self, *, reason: str, is_partial: bool) -> str:
         """Map existing exit reasons into execution modes.
@@ -714,6 +873,7 @@ class OrderManager:
         leg: str,
         action_taken: str,
         reason: str,
+        structure_plan: StructuredExecutionPlan | None = None,
     ) -> OrderResult | None:
         if not hasattr(alpaca_conn, "get_order"):
             return None
@@ -730,6 +890,7 @@ class OrderManager:
             contracts=filled_qty,
             slippage=slippage,
             leg=leg,
+            structure_plan=structure_plan,
         )
         await self._publish_fill_received_event(
             ticker=signal.ticker,
@@ -820,6 +981,7 @@ class OrderManager:
         contracts: int,
         slippage: float,
         leg: str,
+        structure_plan: StructuredExecutionPlan | None = None,
     ) -> int | None:
         """Record a new trade entry in the database. Returns trade_id."""
         try:
@@ -868,6 +1030,19 @@ class OrderManager:
                 signal.vix_at_entry or None,
             )
             logger.info(f"Recorded trade entry: trade_id={trade_id} {signal.ticker}")
+            if trade_id is not None and structure_plan is not None:
+                try:
+                    await self._persist_trade_structure_plan(
+                        trade_id=int(trade_id),
+                        structure_plan=structure_plan,
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "Structured trade plan persistence failed for trade_id=%s ticker=%s: %s",
+                        trade_id,
+                        signal.ticker,
+                        exc,
+                    )
             return trade_id
         except Exception as e:
             # Re-raise so the caller (execute_option_entry / execute_entry) returns
@@ -968,6 +1143,7 @@ class OrderManager:
         contracts: int,
         option_quote: OptionQuote,
         leg: str = "entry_1",
+        structure_plan: StructuredExecutionPlan | None = None,
     ) -> OrderResult:
         """
         Execute entry using spread-based policy.
@@ -1076,6 +1252,7 @@ class OrderManager:
                     contracts=filled_qty,
                     slippage=slippage,
                     leg=leg,
+                    structure_plan=structure_plan,
                 )
 
                 # Track execution quality
@@ -1238,6 +1415,7 @@ class OrderManager:
         contracts: int,
         option_quote: OptionQuote,
         leg: str = "entry_1",
+        structure_plan: StructuredExecutionPlan | None = None,
     ) -> OrderResult:
         """
         Execute an option entry via execution_broker.place_option_order().
@@ -1251,7 +1429,7 @@ class OrderManager:
 
         # IBKR path: delegate entirely to execute_entry() — no double-order
         if not isinstance(execution_broker, AlpacaBroker):
-            return await self.execute_entry(signal, contracts, option_quote, leg)
+            return await self.execute_entry(signal, contracts, option_quote, leg, structure_plan)
 
         action = self._determine_action(spread_pct)
         if action == OrderAction.CANCEL:
@@ -1343,6 +1521,7 @@ class OrderManager:
                     contracts=contracts,
                     slippage=slippage,
                     leg=leg,
+                    structure_plan=structure_plan,
                 )
                 await self._publish_fill_received_event(
                     ticker=ticker,
@@ -1381,6 +1560,7 @@ class OrderManager:
                 leg=leg,
                 action_taken=action.value,
                 reason="partial_fill_timeout",
+                structure_plan=structure_plan,
             )
             if partial_fill_result is not None:
                 await execution_broker.cancel_order(order_id)
@@ -1429,6 +1609,7 @@ class OrderManager:
                         contracts=contracts,
                         slippage=slippage,
                         leg=leg,
+                        structure_plan=structure_plan,
                     )
                     await self._publish_fill_received_event(
                         ticker=ticker,
@@ -1468,6 +1649,7 @@ class OrderManager:
                     leg=leg,
                     action_taken=f"{action.value}_retry_market",
                     reason="partial_fill_timeout_after_retry",
+                    structure_plan=structure_plan,
                 )
                 if partial_retry_fill is not None:
                     await execution_broker.cancel_order(retry_order_id)
@@ -1513,6 +1695,364 @@ class OrderManager:
                 reason=f"execution error: {e}",
                 requested_qty=contracts,
             )
+
+    async def execute_credit_spread_entry(
+        self,
+        signal: Signal,
+        contracts: int,
+        short_quote: OptionQuote,
+        long_quote: OptionQuote,
+        spread_width: float,
+        structure_plan: StructuredExecutionPlan | None = None,
+    ) -> OrderResult:
+        """
+        Enter a credit spread: SELL short_quote + BUY long_quote.
+
+        net_credit = short_fill_price - long_fill_price is stored as entry_price.
+        Spread metadata (long_strike, spread_width, etc.) is written to signal.fingerprint
+        so the monitoring loop can reconstruct both legs.
+        """
+        if not isinstance(execution_broker, AlpacaBroker):
+            return OrderResult(
+                success=False,
+                trade_id=None,
+                fill_price=0.0,
+                contracts=0,
+                slippage=0.0,
+                action_taken="cancelled",
+                reason="credit spread entry only supported on Alpaca broker",
+                requested_qty=contracts,
+            )
+
+        ticker = signal.ticker
+        right = "P" if signal.fingerprint.get("expression_type") == "bull_put_spread" else "C"
+        expiry = short_quote.expiry
+        short_strike = short_quote.strike
+        long_strike = long_quote.strike
+
+        short_limit = round(short_quote.bid, 2) if short_quote.bid > 0 else None
+        long_limit = round(long_quote.ask, 2) if long_quote.ask > 0 else None
+
+        logger.info(
+            "Placing credit spread entry: %s %s-wide %s spread, " "%dx SELL %.2f / BUY %.2f exp=%s",
+            ticker,
+            spread_width,
+            "PUT" if right == "P" else "CALL",
+            contracts,
+            short_strike,
+            long_strike,
+            expiry,
+        )
+
+        try:
+            short_order, long_order = await execution_broker.place_credit_spread_order(
+                symbol=ticker,
+                expiry=expiry,
+                right=right,
+                short_strike=short_strike,
+                long_strike=long_strike,
+                qty=contracts,
+                short_limit_price=short_limit,
+                long_limit_price=long_limit,
+            )
+        except Exception as exc:
+            logger.error("Credit spread order placement failed for %s: %s", ticker, exc)
+            return OrderResult(
+                success=False,
+                trade_id=None,
+                fill_price=0.0,
+                contracts=0,
+                slippage=0.0,
+                action_taken="cancelled",
+                reason=f"broker order error: {exc}",
+                requested_qty=contracts,
+            )
+
+        short_filled, short_fill = await alpaca_conn.wait_for_fill(
+            short_order.order_id, timeout_sec=30
+        )
+        long_filled, long_fill = await alpaca_conn.wait_for_fill(
+            long_order.order_id, timeout_sec=30
+        )
+
+        if not short_filled or not long_filled:
+            logger.warning(
+                "Credit spread partial fill for %s: short_filled=%s long_filled=%s",
+                ticker,
+                short_filled,
+                long_filled,
+            )
+            # Attempt cleanup of unfilled leg
+            if not short_filled:
+                try:
+                    await execution_broker.cancel_order(short_order.order_id)
+                except Exception:
+                    pass
+            if not long_filled:
+                try:
+                    await execution_broker.cancel_order(long_order.order_id)
+                except Exception:
+                    pass
+            return OrderResult(
+                success=False,
+                trade_id=None,
+                fill_price=0.0,
+                contracts=0,
+                slippage=0.0,
+                action_taken="cancelled",
+                reason="credit spread leg fill timeout",
+                requested_qty=contracts,
+            )
+
+        net_credit = round(short_fill - long_fill, 4)
+        if net_credit <= 0:
+            logger.warning(
+                "Credit spread net_credit=%.4f <= 0 for %s — debit spread, aborting record",
+                net_credit,
+                ticker,
+            )
+            return OrderResult(
+                success=False,
+                trade_id=None,
+                fill_price=0.0,
+                contracts=0,
+                slippage=0.0,
+                action_taken="cancelled",
+                reason=f"net_credit={net_credit:.4f} <= 0",
+                requested_qty=contracts,
+            )
+
+        # Annotate fingerprint so monitoring can reconstruct both legs
+        fp = signal.fingerprint or {}
+        fp["is_credit_spread"] = True
+        fp["credit_spread_right"] = right
+        fp["credit_spread_short_strike"] = short_strike
+        fp["credit_spread_long_strike"] = long_strike
+        fp["credit_spread_spread_width"] = spread_width
+        fp["credit_spread_short_fill"] = short_fill
+        fp["credit_spread_long_fill"] = long_fill
+        fp["credit_spread_net_credit"] = net_credit
+        fp["credit_spread_short_order_id"] = short_order.order_id
+        fp["credit_spread_long_order_id"] = long_order.order_id
+        signal.fingerprint = fp
+
+        entry_signal = replace(
+            signal,
+            strike=short_strike,
+            expiry=expiry,
+            dte=short_quote.dte if short_quote.dte >= 0 else signal.dte,
+            option_type=OptionType.PUT if right == "P" else OptionType.CALL,
+            direction=Direction.SHORT,
+        )
+
+        try:
+            trade_id = await self._record_trade_entry(
+                signal=entry_signal,
+                fill_price=net_credit,
+                contracts=contracts,
+                slippage=0.0,
+                leg="options_entry",
+                structure_plan=structure_plan,
+            )
+        except Exception as exc:
+            logger.error(
+                "CRITICAL: DB record failed for credit spread %s — "
+                "broker positions exist but untracked: %s",
+                ticker,
+                exc,
+            )
+            return OrderResult(
+                success=False,
+                trade_id=None,
+                fill_price=net_credit,
+                contracts=contracts,
+                slippage=0.0,
+                action_taken="filled_unrecorded",
+                reason=f"db_record_failed: {exc}",
+                requested_qty=contracts,
+            )
+
+        logger.info(
+            "Credit spread entry recorded: %s %dx net_credit=%.4f trade_id=%s",
+            ticker,
+            contracts,
+            net_credit,
+            trade_id,
+        )
+        return OrderResult(
+            success=True,
+            trade_id=trade_id,
+            fill_price=net_credit,
+            contracts=contracts,
+            slippage=0.0,
+            action_taken="credit_spread_entry",
+            reason="filled",
+            broker_order_id=short_order.order_id,
+            requested_qty=contracts,
+            filled_qty=contracts,
+        )
+
+    async def execute_credit_spread_exit(
+        self,
+        trade_id: int,
+        contracts: int,
+        reason: str,
+    ) -> OrderResult:
+        """
+        Close a credit spread: BUY the short leg + SELL the long leg.
+
+        Looks up both leg details from the trade's fingerprint.
+        """
+        if not isinstance(execution_broker, AlpacaBroker):
+            return OrderResult(
+                success=False,
+                trade_id=trade_id,
+                fill_price=0.0,
+                contracts=0,
+                slippage=0.0,
+                action_taken="cancelled",
+                reason="credit spread exit only supported on Alpaca broker",
+            )
+
+        row = await db.fetchrow(
+            """
+            SELECT t.instrument_id, i.ticker, t.option_type, t.strike,
+                   t.expiry, t.entry_price, t.contracts, t.fingerprint
+            FROM trades t
+            JOIN instruments i ON t.instrument_id = i.instrument_id
+            WHERE t.trade_id = $1 AND t.status = 'open'
+            """,
+            trade_id,
+        )
+        if not row:
+            return OrderResult(
+                success=False,
+                trade_id=trade_id,
+                fill_price=0.0,
+                contracts=0,
+                slippage=0.0,
+                action_taken="cancelled",
+                reason="credit spread trade not found or not open",
+            )
+
+        ticker = row["ticker"]
+        fp = row["fingerprint"] or {}
+        right = str(fp.get("credit_spread_right") or "P")
+        short_strike = float(fp.get("credit_spread_short_strike") or float(row["strike"]))
+        long_strike = float(fp.get("credit_spread_long_strike") or 0.0)
+        net_credit = float(row["entry_price"] or 0.0)
+        expiry = row["expiry"]
+
+        from datetime import date as date_t
+
+        if isinstance(expiry, str):
+            expiry = date_t(int(expiry[:4]), int(expiry[4:6]), int(expiry[6:8]))
+
+        logger.info(
+            "Closing credit spread: %s %dx short=%.2f long=%.2f reason=%s",
+            ticker,
+            contracts,
+            short_strike,
+            long_strike,
+            reason,
+        )
+
+        try:
+            # BUY to close short leg, SELL to close long leg
+            close_short = await execution_broker.place_option_order(
+                symbol=ticker,
+                right=right,
+                expiry=expiry,
+                strike=short_strike,
+                qty=contracts,
+                side="buy",
+                order_type="market",
+                limit_price=None,
+                position_intent="buy_to_close",
+            )
+            close_long = await execution_broker.place_option_order(
+                symbol=ticker,
+                right=right,
+                expiry=expiry,
+                strike=long_strike,
+                qty=contracts,
+                side="sell",
+                order_type="market",
+                limit_price=None,
+                position_intent="sell_to_close",
+            )
+        except Exception as exc:
+            logger.error("Credit spread close order failed for %s: %s", ticker, exc)
+            return OrderResult(
+                success=False,
+                trade_id=trade_id,
+                fill_price=0.0,
+                contracts=0,
+                slippage=0.0,
+                action_taken="cancelled",
+                reason=f"broker error: {exc}",
+            )
+
+        short_closed, short_close_price = await alpaca_conn.wait_for_fill(
+            close_short.order_id, timeout_sec=30
+        )
+        long_closed, long_close_price = await alpaca_conn.wait_for_fill(
+            close_long.order_id, timeout_sec=30
+        )
+
+        if not short_closed or not long_closed:
+            logger.warning(
+                "Credit spread close partial fill for %s: short_closed=%s long_closed=%s",
+                ticker,
+                short_closed,
+                long_closed,
+            )
+
+        # net exit cost = cost to buy back short - proceeds from selling long
+        net_exit_cost = (short_close_price if short_closed else 0.0) - (
+            long_close_price if long_closed else 0.0
+        )
+        realized_pnl = round((net_credit - net_exit_cost) * contracts * 100, 2)
+        exit_price = round(net_exit_cost, 4)
+
+        try:
+            await db.execute(
+                """
+                UPDATE trades
+                SET status = 'closed',
+                    exit_time = NOW(),
+                    exit_price = $1,
+                    actual_pnl = $2,
+                    stop_type_hit = $3
+                WHERE trade_id = $4
+                """,
+                exit_price,
+                realized_pnl,
+                reason,
+                trade_id,
+            )
+        except Exception as exc:
+            logger.error("Failed to record credit spread exit for trade_id=%s: %s", trade_id, exc)
+
+        logger.info(
+            "Credit spread exit recorded: %s trade_id=%s pnl=$%.2f exit_cost=%.4f",
+            ticker,
+            trade_id,
+            realized_pnl,
+            exit_price,
+        )
+        return OrderResult(
+            success=True,
+            trade_id=trade_id,
+            fill_price=exit_price,
+            contracts=contracts,
+            slippage=0.0,
+            action_taken="credit_spread_exit",
+            reason=reason,
+            broker_order_id=close_short.order_id,
+            requested_qty=contracts,
+            filled_qty=contracts,
+        )
 
     async def execute_option_exit(
         self,
@@ -2592,3 +3132,15 @@ class OrderManager:
 
 # ---- Singleton ----
 order_manager = OrderManager()
+
+
+def _serialize_plain_data(value):
+    if is_dataclass(value):
+        return _serialize_plain_data(asdict(value))
+    if isinstance(value, dict):
+        return {str(key): _serialize_plain_data(raw) for key, raw in value.items()}
+    if isinstance(value, list | tuple):
+        return [_serialize_plain_data(item) for item in value]
+    if isinstance(value, datetime | date):
+        return value.isoformat()
+    return value

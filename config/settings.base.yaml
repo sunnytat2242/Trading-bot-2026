@@ -101,6 +101,15 @@ options:
   delta_min: 0.30
   delta_max: 0.50
 
+trade_expression:
+  enabled: false
+  shadow_mode: true
+  fail_closed_on_missing_inputs: true
+  enable_debit_spreads: false
+  enable_credit_spreads: false
+  enable_iron_condors: false
+  allow_legacy_directional_fallback: true
+
 # ---- Signals ----
 signals:
   ml_confidence_threshold: 0.60

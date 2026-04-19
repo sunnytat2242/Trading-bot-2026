@@ -16,6 +16,8 @@ from unittest.mock import patch
 import pytest
 
 from core.models import Direction, OptionType, Regime
+from execution.models import StructuredExecutionLegPlan, StructuredExecutionPlan
+from execution.order_manager import OrderResult
 from execution.service import (
     ExecutionService,
     _json_default,
@@ -106,6 +108,31 @@ class TestSerializeDataclass:
     def test_non_dataclass_string_returned_unchanged(self):
         assert _serialize_dataclass("hello") == "hello"
 
+    def test_nested_structure_plan_serialized(self):
+        plan = StructuredExecutionPlan(
+            family="debit_spread",
+            template_id="bull_call_debit",
+            execution_mode="deferred_multi_leg_candidate",
+            live_behavior="legacy_fallback",
+            reason_codes=("extended_continuation",),
+            legs=(
+                StructuredExecutionLegPlan(
+                    leg_id="long_call",
+                    action="BUY",
+                    right="CALL",
+                ),
+                StructuredExecutionLegPlan(
+                    leg_id="short_call",
+                    action="SELL",
+                    right="CALL",
+                ),
+            ),
+        )
+        result = _serialize_dataclass(plan)
+        assert result["family"] == "debit_spread"
+        assert result["legs"][0]["leg_id"] == "long_call"
+        assert result["legs"][1]["action"] == "SELL"
+
 
 # ---------------------------------------------------------------------------
 # _build_attempt_payload helpers
@@ -147,6 +174,7 @@ def _make_intent(
     portfolio_greek_snapshot=None,
     candidate_option_exposure=None,
     post_trade_portfolio_greek_snapshot=None,
+    structure_plan=None,
 ) -> SimpleNamespace:
     return SimpleNamespace(
         signal=signal or _make_signal(),
@@ -161,6 +189,7 @@ def _make_intent(
         portfolio_greek_snapshot=portfolio_greek_snapshot,
         candidate_option_exposure=candidate_option_exposure,
         post_trade_portfolio_greek_snapshot=post_trade_portfolio_greek_snapshot,
+        structure_plan=structure_plan,
     )
 
 
@@ -259,6 +288,12 @@ class TestBuildAttemptPayload:
             "htf_bias_aligned": True,
             "preferred_dte_min": 1,
             "preferred_dte_max": 5,
+            "legacy_expression_type": "long_call",
+            "expression_state": "confirmed_continuation",
+            "expression_type": "long_call",
+            "expression_exit_policy": "legacy_single_leg",
+            "expression_shadow_mode": True,
+            "expression_live_behavior": "legacy_single_leg",
             "unrelated_key": "ignored",
         }
         intent = _make_intent(signal=_make_signal(fingerprint=fingerprint))
@@ -266,7 +301,229 @@ class TestBuildAttemptPayload:
         assert "signal_context" in payload
         assert payload["signal_context"]["setup_type"] == "breakout"
         assert payload["signal_context"]["bars_since_event"] == 2
+        assert payload["signal_context"]["expression_type"] == "long_call"
         assert "unrelated_key" not in payload["signal_context"]
+
+    def test_fingerprint_with_deferred_expression_candidate_included(self):
+        fingerprint = {
+            "expression_type": "call_debit_spread",
+            "expression_live_behavior": "legacy_fallback",
+            "expression_structure_family": "debit_spread",
+            "expression_structure_template_id": "bull_call_debit",
+            "expression_deferred_candidate": {
+                "family": "debit_spread",
+                "template_id": "bull_call_debit",
+                "execution_ready": False,
+                "execution_mode": "deferred_multi_leg_candidate",
+                "legs_template": [
+                    {"leg_id": "long_call", "action": "BUY", "right": "CALL"},
+                    {"leg_id": "short_call", "action": "SELL", "right": "CALL"},
+                ],
+            },
+        }
+        intent = _make_intent(signal=_make_signal(fingerprint=fingerprint))
+        payload = self._build(intent)
+        assert payload["signal_context"]["expression_structure_family"] == "debit_spread"
+        assert (
+            payload["expression_context"]["deferred_candidate"]["template_id"] == "bull_call_debit"
+        )
+        assert payload["expression_context"]["structure_plan_present"] is True
+        assert payload["structure_plan"]["family"] == "debit_spread"
+        assert payload["structure_plan"]["legs"][0]["leg_id"] == "long_call"
+
+    def test_explicit_structure_plan_takes_precedence_over_fingerprint_candidate(self):
+        fingerprint = {
+            "expression_live_behavior": "legacy_fallback",
+            "expression_deferred_candidate": {
+                "family": "credit_spread",
+                "template_id": "bear_call_credit",
+                "execution_ready": False,
+                "execution_mode": "deferred_multi_leg_candidate",
+                "legs_template": [
+                    {"leg_id": "short_call", "action": "SELL", "right": "CALL"},
+                    {"leg_id": "long_call", "action": "BUY", "right": "CALL"},
+                ],
+            },
+        }
+        explicit_plan = StructuredExecutionPlan(
+            family="debit_spread",
+            template_id="bull_call_debit",
+            execution_mode="deferred_multi_leg_candidate",
+            live_behavior="legacy_fallback",
+            expression_type="call_debit_spread",
+            legs=(
+                StructuredExecutionLegPlan(
+                    leg_id="long_call",
+                    action="BUY",
+                    right="CALL",
+                ),
+                StructuredExecutionLegPlan(
+                    leg_id="short_call",
+                    action="SELL",
+                    right="CALL",
+                ),
+            ),
+        )
+        intent = _make_intent(
+            signal=_make_signal(fingerprint=fingerprint),
+            structure_plan=explicit_plan,
+        )
+        payload = self._build(intent)
+        assert payload["structure_plan"]["family"] == "debit_spread"
+        assert payload["structure_plan"]["template_id"] == "bull_call_debit"
+
+    def test_invalid_deferred_candidate_does_not_create_structure_plan(self):
+        fingerprint = {
+            "expression_deferred_candidate": {
+                "family": "debit_spread",
+                "execution_mode": "deferred_multi_leg_candidate",
+            }
+        }
+        intent = _make_intent(signal=_make_signal(fingerprint=fingerprint))
+        payload = self._build(intent)
+        assert "structure_plan" not in payload
+        assert payload["expression_context"]["deferred_candidate"]["family"] == "debit_spread"
+
+
+@pytest.mark.asyncio
+async def test_execute_option_intent_passes_structure_plan_to_order_manager(monkeypatch):
+    svc = ExecutionService()
+    structure_plan = StructuredExecutionPlan(
+        family="debit_spread",
+        template_id="bull_call_debit",
+        execution_mode="deferred_multi_leg_candidate",
+        live_behavior="legacy_fallback",
+        legs=(
+            StructuredExecutionLegPlan(
+                leg_id="long_call",
+                action="BUY",
+                right="CALL",
+            ),
+        ),
+    )
+    intent = _make_intent(
+        signal=_make_signal(),
+        option_quote=SimpleNamespace(
+            expiry=date(2026, 3, 27),
+            strike=157.0,
+            bid=4.9,
+            ask=5.1,
+            mid=5.0,
+            delta=0.45,
+            volume=100,
+            open_interest=200,
+            dte=5,
+            spread_pct=0.04,
+        ),
+        structure_plan=structure_plan,
+    )
+
+    async def fake_ensure_schema():
+        return None
+
+    async def fake_insert_attempt(_intent):
+        return 77
+
+    async def fake_finalize_attempt(_attempt_id, _result):
+        return None
+
+    captured = {}
+
+    async def fake_execute_option_entry(**kwargs):
+        captured.update(kwargs)
+        return OrderResult(
+            success=True,
+            trade_id=101,
+            fill_price=5.02,
+            contracts=2,
+            slippage=0.02,
+            action_taken="marketable_limit",
+            reason="filled",
+        )
+
+    monkeypatch.setattr(svc, "ensure_schema", fake_ensure_schema)
+    monkeypatch.setattr(svc, "_insert_attempt", fake_insert_attempt)
+    monkeypatch.setattr(svc, "_finalize_attempt", fake_finalize_attempt)
+    monkeypatch.setattr(
+        "execution.service.order_manager.execute_option_entry", fake_execute_option_entry
+    )
+
+    result = await svc.execute(intent)
+
+    assert result.success is True
+    assert captured["structure_plan"] is structure_plan
+    assert captured["leg"] == "options_entry"
+
+
+@pytest.mark.asyncio
+async def test_execute_option_intent_resolves_structure_plan_from_fingerprint(monkeypatch):
+    svc = ExecutionService()
+    fingerprint = {
+        "expression_live_behavior": "legacy_fallback",
+        "expression_deferred_candidate": {
+            "family": "debit_spread",
+            "template_id": "bull_call_debit",
+            "execution_ready": False,
+            "execution_mode": "deferred_multi_leg_candidate",
+            "legs_template": [
+                {"leg_id": "long_call", "action": "BUY", "right": "CALL"},
+                {"leg_id": "short_call", "action": "SELL", "right": "CALL"},
+            ],
+        },
+    }
+    intent = _make_intent(
+        signal=_make_signal(fingerprint=fingerprint),
+        option_quote=SimpleNamespace(
+            expiry=date(2026, 3, 27),
+            strike=157.0,
+            bid=4.9,
+            ask=5.1,
+            mid=5.0,
+            delta=0.45,
+            volume=100,
+            open_interest=200,
+            dte=5,
+            spread_pct=0.04,
+        ),
+    )
+
+    async def fake_ensure_schema():
+        return None
+
+    async def fake_insert_attempt(_intent):
+        return 78
+
+    async def fake_finalize_attempt(_attempt_id, _result):
+        return None
+
+    captured = {}
+
+    async def fake_execute_option_entry(**kwargs):
+        captured.update(kwargs)
+        return OrderResult(
+            success=True,
+            trade_id=102,
+            fill_price=5.02,
+            contracts=2,
+            slippage=0.02,
+            action_taken="marketable_limit",
+            reason="filled",
+        )
+
+    monkeypatch.setattr(svc, "ensure_schema", fake_ensure_schema)
+    monkeypatch.setattr(svc, "_insert_attempt", fake_insert_attempt)
+    monkeypatch.setattr(svc, "_finalize_attempt", fake_finalize_attempt)
+    monkeypatch.setattr(
+        "execution.service.order_manager.execute_option_entry", fake_execute_option_entry
+    )
+
+    result = await svc.execute(intent)
+
+    assert result.success is True
+    assert captured["structure_plan"] is not None
+    assert captured["structure_plan"].family == "debit_spread"
+    assert captured["structure_plan"].template_id == "bull_call_debit"
+    assert captured["structure_plan"].legs[0].leg_id == "long_call"
 
     def test_fingerprint_option_economics_keys_included(self):
         fingerprint = {

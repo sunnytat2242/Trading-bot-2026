@@ -239,6 +239,44 @@ CREATE TABLE IF NOT EXISTS trade_legs (
 CREATE INDEX IF NOT EXISTS idx_trade_legs_trade ON trade_legs(trade_id);
 CREATE INDEX IF NOT EXISTS idx_trade_legs_perm ON trade_legs(perm_id);
 
+CREATE TABLE IF NOT EXISTS trade_structures (
+    structure_id     BIGSERIAL PRIMARY KEY,
+    trade_id         INTEGER NOT NULL UNIQUE REFERENCES trades(trade_id) ON DELETE CASCADE,
+    family           TEXT NOT NULL,
+    template_id      TEXT NOT NULL,
+    execution_mode   TEXT NOT NULL,
+    execution_ready  BOOLEAN NOT NULL DEFAULT FALSE,
+    live_behavior    TEXT NOT NULL DEFAULT 'legacy_fallback',
+    underlying_ticker TEXT,
+    state            TEXT,
+    expression_type  TEXT,
+    legacy_execution_fallback TEXT,
+    confidence       NUMERIC(12,6),
+    target_dte_min   INTEGER,
+    target_dte_max   INTEGER,
+    reason_codes     JSONB NOT NULL DEFAULT '[]'::jsonb,
+    metadata         JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at       TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_trade_structures_trade ON trade_structures(trade_id);
+
+CREATE TABLE IF NOT EXISTS trade_structure_legs (
+    structure_leg_id BIGSERIAL PRIMARY KEY,
+    structure_id     BIGINT NOT NULL REFERENCES trade_structures(structure_id) ON DELETE CASCADE,
+    leg_id           TEXT NOT NULL,
+    action           TEXT NOT NULL,
+    right            TEXT NOT NULL,
+    quantity_ratio   INTEGER NOT NULL DEFAULT 1,
+    role             TEXT,
+    target_delta     NUMERIC(12,6),
+    target_width     NUMERIC(12,6),
+    metadata         JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_trade_structure_legs_structure
+    ON trade_structure_legs(structure_id);
+
 CREATE TABLE IF NOT EXISTS order_attempts (
     attempt_id       BIGSERIAL PRIMARY KEY,
     trade_id         INTEGER REFERENCES trades(trade_id),

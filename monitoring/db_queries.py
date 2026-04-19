@@ -178,9 +178,14 @@ class MonitoringQueries:
                        t.strike, t.expiry, t.entry_price, t.exit_price,
                        t.contracts, t.actual_pnl, t.status,
                        t.entry_time, t.exit_time, t.regime, t.ml_confidence,
-                       t.is_reversal_trade
+                       t.is_reversal_trade,
+                       ts.family AS structure_family,
+                       ts.template_id AS structure_template_id,
+                       ts.execution_mode AS structure_execution_mode,
+                       ts.live_behavior AS structure_live_behavior
                 FROM trades t
                 JOIN instruments i ON t.instrument_id = i.instrument_id
+                LEFT JOIN trade_structures ts ON ts.trade_id = t.trade_id
                 WHERE t.entry_time >= CURRENT_DATE
                 ORDER BY t.entry_time DESC
             """)
@@ -202,6 +207,10 @@ class MonitoringQueries:
                     "regime": t["regime"],
                     "ml_confidence": t["ml_confidence"],
                     "is_reversal_trade": bool(t["is_reversal_trade"]),
+                    "structure_family": t["structure_family"] or "",
+                    "structure_template_id": t["structure_template_id"] or "",
+                    "structure_execution_mode": t["structure_execution_mode"] or "",
+                    "structure_live_behavior": t["structure_live_behavior"] or "",
                 }
                 for t in trades
             ]

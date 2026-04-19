@@ -13,3 +13,7 @@ uw:
 
 entry_dte_floor:
   enabled: true
+
+trade_expression:
+  enabled: false
+  shadow_mode: true

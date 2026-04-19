@@ -19,9 +19,11 @@ from execution.position_truth import (
     _as_utc,
     _broker_snapshot_identity,
     _empty_snapshot_view_for_timestamp,
+    _exit_automation_status,
     _normalize_reconciliation_metadata,
     _resolved_row_from_broker,
     _resolved_row_from_db,
+    _structured_trade_requires_manual_exit,
     filter_latest_snapshot_batch,
     resolve_live_positions_view,
 )
@@ -116,6 +118,12 @@ def _db_trade(
         "contracts": contracts,
         "entry_price": entry_price,
         "entry_time": entry_time or datetime(2026, 3, 27, 9, 30, 0, tzinfo=UTC),
+        "structure_family": None,
+        "structure_template_id": None,
+        "structure_execution_mode": None,
+        "structure_live_behavior": None,
+        "structure_execution_ready": False,
+        "structure_legs": [],
     }
 
 
@@ -352,6 +360,7 @@ class TestResolvedRowFromBroker:
         row = _broker_row(qty=-1)
         result = _resolved_row_from_broker(row)
         assert result["broker_qty"] == -1
+        assert result["exit_automation_status"] == "broker_only_unknown"
 
 
 # ---------------------------------------------------------------------------
@@ -418,7 +427,41 @@ class TestResolvedRowFromDb:
         )
         assert result["resolution_status"] == "broker_truth_unavailable"
         assert result["quantity_trusted"] is False
+
+    def test_structure_metadata_propagated_when_present(self):
+        row = _db_trade()
+        row["structure_family"] = "debit_spread"
+        row["structure_template_id"] = "bull_call_debit"
+        row["structure_execution_mode"] = "deferred_multi_leg_candidate"
+        row["structure_live_behavior"] = "legacy_fallback"
+        row["structure_execution_ready"] = False
+        result = _resolved_row_from_db(row, source="db_open_trades", resolution_status="matched")
+        assert result["structure_family"] == "debit_spread"
+        assert result["structure_template_id"] == "bull_call_debit"
+        assert result["structure_execution_mode"] == "deferred_multi_leg_candidate"
+        assert result["structure_live_behavior"] == "legacy_fallback"
+        assert result["structure_execution_ready"] is False
         assert result["safe_for_automation"] is False
+        assert result["exit_automation_status"] == "structured_plan_pending"
+
+
+class TestStructuredExitScaffolding:
+    def test_structured_trade_requires_manual_exit_when_family_present(self):
+        assert _structured_trade_requires_manual_exit({"structure_family": "debit_spread"}) is True
+        assert _structured_trade_requires_manual_exit({"structure_family": ""}) is False
+
+    def test_exit_automation_status_for_structured_ready_trade(self):
+        status = _exit_automation_status(
+            {
+                "structure_family": "debit_spread",
+                "structure_execution_ready": True,
+            }
+        )
+        assert status == "structured_exit_not_enabled"
+
+    def test_exit_automation_status_for_legacy_trade(self):
+        status = _exit_automation_status({"structure_family": None})
+        assert status == "legacy_single_leg_ready"
 
 
 # ---------------------------------------------------------------------------
@@ -460,6 +503,28 @@ class TestResolveLivePositionsView:
         assert pos["quantity_trusted"] is True
         assert pos["safe_for_automation"] is True
         assert pos["trade_id"] == 1
+
+    def test_matched_structured_position_not_safe_for_automation(self):
+        broker = _broker_row("AAPL260327C00157000", underlying="AAPL", qty=1)
+        db_row = _db_trade(
+            1, "AAPL", direction="long", contracts=1, expiry=date(2026, 3, 27), strike=157.0
+        )
+        db_row["structure_family"] = "debit_spread"
+        db_row["structure_template_id"] = "bull_call_debit"
+        db_row["structure_execution_mode"] = "deferred_multi_leg_candidate"
+        db_row["structure_live_behavior"] = "legacy_fallback"
+        db_row["structure_legs"] = [
+            {"leg_id": "long_call", "action": "BUY", "right": "CALL"},
+            {"leg_id": "short_call", "action": "SELL", "right": "CALL"},
+        ]
+        snap = self._snapshot_view([broker])
+        result = resolve_live_positions_view(snap, [db_row])
+        pos = result["positions"][0]
+        assert pos["resolution_status"] == "matched"
+        assert pos["quantity_trusted"] is True
+        assert pos["safe_for_automation"] is False
+        assert pos["exit_automation_status"] == "structured_plan_pending"
+        assert len(pos["structure_legs"]) == 2
 
     def test_broker_only_position_detected(self):
         broker = _broker_row(

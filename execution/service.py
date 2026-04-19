@@ -9,7 +9,7 @@ from typing import Any
 
 from config.settings import settings
 from db.connection import db
-from execution.models import ExecutionIntent
+from execution.models import ExecutionIntent, StructuredExecutionPlan
 from execution.order_manager import OrderResult, order_manager
 
 logger = logging.getLogger(__name__)
@@ -108,6 +108,14 @@ class ExecutionService:
                     "htf_bias_aligned",
                     "preferred_dte_min",
                     "preferred_dte_max",
+                    "legacy_expression_type",
+                    "expression_state",
+                    "expression_type",
+                    "expression_exit_policy",
+                    "expression_shadow_mode",
+                    "expression_live_behavior",
+                    "expression_structure_family",
+                    "expression_structure_template_id",
                 )
                 if key in intent.signal.fingerprint
             }
@@ -129,6 +137,23 @@ class ExecutionService:
             }
             if option_economics:
                 payload["option_economics"] = option_economics
+        structure_plan = self._resolve_structure_plan(intent)
+        if structure_plan is not None:
+            payload["structure_plan"] = _serialize_dataclass(structure_plan)
+            payload["expression_context"] = {
+                "deferred_candidate": (
+                    dict(intent.signal.fingerprint.get("expression_deferred_candidate") or {})
+                    if intent.signal.fingerprint
+                    else {}
+                ),
+                "structure_plan_present": True,
+            }
+        elif intent.signal.fingerprint:
+            deferred_candidate = intent.signal.fingerprint.get("expression_deferred_candidate")
+            if isinstance(deferred_candidate, dict) and deferred_candidate:
+                payload["expression_context"] = {
+                    "deferred_candidate": deferred_candidate,
+                }
         if intent.option_quote is not None:
             payload["quote"] = {
                 "expiry": intent.option_quote.expiry.isoformat()
@@ -157,6 +182,21 @@ class ExecutionService:
                 intent.post_trade_portfolio_greek_snapshot
             )
         return payload
+
+    def _resolve_structure_plan(self, intent: ExecutionIntent) -> StructuredExecutionPlan | None:
+        if intent.structure_plan is not None:
+            return intent.structure_plan
+        if not intent.signal.fingerprint:
+            return None
+        deferred_candidate = intent.signal.fingerprint.get("expression_deferred_candidate")
+        if not isinstance(deferred_candidate, dict) or not deferred_candidate:
+            return None
+        return StructuredExecutionPlan.from_deferred_candidate(
+            deferred_candidate,
+            live_behavior=str(
+                intent.signal.fingerprint.get("expression_live_behavior") or "legacy_fallback"
+            ),
+        )
 
     async def _finalize_attempt(
         self,
@@ -207,6 +247,7 @@ class ExecutionService:
     async def execute(self, intent: ExecutionIntent) -> OrderResult:
         await self.ensure_schema()
         attempt_id = await self._insert_attempt(intent)
+        structure_plan = self._resolve_structure_plan(intent)
 
         try:
             if intent.asset_class == "stock":
@@ -223,6 +264,7 @@ class ExecutionService:
                     contracts=intent.quantity,
                     option_quote=intent.option_quote,
                     leg=intent.leg,
+                    structure_plan=structure_plan,
                 )
             else:
                 raise ValueError(f"Unsupported asset_class={intent.asset_class}")

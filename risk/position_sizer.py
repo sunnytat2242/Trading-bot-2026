@@ -214,6 +214,117 @@ def calculate_position_size(
     return result
 
 
+def calculate_credit_spread_size(
+    account_value: float,
+    spread_width: float,
+    net_credit_per_spread: float,
+    regime_multiplier: float,
+    max_risk_pct: float | None = None,
+    risk_budget_override: float | None = None,
+    streak_multiplier: float = 1.0,
+    drawdown_multiplier: float = 1.0,
+    mode_multiplier: float = 1.0,
+    vix_multiplier: float = 1.0,
+    confirmation_multiplier: float = 1.0,
+    session_regime_multiplier: float = 1.0,
+) -> PositionSizeResult:
+    """
+    Size a credit spread.
+
+    Max risk per spread = (spread_width - net_credit_per_spread) × OPTIONS_MULTIPLIER.
+    If the spread moves to full width at expiry, that is the maximum loss.
+    """
+    resolved_max_risk_pct = (
+        settings.risk.max_risk_per_trade_pct if max_risk_pct is None else max_risk_pct
+    )
+    full_risk_budget = account_value * resolved_max_risk_pct
+
+    if risk_budget_override is not None:
+        risk_budget = max(float(risk_budget_override), 0.0)
+    else:
+        risk_budget = full_risk_budget
+
+    max_risk_per_spread = (spread_width - net_credit_per_spread) * OPTIONS_MULTIPLIER
+
+    if max_risk_per_spread <= 0:
+        return PositionSizeResult(
+            contracts=0,
+            risk_per_contract=0,
+            total_risk=0,
+            risk_budget=risk_budget,
+            streak_multiplier=streak_multiplier,
+            drawdown_multiplier=drawdown_multiplier,
+            regime_multiplier=regime_multiplier,
+            mode_multiplier=mode_multiplier,
+            combined_multiplier=0,
+            reason="credit spread max risk <= 0 (net credit >= spread width)",
+        )
+
+    if account_value <= 0:
+        return PositionSizeResult(
+            contracts=0,
+            risk_per_contract=0,
+            total_risk=0,
+            risk_budget=0,
+            streak_multiplier=streak_multiplier,
+            drawdown_multiplier=drawdown_multiplier,
+            regime_multiplier=regime_multiplier,
+            mode_multiplier=mode_multiplier,
+            combined_multiplier=0,
+            reason="account_value <= 0",
+        )
+
+    risk_per_contract = max_risk_per_spread
+    raw_contracts = risk_budget / risk_per_contract
+
+    if drawdown_multiplier <= 0:
+        combined = 0.0
+        streak_applied = False
+    elif drawdown_multiplier < 1.0:
+        combined = drawdown_multiplier * regime_multiplier
+        streak_applied = False
+    else:
+        combined = streak_multiplier * regime_multiplier
+        streak_applied = True
+    combined *= mode_multiplier
+    combined *= vix_multiplier
+    combined *= confirmation_multiplier
+    combined *= session_regime_multiplier
+
+    final_contracts = max(0, math.floor(raw_contracts * combined))
+    total_risk = final_contracts * risk_per_contract
+
+    result = PositionSizeResult(
+        contracts=final_contracts,
+        risk_per_contract=round(risk_per_contract, 2),
+        total_risk=round(total_risk, 2),
+        risk_budget=round(risk_budget, 2),
+        streak_multiplier=streak_multiplier,
+        drawdown_multiplier=drawdown_multiplier,
+        regime_multiplier=regime_multiplier,
+        mode_multiplier=mode_multiplier,
+        combined_multiplier=round(combined, 4),
+        vix_multiplier=vix_multiplier,
+        confirmation_multiplier=confirmation_multiplier,
+        session_regime_multiplier=session_regime_multiplier,
+        streak_was_applied=streak_applied,
+    )
+
+    if final_contracts == 0 and combined > 0:
+        result.reason = "risk_budget too small for 1 spread at this width"
+    elif final_contracts == 0:
+        result.reason = f"trading restricted (combined_multiplier={combined})"
+
+    logger.debug(
+        f"Credit spread size: {final_contracts} spreads | "
+        f"width={spread_width:.2f} net_credit={net_credit_per_spread:.2f} "
+        f"max_risk/spread=${risk_per_contract:.2f} | budget=${risk_budget:.0f} | "
+        f"multiplier={combined:.2f}"
+    )
+
+    return result
+
+
 def max_premium_check(
     contracts: int,
     entry_price: float,

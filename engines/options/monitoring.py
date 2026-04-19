@@ -38,9 +38,17 @@ class MonitoringEngine:
         is_reversal_trade: bool = False,
         entry_time: datetime | None = None,
         thesis_failure_reason: str | None = None,
+        is_credit_spread: bool = False,
+        net_credit_received: float = 0.0,
+        long_strike: float | None = None,
     ) -> MonitoredPosition:
         pnl_pct = 0.0
-        if entry_price > 0:
+        if is_credit_spread:
+            # For credit spreads, entry_price = net credit, current_price = net spread mark.
+            # Profit when the spread decays (current_price falls below entry_price).
+            if entry_price > 0:
+                pnl_pct = (entry_price - current_price) / entry_price
+        elif entry_price > 0:
             pnl_pct = (current_price / entry_price) - 1.0
         mid = current_price if current_price > 0 else (bid + ask) / 2
         spread_pct = ((ask - bid) / mid) if mid > 0 and ask >= bid else float("inf")
@@ -66,4 +74,7 @@ class MonitoringEngine:
             is_reversal_trade=is_reversal_trade,
             holding_days=holding_days,
             thesis_failure_reason=thesis_failure_reason,
+            is_credit_spread=is_credit_spread,
+            net_credit_received=net_credit_received,
+            long_strike=long_strike,
         )

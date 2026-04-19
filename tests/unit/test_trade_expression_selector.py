@@ -1,0 +1,150 @@
+from __future__ import annotations
+
+from contextlib import contextmanager
+from datetime import datetime
+
+from core.models import Direction, OptionType, Regime, Signal
+from engine.trade_expression.classifier import classify_setup_state
+from engine.trade_expression.models import SetupState, TradeExpression
+from engine.trade_expression.selector import (
+    annotate_signal_with_trade_expression,
+    resolve_trade_expression,
+)
+
+
+@contextmanager
+def _temporary_trade_expression_settings(**overrides):
+    from config.settings import settings
+
+    original = {
+        "enabled": settings.trade_expression.enabled,
+        "shadow_mode": settings.trade_expression.shadow_mode,
+        "fail_closed_on_missing_inputs": settings.trade_expression.fail_closed_on_missing_inputs,
+        "enable_debit_spreads": settings.trade_expression.enable_debit_spreads,
+        "enable_credit_spreads": settings.trade_expression.enable_credit_spreads,
+        "enable_iron_condors": settings.trade_expression.enable_iron_condors,
+        "allow_legacy_directional_fallback": settings.trade_expression.allow_legacy_directional_fallback,
+    }
+    for key, value in overrides.items():
+        setattr(settings.trade_expression, key, value)
+    try:
+        yield
+    finally:
+        for key, value in original.items():
+            setattr(settings.trade_expression, key, value)
+
+
+def _signal(*, option_type=OptionType.CALL, fingerprint: dict | None = None) -> Signal:
+    return Signal(
+        instrument_id=1,
+        ticker="AAPL",
+        direction=Direction.LONG,
+        thesis_direction=Direction.LONG,
+        option_type=option_type,
+        strike=200.0,
+        expiry=None,
+        dte=21,
+        ml_confidence=0.8,
+        confirming_indicators=["rsi_bullish"],
+        expected_return=None,
+        risk_score=0.2,
+        execution_cost=0.02,
+        alpha_score=0.4,
+        regime=Regime.TRENDING,
+        fingerprint=fingerprint or {},
+        signal_time=datetime.utcnow(),
+    )
+
+
+def test_classifier_returns_invalid_when_required_inputs_missing():
+    sig = _signal(fingerprint={"setup_type": "impulse"})
+    result = classify_setup_state(sig)
+    assert result.state == SetupState.INVALID
+    assert "bars_since_event" in result.missing_inputs
+
+
+def test_classifier_marks_reversal_risk_for_reversal_trade():
+    sig = _signal(
+        option_type=OptionType.PUT,
+        fingerprint={
+            "setup_type": "continuation",
+            "bars_since_event": 1,
+            "is_reversal_trade": True,
+        },
+    )
+    result = classify_setup_state(sig)
+    assert result.state == SetupState.REVERSAL_RISK
+
+
+def test_selector_uses_legacy_expression_by_default():
+    sig = _signal(
+        fingerprint={
+            "setup_type": "impulse",
+            "bars_since_event": 0,
+            "entry_intraday_chg": 0.01,
+            "entry_volume_ratio": 1.5,
+        }
+    )
+    decision = resolve_trade_expression(sig)
+    assert decision.expression == TradeExpression.LONG_CALL
+    assert decision.legacy_expression == TradeExpression.LONG_CALL
+
+
+def test_selector_can_choose_credit_spread_for_late_stable():
+    sig = _signal(
+        fingerprint={
+            "setup_type": "continuation",
+            "bars_since_event": 12,
+            "entry_intraday_chg": 0.002,
+            "entry_volume_ratio": 1.0,
+        }
+    )
+    with _temporary_trade_expression_settings(enable_credit_spreads=True):
+        decision = resolve_trade_expression(sig)
+    assert decision.state == SetupState.LATE_STABLE
+    assert decision.expression == TradeExpression.BULL_PUT_SPREAD
+
+
+def test_annotate_signal_writes_deferred_candidate_for_spread_expression():
+    sig = _signal(
+        fingerprint={
+            "setup_type": "continuation",
+            "bars_since_event": 9,
+            "entry_intraday_chg": 0.025,
+            "entry_volume_ratio": 1.2,
+            "preferred_dte_min": 14,
+            "preferred_dte_max": 28,
+        }
+    )
+    with _temporary_trade_expression_settings(
+        enabled=True, shadow_mode=True, enable_debit_spreads=True
+    ):
+        annotate_signal_with_trade_expression(sig)
+
+    candidate = sig.fingerprint["expression_deferred_candidate"]
+    assert sig.fingerprint["expression_type"] == "call_debit_spread"
+    assert sig.fingerprint["expression_live_behavior"] == "legacy_fallback"
+    assert candidate["family"] == "debit_spread"
+    assert candidate["template_id"] == "bull_call_debit"
+    assert candidate["target_dte_min"] == 14
+    assert candidate["target_dte_max"] == 28
+
+
+def test_annotate_signal_writes_expression_metadata():
+    sig = _signal(
+        fingerprint={
+            "setup_type": "impulse",
+            "bars_since_event": 0,
+            "entry_intraday_chg": 0.01,
+            "entry_volume_ratio": 1.5,
+        }
+    )
+    with _temporary_trade_expression_settings(enabled=True, shadow_mode=True):
+        annotate_signal_with_trade_expression(sig)
+
+    assert sig.fingerprint["expression_layer_enabled"] is True
+    assert sig.fingerprint["expression_shadow_mode"] is True
+    assert sig.fingerprint["legacy_expression_type"] == "long_call"
+    assert sig.fingerprint["expression_type"] == "long_call"
+    assert sig.fingerprint["expression_state"] == "early_breakout"
+    assert sig.fingerprint["expression_live_behavior"] == "legacy_single_leg"

@@ -8,7 +8,7 @@ import re
 import time
 from collections import Counter, defaultdict
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -36,6 +36,7 @@ from engine.intraday_session_regime import (
 from engine.intraday_trigger import detect_orb_trigger
 from engine.mega_cap_override_tracker import persist_mega_cap_same_bar_override_pass
 from engine.near_miss import persist_same_bar_bearish_near_miss, persist_stale_call_near_miss
+from engine.trade_expression import annotate_signal_with_trade_expression
 from engine.whale_engine import whale_engine
 from engines.index_reaction.gamma_regime import build_gamma_snapshot_from_uw, classify_gamma_regime
 from engines.options.direction import DirectionEngine
@@ -52,7 +53,8 @@ from engines.options.scanning import (
 from engines.options.scanning import (
     veto_reason_for_option_economics as _veto_reason_for_option_economics,
 )
-from execution.models import ExecutionIntent
+from execution.models import ExecutionIntent, StructuredExecutionLegPlan, StructuredExecutionPlan
+from execution.order_manager import order_manager
 from execution.pyramid_manager import pyramid_manager
 from execution.reconciliation import broker_identity
 from execution.service import execution_service
@@ -66,7 +68,12 @@ from risk.portfolio_risk import (
     portfolio_risk,
     required_option_greek_fields,
 )
-from risk.position_sizer import OPTIONS_MULTIPLIER, calculate_position_size, max_premium_check
+from risk.position_sizer import (
+    OPTIONS_MULTIPLIER,
+    calculate_credit_spread_size,
+    calculate_position_size,
+    max_premium_check,
+)
 from services.unusual_whales_client import unusual_whales
 from services.uw_parsers import coerce_float as _coerce_optional_float
 from strategy.ai_verdict import AIVerdictResult, ai_verdict, is_ai_trade_approved
@@ -117,6 +124,108 @@ class ScanCycleDependencies:
     pre_execute_signal: (
         Callable[[Signal, OptionQuote | None], Awaitable[tuple[bool, str]]] | None
     ) = None
+
+
+_CREDIT_SPREAD_EXPRESSIONS = frozenset({"bull_put_spread", "bear_call_spread"})
+
+
+async def _fetch_credit_spread_contracts(
+    sig: Signal,
+    snapshot_price: float,
+    fetch_live_option_quote: object,
+) -> tuple[OptionQuote, OptionQuote, float] | None:
+    """
+    Return (short_quote, long_quote, spread_width) for a credit spread signal, or None.
+
+    For BULL_PUT_SPREAD: short = near-ATM PUT, long = PUT at (short_strike - width).
+    For BEAR_CALL_SPREAD: short = near-ATM CALL, long = CALL at (short_strike + width).
+
+    Uses settings.trade_expression.credit_spread_width as the spread width.
+    """
+    expr_type = str(sig.fingerprint.get("expression_type") or "")
+    is_bull_put = expr_type == "bull_put_spread"
+    target_right = OptionType.PUT if is_bull_put else OptionType.CALL
+    spread_width = float(settings.trade_expression.credit_spread_width)
+
+    # Fetch the short leg by overriding the signal's option_type
+    short_sig = replace(sig, option_type=target_right)
+    try:
+        short_quote = await fetch_live_option_quote(short_sig, snapshot_price)
+    except Exception as exc:
+        logger.warning("Credit spread short leg fetch failed for %s: %s", sig.ticker, exc)
+        return None
+    if short_quote is None:
+        logger.info("Credit spread: no short leg quote available for %s", sig.ticker)
+        return None
+
+    short_strike = float(short_quote.strike)
+    long_target_strike = short_strike - spread_width if is_bull_put else short_strike + spread_width
+
+    # Find the long leg in the chain nearest to the target strike
+    try:
+        chain = await execution_broker.get_option_chain(sig.ticker)
+    except Exception as exc:
+        logger.warning("Credit spread chain fetch failed for %s: %s", sig.ticker, exc)
+        return None
+    if not chain:
+        logger.info("Credit spread: empty chain for %s", sig.ticker)
+        return None
+
+    right_char = "P" if is_bull_put else "C"
+    best_snap = None
+    best_dist = float("inf")
+    for snap in chain:
+        c = snap.contract
+        if c.right.upper() != right_char:
+            continue
+        if c.expiry != short_quote.expiry:
+            continue
+        dist = abs(c.strike - long_target_strike)
+        if dist < best_dist:
+            best_dist = dist
+            best_snap = snap
+
+    if best_snap is None or best_snap.bid is None or best_snap.ask is None:
+        logger.info(
+            "Credit spread: no long leg found near strike %.2f for %s",
+            long_target_strike,
+            sig.ticker,
+        )
+        return None
+
+    long_strike = float(best_snap.contract.strike)
+    long_mid = ((best_snap.bid or 0.0) + (best_snap.ask or 0.0)) / 2.0
+    actual_width = abs(short_strike - long_strike)
+
+    long_quote = OptionQuote(
+        instrument_id=sig.instrument_id,
+        ticker=sig.ticker,
+        snapshot_time=datetime.now(UTC),
+        expiry=best_snap.contract.expiry,
+        strike=long_strike,
+        option_type=target_right,
+        bid=float(best_snap.bid or 0.0),
+        ask=float(best_snap.ask or 0.0),
+        mid=long_mid,
+        volume=int(best_snap.volume or 0),
+        open_interest=int(best_snap.open_interest or 0),
+        implied_vol=float(best_snap.iv or 0.0),
+        delta=float(best_snap.delta or 0.0),
+        underlying_price=snapshot_price,
+    )
+
+    net_credit = round(short_quote.bid - long_quote.ask, 4)
+    if net_credit <= 0:
+        logger.info(
+            "Credit spread: net_credit=%.4f <= 0 for %s (short=%.2f long=%.2f) — skip",
+            net_credit,
+            sig.ticker,
+            short_quote.bid,
+            long_quote.ask,
+        )
+        return None
+
+    return short_quote, long_quote, actual_width
 
 
 def _resolve_active_options_policy() -> OptionsModePolicy | None:
@@ -180,6 +289,24 @@ def _resolve_signal_thesis_source(signal: Signal) -> str:
         return "reversal"
     thesis_source = str(fingerprint.get("thesis_source") or "").strip().lower()
     return thesis_source or "minervini"
+
+
+def _trade_expression_block_reason(signal: Signal) -> str | None:
+    cfg = settings.trade_expression
+    if not bool(cfg.enabled) or bool(cfg.shadow_mode):
+        return None
+
+    fingerprint = signal.fingerprint or {}
+    expression_type = str(fingerprint.get("expression_type") or "").strip().lower()
+    if expression_type != "reject":
+        return None
+
+    reason_codes = fingerprint.get("expression_reason_codes") or []
+    if isinstance(reason_codes, list | tuple):
+        reason_text = ", ".join(str(code) for code in reason_codes[:3] if str(code).strip())
+    else:
+        reason_text = str(reason_codes or "").strip()
+    return f"trade_expression_reject: {reason_text}" if reason_text else "trade_expression_reject"
 
 
 def _build_recovery_regime_diagnostics(session_regime=None) -> dict[str, object]:
@@ -6069,6 +6196,8 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
             },
             signal_time=datetime.now(ET),
         )
+        if settings.trade_expression.enabled:
+            annotate_signal_with_trade_expression(sig)
         signals_with_data.append((sig, candidate["bars"], features))
 
     logger.info(f"Step 3: {len(signals_with_data)} signals built")
@@ -6127,6 +6256,25 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
     gate_passed = []
     gate_preflight_option_quote_lookup: dict[str, OptionQuote] = {}
     for sig, bars, features in signals_with_data:
+        expression_block_reason = _trade_expression_block_reason(sig)
+        if expression_block_reason:
+            logger.info("  BLOCK: %s — %s", sig.ticker, expression_block_reason)
+            gate_blocked_items = scan_summary["gate_blocked"]
+            assert isinstance(gate_blocked_items, list)
+            _record_hard_block(
+                scan_summary,
+                stage="trade_expression",
+                reason=expression_block_reason,
+            )
+            gate_blocked_items.append(
+                _build_learning_signal_item(
+                    sig,
+                    stage="trade_expression",
+                    reason=expression_block_reason,
+                )
+            )
+            continue
+
         gate_asset_class = "stock"
         candidate_option_exposure: OptionExposure | None = None
         fail_closed_on_missing_option_greeks = False
@@ -6258,6 +6406,108 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
         for sig, bars, _features, _gate_result in ranked_for_selection:
             snapshot_price = float(sig.fingerprint.get("snapshot_price", 0.0) or 0.0)
             scan_summary["ai_evaluated"] = int(scan_summary["ai_evaluated"]) + 1
+
+            # ── Credit spread fast path ────────────────────────────────────────
+            _cs_expr = str(sig.fingerprint.get("expression_type") or "")
+            if (
+                settings.trade_expression.enable_credit_spreads
+                and not settings.trade_expression.shadow_mode
+                and _cs_expr in _CREDIT_SPREAD_EXPRESSIONS
+                and deps.allow_execution
+            ):
+                _cs_result = await _fetch_credit_spread_contracts(
+                    sig=sig,
+                    snapshot_price=snapshot_price,
+                    fetch_live_option_quote=deps.fetch_live_option_quote,
+                )
+                if _cs_result is None:
+                    _record_hard_block(
+                        scan_summary,
+                        stage="contract_filter",
+                        reason=f"credit spread: no suitable contracts for {sig.ticker}",
+                    )
+                    continue
+                _cs_short_quote, _cs_long_quote, _cs_width = _cs_result
+                _cs_net_credit = round(_cs_short_quote.bid - _cs_long_quote.ask, 4)
+                _cs_account_value = (await execution_broker.get_account()).equity
+                _cs_regime_mult = regime_classifier.get_position_size_multiplier()
+                _cs_policy = options_policy or _resolve_active_options_policy()
+                _cs_size = calculate_credit_spread_size(
+                    account_value=_cs_account_value,
+                    spread_width=_cs_width,
+                    net_credit_per_spread=_cs_net_credit,
+                    regime_multiplier=_cs_regime_mult,
+                    max_risk_pct=_cs_policy.max_risk_per_trade_pct if _cs_policy else None,
+                )
+                if _cs_size.contracts <= 0:
+                    logger.info(
+                        "  SKIP %s credit spread: sizer returned 0 (%s)",
+                        sig.ticker,
+                        _cs_size.reason,
+                    )
+                    _record_hard_block(
+                        scan_summary,
+                        stage="portfolio_risk",
+                        reason=f"credit spread sizer 0 contracts ({_cs_size.reason})",
+                    )
+                    continue
+                # Build execution_ready structure plan
+                _cs_right_str = "PUT" if _cs_expr == "bull_put_spread" else "CALL"
+                _cs_plan = StructuredExecutionPlan(
+                    family="credit_spread",
+                    template_id=_cs_expr,
+                    execution_mode="live_credit_spread",
+                    execution_ready=True,
+                    live_behavior="credit_spread_entry",
+                    underlying_ticker=sig.ticker,
+                    state=str(sig.fingerprint.get("expression_state") or ""),
+                    expression_type=_cs_expr,
+                    legacy_execution_fallback=str(
+                        sig.fingerprint.get("legacy_expression_type") or ""
+                    ),
+                    confidence=float(sig.fingerprint.get("expression_confidence") or 0.62),
+                    target_dte_min=int(_cs_short_quote.dte),
+                    target_dte_max=int(_cs_short_quote.dte),
+                    legs=tuple(
+                        [
+                            StructuredExecutionLegPlan(
+                                leg_id="short_leg",
+                                action="SELL",
+                                right=_cs_right_str,
+                            ),
+                            StructuredExecutionLegPlan(
+                                leg_id="long_leg",
+                                action="BUY",
+                                right=_cs_right_str,
+                            ),
+                        ]
+                    ),
+                )
+                sig.fingerprint["credit_spread_width"] = _cs_width
+                sig.fingerprint["credit_spread_net_credit"] = _cs_net_credit
+                _cs_order = await order_manager.execute_credit_spread_entry(
+                    signal=sig,
+                    contracts=_cs_size.contracts,
+                    short_quote=_cs_short_quote,
+                    long_quote=_cs_long_quote,
+                    spread_width=_cs_width,
+                    structure_plan=_cs_plan,
+                )
+                if _cs_order.success:
+                    scan_summary["trades_executed"] = int(scan_summary["trades_executed"]) + 1
+                    _record_pipeline_pass(scan_summary, "executed")
+                    logger.info(
+                        "  CREDIT SPREAD ENTRY: %s %s %dx net_credit=%.4f trade_id=%s",
+                        sig.ticker,
+                        _cs_expr,
+                        _cs_size.contracts,
+                        _cs_net_credit,
+                        _cs_order.trade_id,
+                    )
+                else:
+                    logger.warning("  CREDIT SPREAD FAILED: %s — %s", sig.ticker, _cs_order.reason)
+                continue
+            # ── End credit spread fast path ───────────────────────────────────
 
             passes_quality, quality_reason, avg_dollar_volume_20 = (
                 _passes_mechanical_underlying_quality(

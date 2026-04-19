@@ -29,6 +29,12 @@ def _db_trade(
         "contracts": contracts,
         "entry_price": 100.0,
         "entry_time": datetime(2026, 3, 19, 9, 35),
+        "structure_family": None,
+        "structure_template_id": None,
+        "structure_execution_mode": None,
+        "structure_live_behavior": None,
+        "structure_execution_ready": False,
+        "structure_legs": [],
     }
 
 
@@ -73,7 +79,9 @@ async def test_resolved_live_positions_matches_broker_and_db(monkeypatch):
             )
         ]
 
-    monkeypatch.setattr("execution.position_truth.load_latest_broker_positions_view", fake_broker_view)
+    monkeypatch.setattr(
+        "execution.position_truth.load_latest_broker_positions_view", fake_broker_view
+    )
     monkeypatch.setattr("execution.position_truth.db.fetch", fake_fetch)
 
     view = await load_resolved_live_positions_view()
@@ -88,6 +96,132 @@ async def test_resolved_live_positions_matches_broker_and_db(monkeypatch):
     assert row["trade_id"] == 3
     assert row["broker_qty"] == 4
     assert row["db_qty"] == 4
+
+
+@pytest.mark.asyncio
+async def test_resolved_live_positions_marks_structured_match_as_not_auto_safe(monkeypatch):
+    async def fake_broker_view(service_name: str = "run_paper"):
+        return {
+            "available": True,
+            "fresh": True,
+            "reason": None,
+            "error": None,
+            "captured_at": datetime(2026, 3, 19, 15, 50),
+            "positions": [
+                {
+                    "snapshot_id": 11,
+                    "captured_at": datetime(2026, 3, 19, 15, 50),
+                    "symbol": "XOM260327C00160000",
+                    "asset_class": "option",
+                    "underlying": "XOM",
+                    "option_type": "C",
+                    "expiry": date(2026, 3, 27),
+                    "strike": 160.0,
+                    "qty": 4,
+                    "avg_entry_price": 2.18,
+                    "unrealized_pl": 12.0,
+                }
+            ],
+        }
+
+    async def fake_fetch(query, *args):
+        if "FROM trade_structures ts" in query:
+            return [
+                {
+                    "trade_id": 3,
+                    "leg_id": "long_call",
+                    "action": "BUY",
+                    "right": "CALL",
+                    "quantity_ratio": 1,
+                    "role": None,
+                    "target_delta": None,
+                    "target_width": None,
+                    "metadata": {},
+                },
+                {
+                    "trade_id": 3,
+                    "leg_id": "short_call",
+                    "action": "SELL",
+                    "right": "CALL",
+                    "quantity_ratio": 1,
+                    "role": None,
+                    "target_delta": None,
+                    "target_width": None,
+                    "metadata": {},
+                },
+            ]
+        return [
+            {
+                **_db_trade(
+                    trade_id=3,
+                    ticker="XOM",
+                    direction="long",
+                    option_type="call",
+                    strike=160.0,
+                    expiry=date(2026, 3, 27),
+                    contracts=4,
+                ),
+                "structure_family": "debit_spread",
+                "structure_template_id": "bull_call_debit",
+                "structure_execution_mode": "deferred_multi_leg_candidate",
+                "structure_live_behavior": "legacy_fallback",
+                "structure_execution_ready": False,
+            }
+        ]
+
+    monkeypatch.setattr(
+        "execution.position_truth.load_latest_broker_positions_view", fake_broker_view
+    )
+    monkeypatch.setattr("execution.position_truth.db.fetch", fake_fetch)
+
+    view = await load_resolved_live_positions_view()
+
+    row = view["positions"][0]
+    assert row["resolution_status"] == "matched"
+    assert row["quantity_trusted"] is True
+    assert row["safe_for_automation"] is False
+    assert row["exit_automation_status"] == "structured_plan_pending"
+    assert [leg["leg_id"] for leg in row["structure_legs"]] == ["long_call", "short_call"]
+
+
+@pytest.mark.asyncio
+async def test_resolved_live_positions_falls_back_when_structure_lookup_fails(monkeypatch):
+    async def fake_broker_view(service_name: str = "run_paper"):
+        return {
+            "available": True,
+            "fresh": True,
+            "reason": None,
+            "error": None,
+            "captured_at": datetime(2026, 3, 19, 15, 50),
+            "positions": [],
+        }
+
+    async def fake_fetch(query, *args):
+        if "FROM trade_structures ts" in query:
+            raise RuntimeError("structure lookup failed")
+        return [
+            _db_trade(
+                trade_id=7,
+                ticker="AAPL",
+                direction="long",
+                option_type="call",
+                strike=210.0,
+                expiry=date(2026, 4, 24),
+                contracts=1,
+            )
+        ]
+
+    monkeypatch.setattr(
+        "execution.position_truth.load_latest_broker_positions_view", fake_broker_view
+    )
+    monkeypatch.setattr("execution.position_truth.db.fetch", fake_fetch)
+
+    view = await load_resolved_live_positions_view()
+
+    row = view["positions"][0]
+    assert row["trade_id"] == 7
+    assert row["structure_legs"] == []
+    assert row["exit_automation_status"] == "legacy_single_leg_ready"
 
 
 @pytest.mark.asyncio
@@ -143,9 +277,11 @@ async def test_latest_broker_positions_view_ignores_stale_historical_snapshots(m
         "execution.position_truth.get_latest_broker_positions",
         fake_get_latest_broker_positions,
     )
+
     async def fake_reconciliation_summary(service_name: str = "run_paper"):
         assert service_name == "run_paper"
         return None
+
     monkeypatch.setattr(
         "execution.position_truth.get_latest_reconciliation_summary",
         fake_reconciliation_summary,
@@ -201,7 +337,9 @@ async def test_latest_broker_positions_view_respects_newer_flat_book_reconciliat
 
 
 @pytest.mark.asyncio
-async def test_latest_broker_positions_view_returns_fresh_empty_view_for_flat_book_without_snapshots(monkeypatch):
+async def test_latest_broker_positions_view_returns_fresh_empty_view_for_flat_book_without_snapshots(
+    monkeypatch,
+):
     async def fake_get_latest_broker_positions(service_name: str = "run_paper"):
         assert service_name == "run_paper"
         return []
@@ -230,7 +368,9 @@ async def test_latest_broker_positions_view_returns_fresh_empty_view_for_flat_bo
 
 
 @pytest.mark.asyncio
-async def test_latest_broker_positions_view_marks_incomplete_when_snapshot_persist_failed(monkeypatch):
+async def test_latest_broker_positions_view_marks_incomplete_when_snapshot_persist_failed(
+    monkeypatch,
+):
     async def fake_get_latest_broker_positions(service_name: str = "run_paper"):
         assert service_name == "run_paper"
         return [
@@ -311,7 +451,9 @@ async def test_resolved_live_positions_marks_quantity_mismatch(monkeypatch):
             )
         ]
 
-    monkeypatch.setattr("execution.position_truth.load_latest_broker_positions_view", fake_broker_view)
+    monkeypatch.setattr(
+        "execution.position_truth.load_latest_broker_positions_view", fake_broker_view
+    )
     monkeypatch.setattr("execution.position_truth.db.fetch", fake_fetch)
 
     view = await load_resolved_live_positions_view()
@@ -353,7 +495,9 @@ async def test_resolved_live_positions_marks_broker_only(monkeypatch):
     async def fake_fetch(query, *args):
         return []
 
-    monkeypatch.setattr("execution.position_truth.load_latest_broker_positions_view", fake_broker_view)
+    monkeypatch.setattr(
+        "execution.position_truth.load_latest_broker_positions_view", fake_broker_view
+    )
     monkeypatch.setattr("execution.position_truth.db.fetch", fake_fetch)
 
     view = await load_resolved_live_positions_view()
@@ -392,7 +536,9 @@ async def test_resolved_live_positions_marks_db_only(monkeypatch):
             )
         ]
 
-    monkeypatch.setattr("execution.position_truth.load_latest_broker_positions_view", fake_broker_view)
+    monkeypatch.setattr(
+        "execution.position_truth.load_latest_broker_positions_view", fake_broker_view
+    )
     monkeypatch.setattr("execution.position_truth.db.fetch", fake_fetch)
 
     view = await load_resolved_live_positions_view()
@@ -432,7 +578,9 @@ async def test_resolved_live_positions_falls_back_explicitly_when_broker_truth_s
             )
         ]
 
-    monkeypatch.setattr("execution.position_truth.load_latest_broker_positions_view", fake_broker_view)
+    monkeypatch.setattr(
+        "execution.position_truth.load_latest_broker_positions_view", fake_broker_view
+    )
     monkeypatch.setattr("execution.position_truth.db.fetch", fake_fetch)
 
     view = await load_resolved_live_positions_view()
@@ -471,7 +619,9 @@ async def test_resolved_live_positions_falls_back_explicitly_when_broker_truth_m
             )
         ]
 
-    monkeypatch.setattr("execution.position_truth.load_latest_broker_positions_view", fake_broker_view)
+    monkeypatch.setattr(
+        "execution.position_truth.load_latest_broker_positions_view", fake_broker_view
+    )
     monkeypatch.setattr("execution.position_truth.db.fetch", fake_fetch)
 
     view = await load_resolved_live_positions_view()
@@ -484,7 +634,9 @@ async def test_resolved_live_positions_falls_back_explicitly_when_broker_truth_m
 
 
 @pytest.mark.asyncio
-async def test_resolved_live_positions_falls_back_explicitly_when_broker_truth_query_errors(monkeypatch):
+async def test_resolved_live_positions_falls_back_explicitly_when_broker_truth_query_errors(
+    monkeypatch,
+):
     async def fake_broker_view(service_name: str = "run_paper"):
         return {
             "available": False,
@@ -508,7 +660,9 @@ async def test_resolved_live_positions_falls_back_explicitly_when_broker_truth_q
             )
         ]
 
-    monkeypatch.setattr("execution.position_truth.load_latest_broker_positions_view", fake_broker_view)
+    monkeypatch.setattr(
+        "execution.position_truth.load_latest_broker_positions_view", fake_broker_view
+    )
     monkeypatch.setattr("execution.position_truth.db.fetch", fake_fetch)
 
     view = await load_resolved_live_positions_view()

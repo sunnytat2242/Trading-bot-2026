@@ -178,6 +178,13 @@ class MonitoredPosition:
     # Set by the live monitor when the underlying invalidates the original
     # setup thesis (for example, a fresh breakout losing the breakout level).
     thesis_failure_reason: str | None = None
+    # Credit spread fields — populated when the trade is a BULL_PUT_SPREAD or BEAR_CALL_SPREAD.
+    # unrealized_pnl_pct for credit spreads uses the inverted formula:
+    #   (net_credit_received - current_spread_mark) / net_credit_received
+    # so positive = profit (spread decayed), negative = loss (spread expanded).
+    is_credit_spread: bool = False
+    net_credit_received: float = 0.0
+    long_strike: float | None = None
 
 
 @dataclass(frozen=True)

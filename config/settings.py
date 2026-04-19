@@ -313,6 +313,22 @@ class OptionsConfig(BaseModel):
         return self
 
 
+class TradeExpressionConfig(BaseModel):
+    enabled: bool = False
+    shadow_mode: bool = True
+    fail_closed_on_missing_inputs: bool = True
+    enable_debit_spreads: bool = False
+    enable_credit_spreads: bool = False
+    enable_iron_condors: bool = False
+    allow_legacy_directional_fallback: bool = True
+    # Credit spread execution parameters
+    credit_spread_width: float = Field(default=5.0, gt=0)
+    credit_spread_profit_pct: float = Field(default=0.50, gt=0, le=1.0)
+    credit_spread_loss_pct: float = Field(default=2.00, gt=0)
+
+    model_config = {"frozen": False}
+
+
 class SignalConfig(BaseModel):
     ml_confidence_threshold: float = Field(default=0.60, ge=0, le=1.0)
     ensemble_min_models_agree: int = Field(default=2, gt=0)
@@ -1257,6 +1273,7 @@ class Settings:
         self.risk = RiskConfig(**raw.get("risk", {}))
         self.sizing = SizingConfig(**raw.get("sizing", {}))
         self.options = OptionsConfig(**raw.get("options", {}))
+        self.trade_expression = TradeExpressionConfig(**raw.get("trade_expression", {}))
         self.signals = SignalConfig(**raw.get("signals", {}))
         self.regime = RegimeConfig(**raw.get("regime", {}))
         self.market_hours = MarketHoursConfig(**raw.get("market_hours", {}))
@@ -1311,6 +1328,7 @@ class Settings:
             ("risk", self.risk),
             ("sizing", self.sizing),
             ("options", self.options),
+            ("trade_expression", self.trade_expression),
             ("signals", self.signals),
             ("regime", self.regime),
             ("market_hours", self.market_hours),
