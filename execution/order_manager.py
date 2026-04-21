@@ -61,6 +61,34 @@ def _extract_alpaca_filled_quantity(order: dict) -> int:
         return 0
 
 
+def _trade_fingerprint_dict(raw_fingerprint: object) -> dict[str, object]:
+    """Normalize stored trade fingerprints from DB rows into dictionaries."""
+    if isinstance(raw_fingerprint, str):
+        try:
+            raw_fingerprint = json.loads(raw_fingerprint)
+        except json.JSONDecodeError:
+            return {}
+    if isinstance(raw_fingerprint, dict):
+        return raw_fingerprint
+    return {}
+
+
+def _position_qty(position: object) -> int:
+    if hasattr(position, "qty"):
+        return int(position.qty or 0)
+    if hasattr(position, "get"):
+        return int(float(position.get("qty", 0) or 0))
+    return 0
+
+
+def _position_symbol(position: object) -> str:
+    if hasattr(position, "symbol"):
+        return str(position.symbol or "")
+    if hasattr(position, "get"):
+        return str(position.get("symbol", "") or "")
+    return ""
+
+
 def _extract_alpaca_fill_price(order: dict) -> float:
     try:
         return float(order.get("filled_avg_price", 0) or 0)
@@ -620,6 +648,7 @@ class OrderManager:
         attempts = 2 if allow_refresh else 1
         cfg = settings.option_exit_execution
         last_age: float | None = None
+        last_quote: OptionQuote | None = None
 
         for refresh_count in range(attempts):
             fetched_at = datetime.now(UTC)
@@ -663,6 +692,7 @@ class OrderManager:
 
             age_sec = max(0.0, (datetime.now(UTC) - quote.snapshot_time).total_seconds())
             last_age = age_sec
+            last_quote = quote
             if age_sec <= cfg.stale_quote_max_age_sec:
                 freshness = "refreshed" if refresh_count > 0 else "fresh"
                 return OptionExitQuoteContext(
@@ -674,7 +704,7 @@ class OrderManager:
 
         freshness = "stale" if last_age is not None else "missing"
         return OptionExitQuoteContext(
-            quote=None,
+            quote=last_quote,
             freshness=freshness,
             age_sec=last_age,
             refresh_count=max(0, attempts - 1),
@@ -1136,6 +1166,45 @@ class OrderManager:
         except Exception as e:
             logger.error(f"Failed to record trade exit for trade_id={trade_id}: {e}")
             return False
+
+    async def _recent_alpaca_orders(self, limit: int = 200) -> list[dict]:
+        client = await alpaca_conn.api_client()
+        resp = await client.get(
+            "/orders",
+            params={"status": "all", "limit": limit, "nested": "true"},
+        )
+        resp.raise_for_status()
+        payload = resp.json()
+        return payload if isinstance(payload, list) else []
+
+    async def _latest_alpaca_close_fill_price(
+        self,
+        *,
+        option_symbol: str,
+        position_intent: str,
+    ) -> float | None:
+        try:
+            orders = await self._recent_alpaca_orders()
+        except Exception as exc:
+            logger.warning(
+                "Unable to load Alpaca order history for %s %s: %s",
+                option_symbol,
+                position_intent,
+                exc,
+            )
+            return None
+
+        for order in orders:
+            if (
+                str(order.get("symbol", "") or "") == option_symbol
+                and str(order.get("position_intent", "") or "") == position_intent
+                and str(order.get("status", "") or "").lower() == "filled"
+            ):
+                try:
+                    return float(order.get("filled_avg_price", 0) or 0)
+                except (TypeError, ValueError):
+                    return None
+        return None
 
     async def execute_entry(
         self,
@@ -1730,8 +1799,13 @@ class OrderManager:
         short_strike = short_quote.strike
         long_strike = long_quote.strike
 
-        short_limit = round(short_quote.bid, 2) if short_quote.bid > 0 else None
-        long_limit = round(long_quote.ask, 2) if long_quote.ask > 0 else None
+        net_credit = round(short_quote.bid - long_quote.ask, 4)
+        is_alpaca_paper = str(settings.broker or "").strip().lower() == "alpaca" and bool(
+            getattr(settings, "is_paper", False)
+        )
+        net_limit_price = (
+            None if is_alpaca_paper else (round(net_credit, 2) if net_credit > 0 else None)
+        )
 
         logger.info(
             "Placing credit spread entry: %s %s-wide %s spread, " "%dx SELL %.2f / BUY %.2f exp=%s",
@@ -1745,15 +1819,26 @@ class OrderManager:
         )
 
         try:
-            short_order, long_order = await execution_broker.place_credit_spread_order(
-                symbol=ticker,
-                expiry=expiry,
-                right=right,
-                short_strike=short_strike,
-                long_strike=long_strike,
+            order = await execution_broker.place_multi_leg_option_order(
+                underlying=ticker,
+                legs=[
+                    {
+                        "right": right,
+                        "expiry": expiry,
+                        "strike": short_strike,
+                        "side": "sell",
+                        "position_intent": "sell_to_open",
+                    },
+                    {
+                        "right": right,
+                        "expiry": expiry,
+                        "strike": long_strike,
+                        "side": "buy",
+                        "position_intent": "buy_to_open",
+                    },
+                ],
                 qty=contracts,
-                short_limit_price=short_limit,
-                long_limit_price=long_limit,
+                net_limit_price=net_limit_price,
             )
         except Exception as exc:
             logger.error("Credit spread order placement failed for %s: %s", ticker, exc)
@@ -1768,31 +1853,15 @@ class OrderManager:
                 requested_qty=contracts,
             )
 
-        short_filled, short_fill = await alpaca_conn.wait_for_fill(
-            short_order.order_id, timeout_sec=30
-        )
-        long_filled, long_fill = await alpaca_conn.wait_for_fill(
-            long_order.order_id, timeout_sec=30
+        order_filled, filled_credit = await alpaca_conn.wait_for_fill(
+            order.order_id, timeout_sec=30
         )
 
-        if not short_filled or not long_filled:
-            logger.warning(
-                "Credit spread partial fill for %s: short_filled=%s long_filled=%s",
-                ticker,
-                short_filled,
-                long_filled,
-            )
-            # Attempt cleanup of unfilled leg
-            if not short_filled:
-                try:
-                    await execution_broker.cancel_order(short_order.order_id)
-                except Exception:
-                    pass
-            if not long_filled:
-                try:
-                    await execution_broker.cancel_order(long_order.order_id)
-                except Exception:
-                    pass
+        if not order_filled:
+            try:
+                await execution_broker.cancel_order(order.order_id)
+            except Exception:
+                pass
             return OrderResult(
                 success=False,
                 trade_id=None,
@@ -1800,11 +1869,18 @@ class OrderManager:
                 contracts=0,
                 slippage=0.0,
                 action_taken="cancelled",
-                reason="credit spread leg fill timeout",
+                reason="credit spread order fill timeout",
                 requested_qty=contracts,
             )
 
-        net_credit = round(short_fill - long_fill, 4)
+        raw_fill_credit = round(
+            float(filled_credit or 0.0) or float(getattr(order, "filled_avg_price", 0.0) or 0.0),
+            4,
+        )
+        # Alpaca mleg fills may report credit spreads as a negative average
+        # price because the order is entered on the sell side. Normalize to the
+        # cash credit received so the DB and monitor use a consistent sign.
+        net_credit = round(abs(raw_fill_credit), 4)
         if net_credit <= 0:
             logger.warning(
                 "Credit spread net_credit=%.4f <= 0 for %s — debit spread, aborting record",
@@ -1829,11 +1905,9 @@ class OrderManager:
         fp["credit_spread_short_strike"] = short_strike
         fp["credit_spread_long_strike"] = long_strike
         fp["credit_spread_spread_width"] = spread_width
-        fp["credit_spread_short_fill"] = short_fill
-        fp["credit_spread_long_fill"] = long_fill
         fp["credit_spread_net_credit"] = net_credit
-        fp["credit_spread_short_order_id"] = short_order.order_id
-        fp["credit_spread_long_order_id"] = long_order.order_id
+        fp["credit_spread_raw_fill_price"] = raw_fill_credit
+        fp["credit_spread_order_id"] = order.order_id
         signal.fingerprint = fp
 
         entry_signal = replace(
@@ -1887,7 +1961,7 @@ class OrderManager:
             slippage=0.0,
             action_taken="credit_spread_entry",
             reason="filled",
-            broker_order_id=short_order.order_id,
+            broker_order_id=order.order_id,
             requested_qty=contracts,
             filled_qty=contracts,
         )
@@ -1936,7 +2010,7 @@ class OrderManager:
             )
 
         ticker = row["ticker"]
-        fp = row["fingerprint"] or {}
+        fp = _trade_fingerprint_dict(row["fingerprint"])
         right = str(fp.get("credit_spread_right") or "P")
         short_strike = float(fp.get("credit_spread_short_strike") or float(row["strike"]))
         long_strike = float(fp.get("credit_spread_long_strike") or 0.0)
@@ -1948,72 +2022,215 @@ class OrderManager:
         if isinstance(expiry, str):
             expiry = date_t(int(expiry[:4]), int(expiry[4:6]), int(expiry[6:8]))
 
+        short_symbol = AlpacaBroker._build_occ_symbol(ticker, right, expiry, short_strike)
+        long_symbol = AlpacaBroker._build_occ_symbol(ticker, right, expiry, long_strike)
+
+        short_qty = 0
+        long_qty = 0
+        try:
+            broker_positions = await execution_broker.get_positions()
+            for position in broker_positions:
+                symbol = _position_symbol(position)
+                qty = _position_qty(position)
+                if symbol == short_symbol:
+                    short_qty = qty
+                elif symbol == long_symbol:
+                    long_qty = qty
+        except Exception as exc:
+            logger.warning(
+                "Unable to inspect broker leg state for credit spread exit trade_id=%s: %s",
+                trade_id,
+                exc,
+            )
+
+        short_open = short_qty < 0
+        long_open = long_qty > 0
+
         logger.info(
-            "Closing credit spread: %s %dx short=%.2f long=%.2f reason=%s",
+            "Closing credit spread: %s %dx short=%.2f long=%.2f reason=%s "
+            "(short_open=%s long_open=%s)",
             ticker,
             contracts,
             short_strike,
             long_strike,
             reason,
+            short_open,
+            long_open,
         )
 
-        try:
-            # BUY to close short leg, SELL to close long leg
-            close_short = await execution_broker.place_option_order(
-                symbol=ticker,
-                right=right,
-                expiry=expiry,
-                strike=short_strike,
-                qty=contracts,
-                side="buy",
-                order_type="market",
-                limit_price=None,
+        action_taken = "credit_spread_exit"
+        broker_order_id: str | None = None
+        realized_pnl: float | None = None
+        exit_price: float | None = None
+
+        if short_open and long_open:
+            try:
+                order = await execution_broker.place_multi_leg_option_order(
+                    underlying=ticker,
+                    legs=[
+                        {
+                            "right": right,
+                            "expiry": expiry,
+                            "strike": short_strike,
+                            "side": "buy",
+                            "position_intent": "buy_to_close",
+                        },
+                        {
+                            "right": right,
+                            "expiry": expiry,
+                            "strike": long_strike,
+                            "side": "sell",
+                            "position_intent": "sell_to_close",
+                        },
+                    ],
+                    qty=contracts,
+                    net_limit_price=None,
+                )
+            except Exception as exc:
+                logger.error("Credit spread close order failed for %s: %s", ticker, exc)
+                return OrderResult(
+                    success=False,
+                    trade_id=trade_id,
+                    fill_price=0.0,
+                    contracts=0,
+                    slippage=0.0,
+                    action_taken="cancelled",
+                    reason=f"broker error: {exc}",
+                )
+
+            order_filled, filled_exit_cost = await alpaca_conn.wait_for_fill(
+                order.order_id,
+                timeout_sec=30,
+            )
+
+            if not order_filled:
+                try:
+                    await execution_broker.cancel_order(order.order_id)
+                except Exception:
+                    pass
+                logger.warning(
+                    "Credit spread close order timed out for %s order_id=%s",
+                    ticker,
+                    order.order_id,
+                )
+                return OrderResult(
+                    success=False,
+                    trade_id=trade_id,
+                    fill_price=0.0,
+                    contracts=0,
+                    slippage=0.0,
+                    action_taken="cancelled",
+                    reason="credit spread exit fill timeout",
+                )
+
+            raw_exit_cost = round(
+                float(filled_exit_cost or 0.0)
+                or float(getattr(order, "filled_avg_price", 0.0) or 0.0),
+                4,
+            )
+            net_exit_cost = abs(raw_exit_cost)
+            realized_pnl = round((net_credit - net_exit_cost) * contracts * 100, 2)
+            exit_price = round(net_exit_cost, 4)
+            broker_order_id = order.order_id
+        elif short_open or long_open:
+            remaining_is_short = short_open
+            remaining_strike = short_strike if remaining_is_short else long_strike
+            remaining_side = "buy" if remaining_is_short else "sell"
+            remaining_intent = "buy_to_close" if remaining_is_short else "sell_to_close"
+            remaining_qty = abs(short_qty) if remaining_is_short else abs(long_qty)
+            close_qty = min(max(remaining_qty, 0), contracts) or contracts
+            counterpart_symbol = long_symbol if remaining_is_short else short_symbol
+            counterpart_intent = "sell_to_close" if remaining_is_short else "buy_to_close"
+
+            logger.warning(
+                "Credit spread trade_id=%s is already partially unwound at broker; "
+                "closing remaining %s leg only (qty=%s)",
+                trade_id,
+                "short" if remaining_is_short else "long",
+                close_qty,
+            )
+
+            try:
+                order = await execution_broker.place_option_order(
+                    symbol=ticker,
+                    right=right,
+                    expiry=expiry,
+                    strike=remaining_strike,
+                    qty=close_qty,
+                    side=remaining_side,
+                    order_type="market",
+                    limit_price=None,
+                    position_intent=remaining_intent,
+                )
+            except Exception as exc:
+                logger.error("Credit spread remaining-leg close failed for %s: %s", ticker, exc)
+                return OrderResult(
+                    success=False,
+                    trade_id=trade_id,
+                    fill_price=0.0,
+                    contracts=0,
+                    slippage=0.0,
+                    action_taken="cancelled",
+                    reason=f"broker error: {exc}",
+                )
+
+            order_filled, remaining_fill_price = await alpaca_conn.wait_for_fill(
+                order.order_id,
+                timeout_sec=30,
+            )
+            if not order_filled:
+                try:
+                    await execution_broker.cancel_order(order.order_id)
+                except Exception:
+                    pass
+                return OrderResult(
+                    success=False,
+                    trade_id=trade_id,
+                    fill_price=0.0,
+                    contracts=0,
+                    slippage=0.0,
+                    action_taken="cancelled",
+                    reason="credit spread remaining-leg exit fill timeout",
+                )
+
+            action_taken = "credit_spread_exit_recovery"
+            broker_order_id = order.order_id
+            sibling_fill_price = await self._latest_alpaca_close_fill_price(
+                option_symbol=counterpart_symbol,
+                position_intent=counterpart_intent,
+            )
+            if sibling_fill_price is not None:
+                net_exit_cost = (
+                    remaining_fill_price - sibling_fill_price
+                    if remaining_is_short
+                    else sibling_fill_price - remaining_fill_price
+                )
+                exit_price = round(net_exit_cost, 4)
+                realized_pnl = round((net_credit - net_exit_cost) * close_qty * 100, 2)
+            else:
+                exit_price = round(float(remaining_fill_price or 0.0), 4)
+                realized_pnl = None
+        else:
+            logger.warning(
+                "Credit spread trade_id=%s has no remaining broker legs; attempting DB close from order history",
+                trade_id,
+            )
+            short_close_price = await self._latest_alpaca_close_fill_price(
+                option_symbol=short_symbol,
                 position_intent="buy_to_close",
             )
-            close_long = await execution_broker.place_option_order(
-                symbol=ticker,
-                right=right,
-                expiry=expiry,
-                strike=long_strike,
-                qty=contracts,
-                side="sell",
-                order_type="market",
-                limit_price=None,
+            long_close_price = await self._latest_alpaca_close_fill_price(
+                option_symbol=long_symbol,
                 position_intent="sell_to_close",
             )
-        except Exception as exc:
-            logger.error("Credit spread close order failed for %s: %s", ticker, exc)
-            return OrderResult(
-                success=False,
-                trade_id=trade_id,
-                fill_price=0.0,
-                contracts=0,
-                slippage=0.0,
-                action_taken="cancelled",
-                reason=f"broker error: {exc}",
-            )
-
-        short_closed, short_close_price = await alpaca_conn.wait_for_fill(
-            close_short.order_id, timeout_sec=30
-        )
-        long_closed, long_close_price = await alpaca_conn.wait_for_fill(
-            close_long.order_id, timeout_sec=30
-        )
-
-        if not short_closed or not long_closed:
-            logger.warning(
-                "Credit spread close partial fill for %s: short_closed=%s long_closed=%s",
-                ticker,
-                short_closed,
-                long_closed,
-            )
-
-        # net exit cost = cost to buy back short - proceeds from selling long
-        net_exit_cost = (short_close_price if short_closed else 0.0) - (
-            long_close_price if long_closed else 0.0
-        )
-        realized_pnl = round((net_credit - net_exit_cost) * contracts * 100, 2)
-        exit_price = round(net_exit_cost, 4)
+            action_taken = "credit_spread_exit_recovery"
+            if short_close_price is not None and long_close_price is not None:
+                net_exit_cost = short_close_price - long_close_price
+                exit_price = round(net_exit_cost, 4)
+                realized_pnl = round((net_credit - net_exit_cost) * contracts * 100, 2)
+            else:
+                exit_price = 0.0
+                realized_pnl = None
 
         try:
             await db.execute(
@@ -2044,12 +2261,12 @@ class OrderManager:
         return OrderResult(
             success=True,
             trade_id=trade_id,
-            fill_price=exit_price,
+            fill_price=float(exit_price or 0.0),
             contracts=contracts,
             slippage=0.0,
-            action_taken="credit_spread_exit",
+            action_taken=action_taken,
             reason=reason,
-            broker_order_id=close_short.order_id,
+            broker_order_id=broker_order_id,
             requested_qty=contracts,
             filled_qty=contracts,
         )
@@ -2179,6 +2396,28 @@ class OrderManager:
                 spread_bucket,
                 quote_context.freshness,
             )
+
+            allow_stale_profit_harvest_quote = (
+                current_quote is not None
+                and quote_context.freshness == "stale"
+                and exit_mode == "profit_harvest_exit"
+            )
+            if allow_stale_profit_harvest_quote:
+                logger.warning(
+                    "Proceeding with stale live option quote for profit harvest exit: "
+                    "trade_id=%s ticker=%s age=%.2fs reason=%s",
+                    trade_id,
+                    ticker,
+                    float(quote_context.age_sec or 0.0),
+                    reason,
+                )
+
+            if (
+                current_quote is not None
+                and quote_context.freshness == "stale"
+                and exit_mode not in {"urgent_risk_exit", "profit_harvest_exit"}
+            ):
+                current_quote = None
 
             if current_quote is None and exit_mode != "urgent_risk_exit":
                 final_reason = f"no fresh option quote for {exit_mode} ({reason})"

@@ -23,6 +23,18 @@ def _legacy_expression(signal: Signal) -> TradeExpression:
     return TradeExpression.REJECT
 
 
+def _prefer_credit_spread_for_chop_breakout(signal: Signal) -> bool:
+    fingerprint = signal.fingerprint or {}
+    session_regime = str(fingerprint.get("intraday_session_regime") or "").strip().lower()
+    intraday_chg = float(fingerprint.get("entry_intraday_chg", 0.0) or 0.0)
+    setup_type = str(fingerprint.get("setup_type") or "").strip().lower()
+
+    # Fresh impulse setups in chop often fail to deliver immediate extension.
+    # In that tape, defined-risk premium selling is a better live expression
+    # than paying up for a single long option.
+    return session_regime == "chop" and setup_type == "impulse" and abs(intraday_chg) <= 0.003
+
+
 def resolve_trade_expression(signal: Signal) -> ExpressionDecision:
     classification = classify_setup_state(signal)
     legacy = _legacy_expression(signal)
@@ -61,20 +73,26 @@ def resolve_trade_expression(signal: Signal) -> ExpressionDecision:
     expression = legacy
     exit_policy = "legacy_single_leg"
 
-    if classification.state == SetupState.EXTENDED_CONTINUATION and cfg.enable_debit_spreads:
-        expression = (
-            TradeExpression.CALL_DEBIT_SPREAD
-            if _normalize_option_type(signal) == "call"
-            else TradeExpression.PUT_DEBIT_SPREAD
+    if cfg.enable_credit_spreads and (
+        classification.state == SetupState.LATE_STABLE
+        or (
+            classification.state == SetupState.EARLY_BREAKOUT
+            and _prefer_credit_spread_for_chop_breakout(signal)
         )
-        exit_policy = "debit_spread_candidate"
-    elif classification.state == SetupState.LATE_STABLE and cfg.enable_credit_spreads:
+    ):
         expression = (
             TradeExpression.BULL_PUT_SPREAD
             if _normalize_option_type(signal) == "call"
             else TradeExpression.BEAR_CALL_SPREAD
         )
         exit_policy = "credit_spread_candidate"
+    elif classification.state == SetupState.EXTENDED_CONTINUATION and cfg.enable_debit_spreads:
+        expression = (
+            TradeExpression.CALL_DEBIT_SPREAD
+            if _normalize_option_type(signal) == "call"
+            else TradeExpression.PUT_DEBIT_SPREAD
+        )
+        exit_policy = "debit_spread_candidate"
     elif classification.state == SetupState.RANGE_COMPRESSION and cfg.enable_iron_condors:
         expression = TradeExpression.IRON_CONDOR
         exit_policy = "iron_condor_candidate"

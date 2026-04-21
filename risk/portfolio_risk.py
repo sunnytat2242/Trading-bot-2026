@@ -313,17 +313,27 @@ class PortfolioRisk:
         risk_cfg = settings.risk
         ticker = candidate_exposure.ticker
         expiry_key = candidate_exposure.expiry.isoformat()
+        portfolio_delta_cap = (
+            float(account_value) * float(risk_cfg.max_abs_portfolio_net_delta_pct_equity)
+            if float(risk_cfg.max_abs_portfolio_net_delta_pct_equity) > 0
+            else float(risk_cfg.max_abs_portfolio_net_delta_shares)
+        )
+        ticker_delta_cap = (
+            float(account_value) * float(risk_cfg.max_abs_ticker_net_delta_pct_equity)
+            if float(risk_cfg.max_abs_ticker_net_delta_pct_equity) > 0
+            else float(risk_cfg.max_abs_ticker_net_delta_shares)
+        )
 
-        if abs(post_snapshot.net_delta) > risk_cfg.max_abs_portfolio_net_delta_shares:
+        if abs(post_snapshot.net_delta) > portfolio_delta_cap:
             return (
                 f"portfolio option net delta {post_snapshot.net_delta:.0f} exceeds cap "
-                f"{risk_cfg.max_abs_portfolio_net_delta_shares:.0f}"
+                f"{portfolio_delta_cap:.0f}"
             )
         ticker_net_delta = abs(post_snapshot.ticker_net_delta.get(ticker, 0.0))
-        if ticker_net_delta > risk_cfg.max_abs_ticker_net_delta_shares:
+        if ticker_net_delta > ticker_delta_cap:
             return (
                 f"{ticker} option net delta {ticker_net_delta:.0f} exceeds per-ticker cap "
-                f"{risk_cfg.max_abs_ticker_net_delta_shares:.0f}"
+                f"{ticker_delta_cap:.0f}"
             )
 
         gross_premium_cap = account_value * risk_cfg.max_gross_premium_pct_equity

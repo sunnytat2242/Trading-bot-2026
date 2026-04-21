@@ -1643,13 +1643,10 @@ async def test_runtime_executes_spxw_corridor_entry_for_spy(tmp_path: Path, monk
             ),
         ]
     )
-    runtime._broker.place_option_order = AsyncMock(
-        side_effect=[
-            type("Order", (), {"filled_avg_price": 1.10, "status": "filled", "order_id": "o1"})(),
-            type("Order", (), {"filled_avg_price": 0.55, "status": "filled", "order_id": "o2"})(),
-            type("Order", (), {"filled_avg_price": 1.05, "status": "filled", "order_id": "o3"})(),
-            type("Order", (), {"filled_avg_price": 0.50, "status": "filled", "order_id": "o4"})(),
-        ]
+    runtime._broker.place_multi_leg_option_order = AsyncMock(
+        return_value=type(
+            "Order", (), {"filled_avg_price": 1.10, "status": "filled", "order_id": "mleg1"}
+        )()
     )
     monkeypatch.setattr(
         runtime_module,
@@ -1664,10 +1661,10 @@ async def test_runtime_executes_spxw_corridor_entry_for_spy(tmp_path: Path, monk
     )
 
     assert decisions == []
-    assert runtime._broker.place_option_order.await_count == 4
-    first_call = runtime._broker.place_option_order.await_args_list[0].kwargs
-    assert first_call["symbol"] == "SPY"
-    assert first_call["position_intent"] == "buy_to_open"
+    runtime._broker.place_multi_leg_option_order.assert_awaited_once()
+    call_kwargs = runtime._broker.place_multi_leg_option_order.await_args_list[0].kwargs
+    assert call_kwargs["underlying"] == "SPY"
+    assert len(call_kwargs["legs"]) == 4
     assert "SPY" in runtime._entered_symbols
     runtime._candidate_selector.assert_not_awaited()
     save_candidate.assert_awaited()
@@ -1677,10 +1674,12 @@ async def test_runtime_executes_spxw_corridor_entry_for_spy(tmp_path: Path, monk
 
 
 @pytest.mark.asyncio
-async def test_runtime_retries_corridor_rollback_after_422_position_intent_mismatch(
+async def test_runtime_corridor_mleg_failure_returns_none(
     tmp_path: Path,
     monkeypatch,
 ):
+    # With mleg execution, a failure from the broker is atomic — no partial legs
+    # to roll back. _place_corridor_legs should return None cleanly.
     cfg = IndexReactionConfig(
         symbols=("SPY",),
         snapshot_directory=str(tmp_path),
@@ -1696,42 +1695,11 @@ async def test_runtime_retries_corridor_rollback_after_422_position_intent_misma
         shared_flow_hydrator=AsyncMock(return_value=0),
     )
     candidate = _make_corridor_candidate(quantity=9)
-    long_call_symbol = "SPY260416C00707000"
-    pending_long_call_order = type("Order", (), {"symbol": long_call_symbol})()
-    runtime._broker.get_positions = AsyncMock(
-        side_effect=[
-            [],
-            [
-                BrokerPosition(
-                    symbol=long_call_symbol,
-                    qty=9,
-                    avg_entry_price=0.10,
-                    market_value=90.0,
-                    unrealized_pl=0.0,
-                    unrealized_plpc=0.0,
-                    asset_class="option",
-                )
-            ],
-        ]
-    )
-    runtime._broker.get_orders = AsyncMock(side_effect=[[pending_long_call_order], []])
-    sleep_mock = AsyncMock()
-    monkeypatch.setattr(runtime_module.asyncio, "sleep", sleep_mock)
-    runtime._broker.place_option_order = AsyncMock(
-        side_effect=[
-            type("Order", (), {"filled_avg_price": 0.02, "status": "filled", "order_id": "o1"})(),
-            type("Order", (), {"filled_avg_price": 0.10, "status": "filled", "order_id": "o2"})(),
-            _alpaca_http_error(
-                403,
-                '{"code":40310000,"message":"insufficient options buying power"}',
-            ),
-            _alpaca_http_error(
-                422,
-                '{"code":42210000,"message":"position intent mismatch, inferred: sell_to_open, specified: sell_to_close"}',
-            ),
-            type("Order", (), {"status": "filled", "order_id": "rb1"})(),
-            type("Order", (), {"status": "filled", "order_id": "rb2"})(),
-        ]
+    runtime._broker.place_multi_leg_option_order = AsyncMock(
+        side_effect=_alpaca_http_error(
+            403,
+            '{"code":40310000,"message":"insufficient options buying power"}',
+        )
     )
 
     result = await runtime._place_corridor_legs(
@@ -1741,14 +1709,8 @@ async def test_runtime_retries_corridor_rollback_after_422_position_intent_misma
     )
 
     assert result is None
-    assert runtime._broker.place_option_order.await_count == 6
-    rollback_retry = runtime._broker.place_option_order.await_args_list[4].kwargs
-    assert rollback_retry["side"] == "sell"
-    assert rollback_retry["order_type"] == "market"
-    assert rollback_retry["position_intent"] == "sell_to_close"
-    sleep_mock.assert_awaited()
-    runtime._broker.get_positions.assert_awaited()
-    runtime._broker.get_orders.assert_awaited()
+    runtime._broker.place_multi_leg_option_order.assert_awaited_once()
+    # No rollback needed — mleg is atomic, no orphaned legs.
 
 
 @pytest.mark.asyncio

@@ -94,28 +94,62 @@ def test_classify_range_trend_regime_detects_trend_on_breakout():
     assert snapshot.is_trending is True or snapshot.breakout_up is True
 
 
-def test_classify_range_trend_regime_detects_transition_when_messy():
+def test_classify_range_trend_regime_detects_transition_on_vol_spike():
+    # 50 quiet bars build a low ATR average, then 10 wide-range bars spike atr_ratio > 1.0.
+    # Flat structure + no trend, but elevated vol → transition (corridor should not fire).
     base = datetime(2026, 4, 16, 14, 0, tzinfo=UTC)
     bars: list[BrokerBar] = []
-    for index in range(60):
-        phase = index % 6
-        if phase == 0:
-            close = 100.4
-        elif phase == 1:
-            close = 99.8
-        elif phase == 2:
-            close = 100.1
-        elif phase == 3:
-            close = 99.9
-        elif phase == 4:
-            close = 100.2
-        else:
-            close = 99.7
-        high = close + (0.45 if index % 4 == 0 else 0.30)
-        low = close - (0.40 if index % 5 == 0 else 0.28)
-        bars.append(_bar(base + timedelta(minutes=index), close=close, high=high, low=low))
+    for index in range(50):
+        close = 100.0 + (0.05 if index % 2 == 0 else -0.05)
+        bars.append(
+            _bar(base + timedelta(minutes=index), close=close, high=close + 0.06, low=close - 0.06)
+        )
+    for index in range(10):
+        close = 100.0 + (0.05 if index % 2 == 0 else -0.05)
+        bars.append(
+            _bar(
+                base + timedelta(minutes=50 + index),
+                close=close,
+                high=close + 0.80,
+                low=close - 0.80,
+            )
+        )
 
-    snapshot = classify_range_trend_regime(bars=bars, current_price=99.95)
+    snapshot = classify_range_trend_regime(bars=bars, current_price=100.00)
 
     assert snapshot.regime == "transition"
-    assert snapshot.structure_flat is False or snapshot.vol_compressed is False
+    assert snapshot.atr_ratio > 1.10
+
+
+def test_classify_range_trend_regime_detects_range_at_average_vol():
+    # Flat, consolidating market with ATR at historical average (0.80 < atr_ratio <= 1.0).
+    # Old logic required vol_compressed (atr_ratio < 0.80) and missed this case.
+    # New logic: flat structure + no trend + atr_ratio <= 1.0 → range → corridor eligible.
+    base = datetime(2026, 4, 16, 14, 0, tzinfo=UTC)
+    bars: list[BrokerBar] = []
+    # 40 historically wider bars to set a higher ATR average.
+    for index in range(40):
+        close = 100.0 + (0.10 if index % 2 == 0 else -0.10)
+        bars.append(
+            _bar(base + timedelta(minutes=index), close=close, high=close + 0.45, low=close - 0.45)
+        )
+    # 20 recent bars slightly quieter — atr_ratio lands between 0.80 and 1.0.
+    for index in range(20):
+        close = 100.0 + (0.08 if index % 2 == 0 else -0.08)
+        bars.append(
+            _bar(
+                base + timedelta(minutes=40 + index),
+                close=close,
+                high=close + 0.28,
+                low=close - 0.28,
+            )
+        )
+
+    snapshot = classify_range_trend_regime(bars=bars, current_price=100.00)
+
+    assert snapshot.regime == "range"
+    assert snapshot.structure_flat is True
+    assert snapshot.is_trending is False
+    assert (
+        snapshot.atr_ratio <= 1.0
+    )  # not elevated — corridor eligible regardless of vol_compressed

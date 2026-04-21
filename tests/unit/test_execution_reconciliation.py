@@ -6,6 +6,7 @@ The StartupReconciliationService (DB-dependent) is covered by integration tests.
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, date, datetime
 
 import pytest
@@ -55,6 +56,7 @@ def _make_db_trade(
     option_contract: str = "AAPL260327C00157000",
     entry_price: float = 5.0,
     entry_time: datetime | None = None,
+    fingerprint: dict | None = None,
 ) -> dict:
     return {
         "trade_id": trade_id,
@@ -67,6 +69,7 @@ def _make_db_trade(
         "contracts": contracts,
         "entry_price": entry_price,
         "entry_time": entry_time or datetime(2026, 3, 27, 9, 30, 0, tzinfo=UTC),
+        "fingerprint": fingerprint or {},
     }
 
 
@@ -355,6 +358,90 @@ class TestBuildReconciliationReport:
         report = build_reconciliation_report([broker_pos], [db_row])
         assert report.matched_count == 1
         assert report.qty_mismatch_count == 0
+
+    def test_credit_spread_long_leg_matches_same_open_trade(self):
+        short_leg = _make_broker_position("SOXS260508C00020000", qty=-8, avg_entry_price=1.58)
+        long_leg = _make_broker_position("SOXS260508C00025000", qty=8, avg_entry_price=0.85)
+        db_row = _make_db_trade(
+            9,
+            "SOXS",
+            direction="short",
+            option_type="call",
+            contracts=8,
+            strike=20.0,
+            expiry=date(2026, 5, 8),
+            option_contract="SOXS 20260508 20.0 C",
+            entry_price=0.73,
+            fingerprint={
+                "is_credit_spread": True,
+                "credit_spread_right": "C",
+                "credit_spread_short_strike": 20.0,
+                "credit_spread_long_strike": 25.0,
+                "credit_spread_spread_width": 5.0,
+                "credit_spread_net_credit": 0.73,
+            },
+        )
+
+        report = build_reconciliation_report([short_leg, long_leg], [db_row])
+
+        assert report.matched_count == 2
+        assert report.broker_only_count == 0
+        assert report.qty_mismatch_count == 0
+
+    def test_credit_spread_long_leg_matches_when_fingerprint_is_json_string(self):
+        short_leg = _make_broker_position("SOXS260508C00020000", qty=-8, avg_entry_price=1.58)
+        long_leg = _make_broker_position("SOXS260508C00025000", qty=8, avg_entry_price=0.85)
+        db_row = _make_db_trade(
+            10,
+            "SOXS",
+            direction="short",
+            option_type="call",
+            contracts=8,
+            strike=20.0,
+            expiry=date(2026, 5, 8),
+            option_contract="SOXS 20260508 20.0 C",
+            entry_price=0.73,
+            fingerprint=json.dumps(
+                {
+                    "is_credit_spread": True,
+                    "credit_spread_right": "C",
+                    "credit_spread_long_strike": 25.0,
+                }
+            ),
+        )
+
+        report = build_reconciliation_report([short_leg, long_leg], [db_row])
+
+        assert report.matched_count == 2
+        assert report.broker_only_count == 0
+
+    def test_credit_spread_partial_long_leg_does_not_also_show_as_db_only(self):
+        long_leg = _make_broker_position("NKTR260515P00100000", qty=8, avg_entry_price=5.30)
+        db_row = _make_db_trade(
+            42,
+            "NKTR",
+            direction="short",
+            option_type="put",
+            contracts=8,
+            strike=105.0,
+            expiry=date(2026, 5, 15),
+            option_contract="NKTR 20260515 105.0 P",
+            entry_price=0.40,
+            fingerprint=json.dumps(
+                {
+                    "is_credit_spread": True,
+                    "credit_spread_right": "P",
+                    "credit_spread_short_strike": 105.0,
+                    "credit_spread_long_strike": 100.0,
+                }
+            ),
+        )
+
+        report = build_reconciliation_report([long_leg], [db_row])
+
+        assert report.matched_count == 1
+        assert report.db_only_count == 0
+        assert report.broker_only_count == 0
 
     def test_report_summary_keys_match_dataclass_fields(self):
         report = ReconciliationReport(

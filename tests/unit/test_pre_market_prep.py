@@ -170,12 +170,11 @@ def test_build_market_outlook_prefers_macro_news_and_uw_bias():
 
     briefing = {
         "macro": {
-            "futures": {
-                "ES": {"change_pct": -0.8},
-                "NQ": {"change_pct": -1.0},
-                "RTY": {"change_pct": -0.5},
+            "premarket_etf": {
+                "SPY": {"price": 500.0, "prev_close": 504.0, "change_pct": -0.8},
+                "QQQ": {"price": 430.0, "prev_close": 434.3, "change_pct": -1.0},
+                "IWM": {"price": 200.0, "prev_close": 201.0, "change_pct": -0.5},
             },
-            "etf_context": {},
             "vix_stale": False,
         },
         "news": [

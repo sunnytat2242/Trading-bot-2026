@@ -583,96 +583,76 @@ class IndexReactionRuntime:
         candidate: StrategyCandidate,
         contracts: int,
     ) -> tuple[float, list[dict]] | None:
-        total_credit = 0.0
-        placed_legs: list[Any] = []
-        placed_leg_records: list[dict] = []
-        # Longs are placed before shorts so Alpaca recognises a defined-risk
-        # spread before seeing the short leg — otherwise the broker requires
-        # full cash-secured-put margin (notional >> account equity).
-        # Rollback uses market orders, so any orphaned long is closed instantly.
-        leg_priority = {
-            "long_put": 0,
-            "long_call": 1,
-            "short_put": 2,
-            "short_call": 3,
-        }
-        ordered_legs = sorted(
-            candidate.legs,
-            key=lambda leg: (leg_priority.get(str(leg.leg_id), 99), str(leg.leg_id)),
+        # Submit all 4 legs as a single atomic mleg order so Alpaca applies
+        # defined-risk spread margin instead of full cash-secured-put collateral.
+        quantity = max(contracts, 1)
+        net_credit = candidate.entry_net_credit  # per-share credit for the condor
+        # Use market order in paper mode (limit orders on short options rarely fill
+        # at mid in paper; this matches pre-existing single-leg paper behaviour).
+        is_alpaca_paper = str(settings.broker or "").strip().lower() == "alpaca" and bool(
+            getattr(settings, "is_paper", False)
+        )
+        net_limit_price = (
+            None if is_alpaca_paper else (round(net_credit, 2) if net_credit > 0 else None)
         )
 
-        for leg in ordered_legs:
-            side = "sell" if leg.action == "SELL" else "buy"
-            limit_price = self._corridor_limit_price(leg)
-            quantity = max(int(contracts * leg.quantity), 1)
-            use_market_order = (
-                side == "sell"
-                and str(settings.broker or "").strip().lower() == "alpaca"
-                and bool(getattr(settings, "is_paper", False))
-            )
-            try:
-                order = await self._broker.place_option_order(
-                    symbol=candidate.symbol,
-                    right=leg.right,
-                    expiry=leg.expiry,
-                    strike=leg.strike,
-                    qty=quantity,
-                    side=side,
-                    order_type="market"
-                    if use_market_order
-                    else "limit"
-                    if limit_price is not None
-                    else "market",
-                    limit_price=None if use_market_order else limit_price,
-                    position_intent="sell_to_open" if side == "sell" else "buy_to_open",
-                )
-            except Exception as exc:
-                logger.error(
-                    "[index_reaction] Corridor leg failed source=%s exec=%s leg=%s qty=%s: %s",
-                    source_symbol,
-                    candidate.symbol,
-                    leg.leg_id,
-                    quantity,
-                    exc,
-                )
-                if placed_legs:
-                    await self._rollback_corridor_legs(
-                        candidate=candidate,
-                        contracts=contracts,
-                        placed_legs=placed_legs,
-                    )
-                return None
+        leg_dicts = [
+            {
+                "right": leg.right,
+                "expiry": leg.expiry,
+                "strike": leg.strike,
+                "side": "sell" if leg.action == "SELL" else "buy",
+                "position_intent": "sell_to_open" if leg.action == "SELL" else "buy_to_open",
+            }
+            for leg in candidate.legs
+        ]
 
-            fill = float(getattr(order, "filled_avg_price", 0.0) or limit_price or leg.mid or 0.0)
-            sign = 1.0 if leg.action == "SELL" else -1.0
-            total_credit += sign * fill * 100.0 * quantity
-            placed_legs.append(leg)
-            placed_leg_records.append(
-                {
-                    "leg_id": leg.leg_id,
-                    "action": leg.action,
-                    "right_type": leg.right,
-                    "strike": leg.strike,
-                    "expiry": leg.expiry,
-                    "quantity": quantity,
-                    "entry_price": round(fill, 4),
-                }
+        try:
+            order = await self._broker.place_multi_leg_option_order(
+                underlying=candidate.symbol,
+                legs=leg_dicts,
+                qty=quantity,
+                net_limit_price=net_limit_price,
             )
-            logger.info(
-                "[index_reaction] Corridor leg placed source=%s exec=%s leg=%s side=%s strike=%.2f qty=%s limit=%.2f status=%s order=%s",
+        except Exception as exc:
+            logger.error(
+                "[index_reaction] Corridor mleg order failed source=%s exec=%s qty=%s: %s",
                 source_symbol,
                 candidate.symbol,
-                leg.leg_id,
-                side,
-                leg.strike,
                 quantity,
-                float(limit_price or 0.0),
-                getattr(order, "status", ""),
-                getattr(order, "order_id", ""),
+                exc,
             )
+            return None
 
+        fill_credit = float(getattr(order, "filled_avg_price", 0.0) or net_credit or 0.0)
+        total_credit = fill_credit * 100.0 * quantity
         if total_credit <= 0.0:
-            total_credit = candidate.entry_net_credit * 100.0 * contracts
+            total_credit = net_credit * 100.0 * quantity
+
+        placed_leg_records: list[dict] = [
+            {
+                "leg_id": leg.leg_id,
+                "action": leg.action,
+                "right_type": leg.right,
+                "strike": leg.strike,
+                "expiry": leg.expiry,
+                "quantity": quantity,
+                "entry_price": round(self._corridor_limit_price(leg) or leg.mid or 0.0, 4),
+            }
+            for leg in candidate.legs
+        ]
+
+        logger.info(
+            "[index_reaction] Corridor mleg placed source=%s exec=%s qty=%s net_credit=%.4f "
+            "status=%s order=%s",
+            source_symbol,
+            candidate.symbol,
+            quantity,
+            fill_credit,
+            getattr(order, "status", ""),
+            getattr(order, "order_id", ""),
+        )
+
         return round(total_credit, 2), placed_leg_records
 
     async def _execute_iron_corridor_candidate(

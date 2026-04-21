@@ -162,7 +162,7 @@ def classify_range_trend_regime(
 
     if strong_breakout:
         regime = "trend"
-    elif structure_flat and vol_compressed and not is_trending:
+    elif structure_flat and not is_trending and atr_avg > 0.0:
         regime = "range"
     elif is_trending:
         regime = "trend"
@@ -172,7 +172,7 @@ def classify_range_trend_regime(
     if regime == "range":
         if resistance_touches < 2 or support_touches < 2:
             regime = "transition"
-        if atr_ratio > 1.0:
+        if atr_ratio > 1.10:
             regime = "transition"
 
     return RangeTrendRegimeSnapshot(

@@ -1119,6 +1119,14 @@ async def _monitor_open_option_positions() -> None:
                 time_stop_min_gain_pct=_active_policy.time_stop_min_gain_pct,
                 decay_stop_short_dte_pct=_active_policy.decay_stop_short_dte_pct,
                 decay_stop_mid_dte_pct=_active_policy.decay_stop_mid_dte_pct,
+                credit_spread_profit_pct=settings.trade_expression.credit_spread_profit_pct,
+                credit_spread_adverse_cost_multiple=(
+                    settings.trade_expression.credit_spread_adverse_cost_multiple
+                ),
+                credit_spread_loss_pct=settings.trade_expression.credit_spread_loss_pct,
+                credit_spread_short_strike_breach_buffer_pct=(
+                    settings.trade_expression.credit_spread_short_strike_breach_buffer_pct
+                ),
             )
         )
 
@@ -1182,7 +1190,7 @@ async def _monitor_open_option_positions() -> None:
                     continue
 
                 # ── Credit spread monitoring path ─────────────────────────────
-                _fp = dict(trade_row.get("fingerprint") or {})
+                _fp = _trade_fingerprint_dict(trade_row)
                 if _fp.get("is_credit_spread"):
                     _cs_short_strike = float(_fp.get("credit_spread_short_strike") or strike)
                     _cs_long_strike = float(_fp.get("credit_spread_long_strike") or 0.0)
@@ -1210,10 +1218,37 @@ async def _monitor_open_option_positions() -> None:
                         )
                         continue
                     _premium_quote_miss_counts.pop(trade_id, None)
-                    # Net spread mark: short bid - long ask (conservative)
+                    recent_bars = await execution_broker.get_bars(
+                        ticker,
+                        "15Min",
+                        datetime.now(UTC) - timedelta(hours=14),
+                        datetime.now(UTC),
+                        limit=40,
+                    )
+                    thesis_option_type = (
+                        OptionType.CALL
+                        if _fp.get("expression_type") == "bull_put_spread"
+                        else OptionType.PUT
+                    )
+                    trend_reversal = _detect_underlying_trend_reversal(
+                        option_type=thesis_option_type,
+                        bars=recent_bars,
+                        ticker=ticker,
+                    )
+                    thesis_failure_reason = _detect_thesis_failure(
+                        trade_row=trade_row,
+                        option_type=thesis_option_type,
+                        current_underlying=current_underlying,
+                        recent_bars=recent_bars,
+                    )
+                    # Mark the spread at the actual close cost: buy back the short leg
+                    # at the ask and sell the hedge at the bid.
                     _cs_short_bid = float(_cs_short_snap.bid or 0.0)
+                    _cs_short_ask = float(_cs_short_snap.ask or 0.0)
+                    _cs_long_bid = float(_cs_long_snap.bid or 0.0)
                     _cs_long_ask = float(_cs_long_snap.ask or 0.0)
-                    _cs_spread_mark = max(0.0, _cs_short_bid - _cs_long_ask)
+                    _cs_mark_bid = max(0.0, _cs_short_bid - _cs_long_ask)
+                    _cs_mark_ask = max(0.0, _cs_short_ask - _cs_long_bid)
                     option_type_cs = OptionType.CALL if _cs_right == "C" else OptionType.PUT
                     position_view = options_orchestrator.monitoring.build_snapshot(
                         trade_id=trade_id,
@@ -1223,12 +1258,14 @@ async def _monitor_open_option_positions() -> None:
                         strike=_cs_short_strike,
                         contracts=remaining_contracts,
                         entry_price=_cs_net_credit,
-                        current_price=_cs_spread_mark,
+                        current_price=_cs_mark_ask,
                         underlying_price=current_underlying,
                         quote_time=datetime.now(UTC),
-                        bid=_cs_short_bid,
-                        ask=_cs_long_ask,
+                        bid=_cs_mark_bid,
+                        ask=_cs_mark_ask,
                         entry_time=trade_row["entry_time"],
+                        trend_reversal=trend_reversal,
+                        thesis_failure_reason=thesis_failure_reason,
                         is_credit_spread=True,
                         net_credit_received=_cs_net_credit,
                         long_strike=_cs_long_strike,
@@ -2048,6 +2085,18 @@ async def _pre_execute_signal(signal: Signal, option_quote: OptionQuote | None) 
     return True, momentum_reason
 
 
+async def _get_earnings_days_for_ticker(ticker: str) -> int | None:
+    """Wrapper around the cached earnings lookup for ScanCycleDependencies."""
+    nearest = await _get_nearest_earnings_date(ticker)
+    if nearest is None:
+        return None
+    from datetime import UTC, datetime
+
+    today = datetime.now(UTC).date()
+    days = (nearest - today).days
+    return days if days >= 0 else None
+
+
 def _build_scan_cycle_deps(*, allow_execution: bool) -> ScanCycleDependencies:
     return ScanCycleDependencies(
         ensure_db_ready=_ensure_db_ready,
@@ -2058,6 +2107,7 @@ def _build_scan_cycle_deps(*, allow_execution: bool) -> ScanCycleDependencies:
         et=ET,
         allow_execution=allow_execution,
         pre_execute_signal=_pre_execute_signal,
+        get_earnings_days=_get_earnings_days_for_ticker,
     )
 
 

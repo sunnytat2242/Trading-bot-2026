@@ -13,6 +13,9 @@ def _make_position(
     entry_price: float = 1.50,
     current_price: float = 0.75,
     is_credit_spread: bool = True,
+    option_type: OptionType = OptionType.PUT,
+    strike: float = 185.0,
+    underlying_price: float = 190.0,
     dte: int = 10,
     holding_days: int = 2,
 ) -> MonitoredPosition:
@@ -27,13 +30,13 @@ def _make_position(
     return MonitoredPosition(
         trade_id=1,
         ticker="AAPL",
-        option_type=OptionType.PUT,
+        option_type=option_type,
         expiry=date(2026, 5, 1),
-        strike=185.0,
+        strike=strike,
         contracts=2,
         entry_price=entry_price,
         current_price=current_price,
-        underlying_price=190.0,
+        underlying_price=underlying_price,
         quote_time=datetime.now(UTC),
         unrealized_pnl_pct=pnl_pct,
         dte=dte,
@@ -113,6 +116,7 @@ class TestCreditSpreadExitStrategy:
         return ExitStrategy(
             ExitRules(
                 credit_spread_profit_pct=0.50,
+                credit_spread_adverse_cost_multiple=2.00,
                 credit_spread_loss_pct=2.00,
                 min_dte_exit=3,
             )
@@ -142,12 +146,54 @@ class TestCreditSpreadExitStrategy:
         assert decision.action == "hold"
 
     def test_stop_loss_at_2x_credit(self):
-        strategy = self._strategy()
+        strategy = ExitStrategy(
+            ExitRules(
+                credit_spread_profit_pct=0.50,
+                credit_spread_adverse_cost_multiple=10.00,
+                credit_spread_loss_pct=2.00,
+                min_dte_exit=3,
+            )
+        )
         pos = _make_position(entry_price=1.50, current_price=4.50, dte=8)
         # pnl = -2.0 → exactly at SL threshold
         decision = strategy.decide(pos)
         assert decision.action == "exit"
         assert decision.reason == "credit_spread_stop_loss"
+
+    def test_adverse_expansion_exits_at_2x_close_cost(self):
+        strategy = self._strategy()
+        pos = _make_position(entry_price=1.50, current_price=3.00, dte=8)
+        decision = strategy.decide(pos)
+        assert decision.action == "exit"
+        assert decision.reason == "credit_spread_adverse_expansion"
+
+    def test_bull_put_spread_exits_when_short_strike_is_breached(self):
+        strategy = self._strategy()
+        pos = _make_position(
+            entry_price=1.50,
+            current_price=1.10,
+            option_type=OptionType.PUT,
+            strike=31.0,
+            underlying_price=30.95,
+            dte=8,
+        )
+        decision = strategy.decide(pos)
+        assert decision.action == "exit"
+        assert decision.reason == "credit_spread_short_strike_breached"
+
+    def test_bear_call_spread_exits_when_short_strike_is_breached(self):
+        strategy = self._strategy()
+        pos = _make_position(
+            entry_price=1.50,
+            current_price=1.10,
+            option_type=OptionType.CALL,
+            strike=20.0,
+            underlying_price=20.05,
+            dte=8,
+        )
+        decision = strategy.decide(pos)
+        assert decision.action == "exit"
+        assert decision.reason == "credit_spread_short_strike_breached"
 
     def test_low_dte_exit(self):
         strategy = self._strategy()
@@ -160,6 +206,7 @@ class TestCreditSpreadExitStrategy:
         strategy = ExitStrategy(
             ExitRules(
                 credit_spread_profit_pct=0.50,
+                credit_spread_adverse_cost_multiple=2.00,
                 credit_spread_loss_pct=2.00,
                 min_dte_exit=3,
                 time_stop_days=10,

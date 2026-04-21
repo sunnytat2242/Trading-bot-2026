@@ -342,7 +342,10 @@ class TestOptionPortfolioExposureLimits:
 
         with (
             _temporary_trade_settings(trade_mode="options", options_mode="stable"),
-            _temporary_risk_overrides(max_abs_portfolio_net_delta_shares=500),
+            _temporary_risk_overrides(
+                max_abs_portfolio_net_delta_shares=500,
+                max_abs_portfolio_net_delta_pct_equity=0.005,
+            ),
         ):
             result = pr.check_new_entry(
                 "QQQ",
@@ -373,7 +376,10 @@ class TestOptionPortfolioExposureLimits:
 
         with (
             _temporary_trade_settings(trade_mode="options", options_mode="stable"),
-            _temporary_risk_overrides(max_abs_ticker_net_delta_shares=500),
+            _temporary_risk_overrides(
+                max_abs_ticker_net_delta_shares=500,
+                max_abs_ticker_net_delta_pct_equity=0.005,
+            ),
         ):
             result = pr.check_new_entry(
                 "MSFT",
@@ -553,7 +559,10 @@ class TestOptionPortfolioExposureLimits:
 
         with (
             _temporary_trade_settings(trade_mode="stocks", options_mode="aggressive"),
-            _temporary_risk_overrides(max_abs_portfolio_net_delta_shares=1),
+            _temporary_risk_overrides(
+                max_abs_portfolio_net_delta_shares=1,
+                max_abs_portfolio_net_delta_pct_equity=0.0,
+            ),
         ):
             result = pr.check_new_entry(
                 "JPM",
@@ -565,3 +574,87 @@ class TestOptionPortfolioExposureLimits:
             )
 
         assert result.allowed
+
+    def test_portfolio_net_delta_cap_scales_with_account_value(self):
+        pr = PortfolioRisk()
+        pr.open_positions = [
+            _make_option_position(ticker="SPY", contracts=10, delta=-0.40, gics_sector="ETF"),
+        ]
+        candidate = build_option_exposure(
+            ticker="QQQ",
+            expiry=date.today() + timedelta(days=21),
+            contracts=4,
+            entry_price=6.0,
+            underlying_price=450.0,
+            delta=-0.35,
+            gamma=0.02,
+            theta=-0.09,
+            vega=0.16,
+        )
+
+        with (
+            _temporary_trade_settings(trade_mode="options", options_mode="stable"),
+            _temporary_risk_overrides(
+                max_abs_portfolio_net_delta_shares=0,
+                max_abs_portfolio_net_delta_pct_equity=0.02,
+            ),
+        ):
+            small_account = pr.check_new_entry(
+                "QQQ",
+                "ETF",
+                1.0,
+                asset_class="option",
+                candidate_option_exposure=candidate,
+                account_value=20_000,
+                fail_closed_on_missing_option_greeks=True,
+            )
+            large_account = pr.check_new_entry(
+                "QQQ",
+                "ETF",
+                1.0,
+                asset_class="option",
+                candidate_option_exposure=candidate,
+                account_value=100_000,
+                fail_closed_on_missing_option_greeks=True,
+            )
+
+        assert not small_account.allowed
+        assert "exceeds cap 400" in small_account.reason
+        assert large_account.allowed
+
+    def test_portfolio_net_delta_pct_overrides_fixed_share_floor(self):
+        pr = PortfolioRisk()
+        pr.open_positions = [
+            _make_option_position(ticker="SPY", contracts=10, delta=-0.40, gics_sector="ETF"),
+        ]
+        candidate = build_option_exposure(
+            ticker="QQQ",
+            expiry=date.today() + timedelta(days=21),
+            contracts=4,
+            entry_price=6.0,
+            underlying_price=450.0,
+            delta=-0.35,
+            gamma=0.02,
+            theta=-0.09,
+            vega=0.16,
+        )
+
+        with (
+            _temporary_trade_settings(trade_mode="options", options_mode="stable"),
+            _temporary_risk_overrides(
+                max_abs_portfolio_net_delta_shares=10_000,
+                max_abs_portfolio_net_delta_pct_equity=0.005,
+            ),
+        ):
+            result = pr.check_new_entry(
+                "QQQ",
+                "ETF",
+                1.0,
+                asset_class="option",
+                candidate_option_exposure=candidate,
+                account_value=100_000,
+                fail_closed_on_missing_option_greeks=True,
+            )
+
+        assert not result.allowed
+        assert "exceeds cap 500" in result.reason

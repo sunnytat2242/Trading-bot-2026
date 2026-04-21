@@ -1,0 +1,45 @@
+{
+  "schema_version": "1.0",
+  "description": "Tracks every parameter change made to settings.base.yaml. Each entry is immutable once applied — append only. Comparison reports in review_agent reference these IDs.",
+  "changes": [
+    {
+      "id": "chg-001",
+      "status": "active",
+      "applied_date": "2026-04-19",
+      "applied_by": "sundeep",
+      "config_file": "config/settings.base.yaml",
+      "section": "freshness_gate",
+      "field": "late_breakout_live_break_min",
+      "old_value": 0.010,
+      "new_value": -0.005,
+      "description": "Lower the live_break distance floor for late_after_breakout from +1.0% to -0.5%",
+      "motivation": "84% of freshness rejects across 7 replayed trading days (Apr 6-17) were profitable trades the bot walked away from. Root-cause analysis showed these were not stale breakouts — they were live breakouts where price was within 0.5-1.3% below the 20-day high at scan time. The +1.0% threshold required price to already be 1% ABOVE the level before entry, blocking setups at the exact moment of breakout. Notable examples: Apr 8 gap-up day (VIX -18%, 9 ETF rejects, 89% miss rate), Apr 16 SOXL rejected at $0.02 below the 20-day high.",
+      "code_change_required": {
+        "file": "engine/scan_cycle.py",
+        "approx_lines": [3319, 3075],
+        "description": "Replace hardcoded 1.0% live_break threshold in late_after_breakout (CALL, line ~3319) and late_after_breakdown (PUT, line ~3075) with settings.freshness_gate.late_breakout_live_break_min. The field is already added to settings.base.yaml."
+      },
+      "hypothesis": "Lowering the threshold to -0.5% will allow entries when price is within 0.5% below the 20-day high, capturing live breakout momentum without requiring prior confirmation. This should recover 12-15 freshness rejects per week based on the Apr 6-17 replay.",
+      "success_criteria": {
+        "late_after_breakout_missed_opportunity_pct": "< 0.50 (down from 0.84)",
+        "overall_win_rate": ">= 0.37 (must not degrade)",
+        "overall_expectancy": "positive (>= 0)",
+        "evaluation_window_trading_days": 20
+      },
+      "rollback_triggers": [
+        "win_rate < 0.30 for 5 consecutive trading days",
+        "expectancy negative for 10 consecutive trading days",
+        "late_after_breakout missed_opportunity_pct rises above 0.84 (no improvement)"
+      ],
+      "baseline_metrics": {
+        "source": "replay 2026-04-06 to 2026-04-17 (7 days)",
+        "trades": 30,
+        "rejects": 20,
+        "win_rate": 0.367,
+        "avg_expectancy_per_day": -109.0,
+        "late_after_breakout_rejects": 18,
+        "late_after_breakout_missed_pct": 0.84
+      }
+    }
+  ]
+}

@@ -124,9 +124,169 @@ class ScanCycleDependencies:
     pre_execute_signal: (
         Callable[[Signal, OptionQuote | None], Awaitable[tuple[bool, str]]] | None
     ) = None
+    # Optional: returns days until next earnings for a ticker, or None if unknown.
+    # Used by the credit spread earnings-proximity gate.
+    get_earnings_days: Callable[[str], Awaitable[int | None]] | None = None
 
 
 _CREDIT_SPREAD_EXPRESSIONS = frozenset({"bull_put_spread", "bear_call_spread"})
+
+# Move type labels surfaced in block reasons and logs.
+_MOVE_TYPE_EVENT = "event"  # new information repricing — continuation expected
+_MOVE_TYPE_TREND = "trend"  # technical trend, pullback-continuation structure
+_MOVE_TYPE_CHOP = "chop"  # noise / oscillation, mean-reversion applicable
+
+
+def _classify_move_type(
+    *,
+    intraday_move_abs: float,
+    iv_hv_ratio: float,
+    days_to_earnings: int | None,
+) -> str:
+    """
+    Classify the underlying price move as event, trend, or chop.
+
+    Event: new information is actively repricing the stock. Selling premium here
+    is structurally wrong — the market is long gamma, not short.
+    Trend: technical continuation, breakout/pullback structure. Standard signals apply.
+    Chop: low-amplitude oscillation. Mean-reversion / theta decay strategies work.
+
+    This is the root-cause layer missing before 2026-04-20. The velocity filter and
+    IV/HV ratio are both proxies for event detection; surfacing the classification
+    explicitly makes every block reason interpretable in logs.
+    """
+    # Earnings within 7 days = market is explicitly anticipating a binary event.
+    if days_to_earnings is not None and 0 <= days_to_earnings <= 7:
+        return _MOVE_TYPE_EVENT
+    # Options market pricing 2x+ historical vol = implied catalyst present.
+    if iv_hv_ratio >= 2.0:
+        return _MOVE_TYPE_EVENT
+    # Large intraday move without confirmed IV event = most likely trend/catalyst.
+    if intraday_move_abs >= 0.05:
+        return _MOVE_TYPE_TREND
+    return _MOVE_TYPE_CHOP
+
+
+def _credit_spread_net_credit(short_quote: OptionQuote, long_quote: OptionQuote) -> float:
+    return round(float(short_quote.bid or 0.0) - float(long_quote.ask or 0.0), 4)
+
+
+def _validate_credit_spread_entry(
+    *,
+    sig: Signal,
+    snapshot_price: float,
+    short_quote: OptionQuote,
+    long_quote: OptionQuote,
+    spread_width: float,
+    options_policy: OptionsModePolicy | None,
+    hv_20: float = 0.0,
+    short_iv: float = 0.0,
+    days_to_earnings: int | None = None,
+) -> str | None:
+    expr_type = str(sig.fingerprint.get("expression_type") or "")
+    is_bull_put = expr_type == "bull_put_spread"
+    policy = options_policy or _resolve_active_options_policy()
+    net_credit = _credit_spread_net_credit(short_quote, long_quote)
+    if spread_width <= 0 or net_credit <= 0:
+        return "credit spread economics invalid"
+
+    # ── Root-cause gate: classify the move type before allowing premium sale ──
+    #
+    # The 2026-04-20 failure (NKTR -$3,360, MXL -$935 unrealised) showed that
+    # the system treated ALL move types identically. Selling premium on an event/
+    # discovery move is structurally wrong: the market expects continuation, IV
+    # stays elevated, and the spread loses even when the stock moves the right way.
+    #
+    # Two independent signals detect event moves:
+    #   1. IV/HV ratio >= 2.0  — options market is pricing 2x+ historical vol,
+    #      a proxy for "the market knows a catalyst is present."
+    #   2. Earnings within 14 days — stock is in an anticipation regime.
+    #
+    # Both trigger _MOVE_TYPE_EVENT and hard-block premium collection.
+
+    intraday_move_abs = abs(float(sig.fingerprint.get("entry_intraday_chg", 0.0) or 0.0))
+    iv_hv_ratio = (short_iv / hv_20) if hv_20 > 0 and short_iv > 0 else 0.0
+    move_type = _classify_move_type(
+        intraday_move_abs=intraday_move_abs,
+        iv_hv_ratio=iv_hv_ratio,
+        days_to_earnings=days_to_earnings,
+    )
+
+    # Gate 1: IV/HV ratio — market is pricing an event, not mean reversion.
+    max_iv_hv = settings.trade_expression.credit_spread_max_iv_hv_ratio
+    if max_iv_hv > 0 and iv_hv_ratio > max_iv_hv:
+        return (
+            f"credit spread blocked [{move_type}]: IV/HV={iv_hv_ratio:.1f}x "
+            f"exceeds {max_iv_hv:.1f}x — options market is pricing a discovery move"
+        )
+
+    # Gate 2: Earnings proximity — binary event imminent, IV structurally elevated.
+    min_days = settings.trade_expression.credit_spread_min_days_from_earnings
+    if min_days > 0 and days_to_earnings is not None and 0 <= days_to_earnings <= min_days:
+        return (
+            f"credit spread blocked [{move_type}]: earnings in {days_to_earnings}d "
+            f"(min {min_days}d clearance required)"
+        )
+
+    # Gate 3: Velocity — large intraday move signals momentum or event in progress.
+    max_intraday = settings.trade_expression.credit_spread_max_stock_intraday_move_pct
+    if max_intraday > 0 and intraday_move_abs > max_intraday:
+        return (
+            f"credit spread blocked [{move_type}]: intraday move {intraday_move_abs:.1%} "
+            f"exceeds max {max_intraday:.0%}"
+        )
+
+    if policy is not None:
+        if not short_quote.passes_liquidity_filter(
+            min_oi=policy.min_open_interest,
+            max_spread_pct=policy.max_spread_pct,
+            max_spread_abs=policy.max_spread_abs_floor,
+            min_volume=policy.min_daily_volume,
+        ):
+            return "credit spread short leg failed liquidity filter"
+        if not long_quote.passes_liquidity_filter(
+            min_oi=policy.min_open_interest,
+            max_spread_pct=policy.max_spread_pct,
+            max_spread_abs=policy.max_spread_abs_floor,
+            min_volume=policy.min_daily_volume,
+        ):
+            return "credit spread long leg failed liquidity filter"
+
+    short_delta_abs = abs(float(short_quote.delta or 0.0))
+    if short_delta_abs > settings.trade_expression.credit_spread_max_short_delta_abs:
+        return (
+            "credit spread short leg delta too high "
+            f"({short_delta_abs:.2f} > {settings.trade_expression.credit_spread_max_short_delta_abs:.2f})"
+        )
+
+    min_credit_ratio = settings.trade_expression.credit_spread_min_credit_pct_of_width
+    credit_ratio = net_credit / spread_width
+    if credit_ratio < min_credit_ratio:
+        return (
+            "credit spread net credit too small for width "
+            f"({credit_ratio:.1%} < {min_credit_ratio:.0%})"
+        )
+
+    if snapshot_price > 0:
+        if is_bull_put:
+            if short_quote.strike >= snapshot_price:
+                return "bull put spread short strike is not OTM"
+            breakeven = float(short_quote.strike) - net_credit
+            buffer_pct = (snapshot_price - breakeven) / snapshot_price
+        else:
+            if short_quote.strike <= snapshot_price:
+                return "bear call spread short strike is not OTM"
+            breakeven = float(short_quote.strike) + net_credit
+            buffer_pct = (breakeven - snapshot_price) / snapshot_price
+
+        min_buffer_pct = settings.trade_expression.credit_spread_min_breakeven_buffer_pct
+        if buffer_pct < min_buffer_pct:
+            return (
+                "credit spread breakeven buffer too small "
+                f"({buffer_pct:.2%} < {min_buffer_pct:.2%})"
+            )
+
+    return None
 
 
 async def _fetch_credit_spread_contracts(
@@ -214,7 +374,7 @@ async def _fetch_credit_spread_contracts(
         underlying_price=snapshot_price,
     )
 
-    net_credit = round(short_quote.bid - long_quote.ask, 4)
+    net_credit = _credit_spread_net_credit(short_quote, long_quote)
     if net_credit <= 0:
         logger.info(
             "Credit spread: net_credit=%.4f <= 0 for %s (short=%.2f long=%.2f) — skip",
@@ -3242,6 +3402,12 @@ def _passes_freshness_gate(
         live_break_distance = (
             (live_break_reference - prior_high20) / prior_high20 if prior_high20 > 0 else 0.0
         )
+        latest_open = float(getattr(bars[-1], "open", 0.0) or 0.0) if bars else 0.0
+        open_gap_extension = (
+            (latest_open - prior_high20) / prior_high20
+            if prior_high20 > 0 and latest_open > 0
+            else 0.0
+        )
         first_bar_exception_used = False
         meta = {
             "prior_level": prior_high20,
@@ -3253,12 +3419,14 @@ def _passes_freshness_gate(
             "volume_curve_fraction": volume_curve_fraction,
             "break_distance_pct": break_distance,
             "live_break_distance_pct": live_break_distance,
+            "open_gap_extension_pct": open_gap_extension,
             "first_bar_exception_used": first_bar_exception_used,
             "call_first_bar_relaxed_exception_used": False,
             "call_continuation_exception_used": False,
             "is_index_etf": is_index_etf,
             "is_mega_cap": is_mega_cap,
             "mega_cap_same_bar_override_used": False,
+            "gap_extension_classified": False,
             "macro_momentum_continuation_exception_used": False,
             "high_vol_chop_window_widened": high_vol_chop_window_widened,
             "entry_lane": "fresh_breakout",
@@ -3343,6 +3511,21 @@ def _passes_freshness_gate(
             return (
                 False,
                 reason,
+                meta,
+            )
+        if bse == 0 and (
+            open_gap_extension >= cfg.call_gap_up_open_extension_min
+            or live_break_distance >= cfg.call_fresh_breakout_max_extension_pct
+        ):
+            meta["entry_lane"] = "gap_extension"
+            meta["gap_extension_classified"] = True
+            return (
+                True,
+                (
+                    f"CALL gap-up extension classified beyond fresh breakout "
+                    f"({etf_label}, open_gap={open_gap_extension:.2%}, "
+                    f"live_break={live_break_distance:.2%})"
+                ),
                 meta,
             )
         if bse == 0 and is_mega_cap:
@@ -6428,7 +6611,34 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                     )
                     continue
                 _cs_short_quote, _cs_long_quote, _cs_width = _cs_result
-                _cs_net_credit = round(_cs_short_quote.bid - _cs_long_quote.ask, 4)
+                _cs_hv_20 = float(sig.fingerprint.get("hv_20") or 0.0)
+                _cs_short_iv = float(getattr(_cs_short_quote, "implied_vol", 0.0) or 0.0)
+                _cs_days_to_earnings: int | None = None
+                if deps.get_earnings_days is not None:
+                    try:
+                        _cs_days_to_earnings = await deps.get_earnings_days(sig.ticker)
+                    except Exception:
+                        pass  # earnings lookup failure is non-fatal; gate is skipped
+                _cs_block_reason = _validate_credit_spread_entry(
+                    sig=sig,
+                    snapshot_price=snapshot_price,
+                    short_quote=_cs_short_quote,
+                    long_quote=_cs_long_quote,
+                    spread_width=_cs_width,
+                    options_policy=options_policy,
+                    hv_20=_cs_hv_20,
+                    short_iv=_cs_short_iv,
+                    days_to_earnings=_cs_days_to_earnings,
+                )
+                if _cs_block_reason:
+                    logger.info("  SKIP %s credit spread: %s", sig.ticker, _cs_block_reason)
+                    _record_hard_block(
+                        scan_summary,
+                        stage="contract_filter",
+                        reason=_cs_block_reason,
+                    )
+                    continue
+                _cs_net_credit = _credit_spread_net_credit(_cs_short_quote, _cs_long_quote)
                 _cs_account_value = (await execution_broker.get_account()).equity
                 _cs_regime_mult = regime_classifier.get_position_size_multiplier()
                 _cs_policy = options_policy or _resolve_active_options_policy()

@@ -227,7 +227,9 @@ class RiskConfig(BaseModel):
     portfolio_beta_cap: float = Field(default=2.0, gt=0)
     max_premium_at_risk_pct: float = Field(default=0.08, gt=0, le=1.0)
     max_abs_portfolio_net_delta_shares: float = Field(default=1000.0, ge=0)
+    max_abs_portfolio_net_delta_pct_equity: float = Field(default=0.01, ge=0, le=1.0)
     max_abs_ticker_net_delta_shares: float = Field(default=500.0, ge=0)
+    max_abs_ticker_net_delta_pct_equity: float = Field(default=0.005, ge=0, le=1.0)
     max_gross_premium_pct_equity: float = Field(default=0.15, ge=0, le=1.0)
     max_ticker_gross_premium_pct_equity: float = Field(default=0.06, ge=0, le=1.0)
     max_single_expiry_premium_pct_equity: float = Field(default=0.10, ge=0, le=1.0)
@@ -324,7 +326,26 @@ class TradeExpressionConfig(BaseModel):
     # Credit spread execution parameters
     credit_spread_width: float = Field(default=5.0, gt=0)
     credit_spread_profit_pct: float = Field(default=0.50, gt=0, le=1.0)
-    credit_spread_loss_pct: float = Field(default=2.00, gt=0)
+    credit_spread_adverse_cost_multiple: float = Field(default=2.0, gt=1.0)
+    credit_spread_loss_pct: float = Field(default=1.25, gt=0)
+    credit_spread_short_strike_breach_buffer_pct: float = Field(default=0.0, ge=0, le=1.0)
+    credit_spread_max_short_delta_abs: float = Field(default=0.40, gt=0, le=1.0)
+    credit_spread_min_credit_pct_of_width: float = Field(default=0.30, gt=0, le=1.0)
+    credit_spread_min_breakeven_buffer_pct: float = Field(default=0.01, ge=0, le=1.0)
+    # Block credit spreads on stocks already in a strong intraday momentum move.
+    # Raised from 0.08 → 0.05 after 2026-04-20: NKTR +19% and MXL +22% spread
+    # losses showed that IV expansion on catalyst-day entries destroys economics.
+    credit_spread_max_stock_intraday_move_pct: float = Field(default=0.05, ge=0, le=1.0)
+    # Root-cause gates (2026-04-20 post-mortem):
+    # IV/HV ratio: if options market is pricing 2x+ historical vol, a catalyst is
+    # anticipated — this is a discovery move, not a fluctuation. Selling premium
+    # against it is structurally wrong regardless of velocity or credit ratio.
+    # Set to 0.0 to disable (e.g. when implied_vol data unavailable).
+    credit_spread_max_iv_hv_ratio: float = Field(default=2.0, ge=0)
+    # Earnings proximity: stock in an event-anticipation regime within N days.
+    # The IV elevation and binary outcome make premium collection unreliable.
+    # Set to 0 to disable.
+    credit_spread_min_days_from_earnings: int = Field(default=14, ge=0)
 
     model_config = {"frozen": False}
 
@@ -889,6 +910,8 @@ class FreshnessGateConfig(BaseModel):
     mega_cap_call_same_bar_relative_volume_ratio_min: float = Field(default=1.8, gt=0.0, le=10.0)
     mega_cap_call_same_bar_break_distance_min: float = Field(default=0.020, gt=0.0, le=0.20)
     mega_cap_min_bars_since_event: int = Field(default=1, ge=1, le=5)
+    call_gap_up_open_extension_min: float = Field(default=0.03, gt=0.0, le=0.20)
+    call_fresh_breakout_max_extension_pct: float = Field(default=0.05, gt=0.0, le=0.30)
     call_first_bar_strong_break_distance_min: float = Field(default=0.019, gt=0.0, le=0.20)
     call_first_bar_relaxed_volume_ratio_min: float = Field(default=0.4, gt=0.0, le=10.0)
     # CALL continuation exception — symmetric with put_continuation_* above.

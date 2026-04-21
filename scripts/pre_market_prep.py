@@ -1,7 +1,7 @@
 """
 Pre-Market Intelligence Gathering — 9-phase briefing before market open.
 
-Gathers system health, macro context (with futures & key levels), earnings,
+Gathers system health, macro context (with pre-market ETF prices & key levels), earnings,
 news, analyst data, pre-market gaps, watchlist readiness, top-10 trending
 stocks with AI analysis and technical levels, then sends formatted HTML
 summary via Telegram.
@@ -26,7 +26,6 @@ import csv
 import json
 import logging
 import re as _re
-import socket
 import time as time_module
 import urllib.request
 from datetime import UTC, date, datetime, timedelta
@@ -41,6 +40,7 @@ from config.settings import settings
 from core.ai_budget import check_daily_budget, compute_cost, log_api_usage
 from core.clock import market_clock
 from core.models import Bar
+from data.alpaca_connector import alpaca
 from data.finnhub_client import finnhub
 from data.historical import backfill
 from data.market import market_data_provider
@@ -328,8 +328,8 @@ def _monotonic() -> float:
 
 
 async def _phase_system_health() -> dict:
-    """Test DB, IBKR port, Polygon API, and Finnhub API connectivity."""
-    result = {"db": "fail", "ibkr": "fail", "polygon": "fail", "finnhub": "fail"}
+    """Test DB, Alpaca, Polygon API, and Finnhub API connectivity."""
+    result = {"db": "fail", "alpaca": "fail", "polygon": "fail", "finnhub": "fail"}
 
     # DB
     try:
@@ -339,16 +339,13 @@ async def _phase_system_health() -> dict:
     except Exception as e:
         logger.warning(f"Phase 1 — DB check failed: {e}")
 
-    # IBKR port reachability (TCP socket test only)
+    # Alpaca (snapshot ping)
     try:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.settimeout(3)
-        err = sock.connect_ex(("127.0.0.1", 7497))
-        sock.close()
-        if err == 0:
-            result["ibkr"] = "ok"
+        snaps = await alpaca.get_snapshots(["SPY"])
+        if snaps.get("SPY"):
+            result["alpaca"] = "ok"
     except Exception as e:
-        logger.warning(f"Phase 1 — IBKR port check failed: {e}")
+        logger.warning(f"Phase 1 — Alpaca check failed: {e}")
 
     # Polygon
     try:
@@ -530,8 +527,8 @@ async def _load_or_refresh_vix_value(vix_path: Path, *, today: date) -> tuple[fl
 
 async def _phase_macro_context() -> dict:
     """
-    Check FOMC, early close, VIX level, and fetch index futures
-    (ES, NQ, RTY) from IBKR for pre-market context.
+    Check FOMC, early close, VIX level, and fetch SPY/QQQ/IWM pre-market
+    snapshots from Alpaca for live directional context.
     """
     today = market_clock.today_et()
 
@@ -541,77 +538,32 @@ async def _phase_macro_context() -> dict:
     vix_path = PROJECT_ROOT / "data" / "vix_history.csv"
     vix, vix_stale = await _load_or_refresh_vix_value(vix_path, today=today)
 
-    # Fetch index futures from IBKR
-    futures = {}
+    # Fetch SPY/QQQ/IWM pre-market snapshots from Alpaca.
+    # latestTrade.p is the most recent trade (includes pre-market via SIP feed).
+    # prevDailyBar.c is yesterday's official close.
+    premarket_etf: dict[str, dict] = {}
     try:
-        from ib_insync import IB, Future
-
-        client_id = getattr(settings.scheduler, "pre_market_client_id", 2)
-        ib = IB()
-        await ib.connectAsync("127.0.0.1", 7497, clientId=client_id, timeout=10)
-        try:
-            # Request delayed data if live isn't available
-            ib.reqMarketDataType(3)  # 3 = delayed data
-            for sym, exchange in [("ES", "CME"), ("NQ", "CME"), ("RTY", "CME")]:
-                try:
-                    contract = Future(sym, exchange=exchange)
-                    contracts = ib.reqContractDetails(contract)
-                    if contracts:
-                        front = sorted(
-                            contracts, key=lambda c: c.contract.lastTradeDateOrContractMonth
-                        )[0]
-                        ib.qualifyContracts(front.contract)
-                        tick = ib.reqMktData(front.contract, snapshot=True)
-                        await asyncio.sleep(3)
-                        price = (
-                            tick.last
-                            if (tick.last and tick.last == tick.last)
-                            else (tick.close if (tick.close and tick.close == tick.close) else 0.0)
-                        )
-                        prev = tick.close if (tick.close and tick.close == tick.close) else 0.0
-                        ib.cancelMktData(front.contract)
-                        if price > 0:
-                            change = (price - prev) if prev > 0 else 0.0
-                            change_pct = (change / prev * 100) if prev > 0 else 0.0
-                            futures[sym] = {
-                                "price": round(price, 2),
-                                "change": round(change, 2),
-                                "change_pct": round(change_pct, 2),
-                            }
-                except Exception as e:
-                    logger.warning(f"Phase 2 — futures {sym} failed: {e}")
-        finally:
-            ib.disconnect()
-    except Exception as e:
-        logger.warning(f"Phase 2 — IBKR futures connect failed: {e}")
-
-    # When IBKR futures are unavailable, fetch SPY/QQQ/IWM previous-close from
-    # Polygon as a directional proxy.  Two consecutive closes give us yesterday's
-    # % change so we know whether the market closed up or down going into today.
-    etf_context: dict[str, dict] = {}
-    if not futures:
+        snaps = await alpaca.get_snapshots(["SPY", "QQQ", "IWM"])
         for etf in ["SPY", "QQQ", "IWM"]:
-            try:
-                prev = await polygon.get_previous_close(etf)
-                if prev and prev.get("close"):
-                    prev_close = float(prev["close"])
-                    # Use close-to-close change (yesterday vs day before) so the
-                    # briefing reflects actual session performance, not intraday gap.
-                    day_change_pct = float(prev.get("close_to_close_pct", 0.0))
-                    etf_context[etf] = {
-                        "close": round(prev_close, 2),
-                        "change_pct": round(day_change_pct, 2),
-                    }
-            except Exception as exc:
-                logger.warning("Phase 2 — ETF fallback failed for %s: %s", etf, exc)
+            snap = snaps.get(etf, {})
+            last = snap.get("last", 0.0) or 0.0
+            prev_close = snap.get("prev_close", 0.0) or 0.0
+            if last > 0 and prev_close > 0:
+                change_pct = (last / prev_close - 1.0) * 100.0
+                premarket_etf[etf] = {
+                    "price": round(last, 2),
+                    "prev_close": round(prev_close, 2),
+                    "change_pct": round(change_pct, 2),
+                }
+    except Exception as e:
+        logger.warning("Phase 2 — Alpaca pre-market snapshot failed: %s", e)
 
     return {
         "fomc_today": fomc_today,
         "early_close": early_close,
         "vix": vix,
         "vix_stale": vix_stale,
-        "futures": futures,
-        "etf_context": etf_context,
+        "premarket_etf": premarket_etf,
     }
 
 
@@ -807,74 +759,38 @@ async def _phase_analyst_consensus(scan_tickers: list[str]) -> list[dict]:
 
 async def _phase_pre_market_gaps(scan_tickers: list[str]) -> list[dict]:
     """
-    Connect to IBKR, get pre-market prices, compare to last close.
-    Flag gaps > threshold. Disconnects IBKR when done.
-    Also returns current prices for all scanned tickers.
+    Fetch pre-market snapshots from Alpaca, compare to prev close, flag gaps > threshold.
+    Alpaca latestTrade includes pre-market prices via the SIP feed.
     """
-    from ib_insync import IB, Stock
-
     gap_threshold = getattr(settings.scheduler, "gap_threshold_pct", 2.0)
-    client_id = getattr(settings.scheduler, "pre_market_client_id", 2)
     gaps: list[dict] = []
-    prices: dict[str, float] = {}  # ticker -> current price
     scan_batch = scan_tickers[:30]
-    prev_close_map = await _load_prev_close_map(scan_batch)
 
-    ib = IB()
     try:
-        await ib.connectAsync("127.0.0.1", 7497, clientId=client_id, timeout=10)
+        snaps = await alpaca.get_snapshots(scan_batch)
     except Exception as e:
-        logger.warning(f"Phase 6 — IBKR connect failed: {e}")
+        logger.warning("Phase 6 — Alpaca gap snapshot failed: %s", e)
         return gaps
 
-    try:
-        for ticker in scan_batch:  # limit to 30 for speed
-            try:
-                # API-first for prior close, DB fallback if snapshots are unavailable.
-                prev_close = prev_close_map.get(ticker)
-                if prev_close is None:
-                    inst_id = await _get_instrument_id(ticker)
-                    if inst_id is not None:
-                        prev_close = await db.fetchval(
-                            "SELECT close FROM bars WHERE instrument_id = $1 "
-                            "ORDER BY bar_time DESC LIMIT 1",
-                            inst_id,
-                        )
+    for ticker in scan_batch:
+        snap = snaps.get(ticker)
+        if not snap:
+            continue
+        pre_price = snap.get("last", 0.0) or 0.0
+        prev_close = snap.get("prev_close", 0.0) or 0.0
+        if pre_price <= 0 or prev_close <= 0:
+            continue
+        gap_pct = ((pre_price - prev_close) / prev_close) * 100.0
+        if abs(gap_pct) >= gap_threshold:
+            gaps.append(
+                {
+                    "ticker": ticker,
+                    "pre_market_price": round(pre_price, 2),
+                    "prev_close": round(prev_close, 2),
+                    "gap_pct": round(gap_pct, 1),
+                }
+            )
 
-                # Request pre-market snapshot
-                contract = Stock(ticker, "SMART", "USD")
-                ib.qualifyContracts(contract)
-                tick = ib.reqMktData(contract, snapshot=True)
-                await asyncio.sleep(2)  # wait for snapshot
-
-                pre_price = tick.last or tick.close or 0.0
-                ib.cancelMktData(contract)
-
-                if pre_price <= 0:
-                    continue
-
-                prices[ticker] = round(pre_price, 2)
-
-                if prev_close is not None and float(prev_close) > 0:
-                    gap_pct = ((pre_price - float(prev_close)) / float(prev_close)) * 100
-
-                    if abs(gap_pct) >= gap_threshold:
-                        gaps.append(
-                            {
-                                "ticker": ticker,
-                                "pre_market_price": round(pre_price, 2),
-                                "prev_close": round(float(prev_close), 2),
-                                "gap_pct": round(gap_pct, 1),
-                            }
-                        )
-
-            except Exception as e:
-                logger.warning(f"Phase 6 — gap check failed for {ticker}: {e}")
-
-    finally:
-        ib.disconnect()
-
-    # Sort by absolute gap descending
     gaps.sort(key=lambda g: abs(g["gap_pct"]), reverse=True)
     return gaps
 
@@ -1078,21 +994,14 @@ def _confidence_from_score(score: float, *, stale_items: int = 0, signal_count: 
 
 
 def _summarize_macro_signal(macro: dict[str, object]) -> dict[str, object]:
-    futures = macro.get("futures", {})
-    etf_context = macro.get("etf_context", {})
+    premarket_etf = macro.get("premarket_etf", {})
 
     changes: list[float] = []
     source = "none"
-    if isinstance(futures, dict) and futures:
-        source = "futures"
-        for sym in ("ES", "NQ", "RTY"):
-            payload = futures.get(sym)
-            if isinstance(payload, dict):
-                changes.append(float(payload.get("change_pct", 0.0) or 0.0))
-    elif isinstance(etf_context, dict) and etf_context:
-        source = "etf_fallback"
+    if isinstance(premarket_etf, dict) and premarket_etf:
+        source = "alpaca_premarket"
         for sym in ("SPY", "QQQ", "IWM"):
-            payload = etf_context.get(sym)
+            payload = premarket_etf.get(sym)
             if isinstance(payload, dict):
                 changes.append(float(payload.get("change_pct", 0.0) or 0.0))
 
@@ -1107,20 +1016,12 @@ def _summarize_macro_signal(macro: dict[str, object]) -> dict[str, object]:
     avg_change = sum(changes) / len(changes)
     score = max(min(avg_change / 0.35, 2.0), -2.0)
     direction = _direction_from_score(score)
-    if source == "futures":
-        if direction == "bullish":
-            summary = f"futures risk-on ({avg_change:+.1f}% avg)"
-        elif direction == "bearish":
-            summary = f"futures risk-off ({avg_change:+.1f}% avg)"
-        else:
-            summary = f"futures mixed ({avg_change:+.1f}% avg)"
+    if direction == "bullish":
+        summary = f"SPY/QQQ/IWM pre-mkt ({avg_change:+.1f}% avg)"
+    elif direction == "bearish":
+        summary = f"SPY/QQQ/IWM pre-mkt risk-off ({avg_change:+.1f}% avg)"
     else:
-        if direction == "bullish":
-            summary = f"ETF fallback positive ({avg_change:+.1f}% prev-day avg)"
-        elif direction == "bearish":
-            summary = f"ETF fallback weak ({avg_change:+.1f}% prev-day avg)"
-        else:
-            summary = f"ETF fallback mixed ({avg_change:+.1f}% prev-day avg)"
+        summary = f"SPY/QQQ/IWM pre-mkt mixed ({avg_change:+.1f}% avg)"
 
     return {
         "direction": direction,
@@ -1247,6 +1148,10 @@ def _build_stale_data_report(briefing: dict[str, object]) -> dict[str, object]:
     if isinstance(macro, dict) and macro.get("vix_stale"):
         items.append("VIX CSV stale")
 
+    macro_signal = briefing.get("macro_signal", {})
+    if isinstance(macro_signal, dict) and macro_signal.get("source") == "none":
+        items.append("macro: Alpaca pre-market snapshot unavailable — no live directional data")
+
     readiness = briefing.get("readiness", {})
     if isinstance(readiness, dict):
         stale = [str(t).upper() for t in readiness.get("stale", []) if str(t).strip()]
@@ -1276,6 +1181,9 @@ def _build_stale_data_report(briefing: dict[str, object]) -> dict[str, object]:
 
 def _build_market_outlook(briefing: dict[str, object]) -> dict[str, object]:
     macro_signal = _summarize_macro_signal(dict(briefing.get("macro", {})))
+    briefing["macro_signal"] = macro_signal  # expose source so stale check can read it
+    # Rebuild stale report now that macro_signal.source is known (ETF fallback detection).
+    briefing["stale_data"] = _build_stale_data_report(briefing)
     news_signal = _summarize_news_signal(list(briefing.get("news", [])))
     uw_signal = _summarize_uw_signal(dict(briefing.get("uw_next_session_prep", {})))
     stale_report = dict(briefing.get("stale_data", {}))
@@ -1865,12 +1773,12 @@ async def run() -> dict:
             logger.warning(f"Phase 1 (System Health) failed: {e}")
             briefing["health"] = {
                 "db": "fail",
-                "ibkr": "fail",
+                "alpaca": "fail",
                 "polygon": "fail",
                 "finnhub": "fail",
             }
 
-        # Phase 2: Macro Context + Futures
+        # Phase 2: Macro Context
         try:
             briefing["macro"] = await _phase_macro_context()
             logger.info("Phase 2 (Macro Context) complete")
@@ -1880,7 +1788,7 @@ async def run() -> dict:
                 "fomc_today": False,
                 "early_close": False,
                 "vix": 0.0,
-                "futures": {},
+                "premarket_etf": {},
             }
 
         try:
@@ -2059,7 +1967,7 @@ async def format_briefing(briefing: dict) -> str:
 
     lines.append(
         f"<b>STATUS</b> DB:{_status_label(h.get('db'))} "
-        f"IBKR:{_status_label(h.get('ibkr'))} "
+        f"Alpaca:{_status_label(h.get('alpaca'))} "
         f"Poly:{_status_label(h.get('polygon'))} "
         f"Finn:{_status_label(h.get('finnhub'))}"
     )
@@ -2069,8 +1977,7 @@ async def format_briefing(briefing: dict) -> str:
     m = briefing.get("macro", {})
     vix = m.get("vix", 0.0)
     vix_stale = m.get("vix_stale", False)
-    futures = m.get("futures", {})
-    etf_context = m.get("etf_context", {})
+    premarket_etf = m.get("premarket_etf", {})
 
     lines.append("<b>MARKET PULSE</b>")
     if vix_stale or vix == 0.0:
@@ -2079,29 +1986,17 @@ async def format_briefing(briefing: dict) -> str:
         vix_emoji = "🟢" if vix < 18 else ("🟡" if vix < 25 else "🔴")
         lines.append(f"  VIX: {vix_emoji} {vix:.1f}")
 
-    if futures:
-        fut_parts = []
-        for sym in ["ES", "NQ", "RTY"]:
-            if sym in futures:
-                f = futures[sym]
-                arrow = "+" if f["change"] >= 0 else ""
-                fut_parts.append(f"{sym} {f['price']} ({arrow}{f['change_pct']:.1f}%)")
-        if fut_parts:
-            lines.append(f"  Futures: {' | '.join(fut_parts)}")
-        else:
-            lines.append("  Futures: no data (subscription required)")
-    elif etf_context:
-        # Fallback: show ETF prev-day closes when IBKR futures are unavailable
+    if premarket_etf:
         etf_parts = []
         for sym in ["SPY", "QQQ", "IWM"]:
-            if sym in etf_context:
-                e = etf_context[sym]
+            if sym in premarket_etf:
+                e = premarket_etf[sym]
                 arrow = "+" if e["change_pct"] >= 0 else ""
-                etf_parts.append(f"{sym} ${e['close']} ({arrow}{e['change_pct']:.1f}% prev)")
+                etf_parts.append(f"{sym} ${e['price']} ({arrow}{e['change_pct']:.1f}%)")
         if etf_parts:
-            lines.append(f"  Mkt (prev close): {' | '.join(etf_parts)}")
+            lines.append(f"  Pre-mkt: {' | '.join(etf_parts)}")
     else:
-        lines.append("  Market data: unavailable")
+        lines.append("  Pre-mkt: unavailable")
 
     events = []
     if m.get("fomc_today"):

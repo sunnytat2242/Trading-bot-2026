@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from contextlib import contextmanager
 from datetime import UTC, date, datetime, timedelta
 from types import SimpleNamespace
@@ -11,6 +12,7 @@ from config.settings import settings
 from core.events import EventType
 from core.models import Direction, OptionQuote, OptionType, OrderAction, Regime, Signal
 from data.brokers.alpaca import AlpacaBroker
+from data.brokers.base import BrokerPosition
 from execution.models import StructuredExecutionLegPlan, StructuredExecutionPlan
 from execution.order_manager import OrderManager
 
@@ -571,6 +573,117 @@ async def test_execute_option_entry_does_not_retry_when_aggressive_already_uses_
 
 
 @pytest.mark.asyncio
+async def test_execute_credit_spread_entry_uses_atomic_multi_leg_order(monkeypatch):
+    import execution.order_manager as om_mod
+
+    om = OrderManager()
+    broker = AlpacaBroker()
+    multi_leg_calls: list[dict[str, object]] = []
+    cancellations: list[str] = []
+
+    async def fake_place_multi_leg_option_order(**kwargs):
+        multi_leg_calls.append(dict(kwargs))
+        return SimpleNamespace(order_id="mleg-1", filled_avg_price=1.35, status="filled")
+
+    async def fake_cancel_order(order_id):
+        cancellations.append(order_id)
+        return True
+
+    async def fake_wait_for_fill(order_id, timeout_sec):
+        assert order_id == "mleg-1"
+        return True, 1.35
+
+    async def fake_record_trade_entry(**kwargs):
+        return 207
+
+    monkeypatch.setattr(broker, "place_multi_leg_option_order", fake_place_multi_leg_option_order)
+    monkeypatch.setattr(broker, "cancel_order", fake_cancel_order)
+    monkeypatch.setattr(om_mod, "execution_broker", broker)
+    monkeypatch.setattr(om_mod, "alpaca_conn", SimpleNamespace(wait_for_fill=fake_wait_for_fill))
+    monkeypatch.setattr(om, "_record_trade_entry", fake_record_trade_entry)
+
+    signal = _make_signal(direction=Direction.LONG)
+    signal.fingerprint["expression_type"] = "bull_put_spread"
+    short_quote = _make_option_quote(bid=1.90, ask=2.00, option_type=OptionType.PUT)
+    short_quote.strike = 105.0
+    long_quote = _make_option_quote(bid=0.50, ask=0.55, option_type=OptionType.PUT)
+    long_quote.strike = 100.0
+
+    with _temporary_trade_settings(mode="paper", trade_mode="options", options_mode="aggressive"):
+        result = await om.execute_credit_spread_entry(
+            signal=signal,
+            contracts=3,
+            short_quote=short_quote,
+            long_quote=long_quote,
+            spread_width=5.0,
+        )
+
+    assert result.success is True
+    assert result.trade_id == 207
+    assert result.fill_price == 1.35
+    assert len(multi_leg_calls) == 1
+    assert multi_leg_calls[0]["underlying"] == signal.ticker
+    assert multi_leg_calls[0]["qty"] == 3
+    assert multi_leg_calls[0]["net_limit_price"] is None
+    assert multi_leg_calls[0]["legs"][0]["side"] == "sell"
+    assert multi_leg_calls[0]["legs"][1]["side"] == "buy"
+    assert cancellations == []
+
+
+@pytest.mark.asyncio
+async def test_execute_credit_spread_entry_normalizes_negative_credit_fill(monkeypatch):
+    import execution.order_manager as om_mod
+
+    om = OrderManager()
+    broker = AlpacaBroker()
+
+    async def fake_place_multi_leg_option_order(**kwargs):
+        return SimpleNamespace(order_id="mleg-neg", filled_avg_price=-0.73, status="filled")
+
+    async def fake_cancel_order(order_id):
+        raise AssertionError("credit spread fill should not be cancelled")
+
+    async def fake_wait_for_fill(order_id, timeout_sec):
+        assert order_id == "mleg-neg"
+        return True, -0.73
+
+    recorded_entries: list[dict[str, object]] = []
+
+    async def fake_record_trade_entry(**kwargs):
+        recorded_entries.append(dict(kwargs))
+        return 208
+
+    monkeypatch.setattr(broker, "place_multi_leg_option_order", fake_place_multi_leg_option_order)
+    monkeypatch.setattr(broker, "cancel_order", fake_cancel_order)
+    monkeypatch.setattr(om_mod, "execution_broker", broker)
+    monkeypatch.setattr(om_mod, "alpaca_conn", SimpleNamespace(wait_for_fill=fake_wait_for_fill))
+    monkeypatch.setattr(om, "_record_trade_entry", fake_record_trade_entry)
+
+    signal = _make_signal(direction=Direction.SHORT)
+    signal.fingerprint["expression_type"] = "bear_call_spread"
+    short_quote = _make_option_quote(bid=1.60, ask=1.72, option_type=OptionType.CALL)
+    short_quote.strike = 20.0
+    long_quote = _make_option_quote(bid=0.82, ask=0.87, option_type=OptionType.CALL)
+    long_quote.strike = 25.0
+
+    with _temporary_trade_settings(mode="paper", trade_mode="options", options_mode="aggressive"):
+        result = await om.execute_credit_spread_entry(
+            signal=signal,
+            contracts=8,
+            short_quote=short_quote,
+            long_quote=long_quote,
+            spread_width=5.0,
+        )
+
+    assert result.success is True
+    assert result.trade_id == 208
+    assert result.fill_price == pytest.approx(0.73)
+    assert recorded_entries[0]["fill_price"] == pytest.approx(0.73)
+    assert signal.fingerprint["credit_spread_net_credit"] == pytest.approx(0.73)
+    assert signal.fingerprint["credit_spread_raw_fill_price"] == pytest.approx(-0.73)
+
+
+@pytest.mark.asyncio
 async def test_execute_option_entry_records_partial_fill_on_market_timeout(monkeypatch):
     import execution.order_manager as om_mod
 
@@ -1089,3 +1202,242 @@ async def test_execute_option_exit_non_urgent_skips_when_quote_is_stale(monkeypa
     assert placements == []
     assert "no fresh option quote" in result.reason
     assert finalizations[-1]["payload_extra"]["final_execution_path"] == "quote_refresh_failed"
+
+
+@pytest.mark.asyncio
+async def test_execute_option_exit_profit_harvest_allows_stale_live_quote(monkeypatch):
+    import execution.order_manager as om_mod
+
+    om = OrderManager()
+    broker = AlpacaBroker()
+    placements: list[dict[str, object]] = []
+    finalizations: list[dict[str, object]] = []
+    stale_snapshot = _make_option_snapshot(bid=6.40, ask=6.60)
+    stale_snapshot.timestamp = datetime.now(UTC) - timedelta(seconds=20)
+
+    async def fake_get_option_chain(ticker):
+        return [stale_snapshot]
+
+    async def fake_place_option_order(**kwargs):
+        placements.append(dict(kwargs))
+        return SimpleNamespace(order_id="profit-stale-1")
+
+    async def fake_wait_for_fill(order_id, timeout_sec):
+        return True, 6.40
+
+    async def fake_publish(*args, **kwargs):
+        return None
+
+    async def fake_create_exit_attempt(**kwargs):
+        return 46
+
+    async def fake_finalize_exit_attempt(*args, **kwargs):
+        finalizations.append(kwargs)
+        return None
+
+    async def fake_record_fill(**kwargs):
+        return None
+
+    monkeypatch.setattr(broker, "get_option_chain", fake_get_option_chain)
+    monkeypatch.setattr(broker, "place_option_order", fake_place_option_order)
+    monkeypatch.setattr(om_mod, "execution_broker", broker)
+    monkeypatch.setattr(om_mod, "alpaca_conn", SimpleNamespace(wait_for_fill=fake_wait_for_fill))
+    monkeypatch.setattr(om_mod.event_bus, "publish", fake_publish)
+    monkeypatch.setattr(om_mod.fill_tracker, "record_fill", fake_record_fill)
+    monkeypatch.setattr(om, "_record_partial_exit", AsyncMock(return_value=True))
+    monkeypatch.setattr(om, "_create_exit_attempt", fake_create_exit_attempt)
+    monkeypatch.setattr(om, "_finalize_exit_attempt", fake_finalize_exit_attempt)
+    monkeypatch.setattr(om_mod.db, "fetchrow", AsyncMock(return_value=_make_open_trade_row()))
+
+    with _temporary_option_exit_settings(stale_quote_max_age_sec=1.0):
+        result = await om.execute_option_exit(
+            22,
+            contracts=2,
+            reason="profit_trim_1",
+            is_partial=True,
+        )
+
+    assert result.success is True
+    assert placements[0]["order_type"] == "limit"
+    assert placements[0]["limit_price"] == 6.40
+    assert result.action_taken == "marketable_limit"
+    assert finalizations[-1]["payload_extra"]["quote_freshness"] == "stale"
+    assert finalizations[-1]["payload_extra"]["exit_mode"] == "profit_harvest_exit"
+
+
+@pytest.mark.asyncio
+async def test_execute_credit_spread_exit_accepts_string_fingerprint(monkeypatch):
+    import execution.order_manager as om_mod
+
+    om = OrderManager()
+    broker = AlpacaBroker()
+    placements: list[dict[str, object]] = []
+    db_updates: list[tuple[object, ...]] = []
+
+    async def fake_place_multi_leg_option_order(**kwargs):
+        placements.append(dict(kwargs))
+        return SimpleNamespace(order_id="mleg-exit-1", filled_avg_price=3.15)
+
+    async def fake_wait_for_fill(order_id, timeout_sec):
+        assert timeout_sec == 30
+        assert order_id == "mleg-exit-1"
+        return True, 3.15
+
+    async def fake_db_execute(*args):
+        db_updates.append(args)
+        return "UPDATE 1"
+
+    trade_row = {
+        "instrument_id": 1,
+        "ticker": "NKTR",
+        "option_type": "put",
+        "strike": 105.0,
+        "expiry": date(2026, 5, 15),
+        "entry_price": 0.40,
+        "contracts": 8,
+        "fingerprint": json.dumps(
+            {
+                "is_credit_spread": True,
+                "credit_spread_right": "P",
+                "credit_spread_short_strike": 105.0,
+                "credit_spread_long_strike": 100.0,
+            }
+        ),
+    }
+
+    broker_positions = [
+        BrokerPosition(
+            symbol="NKTR260515P00105000",
+            qty=-8,
+            avg_entry_price=0.40,
+            market_value=-8400.0,
+            unrealized_pl=-8080.0,
+            unrealized_plpc=-25.25,
+            asset_class="option",
+        ),
+        BrokerPosition(
+            symbol="NKTR260515P00100000",
+            qty=8,
+            avg_entry_price=5.3,
+            market_value=4720.0,
+            unrealized_pl=480.0,
+            unrealized_plpc=0.11321,
+            asset_class="option",
+        ),
+    ]
+
+    monkeypatch.setattr(broker, "get_positions", AsyncMock(return_value=broker_positions))
+    monkeypatch.setattr(broker, "place_multi_leg_option_order", fake_place_multi_leg_option_order)
+    monkeypatch.setattr(om_mod, "execution_broker", broker)
+    monkeypatch.setattr(om_mod, "alpaca_conn", SimpleNamespace(wait_for_fill=fake_wait_for_fill))
+    monkeypatch.setattr(om_mod.db, "fetchrow", AsyncMock(return_value=trade_row))
+    monkeypatch.setattr(om_mod.db, "execute", fake_db_execute)
+
+    result = await om.execute_credit_spread_exit(
+        trade_id=42,
+        contracts=8,
+        reason="credit_spread_stop_loss",
+    )
+
+    assert result.success is True
+    assert result.action_taken == "credit_spread_exit"
+    assert placements[0]["underlying"] == "NKTR"
+    assert placements[0]["legs"][0]["strike"] == 105.0
+    assert placements[0]["legs"][0]["position_intent"] == "buy_to_close"
+    assert placements[0]["legs"][1]["strike"] == 100.0
+    assert placements[0]["legs"][1]["position_intent"] == "sell_to_close"
+    assert result.fill_price == pytest.approx(3.15)
+    assert db_updates
+    assert db_updates[0][1] == pytest.approx(3.15)
+    assert db_updates[0][2] == pytest.approx(-2200.0)
+    assert db_updates[0][3] == "credit_spread_stop_loss"
+    assert db_updates[0][4] == 42
+
+
+@pytest.mark.asyncio
+async def test_execute_credit_spread_exit_recovers_when_only_long_leg_remains(monkeypatch):
+    import execution.order_manager as om_mod
+
+    om = OrderManager()
+    broker = AlpacaBroker()
+    single_leg_orders: list[dict[str, object]] = []
+    db_updates: list[tuple[object, ...]] = []
+
+    async def fake_place_option_order(**kwargs):
+        single_leg_orders.append(dict(kwargs))
+        return SimpleNamespace(order_id="recover-1", filled_avg_price=0.25)
+
+    async def fake_wait_for_fill(order_id, timeout_sec):
+        assert order_id == "recover-1"
+        assert timeout_sec == 30
+        return True, 0.25
+
+    async def fake_db_execute(*args):
+        db_updates.append(args)
+        return "UPDATE 1"
+
+    async def fake_recent_orders(limit=200):
+        assert limit == 200
+        return [
+            {
+                "symbol": "NKTR260515P00105000",
+                "position_intent": "buy_to_close",
+                "status": "filled",
+                "filled_avg_price": "10.5",
+            }
+        ]
+
+    trade_row = {
+        "instrument_id": 1,
+        "ticker": "NKTR",
+        "option_type": "put",
+        "strike": 105.0,
+        "expiry": date(2026, 5, 15),
+        "entry_price": 0.40,
+        "contracts": 8,
+        "fingerprint": json.dumps(
+            {
+                "is_credit_spread": True,
+                "credit_spread_right": "P",
+                "credit_spread_short_strike": 105.0,
+                "credit_spread_long_strike": 100.0,
+            }
+        ),
+    }
+
+    broker_positions = [
+        BrokerPosition(
+            symbol="NKTR260515P00100000",
+            qty=8,
+            avg_entry_price=5.3,
+            market_value=4720.0,
+            unrealized_pl=480.0,
+            unrealized_plpc=0.11321,
+            asset_class="option",
+        )
+    ]
+
+    monkeypatch.setattr(broker, "get_positions", AsyncMock(return_value=broker_positions))
+    monkeypatch.setattr(broker, "place_option_order", fake_place_option_order)
+    monkeypatch.setattr(om_mod, "execution_broker", broker)
+    monkeypatch.setattr(om_mod, "alpaca_conn", SimpleNamespace(wait_for_fill=fake_wait_for_fill))
+    monkeypatch.setattr(om_mod.db, "fetchrow", AsyncMock(return_value=trade_row))
+    monkeypatch.setattr(om_mod.db, "execute", fake_db_execute)
+    monkeypatch.setattr(om, "_recent_alpaca_orders", fake_recent_orders)
+
+    result = await om.execute_credit_spread_exit(
+        trade_id=42,
+        contracts=8,
+        reason="credit_spread_stop_loss",
+    )
+
+    assert result.success is True
+    assert result.action_taken == "credit_spread_exit_recovery"
+    assert single_leg_orders[0]["symbol"] == "NKTR"
+    assert single_leg_orders[0]["strike"] == 100.0
+    assert single_leg_orders[0]["side"] == "sell"
+    assert single_leg_orders[0]["position_intent"] == "sell_to_close"
+    assert result.fill_price == pytest.approx(10.25)
+    assert db_updates
+    assert db_updates[0][1] == pytest.approx(10.25)
+    assert db_updates[0][2] == pytest.approx(-7880.0)

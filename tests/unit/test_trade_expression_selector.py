@@ -94,7 +94,7 @@ def test_selector_can_choose_credit_spread_for_late_stable():
     sig = _signal(
         fingerprint={
             "setup_type": "continuation",
-            "bars_since_event": 12,
+            "bars_since_event": 3,
             "entry_intraday_chg": 0.002,
             "entry_volume_ratio": 1.0,
         }
@@ -103,6 +103,83 @@ def test_selector_can_choose_credit_spread_for_late_stable():
         decision = resolve_trade_expression(sig)
     assert decision.state == SetupState.LATE_STABLE
     assert decision.expression == TradeExpression.BULL_PUT_SPREAD
+
+
+def test_selector_can_choose_credit_spread_for_chop_early_breakout():
+    sig = _signal(
+        fingerprint={
+            "setup_type": "impulse",
+            "bars_since_event": 0,
+            "entry_intraday_chg": 0.0015,
+            "entry_volume_ratio": 12.0,
+            "intraday_session_regime": "chop",
+        }
+    )
+    with _temporary_trade_expression_settings(enable_credit_spreads=True):
+        decision = resolve_trade_expression(sig)
+    assert decision.state == SetupState.EARLY_BREAKOUT
+    assert decision.expression == TradeExpression.BULL_PUT_SPREAD
+
+
+def test_selector_keeps_directional_early_breakout_outside_chop_credit_case():
+    sig = _signal(
+        fingerprint={
+            "setup_type": "impulse",
+            "bars_since_event": 0,
+            "entry_intraday_chg": 0.008,
+            "entry_volume_ratio": 12.0,
+            "intraday_session_regime": "trend",
+        }
+    )
+    with _temporary_trade_expression_settings(enable_credit_spreads=True):
+        decision = resolve_trade_expression(sig)
+    assert decision.state == SetupState.EARLY_BREAKOUT
+    assert decision.expression == TradeExpression.LONG_CALL
+
+
+def test_classifier_treats_gap_extension_as_extended_not_fresh_breakout():
+    sig = _signal(
+        fingerprint={
+            "setup_type": "impulse",
+            "entry_lane": "gap_extension",
+            "bars_since_event": 0,
+            "entry_intraday_chg": 0.02,
+            "entry_volume_ratio": 12.0,
+        }
+    )
+    result = classify_setup_state(sig)
+    assert result.state == SetupState.EXTENDED_CONTINUATION
+    assert "gap_extension" in result.reason_codes
+
+
+def test_selector_does_not_choose_credit_spread_for_gap_extension_in_chop():
+    sig = _signal(
+        fingerprint={
+            "setup_type": "impulse",
+            "entry_lane": "gap_extension",
+            "bars_since_event": 0,
+            "entry_intraday_chg": 0.0015,
+            "entry_volume_ratio": 12.0,
+            "intraday_session_regime": "chop",
+        }
+    )
+    with _temporary_trade_expression_settings(enable_credit_spreads=True):
+        decision = resolve_trade_expression(sig)
+    assert decision.state == SetupState.EXTENDED_CONTINUATION
+    assert decision.expression == TradeExpression.LONG_CALL
+
+
+def test_classifier_keeps_mid_window_continuations_when_not_stable():
+    sig = _signal(
+        fingerprint={
+            "setup_type": "continuation",
+            "bars_since_event": 3,
+            "entry_intraday_chg": 0.025,
+            "entry_volume_ratio": 1.0,
+        }
+    )
+    result = classify_setup_state(sig)
+    assert result.state == SetupState.CONFIRMED_CONTINUATION
 
 
 def test_annotate_signal_writes_deferred_candidate_for_spread_expression():

@@ -56,7 +56,9 @@ risk:
   portfolio_beta_cap: 5.0
   max_premium_at_risk_pct: 0.15
   max_abs_portfolio_net_delta_shares: 1000
+  max_abs_portfolio_net_delta_pct_equity: 0.01
   max_abs_ticker_net_delta_shares: 500
+  max_abs_ticker_net_delta_pct_equity: 0.005
   max_gross_premium_pct_equity: 0.15
   max_ticker_gross_premium_pct_equity: 0.06
   max_single_expiry_premium_pct_equity: 0.10
@@ -109,6 +111,10 @@ trade_expression:
   enable_credit_spreads: false
   enable_iron_condors: false
   allow_legacy_directional_fallback: true
+  credit_spread_min_credit_pct_of_width: 0.30
+  credit_spread_max_stock_intraday_move_pct: 0.05
+  credit_spread_max_iv_hv_ratio: 2.0
+  credit_spread_min_days_from_earnings: 14
 
 # ---- Signals ----
 signals:
@@ -404,6 +410,11 @@ data:
 freshness_gate:
   max_bars_stock: 4                         # stocks: require event within last 4 completed bars
   max_bars_index_etf: 2                     # broad index ETFs: stricter 2-bar freshness
+  # chg-001 (2026-04-19): lowered from 0.010 (+1.0%) to -0.005 (-0.5%).
+  # Allows entry when live price is within 0.5% BELOW the 20-day high (live breakout in progress).
+  # Wire-up required: scan_cycle.py ~L3319 (CALL) and ~L3075 (PUT) must read this field
+  # instead of the hardcoded 1.0% threshold. See config/config_changelog.json chg-001.
+  late_breakout_live_break_min: -0.005
   high_vol_chop_extra_bars_stock: 2         # in HIGH_VOL + chop, let stocks prove freshness over 6 bars instead of 4
   high_vol_chop_extra_bars_index_etf: 1     # in HIGH_VOL + chop, let index ETFs use 3 bars instead of 2
   live_volume_source: "alpaca"             # use Alpaca by default; override when a broader live volume source is desired

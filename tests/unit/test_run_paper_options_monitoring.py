@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from datetime import UTC, date, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -1217,3 +1218,141 @@ async def test_options_monitor_uses_dte_aware_decay_stop_loss():
         rp.settings.trade_mode = original_trade_mode
 
     mock_exit.assert_awaited_once_with(51, 2, "stop_loss", is_partial=False)
+
+
+@pytest.mark.asyncio
+async def test_credit_spread_monitor_exits_on_thesis_failure_using_close_cost_mark():
+    import scripts.run_paper as rp
+    from data.brokers.base import BrokerSnapshot, OptionContract, OptionSnapshot
+
+    original_trade_mode = rp.settings.trade_mode
+    rp.settings.trade_mode = "options"
+    _reset_monitor_state(rp)
+    try:
+        runtime_report = SimpleNamespace(
+            items=[],
+            repair_actions_count=0,
+            summary=lambda: {
+                "matched_count": 0,
+                "broker_only_count": 0,
+                "db_only_count": 0,
+                "qty_mismatch_count": 0,
+                "repair_actions_count": 0,
+                "unsupported_count": 0,
+            },
+        )
+        open_trade = {
+            "trade_id": 42,
+            "ticker": "NKTR",
+            "direction": "short",
+            "contracts": 2,
+            "entry_price": 0.4,
+            "option_type": "put",
+            "strike": 105.0,
+            "expiry": date.today() + timedelta(days=25),
+            "entry_time": datetime.now(UTC) - timedelta(hours=1),
+            "dte": 25,
+            "is_reversal_trade": False,
+            "exited_contracts": 0,
+            "original_contracts": 2,
+            "fingerprint": json.dumps(
+                {
+                    "is_credit_spread": True,
+                    "expression_type": "bull_put_spread",
+                    "credit_spread_right": "P",
+                    "credit_spread_short_strike": 105.0,
+                    "credit_spread_long_strike": 100.0,
+                    "credit_spread_net_credit": 0.4,
+                    "entry_lane": "fresh_breakout",
+                    "setup_type": "impulse",
+                    "prior_level": 100.0,
+                    "first_bar_exception_used": True,
+                }
+            ),
+        }
+        weak_breakout_bars = [
+            SimpleNamespace(close=99.0, timestamp=datetime.now(UTC) - timedelta(minutes=30)),
+            SimpleNamespace(close=98.5, timestamp=datetime.now(UTC) - timedelta(minutes=15)),
+        ]
+
+        with (
+            patch.object(rp, "_ensure_db_ready", AsyncMock(return_value=True)),
+            patch.object(rp.execution_broker, "get_positions", AsyncMock(return_value=[])),
+            patch.object(
+                rp.startup_reconciliation_service,
+                "reconcile_runtime_positions",
+                AsyncMock(return_value=runtime_report),
+            ),
+            patch.object(rp.db, "fetch", AsyncMock(return_value=[open_trade])),
+            patch.object(
+                rp.execution_broker,
+                "get_snapshots",
+                AsyncMock(
+                    return_value={
+                        "NKTR": BrokerSnapshot(
+                            symbol="NKTR",
+                            last=98.0,
+                            bid=97.9,
+                            ask=98.1,
+                            volume=800_000,
+                            spread=0.2,
+                            source="alpaca",
+                        )
+                    }
+                ),
+            ),
+            patch.object(
+                rp.execution_broker,
+                "get_option_chain",
+                AsyncMock(
+                    return_value=[
+                        OptionSnapshot(
+                            contract=OptionContract(
+                                underlying="NKTR",
+                                contract_id="NKTR260515P00105000",
+                                expiry=open_trade["expiry"],
+                                strike=105.0,
+                                right="P",
+                            ),
+                            bid=7.6,
+                            ask=8.1,
+                            volume=500,
+                            open_interest=1000,
+                            delta=-0.6,
+                        ),
+                        OptionSnapshot(
+                            contract=OptionContract(
+                                underlying="NKTR",
+                                contract_id="NKTR260515P00100000",
+                                expiry=open_trade["expiry"],
+                                strike=100.0,
+                                right="P",
+                            ),
+                            bid=4.7,
+                            ask=5.0,
+                            volume=500,
+                            open_interest=1000,
+                            delta=-0.4,
+                        ),
+                    ]
+                ),
+            ),
+            patch.object(
+                rp.execution_broker, "get_bars", AsyncMock(return_value=weak_breakout_bars)
+            ),
+            patch.object(
+                rp.order_manager,
+                "execute_credit_spread_exit",
+                AsyncMock(return_value=SimpleNamespace(success=True)),
+            ) as mock_exit,
+        ):
+            await rp._monitor_open_positions()
+    finally:
+        _reset_monitor_state(rp)
+        rp.settings.trade_mode = original_trade_mode
+
+    mock_exit.assert_awaited_once_with(
+        trade_id=42,
+        contracts=2,
+        reason="thesis_failed_breakout",
+    )

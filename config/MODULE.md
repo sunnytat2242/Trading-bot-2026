@@ -19,6 +19,23 @@ Loads configuration either from:
 
 Environment variable references `${VAR}` are resolved from `secrets.env` or OS environment variables. Exposes a singleton `settings` object with typed attribute access.
 
+### `config_changelog.json` — Parameter Change Log
+
+Append-only record of every threshold change made to `settings.base.yaml`.
+Each entry contains: `id`, `applied_date`, `section.field`, `old_value`, `new_value`,
+`hypothesis`, `success_criteria`, `rollback_triggers`, and `baseline_metrics`.
+
+This file is exported inside `gates_config.json` by `export_to_review_agent.py` so the
+review agent can split `daily_summaries.json` into before/after windows and generate
+`reports/comparisons/<id>.md` automatically after each trading day.
+
+**Process for making a parameter change:**
+1. Add an entry to `config_changelog.json` (status: `"active"`)
+2. Make the corresponding change in `settings.base.yaml` with a `# chg-XXX` comment
+3. If the parameter is new (not yet in the Pydantic model), add a code wire-up note in the changelog entry
+4. Run `export_to_review_agent.py` — the changelog propagates to `gates_config.json`
+5. After 20 trading days run `python -m strategy_lab.jobs comparison` in review_agent to evaluate
+
 **Key Functions:**
 - `_load_secrets()` — Parses `secrets.env` (key=value pairs, # comments, quotes stripped)
 - `_resolve_env_vars(obj, secrets)` — Recursively resolves `${VAR}` patterns in config values (checks secrets.env first, then OS env)

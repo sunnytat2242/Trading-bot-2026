@@ -31,7 +31,9 @@ class ExitRules:
     #   (net_credit - current_spread_mark) / net_credit
     # positive = profit, negative = loss.
     credit_spread_profit_pct: float = 0.50  # exit when 50% of max credit captured
-    credit_spread_loss_pct: float = 2.00  # exit when loss = 2× net credit received
+    credit_spread_adverse_cost_multiple: float = 2.0  # exit when close cost reaches 2x credit
+    credit_spread_loss_pct: float = 1.25  # exit when loss = 1.25× net credit received
+    credit_spread_short_strike_breach_buffer_pct: float = 0.0
 
 
 class ExitStrategy:
@@ -50,8 +52,44 @@ class ExitStrategy:
 
     def _decide_credit_spread(self, position: MonitoredPosition) -> ExitDecision:
         pnl = position.unrealized_pnl_pct
+        breach_buffer = max(self._rules.credit_spread_short_strike_breach_buffer_pct, 0.0)
+        short_strike = float(position.strike or 0.0)
+        underlying = float(position.underlying_price or 0.0)
+        current_close_cost = float(position.current_price or 0.0)
+        net_credit = max(float(position.net_credit_received or 0.0), 0.0)
+
+        # Once the underlying crosses the short strike, the defined-risk spread
+        # is no longer behaving like a buffered premium-selling trade. Exit early
+        # rather than waiting for a large multiple-of-credit loss.
+        if short_strike > 0 and underlying > 0:
+            if position.option_type.name == "PUT":
+                breach_level = short_strike * (1.0 + breach_buffer)
+                if underlying <= breach_level:
+                    return ExitDecision(
+                        action="exit",
+                        reason="credit_spread_short_strike_breached",
+                        confidence=0.97,
+                    )
+            elif position.option_type.name == "CALL":
+                breach_level = short_strike * (1.0 - breach_buffer)
+                if underlying >= breach_level:
+                    return ExitDecision(
+                        action="exit",
+                        reason="credit_spread_short_strike_breached",
+                        confidence=0.97,
+                    )
+
         if pnl >= self._rules.credit_spread_profit_pct:
             return ExitDecision(action="exit", reason="credit_spread_take_profit", confidence=0.95)
+        if (
+            net_credit > 0
+            and current_close_cost >= net_credit * self._rules.credit_spread_adverse_cost_multiple
+        ):
+            return ExitDecision(
+                action="exit",
+                reason="credit_spread_adverse_expansion",
+                confidence=0.95,
+            )
         if pnl <= -self._rules.credit_spread_loss_pct:
             return ExitDecision(action="exit", reason="credit_spread_stop_loss", confidence=0.95)
         if position.dte <= self._rules.min_dte_exit:
@@ -70,9 +108,6 @@ class ExitStrategy:
         return ExitDecision(action="hold", reason="within_exit_bounds", confidence=0.80)
 
     def decide(self, position: MonitoredPosition) -> ExitDecision:
-        if position.is_credit_spread:
-            return self._decide_credit_spread(position)
-
         if position.thesis_failure_reason:
             return ExitDecision(
                 action="exit",
@@ -82,6 +117,9 @@ class ExitStrategy:
 
         if position.trend_reversal:
             return ExitDecision(action="exit", reason="trend_reversal", confidence=0.97)
+
+        if position.is_credit_spread:
+            return self._decide_credit_spread(position)
 
         if position.is_reversal_trade:
             tp = self._rules.reversal_take_profit_pct

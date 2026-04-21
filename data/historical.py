@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 
 from config.settings import settings
@@ -26,6 +27,21 @@ from data.normalizer import normalizer
 from db.connection import db
 
 logger = logging.getLogger(__name__)
+
+
+@contextmanager
+def _suppress_yfinance_error_noise():
+    """Temporarily silence yfinance's noisy internal logger during warmup fetches."""
+    yf_logger = logging.getLogger("yfinance")
+    original_level = yf_logger.level
+    original_disabled = yf_logger.disabled
+    try:
+        yf_logger.disabled = True
+        yf_logger.setLevel(logging.CRITICAL)
+        yield
+    finally:
+        yf_logger.disabled = original_disabled
+        yf_logger.setLevel(original_level)
 
 
 def _coerce_yfinance_row_float(row_data, column: str) -> float | None:
@@ -126,10 +142,11 @@ class HistoricalBackfill:
 
         # yfinance fetch (blocking — run in executor)
         loop = asyncio.get_event_loop()
-        df = await loop.run_in_executor(
-            None,
-            lambda: yf.download(ticker, start=start, end=end, progress=False),
-        )
+        with _suppress_yfinance_error_noise():
+            df = await loop.run_in_executor(
+                None,
+                lambda: yf.download(ticker, start=start, end=end, progress=False),
+            )
 
         if df.empty:
             return []

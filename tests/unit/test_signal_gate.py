@@ -430,8 +430,10 @@ class TestOptionPortfolioRiskIntegration:
 
         original_positions = list(portfolio_risk.open_positions)
         original_cap = settings.risk.max_abs_portfolio_net_delta_shares
+        original_cap_pct = settings.risk.max_abs_portfolio_net_delta_pct_equity
         try:
-            settings.risk.max_abs_portfolio_net_delta_shares = 500.0
+            settings.risk.max_abs_portfolio_net_delta_shares = 10_000.0
+            settings.risk.max_abs_portfolio_net_delta_pct_equity = 0.005
             portfolio_risk.update_positions(
                 [
                     OpenPosition(
@@ -484,6 +486,7 @@ class TestOptionPortfolioRiskIntegration:
             )
         finally:
             settings.risk.max_abs_portfolio_net_delta_shares = original_cap
+            settings.risk.max_abs_portfolio_net_delta_pct_equity = original_cap_pct
             portfolio_risk.update_positions(original_positions)
 
         assert not result.passed

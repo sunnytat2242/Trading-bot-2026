@@ -458,6 +458,27 @@ class BrokerBase(abc.ABC):
             f"place_option_order() is not supported by {self.__class__.__name__}"
         )
 
+    async def place_multi_leg_option_order(
+        self,
+        *,
+        underlying: str,
+        legs: list[dict],
+        qty: int = 1,
+        net_limit_price: float | None = None,
+    ) -> BrokerOrder:
+        """
+        Place a multi-leg options order as a single atomic order.
+
+        Each leg dict: {right, expiry, strike, side, position_intent}
+        qty: number of spreads/condors (applies to all legs equally)
+        net_limit_price: net credit (positive) or debit (negative) per spread
+
+        Raises BrokerCapabilityError if not supported.
+        """
+        raise BrokerCapabilityError(
+            f"place_multi_leg_option_order() is not supported by {self.__class__.__name__}"
+        )
+
     # ── P&L ───────────────────────────────────────────────────────────────────
 
     @abc.abstractmethod

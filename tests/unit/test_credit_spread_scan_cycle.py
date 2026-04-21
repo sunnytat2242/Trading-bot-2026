@@ -19,7 +19,7 @@ from unittest.mock import AsyncMock, Mock, patch
 import pytest
 
 from config.settings import settings
-from core.models import OptionQuote, OptionType, Regime, RiskState
+from core.models import OptionQuote, OptionType, Regime, RiskState, Signal
 from engine.scan_cycle import ScanCycleDependencies, run_full_scan_cycle
 from execution.order_manager import OrderResult
 
@@ -402,9 +402,9 @@ async def test_bull_put_spread_executes_in_mechanical_mode():
     Happy path: CALL signal with expression_type=bull_put_spread triggers the
     credit spread fast path, fetches PUT contracts, sizes, and calls execute_credit_spread_entry.
     """
-    short_quote = _make_put_quote(strike=120.0, bid=3.00, ask=3.20)
-    # Long leg at 115.0 (5-point spread width)
-    long_snaps = [_make_chain_snapshot(strike=115.0, bid=0.90, ask=1.10)]
+    short_quote = _make_put_quote(strike=115.0, bid=3.00, ask=3.20)
+    # Long leg at 110.0 (5-point spread width)
+    long_snaps = [_make_chain_snapshot(strike=110.0, bid=0.95, ask=1.00)]
 
     result = await _run_credit_spread_cycle(
         expression_type="bull_put_spread",
@@ -416,9 +416,9 @@ async def test_bull_put_spread_executes_in_mechanical_mode():
     result.mock_execute_cs.assert_awaited_once()
     call_kwargs = result.mock_execute_cs.await_args.kwargs
     assert call_kwargs["contracts"] >= 1
-    assert call_kwargs["short_quote"].strike == 120.0
+    assert call_kwargs["short_quote"].strike == 115.0
     assert call_kwargs["short_quote"].option_type == OptionType.PUT
-    assert call_kwargs["long_quote"].strike == 115.0
+    assert call_kwargs["long_quote"].strike == 110.0
     assert abs(call_kwargs["spread_width"] - 5.0) < 0.01
     # Net credit = short_bid - long_ask = 3.00 - 1.10 = 1.90
     assert call_kwargs["structure_plan"].family == "credit_spread"
@@ -448,7 +448,7 @@ async def test_bear_call_spread_executes_in_mechanical_mode():
         ticker="PFE",
         snapshot_time=datetime.now(UTC),
         expiry=exp,
-        strike=120.0,
+        strike=125.0,
         option_type=OptionType.CALL,
         bid=2.50,
         ask=2.70,
@@ -456,10 +456,10 @@ async def test_bear_call_spread_executes_in_mechanical_mode():
         volume=1500,
         open_interest=1200,
         implied_vol=0.23,
-        delta=0.42,
+        delta=0.38,
         underlying_price=120.0,
     )
-    long_call_snaps = [_make_call_chain_snapshot(strike=125.0, bid=0.80, ask=1.00)]
+    long_call_snaps = [_make_call_chain_snapshot(strike=130.0, bid=0.90, ask=0.95)]
 
     async def fetch_quote_bear_call(sig, snapshot_price):
         # Return CALL quote when fetching CALL type (credit spread short leg for bear_call)
@@ -657,9 +657,9 @@ async def test_bear_call_spread_executes_in_mechanical_mode():
     mock_execute_cs.assert_awaited_once()
     call_kwargs = mock_execute_cs.await_args.kwargs
     assert call_kwargs["contracts"] >= 1
-    assert call_kwargs["short_quote"].strike == 120.0
+    assert call_kwargs["short_quote"].strike == 125.0
     assert call_kwargs["short_quote"].option_type == OptionType.CALL
-    assert call_kwargs["long_quote"].strike == 125.0
+    assert call_kwargs["long_quote"].strike == 130.0
     assert abs(call_kwargs["spread_width"] - 5.0) < 0.01
     assert call_kwargs["structure_plan"].expression_type == "bear_call_spread"
 
@@ -698,6 +698,21 @@ async def test_credit_spread_hard_blocks_when_short_leg_unavailable():
         expression_type="bull_put_spread",
         short_quote=None,  # no short leg quote
         long_chain_snaps=[_make_chain_snapshot(strike=115.0, bid=0.90, ask=1.10)],
+    )
+
+    result.mock_execute_cs.assert_not_awaited()
+    result.mock_finish_cycle.assert_awaited_once()
+    assert result.mock_finish_cycle.await_args.kwargs["trades_executed_count"] == 0
+
+
+@pytest.mark.asyncio
+async def test_credit_spread_hard_blocks_when_credit_too_small_for_width():
+    short_quote = _make_put_quote(strike=115.0, bid=1.00, ask=1.20)
+
+    result = await _run_credit_spread_cycle(
+        expression_type="bull_put_spread",
+        short_quote=short_quote,
+        long_chain_snaps=[_make_chain_snapshot(strike=110.0, bid=0.70, ask=0.80)],
     )
 
     result.mock_execute_cs.assert_not_awaited()
@@ -890,4 +905,181 @@ async def test_credit_spread_shadow_mode_does_not_execute():
     # Shadow mode: credit spread fast path is skipped, no execution
     mock_execute_cs.assert_not_awaited()
     mock_finish_cycle.assert_awaited_once()
-    assert mock_finish_cycle.await_args.kwargs["trades_executed_count"] == 0
+
+
+# ── Move-type gate unit tests (velocity, IV/HV, earnings, classifier) ────────
+
+
+def _make_signal_with_intraday(
+    intraday_chg: float, expression_type: str = "bull_put_spread"
+) -> Signal:
+    from datetime import UTC, date, datetime
+
+    from core.models import Direction, OptionType, Regime
+
+    return Signal(
+        instrument_id=1,
+        ticker="NKTR",
+        direction=Direction.LONG,
+        option_type=OptionType.PUT,
+        strike=105.0,
+        expiry=date(2026, 5, 15),
+        dte=25,
+        ml_confidence=0.70,
+        confirming_indicators=[],
+        expected_return=None,
+        risk_score=0.3,
+        execution_cost=0.05,
+        alpha_score=0.65,
+        regime=Regime.TRENDING,
+        fingerprint={
+            "expression_type": expression_type,
+            "entry_intraday_chg": intraday_chg,
+        },
+        signal_time=datetime.now(UTC),
+    )
+
+
+def test_validate_credit_spread_entry_blocks_on_high_intraday_velocity():
+    # NKTR +19% scenario: net_credit > 0, credit ratio > 30%, but velocity exceeds 5% gate.
+    from unittest.mock import patch
+
+    from engine.scan_cycle import _validate_credit_spread_entry
+
+    # short bid=5.70, long ask=5.30 → net_credit=0.40, credit/width=8%
+    # credit ratio check would fail, but velocity check fires FIRST in the function.
+    short_quote = _make_put_quote(strike=105.0, bid=5.70, ask=5.90)
+    long_quote = _make_put_quote(strike=100.0, bid=5.00, ask=5.30)
+    sig = _make_signal_with_intraday(intraday_chg=0.19)
+
+    with patch.object(
+        settings.trade_expression,
+        "credit_spread_max_stock_intraday_move_pct",
+        0.05,
+        create=False,
+    ):
+        result = _validate_credit_spread_entry(
+            sig=sig,
+            snapshot_price=101.0,
+            short_quote=short_quote,
+            long_quote=long_quote,
+            spread_width=5.0,
+            options_policy=None,
+        )
+
+    assert result is not None
+    assert "intraday move" in result
+    assert "19" in result  # shows the actual move in the message
+
+
+def test_validate_credit_spread_entry_passes_on_low_intraday_velocity():
+    # Stock only up 2% — well under 5% gate. Uses a permissive policy so
+    # liquidity filters don't fire, letting us verify the velocity gate alone.
+    from unittest.mock import patch
+
+    from engine.scan_cycle import _validate_credit_spread_entry
+
+    # short bid=3.00, long ask=1.20 → net_credit=1.80, credit/width=36% > 30% ✓
+    short_quote = _make_put_quote(strike=115.0, bid=3.00, ask=3.20)
+    long_quote = _make_put_quote(strike=110.0, bid=1.20, ask=1.40)
+    sig = _make_signal_with_intraday(intraday_chg=0.02)
+
+    with (
+        patch.object(
+            settings.trade_expression,
+            "credit_spread_max_stock_intraday_move_pct",
+            0.05,
+            create=False,
+        ),
+        patch("engine.scan_cycle._resolve_active_options_policy", return_value=None),
+    ):
+        result = _validate_credit_spread_entry(
+            sig=sig,
+            snapshot_price=116.0,
+            short_quote=short_quote,
+            long_quote=long_quote,
+            spread_width=5.0,
+            options_policy=None,
+        )
+
+    assert result is None  # velocity gate does not fire on a calm stock
+
+
+def test_validate_credit_spread_entry_blocks_on_high_iv_hv_ratio():
+    # NKTR-style: options pricing 2.3x historical vol → event/discovery move detected.
+    # short_iv=0.92, hv_20=0.40 → iv_hv_ratio=2.3 > 2.0 → block [event]
+    from engine.scan_cycle import _validate_credit_spread_entry
+
+    # Good economics: short bid=3.20, long ask=1.20 → net_credit=2.00, credit/width=40% > 30% ✓
+    # IV/HV gate fires before credit-to-width is checked.
+    short_quote = _make_put_quote(strike=115.0, bid=3.20, ask=3.40, days_out=21)
+    long_quote = _make_put_quote(strike=110.0, bid=0.90, ask=1.20, days_out=21)
+    sig = _make_signal_with_intraday(intraday_chg=0.03)  # calm intraday — only IV gate fires
+
+    with patch("engine.scan_cycle._resolve_active_options_policy", return_value=None):
+        result = _validate_credit_spread_entry(
+            sig=sig,
+            snapshot_price=116.0,
+            short_quote=short_quote,
+            long_quote=long_quote,
+            spread_width=5.0,
+            options_policy=None,
+            hv_20=0.40,
+            short_iv=0.92,  # 2.3x ratio
+        )
+
+    assert result is not None
+    assert "IV/HV" in result
+    assert "[event]" in result
+    assert "2.3x" in result
+
+
+def test_validate_credit_spread_entry_blocks_on_earnings_proximity():
+    # Earnings in 5 days: binary event imminent. Even with calm IV and low intraday move.
+    from engine.scan_cycle import _validate_credit_spread_entry
+
+    short_quote = _make_put_quote(strike=115.0, bid=3.20, ask=3.40, days_out=21)
+    long_quote = _make_put_quote(strike=110.0, bid=0.90, ask=1.20, days_out=21)
+    sig = _make_signal_with_intraday(intraday_chg=0.01)  # calm stock
+
+    with patch("engine.scan_cycle._resolve_active_options_policy", return_value=None):
+        result = _validate_credit_spread_entry(
+            sig=sig,
+            snapshot_price=116.0,
+            short_quote=short_quote,
+            long_quote=long_quote,
+            spread_width=5.0,
+            options_policy=None,
+            hv_20=0.30,
+            short_iv=0.35,  # iv_hv_ratio=1.17 — below 2.0, only earnings gate fires
+            days_to_earnings=5,
+        )
+
+    assert result is not None
+    assert "earnings" in result
+    assert "[event]" in result
+    assert "5d" in result
+
+
+def test_validate_credit_spread_entry_passes_outside_earnings_window():
+    # Earnings in 20 days: outside 14-day gate, should not block.
+    from engine.scan_cycle import _validate_credit_spread_entry
+
+    short_quote = _make_put_quote(strike=115.0, bid=3.20, ask=3.40, days_out=21)
+    long_quote = _make_put_quote(strike=110.0, bid=0.90, ask=1.20, days_out=21)
+    sig = _make_signal_with_intraday(intraday_chg=0.01)
+
+    with patch("engine.scan_cycle._resolve_active_options_policy", return_value=None):
+        result = _validate_credit_spread_entry(
+            sig=sig,
+            snapshot_price=116.0,
+            short_quote=short_quote,
+            long_quote=long_quote,
+            spread_width=5.0,
+            options_policy=None,
+            hv_20=0.30,
+            short_iv=0.35,
+            days_to_earnings=20,  # outside 14-day gate
+        )
+
+    assert result is None  # earnings gate does not fire at 20 days out

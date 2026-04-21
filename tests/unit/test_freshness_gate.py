@@ -419,6 +419,33 @@ def test_same_bar_call_breakout_passes_with_extreme_break_and_low_relaxed_volume
     assert meta["call_first_bar_relaxed_exception_used"] is True
 
 
+def test_same_bar_call_gap_extension_is_not_labeled_fresh_breakout():
+    bars = _flat_bars(60, close=100.0)
+    bars[-1] = Bar(
+        instrument_id=0,
+        ticker="TEST",
+        timeframe=Timeframe.D1,
+        bar_time=datetime.now(UTC),
+        open=105.0,
+        high=106.0,
+        low=104.5,
+        close=105.2,
+        volume=4_000_000,
+    )
+    passed, reason, meta = _passes_freshness_gate(
+        "ROKU",
+        OptionType.CALL,
+        bars,
+        _snap(last=105.3, volume=4_000_000),
+    )
+    assert passed, reason
+    assert meta["bars_since_event"] == 0
+    assert meta["entry_lane"] == "gap_extension"
+    assert meta["gap_extension_classified"] is True
+    assert meta["open_gap_extension_pct"] >= settings.freshness_gate.call_gap_up_open_extension_min
+    assert "gap-up extension" in reason
+
+
 def test_same_bar_call_breakout_still_blocked_when_break_not_extreme_enough():
     bars = _flat_bars(60, close=100.0)
     bars[-1] = _make_bar(102.8, high=103.2)

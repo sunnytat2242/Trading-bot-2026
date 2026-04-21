@@ -701,6 +701,82 @@ class AlpacaBroker(BrokerBase):
         )
         return short_order, long_order
 
+    @staticmethod
+    def _build_occ_symbol(underlying: str, right: str, expiry: date, strike: float) -> str:
+        exp_str = expiry.strftime("%y%m%d")
+        strike_int = int(strike * 1000)
+        normalized_right = str(right or "").strip().upper()
+        if normalized_right == "CALL":
+            normalized_right = "C"
+        elif normalized_right == "PUT":
+            normalized_right = "P"
+        return f"{underlying}{exp_str}{normalized_right}{strike_int:08d}"
+
+    async def place_multi_leg_option_order(
+        self,
+        *,
+        underlying: str,
+        legs: list[dict],
+        qty: int = 1,
+        net_limit_price: float | None = None,
+    ) -> BrokerOrder:
+        """
+        Submit all legs as one atomic mleg order so Alpaca recognises the spread
+        and applies defined-risk margin instead of cash-secured collateral.
+
+        Each leg dict: {right, expiry (date), strike (float), side, position_intent}
+        net_limit_price: minimum net credit per spread (positive = receiving credit).
+        """
+        order_type = "limit" if net_limit_price is not None else "market"
+        payload: dict = {
+            "order_class": "mleg",
+            "qty": str(qty),
+            "type": order_type,
+            "time_in_force": "day",
+        }
+        if order_type == "limit" and net_limit_price is not None:
+            payload["limit_price"] = str(round(net_limit_price, 2))
+
+        payload["legs"] = [
+            {
+                "symbol": self._build_occ_symbol(
+                    underlying=underlying,
+                    right=leg["right"],
+                    expiry=leg["expiry"],
+                    strike=leg["strike"],
+                ),
+                "side": str(leg["side"]).lower(),
+                "ratio_qty": "1",
+                "position_intent": leg.get("position_intent", ""),
+            }
+            for leg in legs
+        ]
+
+        try:
+            client = await self._alpaca.api_client()
+            resp = await client.post("/orders", json=payload)
+            if not resp.is_success:
+                body = ""
+                try:
+                    body = resp.text
+                except Exception:
+                    pass
+                logger.error(
+                    "place_multi_leg_option_order Alpaca HTTP %s: underlying=%s legs=%s body=%s",
+                    resp.status_code,
+                    underlying,
+                    [leg.get("symbol", "") for leg in payload.get("legs", [])],
+                    body,
+                )
+            resp.raise_for_status()
+            raw = resp.json()
+            order = _order_from_alpaca(raw)
+            order.asset_class = "option"
+            return order
+        except Exception as e:
+            logger.error(f"place_multi_leg_option_order Alpaca error: {e}")
+            raise
+
     # ── P&L (derived) ─────────────────────────────────────────────────────────
 
     async def get_pnl(self) -> PnLResult:

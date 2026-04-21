@@ -23,6 +23,10 @@ overrides:
     allow_profit_harvest_passive: false
   risk:
     max_premium_at_risk_pct: 0.20
+    max_abs_portfolio_net_delta_shares: 0
+    max_abs_portfolio_net_delta_pct_equity: 0.10
+    max_abs_ticker_net_delta_shares: 0
+    max_abs_ticker_net_delta_pct_equity: 0.05
     max_gross_premium_pct_equity: 0.20
     max_ticker_gross_premium_pct_equity: 0.20
     max_single_expiry_premium_pct_equity: 0.20
@@ -64,6 +68,7 @@ overrides:
     volume_confirm_multiple: 1.2
     crash_regime_drop_pct: 0.015
     crash_volume_confirm_multiple: 0.85
+    corridor_block_fallback_compression: false
   unusual_whales:
     enabled: true
   whale_engine:

@@ -15,5 +15,10 @@ entry_dte_floor:
   enabled: true
 
 trade_expression:
-  enabled: false
-  shadow_mode: true
+  enabled: true
+  shadow_mode: false
+  fail_closed_on_missing_inputs: true
+  enable_debit_spreads: false
+  enable_credit_spreads: true
+  enable_iron_condors: false
+  allow_legacy_directional_fallback: true
