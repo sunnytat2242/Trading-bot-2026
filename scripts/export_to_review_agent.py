@@ -1,9 +1,9 @@
 """
 export_to_review_agent.py
 
-Exports today's closed trades, near-miss rejections, and outcome metrics
-from Trading-bot-2026 into the three JSON files expected by review_agent:
-  trades.json, rejects.json, outcomes_input.json
+Exports today's trades, open-position snapshots, near-miss rejections, and outcome metrics
+from Trading-bot-2026 into the JSON files expected by review_agent:
+  trades.json, open_positions.json, rejects.json, outcomes_input.json, gates_config.json
 
 outcomes_input.json covers both trades and rejects, keyed by ticker|timestamp.
 Each entry contains actual prices (not returns):
@@ -103,7 +103,7 @@ def _load_active_changelog() -> list[dict]:
 
 
 def export_gate_config(output_dir: Path) -> None:
-    """Write gates_config.json — a read-only snapshot of current gate thresholds + active changelog."""
+    """Write gates_config.json with current thresholds, spread controls, and active changelog."""
     try:
         from datetime import UTC
 
@@ -120,6 +120,7 @@ def export_gate_config(output_dir: Path) -> None:
             "freshness_gate": settings.freshness_gate.model_dump(),
             "signals": settings.signals.model_dump(),
             "risk": settings.risk.model_dump(),
+            "trade_expression": settings.trade_expression.model_dump(),
             "option_ev": settings.option_ev.model_dump(),
             "reversal": settings.reversal.model_dump(),
             "regime": settings.regime.model_dump(),
@@ -191,6 +192,30 @@ def export_gate_config(output_dir: Path) -> None:
                     "tunable_params": ["max_per_sector", "portfolio_beta_cap"],
                     "config_section": "risk",
                 },
+                "trade_expression": {
+                    "purpose": (
+                        "Control option structure selection and credit spread quality, "
+                        "entry, and exit behavior"
+                    ),
+                    "tunable_params": [
+                        "allow_credit_spreads",
+                        "prefer_debit_spreads_in_chop",
+                        "credit_spread_width",
+                        "credit_spread_min_credit_pct_of_width",
+                        "credit_spread_max_short_delta_abs",
+                        "credit_spread_min_breakeven_buffer_pct",
+                        "credit_spread_max_stock_intraday_move_pct",
+                        "credit_spread_profit_pct",
+                        "credit_spread_adverse_cost_multiple",
+                        "credit_spread_loss_pct",
+                        "credit_spread_short_strike_breach_buffer_pct",
+                    ],
+                    "config_section": "trade_expression",
+                    "note": (
+                        "Review-agent recommendations should reference exact field names from "
+                        "the exported trade_expression section when proposing spread controls."
+                    ),
+                },
                 "drawdown": {
                     "purpose": "Reduce or block new entries based on daily/cumulative drawdown ladder",
                     "config_section": "sizing.drawdown_ladder",
@@ -242,6 +267,199 @@ def _bars_index(rows) -> dict[str, list]:
     return idx
 
 
+def _coerce_dict(value: Any) -> dict[str, Any]:
+    if isinstance(value, dict):
+        return dict(value)
+    if isinstance(value, str):
+        try:
+            parsed = json.loads(value)
+        except json.JSONDecodeError:
+            return {}
+        return dict(parsed) if isinstance(parsed, dict) else {}
+    return {}
+
+
+def _normalize_option_side(value: Any) -> str | None:
+    text = str(value or "").strip().lower()
+    if text in {"call", "c"}:
+        return "C"
+    if text in {"put", "p"}:
+        return "P"
+    return None
+
+
+def _identity_key(
+    *,
+    asset_class: str,
+    ticker: str,
+    expiry: Any,
+    strike: Any,
+    option_side: str | None,
+) -> tuple:
+    normalized_expiry = expiry.isoformat() if hasattr(expiry, "isoformat") else expiry
+    normalized_strike = None if strike in {None, ""} else round(float(strike), 3)
+    return (
+        asset_class,
+        ticker,
+        normalized_expiry,
+        normalized_strike,
+        option_side,
+    )
+
+
+async def _load_trade_structure_context_map(
+    conn: asyncpg.Connection,
+    trade_ids: list[int],
+) -> dict[int, dict[str, Any]]:
+    normalized_ids = [int(trade_id) for trade_id in trade_ids if int(trade_id) > 0]
+    if not normalized_ids:
+        return {}
+
+    try:
+        structure_rows = await conn.fetch(
+            """
+            SELECT
+                ts.trade_id,
+                ts.family,
+                ts.template_id,
+                ts.execution_mode,
+                ts.execution_ready,
+                ts.live_behavior,
+                ts.expression_type,
+                ts.reason_codes,
+                ts.metadata
+            FROM trade_structures ts
+            WHERE ts.trade_id = ANY($1::int[])
+            """,
+            normalized_ids,
+        )
+    except Exception as exc:
+        logger.warning("Skipping trade structure export (table unavailable): %s", exc)
+        return {}
+
+    try:
+        leg_rows = await conn.fetch(
+            """
+            SELECT
+                ts.trade_id,
+                tsl.leg_id,
+                tsl.action,
+                tsl.right,
+                tsl.quantity_ratio,
+                tsl.role,
+                tsl.target_delta,
+                tsl.target_width,
+                tsl.metadata
+            FROM trade_structures ts
+            JOIN trade_structure_legs tsl ON tsl.structure_id = ts.structure_id
+            WHERE ts.trade_id = ANY($1::int[])
+            ORDER BY ts.trade_id, tsl.structure_leg_id
+            """,
+            normalized_ids,
+        )
+    except Exception as exc:
+        logger.warning("Skipping trade structure legs export (table unavailable): %s", exc)
+        leg_rows = []
+
+    context_map: dict[int, dict[str, Any]] = {}
+    for row in structure_rows:
+        trade_id = int(row["trade_id"])
+        context_map[trade_id] = {
+            "family": row["family"],
+            "template_id": row["template_id"],
+            "execution_mode": row["execution_mode"],
+            "execution_ready": bool(row["execution_ready"]),
+            "live_behavior": row["live_behavior"],
+            "expression_type": row["expression_type"],
+            "reason_codes": list(row["reason_codes"] or []),
+            "metadata": _coerce_dict(row["metadata"]),
+            "legs": [],
+        }
+
+    for row in leg_rows:
+        trade_id = int(row["trade_id"])
+        bucket = context_map.setdefault(
+            trade_id,
+            {
+                "family": None,
+                "template_id": None,
+                "execution_mode": None,
+                "execution_ready": False,
+                "live_behavior": None,
+                "expression_type": None,
+                "reason_codes": [],
+                "metadata": {},
+                "legs": [],
+            },
+        )
+        bucket["legs"].append(
+            {
+                "leg_id": row["leg_id"],
+                "action": row["action"],
+                "right": row["right"],
+                "quantity_ratio": int(row["quantity_ratio"] or 1),
+                "role": row["role"],
+                "target_delta": (
+                    float(row["target_delta"]) if row["target_delta"] is not None else None
+                ),
+                "target_width": (
+                    float(row["target_width"]) if row["target_width"] is not None else None
+                ),
+                "metadata": _coerce_dict(row["metadata"]),
+            }
+        )
+
+    return context_map
+
+
+async def _load_trade_leg_summary_map(
+    conn: asyncpg.Connection,
+    trade_ids: list[int],
+) -> dict[int, dict[str, list[dict[str, Any]]]]:
+    normalized_ids = [int(trade_id) for trade_id in trade_ids if int(trade_id) > 0]
+    if not normalized_ids:
+        return {}
+
+    try:
+        rows = await conn.fetch(
+            """
+            SELECT
+                trade_id,
+                leg_type,
+                fill_time,
+                fill_price::float AS fill_price,
+                contracts,
+                order_type
+            FROM trade_legs
+            WHERE trade_id = ANY($1::int[])
+            ORDER BY trade_id, fill_time, leg_id
+            """,
+            normalized_ids,
+        )
+    except Exception as exc:
+        logger.warning("Skipping trade legs export (table unavailable): %s", exc)
+        return {}
+
+    summary_map: dict[int, dict[str, list[dict[str, Any]]]] = {}
+    for row in rows:
+        trade_id = int(row["trade_id"])
+        bucket = summary_map.setdefault(trade_id, {"entry_legs": [], "exit_legs": []})
+        payload = {
+            "leg_type": row["leg_type"],
+            "fill_time": row["fill_time"].isoformat() if row["fill_time"] else None,
+            "fill_price": row["fill_price"],
+            "contracts": int(row["contracts"] or 0),
+            "order_type": row["order_type"],
+        }
+        leg_type = str(row["leg_type"] or "")
+        if leg_type in {"entry_1", "pyramid_2", "pyramid_3"}:
+            bucket["entry_legs"].append(payload)
+        else:
+            bucket["exit_legs"].append(payload)
+
+    return summary_map
+
+
 # ── trades ───────────────────────────────────────────────────────────────────
 
 
@@ -249,8 +467,10 @@ async def _fetch_trades(conn: asyncpg.Connection, trade_date: date) -> list[dict
     rows = await conn.fetch(
         """
         SELECT
+            t.trade_id,
             i.ticker,
             t.entry_time                        AS timestamp,
+            t.exit_time,
             t.direction,
             t.entry_price::float                AS entry_price,
             t.exit_price::float                 AS exit_price,
@@ -268,18 +488,23 @@ async def _fetch_trades(conn: asyncpg.Connection, trade_date: date) -> list[dict
             t.contracts,
             t.planned_risk::float               AS planned_risk,
             t.stop_type_hit,
-            t.is_reversal_trade
+            t.is_reversal_trade,
+            t.status,
+            t.option_contract,
+            t.blocked_reason,
+            t.fingerprint
         FROM trades t
         JOIN instruments i USING (instrument_id)
         WHERE t.entry_time AT TIME ZONE 'America/New_York' >= $1::date
           AND t.entry_time AT TIME ZONE 'America/New_York' <  $1::date + INTERVAL '1 day'
-          AND t.status = 'closed'
-          AND t.exit_price IS NOT NULL
-          AND t.actual_pnl IS NOT NULL
         ORDER BY t.entry_time
         """,
         trade_date,
     )
+
+    trade_ids = [int(r["trade_id"]) for r in rows]
+    structure_map = await _load_trade_structure_context_map(conn, trade_ids)
+    leg_map = await _load_trade_leg_summary_map(conn, trade_ids)
 
     trades = []
     for r in rows:
@@ -297,6 +522,9 @@ async def _fetch_trades(conn: asyncpg.Connection, trade_date: date) -> list[dict
             "planned_risk",
             "stop_type_hit",
             "is_reversal_trade",
+            "status",
+            "option_contract",
+            "blocked_reason",
         ):
             val = r[key]
             if val is not None:
@@ -306,18 +534,216 @@ async def _fetch_trades(conn: asyncpg.Connection, trade_date: date) -> list[dict
             if val is not None:
                 features[key] = val.isoformat() if hasattr(val, "isoformat") else val
 
+        fingerprint = _coerce_dict(r["fingerprint"])
+        if fingerprint:
+            features["fingerprint"] = fingerprint
+
+        structure_context = structure_map.get(int(r["trade_id"]))
+        if structure_context:
+            features["structure"] = structure_context
+
+        leg_summary = leg_map.get(int(r["trade_id"]))
+        if leg_summary:
+            features["fills"] = leg_summary
+
         trades.append(
             {
+                "trade_id": int(r["trade_id"]),
                 "ticker": r["ticker"],
                 "timestamp": r["timestamp"].isoformat(),
                 "direction": r["direction"],
                 "entry_price": r["entry_price"],
                 "exit_price": r["exit_price"],
-                "pnl": r["pnl"] or 0.0,
+                "exit_time": r["exit_time"].isoformat() if r["exit_time"] else None,
+                "status": r["status"],
+                "pnl": r["pnl"],
                 "features": features,
             }
         )
     return trades
+
+
+async def _fetch_open_positions_snapshot(
+    conn: asyncpg.Connection,
+    trade_date: date,
+) -> dict[str, Any]:
+    db_open_rows = await conn.fetch(
+        """
+        SELECT
+            t.trade_id,
+            i.ticker,
+            t.direction,
+            t.option_type,
+            t.option_contract,
+            t.strike,
+            t.expiry,
+            t.contracts,
+            t.entry_price::float AS entry_price,
+            t.entry_time,
+            t.status,
+            t.fingerprint
+        FROM trades t
+        JOIN instruments i ON t.instrument_id = i.instrument_id
+        WHERE t.status = 'open'
+        ORDER BY t.entry_time
+        """
+    )
+    try:
+        broker_rows = await conn.fetch(
+            """
+            WITH latest AS (
+                SELECT MAX(captured_at) AS captured_at
+                FROM broker_position_snapshots
+                WHERE service_name = 'run_paper'
+            )
+            SELECT
+                snapshot_id,
+                captured_at,
+                service_name,
+                broker,
+                account_id,
+                symbol,
+                asset_class,
+                underlying,
+                option_type,
+                expiry,
+                strike,
+                qty,
+                avg_entry_price::float AS avg_entry_price,
+                market_value::float AS market_value,
+                unrealized_pl::float AS unrealized_pl,
+                unrealized_plpc::float AS unrealized_plpc
+            FROM broker_position_snapshots
+            WHERE service_name = 'run_paper'
+              AND captured_at = (SELECT captured_at FROM latest)
+              AND qty <> 0
+            ORDER BY underlying, expiry NULLS FIRST, strike NULLS FIRST, option_type NULLS FIRST
+            """
+        )
+    except Exception as exc:
+        logger.warning("Skipping broker open-position snapshot export: %s", exc)
+        broker_rows = []
+
+    structure_map = await _load_trade_structure_context_map(
+        conn,
+        [int(row["trade_id"]) for row in db_open_rows],
+    )
+
+    db_identity_map: dict[tuple, dict[str, Any]] = {}
+    db_long_leg_map: dict[tuple, dict[str, Any]] = {}
+    db_only_open_trades: list[dict[str, Any]] = []
+
+    for row in db_open_rows:
+        option_side = _normalize_option_side(row["option_type"])
+        expiry = row["expiry"]
+        asset_class = "option" if expiry else "us_equity"
+        key = _identity_key(
+            asset_class=asset_class,
+            ticker=row["ticker"],
+            expiry=expiry,
+            strike=row["strike"],
+            option_side=option_side,
+        )
+        row_dict = {
+            "trade_id": int(row["trade_id"]),
+            "ticker": row["ticker"],
+            "direction": row["direction"],
+            "option_type": row["option_type"],
+            "option_contract": row["option_contract"],
+            "strike": float(row["strike"]) if row["strike"] is not None else None,
+            "expiry": row["expiry"].isoformat() if row["expiry"] else None,
+            "contracts": int(row["contracts"] or 0),
+            "entry_price": row["entry_price"],
+            "entry_time": row["entry_time"].isoformat() if row["entry_time"] else None,
+            "status": row["status"],
+            "opened_today": row["entry_time"].astimezone(UTC).date() == trade_date,
+            "structure": structure_map.get(int(row["trade_id"])),
+        }
+        db_identity_map[key] = row_dict
+
+        fingerprint = _coerce_dict(row["fingerprint"])
+        if fingerprint.get("is_credit_spread"):
+            long_strike = fingerprint.get("credit_spread_long_strike")
+            right = str(fingerprint.get("credit_spread_right") or "").strip().upper()
+            if long_strike not in {None, ""} and right in {"C", "P"} and row["expiry"]:
+                long_key = _identity_key(
+                    asset_class="option",
+                    ticker=row["ticker"],
+                    expiry=row["expiry"],
+                    strike=long_strike,
+                    option_side=right,
+                )
+                db_long_leg_map[long_key] = row_dict
+
+    broker_positions: list[dict[str, Any]] = []
+    matched_trade_ids: set[int] = set()
+    captured_at = broker_rows[0]["captured_at"].isoformat() if broker_rows else None
+    for row in broker_rows:
+        key = _identity_key(
+            asset_class="option"
+            if str(row["asset_class"]).lower() in {"option", "us_option"}
+            else "us_equity",
+            ticker=row["underlying"],
+            expiry=row["expiry"],
+            strike=row["strike"],
+            option_side=str(row["option_type"] or "").strip().upper() or None,
+        )
+        matched = db_identity_map.get(key) or db_long_leg_map.get(key)
+        if matched is not None:
+            matched_trade_ids.add(int(matched["trade_id"]))
+        broker_positions.append(
+            {
+                "broker_symbol": row["symbol"],
+                "ticker": row["underlying"],
+                "asset_class": row["asset_class"],
+                "option_type": row["option_type"],
+                "strike": float(row["strike"]) if row["strike"] is not None else None,
+                "expiry": row["expiry"].isoformat() if row["expiry"] else None,
+                "qty": int(row["qty"] or 0),
+                "avg_entry_price": row["avg_entry_price"],
+                "market_value": row["market_value"],
+                "unrealized_pl": row["unrealized_pl"],
+                "unrealized_plpc": row["unrealized_plpc"],
+                "captured_at": row["captured_at"].isoformat() if row["captured_at"] else None,
+                "linked_trade_id": matched["trade_id"] if matched is not None else None,
+                "linked_trade_opened_today": (
+                    matched["opened_today"] if matched is not None else None
+                ),
+                "linked_structure_family": (
+                    matched.get("structure", {}).get("family")
+                    if matched is not None and matched.get("structure")
+                    else None
+                ),
+            }
+        )
+
+    for row in db_open_rows:
+        trade_id = int(row["trade_id"])
+        if trade_id not in matched_trade_ids:
+            db_only_open_trades.append(
+                {
+                    "trade_id": trade_id,
+                    "ticker": row["ticker"],
+                    "direction": row["direction"],
+                    "option_type": row["option_type"],
+                    "strike": float(row["strike"]) if row["strike"] is not None else None,
+                    "expiry": row["expiry"].isoformat() if row["expiry"] else None,
+                    "contracts": int(row["contracts"] or 0),
+                    "entry_price": row["entry_price"],
+                    "entry_time": row["entry_time"].isoformat() if row["entry_time"] else None,
+                    "status": row["status"],
+                    "opened_today": row["entry_time"].astimezone(UTC).date() == trade_date,
+                    "structure": structure_map.get(trade_id),
+                }
+            )
+
+    return {
+        "captured_at": captured_at,
+        "broker_position_count": len(broker_positions),
+        "db_open_trade_count": len(db_open_rows),
+        "broker_positions": broker_positions,
+        "db_only_open_trades": db_only_open_trades,
+    }
 
 
 # ── rejects ──────────────────────────────────────────────────────────────────
@@ -516,6 +942,7 @@ async def run(trade_date: date, output_dir: Path) -> None:
     )
     try:
         trades = await _fetch_trades(conn, trade_date)
+        open_positions = await _fetch_open_positions_snapshot(conn, trade_date)
         rejects = _load_rejects(_NEAR_MISS_CSV, trade_date)
         outcomes = await _fetch_outcomes(conn, trades, rejects, trade_date)
     finally:
@@ -527,14 +954,18 @@ async def run(trade_date: date, output_dir: Path) -> None:
         _enrich_reject(r) for r in rejects if f"{r['ticker']}|{r['timestamp']}" in outcome_keys
     ]
 
-    (output_dir / "trades.json").write_text(json.dumps(trades, indent=2))
-    (output_dir / "rejects.json").write_text(json.dumps(matched_rejects, indent=2))
-    (output_dir / "outcomes_input.json").write_text(json.dumps(outcomes, indent=2))
+    (output_dir / "trades.json").write_text(json.dumps(trades, indent=2, default=str))
+    (output_dir / "open_positions.json").write_text(
+        json.dumps(open_positions, indent=2, default=str)
+    )
+    (output_dir / "rejects.json").write_text(json.dumps(matched_rejects, indent=2, default=str))
+    (output_dir / "outcomes_input.json").write_text(json.dumps(outcomes, indent=2, default=str))
     export_gate_config(output_dir)
 
     logger.info(
-        "Wrote %d trades, %d/%d rejects (with outcomes), %d outcomes → %s",
+        "Wrote %d trades, %d broker open positions, %d/%d rejects (with outcomes), %d outcomes → %s",
         len(trades),
+        len(open_positions["broker_positions"]),
         len(matched_rejects),
         len(rejects),
         len(outcomes),
@@ -557,7 +988,7 @@ def main() -> int:
     parser.add_argument(
         "--output-dir",
         default=str(_DEFAULT_OUTPUT),
-        help="Directory to write trades.json / rejects.json / outcomes_input.json",
+        help="Directory to write trades.json / open_positions.json / rejects.json / outcomes_input.json",
     )
     args = parser.parse_args()
     asyncio.run(run(date.fromisoformat(args.date), Path(args.output_dir)))

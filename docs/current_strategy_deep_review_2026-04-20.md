@@ -20,6 +20,10 @@ This review is based on:
 - resolved runtime config from `config/settings.yaml`
 - trade rows stored in the database for `2026-04-20`
 
+Related implementation specs:
+
+- [phase_b2_implementation_spec_2026-04-20.md](/Users/sirichaparala/Desktop/Trading-bot-2026/docs/phase_b2_implementation_spec_2026-04-20.md)
+
 ## Executive Conclusion
 
 The strategy problem is deeper than a few bad thresholds.
@@ -581,6 +585,10 @@ This is the clean handoff between:
 
 - Phase A: quality safeguards
 - Phase B2: true spread-specific strike selection and environment modeling
+
+The concrete B2 implementation scope is documented in:
+
+- [phase_b2_implementation_spec_2026-04-20.md](/Users/sirichaparala/Desktop/Trading-bot-2026/docs/phase_b2_implementation_spec_2026-04-20.md)
 
 ### Phase 2: Add a real spread-specific selection model
 

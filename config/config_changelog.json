@@ -40,6 +40,168 @@
         "late_after_breakout_rejects": 18,
         "late_after_breakout_missed_pct": 0.84
       }
+    },
+    {
+      "id": "chg-002",
+      "status": "active",
+      "applied_date": "2026-04-20",
+      "applied_by": "codex",
+      "config_file": "config/settings.base.yaml",
+      "section": "freshness_gate",
+      "field": "call_gap_up_open_extension_min",
+      "old_value": null,
+      "new_value": 0.03,
+      "description": "Add a same-bar CALL gap-extension classifier so large gap-up opens are not mislabeled as fresh breakouts.",
+      "motivation": "The April 20 review showed trades like NKTR were being treated as fresh breakouts even after the stock had already gapped and extended sharply. This field gives the freshness gate a dedicated open-gap threshold for classifying those moves as gap extensions instead of early breakouts.",
+      "code_change_required": {
+        "file": "engine/scan_cycle.py",
+        "approx_lines": [3240, 3295],
+        "description": "Use settings.freshness_gate.call_gap_up_open_extension_min when evaluating same-bar CALL gap-up opens against the prior breakout level."
+      },
+      "hypothesis": "Explicitly classifying gap-up extensions should reduce false fresh-breakout labels on already-extended same-day movers and prevent late-move entries from flowing into directional or spread expressions.",
+      "success_criteria": {
+        "same_day_gap_extension_mislabels": "trend toward 0 over the next 20 trading days",
+        "credit_spread_entries_on_extended_gap_days": "materially lower than April 20 baseline"
+      },
+      "rollback_triggers": [
+        "meaningful drop in valid early-breakout captures without improvement in late-move quality",
+        "review reports show legitimate early same-day breakouts being over-classified as extensions"
+      ],
+      "baseline_metrics": {
+        "source": "April 20 trade review",
+        "reference_case": "NKTR",
+        "problem": "late gap-and-run treated as fresh breakout"
+      }
+    },
+    {
+      "id": "chg-003",
+      "status": "active",
+      "applied_date": "2026-04-20",
+      "applied_by": "codex",
+      "config_file": "config/settings.base.yaml",
+      "section": "freshness_gate",
+      "field": "call_fresh_breakout_max_extension_pct",
+      "old_value": null,
+      "new_value": 0.05,
+      "description": "Add a maximum same-bar CALL extension threshold before a move is classified as gap extension instead of fresh breakout.",
+      "motivation": "The bot needed a second guardrail beyond the opening-gap check because some CALL setups were already more than 5% beyond the trigger level by the time they were evaluated. Those moves are late continuation, not early breakout.",
+      "code_change_required": {
+        "file": "engine/scan_cycle.py",
+        "approx_lines": [3245, 3295],
+        "description": "Use settings.freshness_gate.call_fresh_breakout_max_extension_pct when evaluating live break distance for same-bar CALL freshness."
+      },
+      "hypothesis": "A max-extension threshold should preserve early breakouts while filtering out already-stretched same-bar continuation moves that behave poorly as fresh entries.",
+      "success_criteria": {
+        "fresh_breakout_quality": "improves versus April 20 baseline review set",
+        "late_extension_entries": "reduced on same-day momentum names"
+      },
+      "rollback_triggers": [
+        "legitimate early breakouts are blocked at a material rate",
+        "fresh breakout count drops without any improvement in outcome quality"
+      ],
+      "baseline_metrics": {
+        "source": "April 20 trade review",
+        "reference_case": "NKTR",
+        "problem": "same-bar extension treated as fresh breakout"
+      }
+    },
+    {
+      "id": "chg-004",
+      "status": "active",
+      "applied_date": "2026-04-20",
+      "applied_by": "codex",
+      "config_file": "config/settings.base.yaml",
+      "section": "trade_expression",
+      "field": "credit_spread_loss_pct",
+      "old_value": 2.0,
+      "new_value": 1.25,
+      "description": "Tighten the hard credit spread loss threshold from 2.0x to 1.25x original credit.",
+      "motivation": "The April 20 review showed the original hard stop was too tolerant for losing spreads. Trades like NKTR could deteriorate severely before the stop math forced an exit.",
+      "code_change_required": {
+        "file": "scripts/run_paper.py",
+        "approx_lines": [1116, 1128],
+        "description": "Live monitor must read settings.trade_expression.credit_spread_loss_pct when building ExitRules."
+      },
+      "hypothesis": "Reducing the hard-stop multiple should cut catastrophic spread losses earlier without materially increasing noise exits.",
+      "success_criteria": {
+        "catastrophic_credit_spread_losses": "reduced versus April 20 baseline",
+        "average_credit_spread_loss_severity": "lower over next 20 trading days"
+      },
+      "rollback_triggers": [
+        "excessive increase in low-quality churn exits with no improvement in downside control",
+        "credit spread win rate degrades materially without lower loss severity"
+      ],
+      "baseline_metrics": {
+        "source": "April 20 trade review",
+        "reference_case": "NKTR",
+        "previous_loss_multiple": 2.0
+      }
+    },
+    {
+      "id": "chg-005",
+      "status": "active",
+      "applied_date": "2026-04-20",
+      "applied_by": "codex",
+      "config_file": "config/settings.base.yaml",
+      "section": "trade_expression",
+      "field": "credit_spread_adverse_cost_multiple",
+      "old_value": null,
+      "new_value": 2.0,
+      "description": "Add an earlier credit spread adverse-expansion exit when close cost reaches 2.0x original credit.",
+      "motivation": "Third-party and internal review both identified a policy gap between normal hold behavior and the hard stop. A middle-risk exit is needed for spreads that are clearly deteriorating before they reach catastrophic loss levels.",
+      "code_change_required": {
+        "file": "engines/options/exits.py",
+        "approx_lines": [54, 83],
+        "description": "ExitStrategy must trigger credit_spread_adverse_expansion when current close cost reaches the configured multiple of net credit."
+      },
+      "hypothesis": "Adding an adverse-expansion layer should reduce the number of materially damaged spreads left open while preserving room for normal spread noise.",
+      "success_criteria": {
+        "mid-severity_credit_spread_loss_duration": "reduced versus April 20 baseline",
+        "spread_exit_quality": "improves in next 20 trading days"
+      },
+      "rollback_triggers": [
+        "frequent premature spread exits with no material reduction in loss severity",
+        "adverse-expansion exits trigger mostly on normal noise and then reverse profitably"
+      ],
+      "baseline_metrics": {
+        "source": "April 20 trade review",
+        "reference_case": "MXL",
+        "review_conclusion": "needed a middle-risk exit before the hard stop"
+      }
+    }
+  ,{
+      "id": "chg-006",
+      "status": "active",
+      "applied_date": "2026-04-20",
+      "applied_by": "sundeep",
+      "config_file": "config/settings.base.yaml",
+      "section": "freshness_gate",
+      "field": "first_bar_put_relative_volume_ratio_min + first_bar_put_intraday_follow_through_min",
+      "old_value": {"first_bar_put_relative_volume_ratio_min": 1.5, "first_bar_put_intraday_follow_through_min": 0.0075},
+      "new_value": {"first_bar_put_relative_volume_ratio_min": 1.2, "first_bar_put_intraday_follow_through_min": 0.005},
+      "description": "Relax first-bar PUT confirmation thresholds to match put_continuation values already in config",
+      "motivation": "Apr 20 replay: first_bar_breakdown_lacks_confirmation gate rejected 8 PUT setups, 7 of which (87.5%) would have been winners. Both thresholds are stricter than the already-accepted put_continuation equivalents (volume_ratio_min=1.2, intraday_follow_through_min=0.005) with no documented justification for the discrepancy. Aligning them removes an asymmetry that is blocking high-quality first-bar PUT entries.",
+      "hypothesis": "Lowering relative_volume_ratio_min from 1.5→1.2 and follow_through_min from 0.0075→0.005 will recover 6-8 first-bar PUT setups per week without admitting low-conviction entries, because the strong-break path (first_bar_put_strong_break_distance_min=0.015) remains unchanged as a quality floor.",
+      "success_criteria": {
+        "first_bar_breakdown_lacks_confirmation_missed_opportunity_pct": "< 0.50 (down from 0.875)",
+        "overall_win_rate": ">= 0.37 (must not degrade)",
+        "overall_expectancy": ">= 0",
+        "evaluation_window_trading_days": 20
+      },
+      "rollback_triggers": [
+        "win_rate on first-bar PUT fills < 0.30 for 5 consecutive trading days",
+        "first_bar_breakdown_lacks_confirmation reject_accuracy drops below 0.10 (gate becomes noise)",
+        "overall expectancy negative for 10 consecutive trading days"
+      ],
+      "baseline_metrics": {
+        "source": "replay 2026-04-20 (1 day)",
+        "trades": 3,
+        "rejects": 8,
+        "win_rate": 0.0,
+        "avg_expectancy_per_day": -1412.33,
+        "first_bar_breakdown_rejects": 8,
+        "first_bar_breakdown_missed_pct": 0.875
+      }
     }
   ]
 }

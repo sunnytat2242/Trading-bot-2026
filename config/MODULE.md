@@ -36,6 +36,32 @@ review agent can split `daily_summaries.json` into before/after windows and gene
 4. Run `export_to_review_agent.py` — the changelog propagates to `gates_config.json`
 5. After 20 trading days run `python -m strategy_lab.jobs comparison` in review_agent to evaluate
 
+### `export_to_review_agent.py` — Review-Agent Export Flow
+
+After market close, `scripts/export_to_review_agent.py` writes the daily files consumed by
+the external review agent. The most important one for parameter review is
+`gates_config.json`.
+
+Current export flow:
+- reads `config/settings.base.yaml` through `config.settings` and snapshots the current
+  gate sections, including `freshness_gate`, `signals`, `risk`, and `trade_expression`
+- reads `config/config_changelog.json` and embeds active parameter changes with
+  hypotheses, success criteria, and rollback triggers
+- reads the near-miss reject CSV and preserves per-reject `gate_measurements` so the
+  review agent can compare actual values versus thresholds
+- writes `gates_config.json` into the review agent data directory alongside
+  `trades.json`, `open_positions.json`, `rejects.json`, and `outcomes_input.json`
+
+Current export scope:
+- `trades.json` contains all trades opened on the trade date, whether they are still
+  open or already closed, with structure metadata and recorded leg fills when available
+- `open_positions.json` contains the latest broker open-book snapshot plus any DB-open
+  trades that were not represented in that latest broker snapshot batch
+
+This is what lets the review agent reference exact YAML field names such as
+`freshness_gate.call_fresh_breakout_max_extension_pct` or
+`trade_expression.credit_spread_loss_pct` instead of making vague recommendations.
+
 **Key Functions:**
 - `_load_secrets()` — Parses `secrets.env` (key=value pairs, # comments, quotes stripped)
 - `_resolve_env_vars(obj, secrets)` — Recursively resolves `${VAR}` patterns in config values (checks secrets.env first, then OS env)

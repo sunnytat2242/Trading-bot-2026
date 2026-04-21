@@ -2121,6 +2121,23 @@ async def _run_options_scan_cycle(*, allow_execution: bool = True) -> None:
     await run_canonical_scan_cycle(_build_scan_cycle_deps(allow_execution=allow_execution))
 
 
+def _is_past_post_close_buffer(now: datetime | None = None) -> bool:
+    """Return True once today's configured post-close buffer has elapsed."""
+    now_et = market_clock.to_et(now or market_clock.now_et())
+    if not market_clock.is_trading_day(now_et.date()):
+        return False
+
+    close_time = market_clock.market_close_time(now_et.date())
+    close_dt = now_et.replace(
+        hour=close_time.hour,
+        minute=close_time.minute,
+        second=0,
+        microsecond=0,
+    )
+    buffer_end = close_dt + timedelta(minutes=settings.scheduler.post_close_buffer_min)
+    return now_et >= buffer_end
+
+
 async def main_loop():
     """
     Main trading loop for the options engine.
@@ -2171,6 +2188,10 @@ async def main_loop():
                 await asyncio.sleep(300)
 
             else:
+                if _is_past_post_close_buffer():
+                    logger.info("Post-close buffer elapsed — exiting runtime for clean shutdown")
+                    append_bootstrap_log("main_loop: post-close buffer elapsed")
+                    break
                 next_open = market_clock.next_market_open()
                 logger.info(f"Market closed. Next open: {next_open}")
                 await asyncio.sleep(60)

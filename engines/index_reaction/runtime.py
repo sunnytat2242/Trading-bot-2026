@@ -1208,6 +1208,57 @@ class IndexReactionRuntime:
             )
             return False
 
+        legs = candidate_data.get("legs") if isinstance(candidate_data, dict) else None
+        leg_symbols = self._corridor_leg_symbol_set(legs)
+        broker_positions = []
+        get_positions = getattr(self._broker, "get_positions", None)
+        if callable(get_positions):
+            try:
+                broker_positions = await get_positions()
+            except Exception:
+                broker_positions = []
+
+        latest_expiry: date | None = None
+        if isinstance(legs, list):
+            expiries = [
+                leg.get("expiry") for leg in legs if isinstance(leg, dict) and leg.get("expiry")
+            ]
+            normalized_expiries: list[date] = []
+            for expiry in expiries:
+                if isinstance(expiry, datetime):
+                    normalized_expiries.append(expiry.date())
+                elif isinstance(expiry, date):
+                    normalized_expiries.append(expiry)
+            if normalized_expiries:
+                latest_expiry = max(normalized_expiries)
+
+        if latest_expiry is not None and latest_expiry < now_utc.date():
+            still_open_symbols: list[str] = []
+            for broker_position in broker_positions if isinstance(broker_positions, list) else []:
+                broker_symbol = str(getattr(broker_position, "symbol", "") or "").strip().upper()
+                if (
+                    broker_symbol in leg_symbols
+                    and int(getattr(broker_position, "qty", 0) or 0) != 0
+                ):
+                    still_open_symbols.append(broker_symbol)
+            if not still_open_symbols:
+                entry_credit = float(position_row.get("entry_credit") or 0.0)
+                exit_debit = float(position_row.get("current_debit_to_close") or 0.0)
+                realized_pnl = round(entry_credit - (exit_debit * 100.0), 2)
+                logger.warning(
+                    "[index_reaction] Corridor stale expired trade=%s expiry=%s — no broker legs remain, closing phantom",
+                    str(position_row.get("trade_id") or "")[:8],
+                    latest_expiry.isoformat(),
+                )
+                await zero_dte_persistence.save_position_close(
+                    trade_id=str(position_row.get("trade_id") or ""),
+                    exit_debit=exit_debit,
+                    realized_pnl=realized_pnl,
+                    exit_reason="expired_no_broker_position",
+                    closed_at=now_utc,
+                )
+                return True
+
         phase = zero_dte_timing_engine.get_phase(now_utc)
         if zero_dte_timing_engine.should_force_flat(now_utc):
             exit_decision = ExitDecision(
@@ -1232,7 +1283,6 @@ class IndexReactionRuntime:
             )
             return False
 
-        legs = candidate_data.get("legs") if isinstance(candidate_data, dict) else None
         if not isinstance(legs, list) or not legs:
             logger.warning(
                 "[index_reaction] Corridor monitor no legs trade=%s — skipping mark",

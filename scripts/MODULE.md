@@ -50,6 +50,10 @@ Operational note:
   the `SPY` / `QQQ` / `IWM` market-pulse prices, with Alpaca snapshot fallback.
   This is intentionally limited to three ETF calls per briefing run so the
   morning pulse stays live without materially increasing UW API usage.
+- `pre_market_prep.py` now treats pre-market gap rows as confirmed data only:
+  Alpaca is used to screen candidates, then up to eight displayed gap names are
+  confirmed with UW 1-minute pre-market bars. Unconfirmed rows are suppressed
+  instead of being published as current gaps.
 
 ## Data, Init, And Enrichment Scripts
 

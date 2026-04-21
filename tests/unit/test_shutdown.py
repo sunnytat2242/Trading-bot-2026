@@ -9,7 +9,7 @@ that occurred when SIGTERM fired shutdown() concurrently.
 import asyncio
 import sys
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
 
@@ -17,6 +17,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 
 
 # ── Helpers ────────────────────────────────────────────────────
+
 
 def _make_run_paper_module():
     """Import run_paper with all heavy deps mocked out."""
@@ -26,12 +27,15 @@ def _make_run_paper_module():
     }
     with patch.dict("sys.modules", mocks):
         import importlib
+
         import scripts.run_paper as rp
+
         importlib.reload(rp)
     return rp
 
 
 # ── Tests ──────────────────────────────────────────────────────
+
 
 class TestMainLoopShutdownFlag:
     """main_loop must exit when _shutdown_called is True."""
@@ -103,6 +107,7 @@ class TestMainLoopShutdownFlag:
             call_count += 1
             # After first call, trigger shutdown so the loop exits
             import scripts.run_paper as _rp
+
             _rp._shutdown_called = True
 
         mock_clock = MagicMock()
@@ -120,3 +125,25 @@ class TestMainLoopShutdownFlag:
             await asyncio.wait_for(rp.main_loop(), timeout=2.0)
 
         assert call_count == 1
+
+    @pytest.mark.asyncio
+    async def test_exits_once_post_close_buffer_has_elapsed(self):
+        """After the close buffer, main_loop should stop instead of idling forever."""
+        import scripts.run_paper as rp
+
+        mock_clock = MagicMock()
+        mock_clock.is_market_open.return_value = False
+        mock_clock.is_pre_market.return_value = False
+
+        with (
+            patch.object(rp, "_shutdown_called", False),
+            patch.object(rp, "market_clock", mock_clock),
+            patch.object(rp, "_is_past_post_close_buffer", return_value=True),
+            patch.object(rp, "append_bootstrap_log", Mock()) as mock_bootstrap,
+            patch("scripts.run_paper.asyncio.sleep", new_callable=AsyncMock) as mock_sleep,
+        ):
+            await asyncio.wait_for(rp.main_loop(), timeout=2.0)
+
+        mock_bootstrap.assert_any_call("main_loop: post-close buffer elapsed")
+        mock_sleep.assert_not_awaited()
+        mock_clock.next_market_open.assert_not_called()

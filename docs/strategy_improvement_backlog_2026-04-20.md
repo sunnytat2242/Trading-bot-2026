@@ -15,6 +15,7 @@ Goals:
 This plan is grounded in:
 
 - [current_strategy_deep_review_2026-04-20.md](/Users/sirichaparala/Desktop/Trading-bot-2026/docs/current_strategy_deep_review_2026-04-20.md)
+- [phase_b2_implementation_spec_2026-04-20.md](/Users/sirichaparala/Desktop/Trading-bot-2026/docs/phase_b2_implementation_spec_2026-04-20.md)
 
 ## Updated Strategy Thesis
 
@@ -65,6 +66,10 @@ These changes are required before spreads should be trusted again.
 2. Build a dedicated spread contract selector.
 3. Build a spread-specific environment detector.
 4. Split spread approval from long-option approval.
+
+Reference:
+
+- [phase_b2_implementation_spec_2026-04-20.md](/Users/sirichaparala/Desktop/Trading-bot-2026/docs/phase_b2_implementation_spec_2026-04-20.md)
 
 ### Phase B1 Checkpoint
 

@@ -799,21 +799,30 @@ async def _phase_analyst_consensus(scan_tickers: list[str]) -> list[dict]:
 # ══════════════════════════════════════════════════════════════════
 
 
-async def _phase_pre_market_gaps(scan_tickers: list[str]) -> list[dict]:
+async def _phase_pre_market_gaps(scan_tickers: list[str]) -> tuple[list[dict], dict[str, object]]:
     """
-    Fetch pre-market snapshots from Alpaca, compare to prev close, flag gaps > threshold.
-    Alpaca latestTrade includes pre-market prices via the SIP feed.
+    Screen pre-market gap candidates from Alpaca, then confirm displayed rows with a
+    higher-confidence live source before publishing them.
     """
     gap_threshold = getattr(settings.scheduler, "gap_threshold_pct", 2.0)
     gaps: list[dict] = []
+    gap_meta: dict[str, object] = {
+        "source": "none",
+        "as_of": "",
+        "candidate_count": 0,
+        "confirmation_attempted": 0,
+        "suppressed_candidates": 0,
+    }
     scan_batch = scan_tickers[:30]
+    confirmation_limit = 8
 
     try:
         snaps = await alpaca.get_snapshots(scan_batch)
     except Exception as e:
         logger.warning("Phase 6 — Alpaca gap snapshot failed: %s", e)
-        return gaps
+        return gaps, gap_meta
 
+    candidates: list[dict[str, object]] = []
     for ticker in scan_batch:
         snap = snaps.get(ticker)
         if not snap:
@@ -824,17 +833,112 @@ async def _phase_pre_market_gaps(scan_tickers: list[str]) -> list[dict]:
             continue
         gap_pct = ((pre_price - prev_close) / prev_close) * 100.0
         if abs(gap_pct) >= gap_threshold:
-            gaps.append(
+            candidates.append(
                 {
                     "ticker": ticker,
                     "pre_market_price": round(pre_price, 2),
                     "prev_close": round(prev_close, 2),
                     "gap_pct": round(gap_pct, 1),
+                    "source": str(snap.get("source") or "alpaca"),
+                    "as_of": "",
                 }
             )
 
+    candidates.sort(key=lambda g: abs(float(g["gap_pct"])), reverse=True)
+    gap_meta["candidate_count"] = len(candidates)
+    if not candidates:
+        return gaps, gap_meta
+
+    confirmation_candidates = candidates[:confirmation_limit]
+    gap_meta["confirmation_attempted"] = len(confirmation_candidates)
+
+    uw_rows: dict[str, list[dict]] = {}
+
+    async def _fetch_uw_latest_row(symbol: str) -> tuple[str, list[dict]]:
+        rows = await unusual_whales.get_stock_ohlc(
+            symbol,
+            "1m",
+            date=market_clock.today_et().isoformat(),
+            limit=1,
+        )
+        return symbol, rows
+
+    if settings.unusual_whales.enabled and settings.unusual_whales.api_key:
+        try:
+            uw_results = await asyncio.gather(
+                *[_fetch_uw_latest_row(str(item["ticker"])) for item in confirmation_candidates],
+                return_exceptions=True,
+            )
+            for item in uw_results:
+                if isinstance(item, Exception):
+                    continue
+                symbol, rows = item
+                uw_rows[symbol] = rows
+        except Exception as e:
+            logger.warning("Phase 6 — UW gap confirmation failed: %s", e)
+
+    suppressed = 0
+    seen_sources: set[str] = set()
+    gap_as_of: list[str] = []
+    for candidate in confirmation_candidates:
+        ticker = str(candidate["ticker"])
+        prev_close = float(candidate["prev_close"])
+        price = 0.0
+        source = ""
+        as_of = ""
+
+        rows = uw_rows.get(ticker) or []
+        if rows:
+            row = rows[0]
+            market_time = str(row.get("market_time") or "").strip().lower()
+            uw_close = float(row.get("close") or 0.0)
+            if market_time == "pr" and uw_close > 0:
+                price = uw_close
+                source = "unusual_whales:stock_ohlc_1m"
+                as_of = str(row.get("end_time") or row.get("start_time") or "")
+
+        if price <= 0:
+            candidate_source = str(candidate.get("source") or "")
+            if candidate_source and candidate_source != "alpaca:iex":
+                price = float(candidate["pre_market_price"])
+                source = candidate_source
+                as_of = str(candidate.get("as_of") or "")
+
+        if price <= 0:
+            suppressed += 1
+            continue
+
+        gap_pct = ((price - prev_close) / prev_close) * 100.0
+        if abs(gap_pct) < gap_threshold:
+            continue
+
+        seen_sources.add(source)
+        if as_of:
+            gap_as_of.append(as_of)
+        gaps.append(
+            {
+                "ticker": ticker,
+                "pre_market_price": round(price, 2),
+                "prev_close": round(prev_close, 2),
+                "gap_pct": round(gap_pct, 1),
+                "source": source,
+                "as_of": as_of,
+            }
+        )
+
     gaps.sort(key=lambda g: abs(g["gap_pct"]), reverse=True)
-    return gaps
+    gap_meta["suppressed_candidates"] = suppressed + max(
+        0, len(candidates) - len(confirmation_candidates)
+    )
+    if any(src.startswith("unusual_whales") for src in seen_sources):
+        gap_meta["source"] = "uw_confirmed"
+    elif seen_sources:
+        gap_meta["source"] = "alpaca_confirmed"
+    elif gap_meta["candidate_count"]:
+        gap_meta["source"] = "suppressed_unconfirmed"
+    if gap_as_of:
+        gap_meta["as_of"] = max(gap_as_of)
+    return gaps, gap_meta
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -1207,6 +1311,13 @@ def _build_stale_data_report(briefing: dict[str, object]) -> dict[str, object]:
         items.append(
             "macro: ETF pulse using Alpaca IEX fallback — pre-market tape may be incomplete"
         )
+
+    gap_meta = briefing.get("gap_meta", {})
+    if isinstance(gap_meta, dict):
+        if gap_meta.get("source") == "suppressed_unconfirmed":
+            suppressed = int(gap_meta.get("suppressed_candidates", 0) or 0)
+            if suppressed > 0:
+                items.append(f"gaps: suppressed {suppressed} unconfirmed pre-market rows")
 
     readiness = briefing.get("readiness", {})
     if isinstance(readiness, dict):
@@ -1929,11 +2040,18 @@ async def run() -> dict:
 
         # Phase 6: Pre-Market Gaps (expanded scan)
         try:
-            briefing["gaps"] = await _phase_pre_market_gaps(scan_tickers)
+            briefing["gaps"], briefing["gap_meta"] = await _phase_pre_market_gaps(scan_tickers)
             logger.info(f"Phase 6 (Gaps) complete — {len(briefing['gaps'])} significant gaps")
         except Exception as e:
             logger.warning(f"Phase 6 (Gaps) failed: {e}")
             briefing["gaps"] = []
+            briefing["gap_meta"] = {
+                "source": "none",
+                "as_of": "",
+                "candidate_count": 0,
+                "confirmation_attempted": 0,
+                "suppressed_candidates": 0,
+            }
 
         # Phase 6B: UW Next-Session Prep (display only)
         try:
@@ -2131,8 +2249,11 @@ async def format_briefing(briefing: dict) -> str:
 
     # ── Pre-Market Gaps ──
     gaps = briefing.get("gaps", [])
+    gap_meta = briefing.get("gap_meta", {})
     if gaps:
-        lines.append(f"<b>PRE-MARKET GAPS (>{settings.scheduler.gap_threshold_pct:.0f}%)</b>")
+        lines.append(
+            f"<b>PRE-MARKET GAPS (>{settings.scheduler.gap_threshold_pct:.0f}%, confirmed)</b>"
+        )
         for g in gaps[:5]:
             icon = "🟢" if g["gap_pct"] > 0 else "🔴"
             sign = "+" if g["gap_pct"] > 0 else ""
@@ -2140,6 +2261,15 @@ async def format_briefing(briefing: dict) -> str:
                 f"  {icon} {g['ticker']}: {sign}{g['gap_pct']:.1f}% "
                 f"(${g['pre_market_price']:.2f} vs ${g['prev_close']:.2f})"
             )
+        if isinstance(gap_meta, dict):
+            source = str(gap_meta.get("source") or "")
+            if source == "uw_confirmed":
+                lines.append("  Source: UW 1m pre-market confirmations")
+            elif source == "alpaca_confirmed":
+                lines.append("  Source: Alpaca confirmed pre-market feed")
+            as_of = str(gap_meta.get("as_of") or "")
+            if as_of:
+                lines.append(f"  As of: {as_of}")
         lines.append("")
 
     # ── UW Next Session Prep (context only) ──

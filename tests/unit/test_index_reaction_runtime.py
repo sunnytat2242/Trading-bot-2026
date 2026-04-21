@@ -1979,6 +1979,50 @@ async def test_runtime_force_flats_open_corridor_in_force_flat_window(
 
 
 @pytest.mark.asyncio
+async def test_runtime_phantom_closes_expired_corridor_without_broker_legs(
+    tmp_path: Path,
+    monkeypatch,
+):
+    cfg = IndexReactionConfig(
+        symbols=("SPY",),
+        snapshot_directory=str(tmp_path),
+        gamma_provider="none",
+        intraday_snapshot_times=(),
+    )
+    runtime = IndexReactionRuntime(
+        config=cfg,
+        broker=AsyncMock(),
+        uw_client=AsyncMock(),
+        gamma_provider=_StaticGammaProvider(None),
+        candidate_selector=AsyncMock(),
+        shared_flow_hydrator=AsyncMock(return_value=0),
+    )
+    position_row = _make_open_corridor_position_row(entry_credit=144.0)
+    candidate_data = _make_open_corridor_candidate_data(expiry=date(2026, 4, 20))
+    save_close = AsyncMock()
+    monkeypatch.setattr(runtime_module.zero_dte_persistence, "save_position_close", save_close)
+    runtime._broker.get_orders = AsyncMock(return_value=[])
+    runtime._broker.get_positions = AsyncMock(return_value=[])
+    runtime._broker.get_option_chain = AsyncMock()
+
+    closed = await runtime._monitor_open_corridor_position(
+        position_row=position_row,
+        candidate_data=candidate_data,
+        now_utc=datetime(2026, 4, 21, 14, 0, tzinfo=UTC),
+    )
+
+    assert closed is True
+    runtime._broker.get_option_chain.assert_not_called()
+    save_close.assert_awaited_once_with(
+        trade_id="index_reaction_trade_1",
+        exit_debit=0.0,
+        realized_pnl=144.0,
+        exit_reason="expired_no_broker_position",
+        closed_at=datetime(2026, 4, 21, 14, 0, tzinfo=UTC),
+    )
+
+
+@pytest.mark.asyncio
 async def test_runtime_blocks_trade_without_same_day_actionable_uw_flow(
     tmp_path: Path, caplog, monkeypatch
 ):

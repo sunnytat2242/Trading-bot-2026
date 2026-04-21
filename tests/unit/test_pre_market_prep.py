@@ -56,6 +56,65 @@ async def test_phase_macro_context_prefers_uw_for_etf_premarket_prices(monkeypat
 
 
 @pytest.mark.asyncio
+async def test_phase_pre_market_gaps_confirms_with_uw_and_suppresses_unconfirmed(monkeypatch):
+    import scripts.pre_market_prep as pmp
+
+    monkeypatch.setattr(pmp.settings.unusual_whales, "enabled", True)
+    monkeypatch.setattr(pmp.settings.unusual_whales, "api_key", "test-key")
+    monkeypatch.setattr(
+        pmp.alpaca,
+        "get_snapshots",
+        AsyncMock(
+            return_value={
+                "INTC": {"last": 65.72, "prev_close": 68.50, "source": "alpaca:iex"},
+                "AGQ": {"last": 132.79, "prev_close": 138.12, "source": "alpaca:iex"},
+                "ARM": {"last": 175.19, "prev_close": 166.74, "source": "alpaca:iex"},
+            }
+        ),
+    )
+
+    async def fake_get_stock_ohlc(
+        symbol: str, candle_size: str, *, date: str | None = None, limit: int = 1
+    ):
+        assert candle_size == "1m"
+        assert limit == 1
+        if symbol == "INTC":
+            return [
+                {
+                    "close": "64.95",
+                    "start_time": "2026-04-21T12:10:00Z",
+                    "end_time": "2026-04-21T12:11:00Z",
+                    "market_time": "pr",
+                }
+            ]
+        if symbol == "AGQ":
+            return []
+        if symbol == "ARM":
+            return [
+                {
+                    "close": "175.10",
+                    "start_time": "2026-04-21T12:10:00Z",
+                    "end_time": "2026-04-21T12:11:00Z",
+                    "market_time": "pr",
+                }
+            ]
+        return []
+
+    monkeypatch.setattr(
+        pmp.unusual_whales,
+        "get_stock_ohlc",
+        AsyncMock(side_effect=fake_get_stock_ohlc),
+    )
+
+    gaps, meta = await pmp._phase_pre_market_gaps(["INTC", "AGQ", "ARM"])
+
+    assert [gap["ticker"] for gap in gaps] == ["INTC", "ARM"]
+    assert all(gap["source"] == "unusual_whales:stock_ohlc_1m" for gap in gaps)
+    assert meta["source"] == "uw_confirmed"
+    assert meta["suppressed_candidates"] == 1
+
+
+@pytest.mark.asyncio
 async def test_phase_prepare_scan_readiness_enrolls_and_backfills(monkeypatch):
     import scripts.pre_market_prep as pmp
 
@@ -270,6 +329,49 @@ async def test_format_briefing_shows_etf_premarket_source_and_as_of():
     assert "As of: 2026-04-21T12:01:00Z" in text
 
 
+@pytest.mark.asyncio
+async def test_format_briefing_shows_confirmed_gap_source_and_as_of():
+    import scripts.pre_market_prep as pmp
+
+    briefing = {
+        "date": "Tuesday Apr 21, 2026",
+        "health": {"db": "ok", "alpaca": "ok", "polygon": "ok", "finnhub": "ok"},
+        "macro": {"vix": 17.5, "vix_stale": False, "premarket_etf": {}},
+        "market_outlook": {},
+        "stale_data": {"items": []},
+        "earnings": [],
+        "gaps": [
+            {
+                "ticker": "INTC",
+                "pre_market_price": 64.95,
+                "prev_close": 68.50,
+                "gap_pct": -5.2,
+                "source": "unusual_whales:stock_ohlc_1m",
+                "as_of": "2026-04-21T12:11:00Z",
+            }
+        ],
+        "gap_meta": {"source": "uw_confirmed", "as_of": "2026-04-21T12:11:00Z"},
+        "uw_next_session_prep": {"enabled": False, "board": []},
+        "top10": [],
+        "news": [],
+        "analysts": [],
+        "readiness": {"total": 0, "ready": 0, "stale": [], "insufficient": [], "bar_counts": {}},
+        "scan_prep": {
+            "ready_after": 0,
+            "total": 0,
+            "instrument_created": 0,
+            "backfilled_tickers": 0,
+            "backfill_requested": 0,
+        },
+    }
+
+    text = await pmp.format_briefing(briefing)
+
+    assert "PRE-MARKET GAPS (>2%, confirmed)" in text
+    assert "Source: UW 1m pre-market confirmations" in text
+    assert "As of: 2026-04-21T12:11:00Z" in text
+
+
 def test_build_market_outlook_prefers_macro_news_and_uw_bias():
     import scripts.pre_market_prep as pmp
 
@@ -337,6 +439,23 @@ def test_build_stale_data_report_flags_alpaca_iex_only_macro_source():
 
     assert stale["has_stale"] is True
     assert any("IEX fallback" in item for item in stale["items"])
+
+
+def test_build_stale_data_report_flags_suppressed_gap_candidates():
+    import scripts.pre_market_prep as pmp
+
+    briefing = {
+        "macro": {"vix_stale": False},
+        "macro_signal": {"source": "uw_premarket"},
+        "gap_meta": {"source": "suppressed_unconfirmed", "suppressed_candidates": 2},
+        "readiness": {"stale": []},
+        "uw_next_session_prep": {"enabled": False, "board": []},
+    }
+
+    stale = pmp._build_stale_data_report(briefing)
+
+    assert stale["has_stale"] is True
+    assert any("suppressed 2 unconfirmed" in item for item in stale["items"])
 
 
 def test_build_stale_data_report_collects_vix_watchlist_and_uw_flags():

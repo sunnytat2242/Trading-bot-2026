@@ -131,6 +131,12 @@ Summary:
 - Added / updated daily review documentation for third-party audit.
 - Added config changelog tracking scaffolding.
 - Added export tooling for review-agent workflows.
+- Updated `gates_config.json` export coverage so the review agent now receives live
+  `trade_expression` controls alongside freshness, signal, and risk settings.
+- Kept the review export aligned with active changelog entries and near-miss gate
+  measurements so external feedback can reference exact YAML field names.
+- Expanded the daily trade export so reviewer inputs now include same-day open trades
+  and a separate `open_positions.json` broker/open-book snapshot.
 - Added historical replay tooling.
 
 Why it matters:
@@ -181,6 +187,8 @@ The most important current outcomes of this change set are:
 4. Partially unwound spreads can be recovered more safely.
 5. Reconciliation between broker and DB is better for multi-leg option positions.
 6. The repo now contains reviewer-facing documentation for the `2026-04-20` session.
+7. The index reaction engine now phantom-closes expired corridor rows with no
+   remaining broker legs, so stale DB state cannot block new `SPY` entries.
 
 ## Files Added
 
