@@ -111,10 +111,18 @@ trade_expression:
   enable_credit_spreads: false
   enable_iron_condors: false
   allow_legacy_directional_fallback: true
+  credit_spread_width: 5.0
   credit_spread_min_credit_pct_of_width: 0.30
+  credit_spread_profit_pct: 0.50
+  credit_spread_adverse_cost_multiple: 2.0
+  credit_spread_loss_pct: 1.25
+  credit_spread_short_strike_breach_buffer_pct: 0.0
+  credit_spread_max_short_delta_abs: 0.30
+  credit_spread_min_breakeven_buffer_pct: 0.01
   credit_spread_max_stock_intraday_move_pct: 0.05
   credit_spread_max_iv_hv_ratio: 2.0
   credit_spread_min_days_from_earnings: 14
+  credit_spread_min_ev: 0.0
 
 # ---- Signals ----
 signals:
@@ -420,8 +428,10 @@ freshness_gate:
   live_volume_source: "alpaca"             # use Alpaca by default; override when a broader live volume source is desired
   first_bar_exception_volume_ratio_min: 3.0 # allow same-bar entry only with >3x avg volume
   first_bar_exception_break_distance_min: 0.005 # and >0.5% break beyond the 20-day level
-  first_bar_put_relative_volume_ratio_min: 1.5 # time-adjusted RV needed for bearish first-bar setups
-  first_bar_put_intraday_follow_through_min: 0.0075 # require at least -0.75% live follow-through, unless break is very strong
+  # chg-006 (2026-04-20): lowered from 1.5 → 1.2 to match put_continuation_volume_ratio_min already in config
+  first_bar_put_relative_volume_ratio_min: 1.2 # time-adjusted RV needed for bearish first-bar setups
+  # chg-006 (2026-04-20): lowered from 0.0075 → 0.005 to match put_continuation_intraday_follow_through_min already in config
+  first_bar_put_intraday_follow_through_min: 0.005 # require at least -0.5% live follow-through, unless break is very strong
   first_bar_put_strong_break_distance_min: 0.015 # strong same-day downside dislocation can offset only-moderate RV
   put_continuation_break_distance_min: 0.0075 # allow stale PUTs only when live price is still >=0.75% through the breakdown level
   put_continuation_volume_ratio_min: 1.2    # continuation exception still requires elevated time-adjusted RV
@@ -431,6 +441,8 @@ freshness_gate:
   mega_cap_call_same_bar_relative_volume_ratio_min: 1.8 # mega-cap CALL override needs unusually strong adjusted RV
   mega_cap_call_same_bar_break_distance_min: 0.020 # mega-cap CALL override also needs a deeper break than the general same-bar minimum
   mega_cap_min_bars_since_event: 1          # mega-caps require at least one full follow-through bar
+  call_gap_up_open_extension_min: 0.03      # classify same-bar gap-up opens >=3% above prior high as extension, not fresh breakout
+  call_fresh_breakout_max_extension_pct: 0.05 # classify already-extended same-bar CALL moves >5% beyond trigger as gap extension
   call_first_bar_strong_break_distance_min: 0.019 # only very strong first-bar CALL breakouts may use the relaxed path
   call_first_bar_relaxed_volume_ratio_min: 0.4 # relaxed RV floor for those extreme-break CALL setups
   call_continuation_break_distance_min: 0.0075 # allow stale CALLs only when live price >=0.75% above 20-day high

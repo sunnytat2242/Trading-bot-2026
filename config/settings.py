@@ -329,8 +329,9 @@ class TradeExpressionConfig(BaseModel):
     credit_spread_adverse_cost_multiple: float = Field(default=2.0, gt=1.0)
     credit_spread_loss_pct: float = Field(default=1.25, gt=0)
     credit_spread_short_strike_breach_buffer_pct: float = Field(default=0.0, ge=0, le=1.0)
-    credit_spread_max_short_delta_abs: float = Field(default=0.40, gt=0, le=1.0)
+    credit_spread_max_short_delta_abs: float = Field(default=0.30, gt=0, le=1.0)
     credit_spread_min_credit_pct_of_width: float = Field(default=0.30, gt=0, le=1.0)
+    credit_spread_min_ev: float = Field(default=0.0, ge=0)
     credit_spread_min_breakeven_buffer_pct: float = Field(default=0.01, ge=0, le=1.0)
     # Block credit spreads on stocks already in a strong intraday momentum move.
     # Raised from 0.08 → 0.05 after 2026-04-20: NKTR +19% and MXL +22% spread

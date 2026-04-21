@@ -171,6 +171,15 @@ def _credit_spread_net_credit(short_quote: OptionQuote, long_quote: OptionQuote)
     return round(float(short_quote.bid or 0.0) - float(long_quote.ask or 0.0), 4)
 
 
+def _credit_spread_expected_value(
+    *, spread_width: float, net_credit: float, short_delta_abs: float
+) -> float:
+    max_loss = max(spread_width - net_credit, 0.0)
+    win_prob = max(0.0, 1.0 - short_delta_abs)
+    loss_prob = min(max(short_delta_abs, 0.0), 1.0)
+    return (win_prob * net_credit) - (loss_prob * max_loss)
+
+
 def _validate_credit_spread_entry(
     *,
     sig: Signal,
@@ -266,6 +275,15 @@ def _validate_credit_spread_entry(
             "credit spread net credit too small for width "
             f"({credit_ratio:.1%} < {min_credit_ratio:.0%})"
         )
+
+    min_ev = settings.trade_expression.credit_spread_min_ev
+    expected_value = _credit_spread_expected_value(
+        spread_width=spread_width,
+        net_credit=net_credit,
+        short_delta_abs=short_delta_abs,
+    )
+    if expected_value <= min_ev:
+        return "credit spread expected value too low " f"({expected_value:.2f} <= {min_ev:.2f})"
 
     if snapshot_price > 0:
         if is_bull_put:

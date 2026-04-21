@@ -39,6 +39,7 @@ def _make_put_quote(
     bid: float = 3.00,
     ask: float = 3.20,
     days_out: int = 21,
+    delta: float = -0.25,
 ) -> OptionQuote:
     exp = _make_expiry_date(days_out)
     mid = (bid + ask) / 2.0
@@ -55,7 +56,7 @@ def _make_put_quote(
         volume=2000,
         open_interest=1500,
         implied_vol=0.25,
-        delta=-0.40,
+        delta=delta,
         underlying_price=120.0,
     )
 
@@ -456,7 +457,7 @@ async def test_bear_call_spread_executes_in_mechanical_mode():
         volume=1500,
         open_interest=1200,
         implied_vol=0.23,
-        delta=0.38,
+        delta=0.25,
         underlying_price=120.0,
     )
     long_call_snaps = [_make_call_chain_snapshot(strike=130.0, bid=0.90, ask=0.95)]
@@ -1083,3 +1084,46 @@ def test_validate_credit_spread_entry_passes_outside_earnings_window():
         )
 
     assert result is None  # earnings gate does not fire at 20 days out
+
+
+def test_validate_credit_spread_entry_blocks_on_high_short_delta():
+    from engine.scan_cycle import _validate_credit_spread_entry
+
+    short_quote = _make_put_quote(strike=115.0, bid=2.40, ask=2.60, delta=-0.36)
+    long_quote = _make_put_quote(strike=110.0, bid=0.60, ask=0.80, delta=-0.15)
+    sig = _make_signal_with_intraday(intraday_chg=0.01)
+
+    with patch("engine.scan_cycle._resolve_active_options_policy", return_value=None):
+        result = _validate_credit_spread_entry(
+            sig=sig,
+            snapshot_price=116.0,
+            short_quote=short_quote,
+            long_quote=long_quote,
+            spread_width=5.0,
+            options_policy=None,
+        )
+
+    assert result is not None
+    assert "delta too high" in result
+    assert "0.36 > 0.30" in result
+
+
+def test_validate_credit_spread_entry_blocks_on_non_positive_ev():
+    from engine.scan_cycle import _validate_credit_spread_entry
+
+    short_quote = _make_put_quote(strike=115.0, bid=1.60, ask=1.80, delta=-0.30)
+    long_quote = _make_put_quote(strike=110.0, bid=0.00, ask=0.10, delta=-0.10)
+    sig = _make_signal_with_intraday(intraday_chg=0.01)
+
+    with patch("engine.scan_cycle._resolve_active_options_policy", return_value=None):
+        result = _validate_credit_spread_entry(
+            sig=sig,
+            snapshot_price=116.0,
+            short_quote=short_quote,
+            long_quote=long_quote,
+            spread_width=5.0,
+            options_policy=None,
+        )
+
+    assert result is not None
+    assert "expected value too low" in result

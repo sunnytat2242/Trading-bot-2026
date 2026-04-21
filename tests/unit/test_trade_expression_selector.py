@@ -105,7 +105,7 @@ def test_selector_can_choose_credit_spread_for_late_stable():
     assert decision.expression == TradeExpression.BULL_PUT_SPREAD
 
 
-def test_selector_can_choose_credit_spread_for_chop_early_breakout():
+def test_selector_rejects_early_breakout_when_regime_is_chop():
     sig = _signal(
         fingerprint={
             "setup_type": "impulse",
@@ -118,7 +118,8 @@ def test_selector_can_choose_credit_spread_for_chop_early_breakout():
     with _temporary_trade_expression_settings(enable_credit_spreads=True):
         decision = resolve_trade_expression(sig)
     assert decision.state == SetupState.EARLY_BREAKOUT
-    assert decision.expression == TradeExpression.BULL_PUT_SPREAD
+    assert decision.expression == TradeExpression.REJECT
+    assert "breakout_regime_conflict" in decision.reason_codes
 
 
 def test_selector_keeps_directional_early_breakout_outside_chop_credit_case():
@@ -225,3 +226,21 @@ def test_annotate_signal_writes_expression_metadata():
     assert sig.fingerprint["expression_type"] == "long_call"
     assert sig.fingerprint["expression_state"] == "early_breakout"
     assert sig.fingerprint["expression_live_behavior"] == "legacy_single_leg"
+
+
+def test_annotate_signal_writes_reject_metadata_for_breakout_regime_conflict():
+    sig = _signal(
+        fingerprint={
+            "setup_type": "impulse",
+            "bars_since_event": 0,
+            "entry_intraday_chg": 0.001,
+            "entry_volume_ratio": 12.0,
+            "intraday_session_regime": "chop",
+        }
+    )
+    with _temporary_trade_expression_settings(enabled=True, enable_credit_spreads=True):
+        annotate_signal_with_trade_expression(sig)
+
+    assert sig.fingerprint["expression_type"] == "reject"
+    assert "breakout_regime_conflict" in sig.fingerprint["expression_reason_codes"]
+    assert sig.fingerprint["expression_exit_policy"] == "no_trade"

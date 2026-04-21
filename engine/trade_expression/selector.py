@@ -23,16 +23,12 @@ def _legacy_expression(signal: Signal) -> TradeExpression:
     return TradeExpression.REJECT
 
 
-def _prefer_credit_spread_for_chop_breakout(signal: Signal) -> bool:
+def _has_breakout_regime_conflict(signal: Signal, state: SetupState) -> bool:
+    if state != SetupState.EARLY_BREAKOUT:
+        return False
     fingerprint = signal.fingerprint or {}
     session_regime = str(fingerprint.get("intraday_session_regime") or "").strip().lower()
-    intraday_chg = float(fingerprint.get("entry_intraday_chg", 0.0) or 0.0)
-    setup_type = str(fingerprint.get("setup_type") or "").strip().lower()
-
-    # Fresh impulse setups in chop often fail to deliver immediate extension.
-    # In that tape, defined-risk premium selling is a better live expression
-    # than paying up for a single long option.
-    return session_regime == "chop" and setup_type == "impulse" and abs(intraday_chg) <= 0.003
+    return session_regime == "chop"
 
 
 def resolve_trade_expression(signal: Signal) -> ExpressionDecision:
@@ -70,16 +66,22 @@ def resolve_trade_expression(signal: Signal) -> ExpressionDecision:
             metadata={"shadow_only": bool(cfg.shadow_mode)},
         )
 
+    if _has_breakout_regime_conflict(signal, classification.state):
+        return ExpressionDecision(
+            state=classification.state,
+            expression=TradeExpression.REJECT,
+            legacy_expression=legacy,
+            confidence=classification.confidence,
+            reason_codes=classification.reason_codes + ("breakout_regime_conflict",),
+            missing_inputs=classification.missing_inputs,
+            exit_policy="no_trade",
+            metadata={"shadow_only": bool(cfg.shadow_mode)},
+        )
+
     expression = legacy
     exit_policy = "legacy_single_leg"
 
-    if cfg.enable_credit_spreads and (
-        classification.state == SetupState.LATE_STABLE
-        or (
-            classification.state == SetupState.EARLY_BREAKOUT
-            and _prefer_credit_spread_for_chop_breakout(signal)
-        )
-    ):
+    if cfg.enable_credit_spreads and classification.state == SetupState.LATE_STABLE:
         expression = (
             TradeExpression.BULL_PUT_SPREAD
             if _normalize_option_type(signal) == "call"
