@@ -38,6 +38,11 @@ from engines.index_reaction.models import (
     PriceZone,
     SessionPositioningSnapshot,
 )
+from engines.index_reaction.range_premium_engine import (
+    RangePremiumEvaluation,
+    evaluate_range_premium_trade,
+    range_premium_enabled_for_symbol,
+)
 from engines.index_reaction.snapshot_builder import (
     build_interest_levels,
     build_session_positioning_snapshot,
@@ -377,6 +382,49 @@ class IndexReactionRuntime:
         ):
             return "fallback_compression_without_actionable_flow"
         return None
+
+    def _log_range_premium_evaluation(
+        self,
+        *,
+        symbol: str,
+        evaluation: RangePremiumEvaluation,
+    ) -> None:
+        if evaluation.qualified and evaluation.candidate is not None:
+            short_put = next(
+                (leg for leg in evaluation.candidate.legs if leg.leg_id == "short_put"),
+                None,
+            )
+            short_call = next(
+                (leg for leg in evaluation.candidate.legs if leg.leg_id == "short_call"),
+                None,
+            )
+            logger.info(
+                "[index_reaction] Range premium trade %s structure=%s range=%.2f-%.2f "
+                "confidence=%.2f short_put=%.2f short_call=%.2f credit=%.2f width=%.2f "
+                "paper_only=%s reasons=%s",
+                symbol,
+                evaluation.structure_type,
+                float(evaluation.lower_bound or 0.0),
+                float(evaluation.upper_bound or 0.0),
+                evaluation.range_confidence,
+                float(short_put.strike) if short_put is not None else 0.0,
+                float(short_call.strike) if short_call is not None else 0.0,
+                float(evaluation.candidate.entry_net_credit),
+                float(evaluation.candidate.width_points),
+                evaluation.paper_only,
+                list(evaluation.reason_codes),
+            )
+            return
+        logger.info(
+            "[index_reaction] Range premium rejected %s range=%.2f-%.2f confidence=%.2f "
+            "reason=%s reasons=%s",
+            symbol,
+            float(evaluation.lower_bound or 0.0),
+            float(evaluation.upper_bound or 0.0),
+            evaluation.range_confidence,
+            evaluation.reject_reason or "no_trade",
+            list(evaluation.reason_codes),
+        )
 
     def _option_chain_quotes_from_snapshots(self, raw_chain: Any) -> list[OptionChainQuote]:
         if not isinstance(raw_chain, list):
@@ -2763,6 +2811,39 @@ class IndexReactionRuntime:
                     )
                     continue
                 if session_regime.regime == "range":
+                    if range_premium_enabled_for_symbol(symbol=symbol, config=self.config):
+                        try:
+                            raw_chain = await self._broker.get_option_chain(symbol)
+                        except Exception:
+                            raw_chain = []
+                        range_eval = evaluate_range_premium_trade(
+                            symbol=symbol,
+                            price=float(snapshot.last),
+                            positioning=positioning,
+                            session_regime=session_regime,
+                            gamma=gamma,
+                            raw_chain=raw_chain,
+                            now_utc=now_utc,
+                            config=self.config,
+                        )
+                        self._log_range_premium_evaluation(
+                            symbol=symbol,
+                            evaluation=range_eval,
+                        )
+                        if range_eval.qualified and range_eval.candidate and range_eval.plan:
+                            effective_dry_run = dry_run
+                            if self.config.range_premium_paper_only:
+                                effective_dry_run = True
+                            await self._execute_iron_corridor_candidate(
+                                source_symbol=symbol,
+                                candidate=range_eval.candidate,
+                                plan=range_eval.plan,
+                                gamma=gamma,
+                                price=float(snapshot.last),
+                                now_utc=now_utc,
+                                dry_run=effective_dry_run,
+                            )
+                        continue
                     await self._preview_iron_corridor_candidate(
                         symbol=symbol,
                         price=float(snapshot.last),

@@ -27,6 +27,7 @@ from engines.index_reaction.models import (
     PriceZone,
     SessionPositioningSnapshot,
 )
+from engines.index_reaction.range_premium_engine import RangePremiumEvaluation
 from engines.index_reaction.runtime import IndexReactionRuntime
 from engines.options.models import OptionCandidate
 from engines.zero_dte.models import OptionLegQuote, SessionPhase, StrategyCandidate, StrategyType
@@ -686,6 +687,93 @@ async def test_runtime_routes_spy_range_regime_to_corridor_only(tmp_path: Path, 
 
     assert decisions == []
     preview_mock.assert_awaited_once()
+    execute_corridor_mock.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_runtime_routes_enabled_range_premium_without_legacy_corridor(
+    tmp_path: Path, monkeypatch
+):
+    cfg = IndexReactionConfig(
+        symbols=("SPY",),
+        snapshot_directory=str(tmp_path),
+        gamma_provider="none",
+        dry_run=False,
+        intraday_snapshot_times=(),
+        range_premium_enabled=True,
+        range_premium_paper_only=True,
+    )
+    runtime = IndexReactionRuntime(
+        config=cfg,
+        broker=AsyncMock(),
+        uw_client=AsyncMock(),
+        gamma_provider=_StaticGammaProvider(None),
+        candidate_selector=AsyncMock(return_value=_make_candidate()),
+        shared_flow_hydrator=AsyncMock(return_value=0),
+    )
+    runtime.load_snapshots = lambda now: {"SPY": replace(_make_snapshot(), state="compression")}
+    runtime._refresh_gamma_snapshot_if_needed = AsyncMock()
+    runtime._manage_open_corridor_positions = AsyncMock(return_value=set())
+    runtime._open_position_underlyings = AsyncMock(return_value=set())
+    runtime._fetch_recent_bars = AsyncMock(return_value=[_make_bar(510.0, 1_000, 0)])
+    runtime._overlay_shared_intraday_alerts = lambda **kwargs: kwargs["positioning"]
+    runtime._maybe_log_gamma_staleness = lambda **kwargs: []
+    runtime._is_gamma_expired = lambda **kwargs: False
+    runtime._broker.get_snapshots = AsyncMock(
+        return_value={
+            "SPY": BrokerSnapshot(symbol="SPY", last=510.0, bid=509.9, ask=510.1, volume=1_000_000)
+        }
+    )
+    runtime._broker.get_option_chain = AsyncMock(return_value=[])
+    preview_mock = AsyncMock()
+    execute_corridor_mock = AsyncMock(return_value=True)
+    monkeypatch.setattr(runtime, "_preview_iron_corridor_candidate", preview_mock)
+    monkeypatch.setattr(runtime, "_execute_iron_corridor_candidate", execute_corridor_mock)
+    monkeypatch.setattr(
+        runtime_module,
+        "classify_range_trend_regime",
+        lambda **kwargs: _make_range_trend_regime("range"),
+    )
+    monkeypatch.setattr(
+        runtime_module,
+        "evaluate_range_premium_trade",
+        lambda **kwargs: RangePremiumEvaluation(
+            evaluated=True,
+            qualified=True,
+            reject_reason=None,
+            range_confidence=0.82,
+            lower_bound=508.0,
+            upper_bound=512.0,
+            midpoint=510.0,
+            range_width=4.0,
+            structure_type="iron_condor",
+            paper_only=True,
+            reason_codes=("range_premium",),
+            plan=IndexIronCorridorPlan(
+                underlying_symbol="SPY",
+                execution_symbol="SPY",
+                as_of=datetime(2026, 3, 31, 14, 0, tzinfo=UTC),
+                expiry=date(2026, 3, 31),
+                price=510.0,
+                lower_bound=508.0,
+                upper_bound=512.0,
+                midpoint=510.0,
+                directional_bias="neutral",
+                confidence=0.82,
+                wing_width_points=5.0,
+                target_credit_floor=0.30,
+            ),
+            candidate=_make_corridor_candidate(symbol="SPY"),
+        ),
+    )
+
+    decisions = await runtime.run_cycle(
+        now=datetime(2026, 3, 31, 14, 0, tzinfo=UTC),
+        dry_run=False,
+    )
+
+    assert decisions == []
+    preview_mock.assert_not_awaited()
     execute_corridor_mock.assert_awaited_once()
 
 

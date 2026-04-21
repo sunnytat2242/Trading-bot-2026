@@ -337,6 +337,30 @@ index_reaction:
   late_entry_block_pct: 0.015
   corridor_min_confidence: 0.50    # skip low-conviction corridors before option selection/execution
   corridor_block_fallback_compression: true  # do not trade compression corridors built only from fallback price levels
+  range_premium_enabled: false
+  range_premium_paper_only: true
+  range_premium_allowed_symbols: ["SPY", "QQQ"]
+  range_premium_min_confidence: 0.70
+  range_premium_max_breakout_risk: 0.35
+  range_premium_min_range_width_pct: 0.003
+  range_premium_max_range_width_pct: 0.030
+  range_premium_min_distance_from_bounds_pct: 0.003
+  range_premium_min_short_strike_distance_pct: 0.004
+  range_premium_min_credit: 0.30
+  range_premium_min_credit_to_width_ratio: 0.20
+  range_premium_max_spread_width: 5.0
+  range_premium_max_bid_ask_width: 0.25
+  range_premium_min_open_interest: 500
+  range_premium_min_volume: 50
+  range_premium_max_position_risk: 1000.0
+  range_premium_latest_entry_time: "14:30"
+  range_premium_allow_one_sided_credit_spread_fallback: false
+  range_premium_require_positive_gamma_for_range: true
+  range_premium_reject_if_gamma_unstable: true
+  range_premium_max_short_delta_abs: 0.30
+  range_premium_profit_target_pct: 0.50
+  range_premium_stop_loss_multiple: 1.50
+  range_premium_force_exit_time: "15:45"
   entry_start_time: "09:45"
   entry_end_time: "15:30"
   allow_neutral_dual_direction_in_trend: true

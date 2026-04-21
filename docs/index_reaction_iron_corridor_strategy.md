@@ -109,3 +109,33 @@ So the next step is to wire:
 - broker-aware reconciliation for partially filled exit sequences
 - stronger restart recovery around working exit orders
 - optional broker-native spread routing where available
+
+## Strict Range Premium Module
+
+There is now also a separate strict range-premium path for `SPY` and `QQQ`.
+
+Design goals:
+
+- disabled by default
+- paper-only by default
+- evaluate only during confidently `range` sessions
+- reject when gamma is missing, unstable, or not range-friendly
+- reject when spot is too close to either edge of the qualified range
+- reject when credit, liquidity, width, or max-loss quality is poor
+
+This path is intentionally conservative:
+
+- it only proposes or routes iron-condor-style structures
+- it does not guess through `transition` or `trend`
+- it returns `no trade` whenever the session is ambiguous
+
+Implementation lives in:
+
+- [engines/index_reaction/range_premium_engine.py](/Users/sirichaparala/Desktop/Trading-bot-2026/engines/index_reaction/range_premium_engine.py)
+- [docs/index_range_premium_module_2026-04-21.md](/Users/sirichaparala/Desktop/Trading-bot-2026/docs/index_range_premium_module_2026-04-21.md)
+
+Important first-pass limitation:
+
+- the strategy uses the existing corridor execution plumbing for paper-safe
+  routing, so trade management still inherits the current corridor management
+  path rather than a dedicated premium-selling exit engine

@@ -643,6 +643,30 @@ class IndexReactionConfig(BaseModel):
     late_entry_block_pct: float = Field(default=0.015, gt=0.0, le=0.10)
     corridor_min_confidence: float = Field(default=0.50, ge=0.0, le=1.0)
     corridor_block_fallback_compression: bool = True
+    range_premium_enabled: bool = False
+    range_premium_paper_only: bool = True
+    range_premium_allowed_symbols: tuple[str, ...] = ("SPY", "QQQ")
+    range_premium_min_confidence: float = Field(default=0.70, ge=0.0, le=1.0)
+    range_premium_max_breakout_risk: float = Field(default=0.35, ge=0.0, le=1.0)
+    range_premium_min_range_width_pct: float = Field(default=0.003, gt=0.0, le=0.10)
+    range_premium_max_range_width_pct: float = Field(default=0.030, gt=0.0, le=0.20)
+    range_premium_min_distance_from_bounds_pct: float = Field(default=0.003, gt=0.0, le=0.10)
+    range_premium_min_short_strike_distance_pct: float = Field(default=0.004, gt=0.0, le=0.10)
+    range_premium_min_credit: float = Field(default=0.30, gt=0.0, le=20.0)
+    range_premium_min_credit_to_width_ratio: float = Field(default=0.20, gt=0.0, le=1.0)
+    range_premium_max_spread_width: float = Field(default=5.0, gt=0.0, le=50.0)
+    range_premium_max_bid_ask_width: float = Field(default=0.25, gt=0.0, le=5.0)
+    range_premium_min_open_interest: int = Field(default=500, ge=0, le=1_000_000)
+    range_premium_min_volume: int = Field(default=50, ge=0, le=1_000_000)
+    range_premium_max_position_risk: float = Field(default=1_000.0, gt=0.0, le=1_000_000.0)
+    range_premium_latest_entry_time: str = "14:30"
+    range_premium_allow_one_sided_credit_spread_fallback: bool = False
+    range_premium_require_positive_gamma_for_range: bool = True
+    range_premium_reject_if_gamma_unstable: bool = True
+    range_premium_max_short_delta_abs: float = Field(default=0.30, gt=0.0, le=1.0)
+    range_premium_profit_target_pct: float = Field(default=0.50, gt=0.0, le=1.0)
+    range_premium_stop_loss_multiple: float = Field(default=1.50, gt=0.0, le=10.0)
+    range_premium_force_exit_time: str = "15:45"
     entry_start_time: str = "09:45"
     entry_end_time: str = "15:30"
     max_trades_per_day: int = Field(default=2, ge=1, le=10)
@@ -682,6 +706,19 @@ class IndexReactionConfig(BaseModel):
             if symbol and symbol not in normalized:
                 normalized.append(symbol)
         return tuple(normalized)
+
+    @field_validator("range_premium_allowed_symbols", mode="before")
+    @classmethod
+    def _normalize_range_premium_allowed_symbols(cls, value: Any) -> tuple[str, ...]:
+        if value is None or value == "":
+            return ("SPY", "QQQ")
+        raw_values = [value] if isinstance(value, str) else list(value)
+        normalized: list[str] = []
+        for item in raw_values:
+            symbol = str(item or "").strip().upper()
+            if symbol and symbol not in normalized:
+                normalized.append(symbol)
+        return tuple(normalized) or ("SPY", "QQQ")
 
     @field_validator("premarket_snapshot_times", mode="before")
     @classmethod
@@ -798,6 +835,14 @@ class IndexReactionConfig(BaseModel):
         if self.artifact_min_records_per_symbol > self.artifact_max_total_records:
             raise ValueError(
                 "artifact_min_records_per_symbol must be less than or equal to artifact_max_total_records"
+            )
+        if self.range_premium_max_range_width_pct < self.range_premium_min_range_width_pct:
+            raise ValueError(
+                "range_premium_max_range_width_pct must be greater than or equal to range_premium_min_range_width_pct"
+            )
+        if self.range_premium_latest_entry_time >= self.range_premium_force_exit_time:
+            raise ValueError(
+                "range_premium_latest_entry_time must be earlier than range_premium_force_exit_time"
             )
         return self
 
