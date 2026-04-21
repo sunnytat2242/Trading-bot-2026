@@ -66,6 +66,31 @@ These changes are required before spreads should be trusted again.
 3. Build a spread-specific environment detector.
 4. Split spread approval from long-option approval.
 
+### Phase B1 Checkpoint
+
+Phase B1 is the first architectural checkpoint inside `P1`.
+
+Intent:
+
+- make spreads opt-in instead of fallback
+- require explicit spread-eligibility metadata before spread execution
+- keep the change small enough that `B2` can focus only on strike selection and
+  environment modeling
+
+Phase B1 implementation scope:
+
+1. Add an explicit spread-eligibility evaluator in `engine/scan_cycle.py`
+2. Write spread-eligibility metadata into the signal fingerprint
+3. Require spread eligibility before `_fetch_credit_spread_contracts()` can run
+4. Keep spread execution blocked when eligibility fails
+
+Phase B1 intentionally does not:
+
+- replace short-leg selection
+- add full IV-rank / expected-move spread modeling
+- retune exits
+- widen spread usage
+
 ### P2: Measurement Before Re-Enable
 
 These changes decide whether spreads deserve wider use.
@@ -276,6 +301,16 @@ not because long premium looked unattractive.
 - cleaner architecture
 - better attribution
 - less strategy contamination
+
+**Phase B1 note**
+
+The first implementation checkpoint is narrower than the full end-state:
+
+- `selector.py` can still label certain setups as spread expressions
+- but `scan_cycle.py` must independently decide whether that spread expression is
+  actually eligible for execution
+
+That makes spreads opt-in at runtime even before the full pipeline split is complete.
 
 ## 8. Replace Generic Short-Leg Selection For Spreads
 
@@ -516,10 +551,11 @@ After entry quality improves:
 
 ### Phase B: remove architectural coupling
 
-1. Detach spread discovery from directional fallback logic
-2. Replace generic spread short-leg selection
-3. Build spread-specific environment detector
-4. Split spread approval from long-premium approval
+1. B1: add explicit spread-eligibility gating and metadata in `scan_cycle.py`
+2. B1: require spread eligibility before spread contract fetch / execution
+3. B2: replace generic spread short-leg selection
+4. B2: build spread-specific environment detector
+5. B2: split spread approval from long-premium approval
 
 ### Phase C: prove edge before wider rollout
 

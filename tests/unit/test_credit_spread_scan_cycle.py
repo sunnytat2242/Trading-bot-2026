@@ -219,9 +219,12 @@ async def _run_credit_spread_cycle(
 
     def mock_annotate(sig):
         sig.fingerprint["expression_type"] = expression_type
-        sig.fingerprint["expression_state"] = "active"
+        sig.fingerprint["expression_state"] = "late_stable"
         sig.fingerprint["expression_confidence"] = 0.65
         sig.fingerprint["legacy_expression_type"] = "long_call"
+        sig.fingerprint["setup_type"] = "continuation"
+        sig.fingerprint["bars_since_event"] = 3
+        sig.fingerprint["entry_lane"] = "confirmed_continuation"
 
     async def fetch_quote_side_effect(sig, snapshot_price):
         # Return short-leg quote only when fetching PUT (credit spread path)
@@ -484,9 +487,12 @@ async def test_bear_call_spread_executes_in_mechanical_mode():
 
     def mock_annotate_bear_call(sig):
         sig.fingerprint["expression_type"] = "bear_call_spread"
-        sig.fingerprint["expression_state"] = "active"
+        sig.fingerprint["expression_state"] = "late_stable"
         sig.fingerprint["expression_confidence"] = 0.63
         sig.fingerprint["legacy_expression_type"] = "long_put"
+        sig.fingerprint["setup_type"] = "continuation"
+        sig.fingerprint["bars_since_event"] = 3
+        sig.fingerprint["entry_lane"] = "confirmed_continuation"
 
     logger = Mock()
     logger.info = Mock()
@@ -722,6 +728,196 @@ async def test_credit_spread_hard_blocks_when_credit_too_small_for_width():
 
 
 @pytest.mark.asyncio
+async def test_credit_spread_hard_blocks_when_b1_eligibility_fails():
+    import engine.scan_cycle as sc
+
+    short_quote = _make_put_quote(strike=115.0, bid=3.00, ask=3.20)
+    long_snaps = [_make_chain_snapshot(strike=110.0, bid=0.95, ask=1.00)]
+
+    original_regime = sc.regime_classifier._current_regime
+
+    async def classify_side_effect(*args, **kwargs):
+        sc.regime_classifier._current_regime = Regime.TRENDING
+        return Regime.TRENDING
+
+    async def fetch_side_effect(query: str, *args):
+        if query == "SELECT ticker FROM instruments WHERE in_watchlist = true":
+            return [{"ticker": "PFE"}]
+        if query == "SELECT instrument_id, ticker, gics_sector, beta_to_spy FROM instruments":
+            return [
+                {
+                    "instrument_id": 1,
+                    "ticker": "PFE",
+                    "gics_sector": "Health Care",
+                    "beta_to_spy": 0.8,
+                }
+            ]
+        if query == "SELECT ticker, gics_sector FROM instruments":
+            return [{"ticker": "PFE", "gics_sector": "Health Care"}]
+        if "SELECT * FROM bars WHERE instrument_id = $1 AND timeframe = '1d'" in query:
+            return _make_bars(args[0])
+        raise AssertionError(f"Unexpected query: {query}")
+
+    async def fetchrow_side_effect(query: str, *args):
+        if "SELECT instrument_id FROM instruments WHERE ticker = 'SPY'" in query:
+            return {"instrument_id": 999}
+        if "SELECT COUNT(*) AS cnt, MAX(bar_time) AS last_bar" in query:
+            return {"cnt": 252, "last_bar": datetime.now(UTC)}
+        raise AssertionError(f"Unexpected fetchrow query: {query}")
+
+    def mock_annotate(sig):
+        sig.fingerprint.update(
+            {
+                "expression_type": "bull_put_spread",
+                "expression_state": "early_breakout",
+                "expression_confidence": 0.65,
+                "legacy_expression_type": "long_call",
+                "setup_type": "impulse",
+                "bars_since_event": 0,
+                "entry_lane": "fresh_breakout",
+            }
+        )
+
+    deps = ScanCycleDependencies(
+        ensure_db_ready=AsyncMock(return_value=True),
+        enrich_candidate=AsyncMock(
+            return_value={
+                "price": 120.0,
+                "analyst_consensus": {},
+                "news_headlines": [],
+                "sentiment_score": 0.0,
+                "earnings_calendar": [],
+            }
+        ),
+        build_risk_state=AsyncMock(
+            return_value=RiskState(account_value=100_000.0, account_peak=100_000.0)
+        ),
+        fetch_live_option_quote=AsyncMock(
+            side_effect=lambda sig, snapshot_price: short_quote
+            if sig.option_type == OptionType.PUT
+            else None
+        ),
+        logger=Mock(info=Mock(), warning=Mock(), error=Mock()),
+        et=UTC,
+        allow_execution=True,
+    )
+    gate_result = SimpleNamespace(passed=True, checks_passed=["minervini_stage4"], checks_failed=[])
+
+    try:
+        with ExitStack() as stack:
+            stack.enter_context(_TopLevelSettingsPatch(trade_mode="options"))
+            stack.enter_context(
+                _SettingsPatch(
+                    options__options_mode="aggressive",
+                    ai_verdict__paper_aggressive_mechanical_approval_enabled=True,
+                    trade_expression__enabled=True,
+                    trade_expression__enable_credit_spreads=True,
+                    trade_expression__shadow_mode=False,
+                    unusual_whales__enabled=False,
+                    macro_momentum__enabled=False,
+                    whale_engine__enabled=False,
+                    dealer_tape_flow__enabled=False,
+                )
+            )
+            stack.enter_context(
+                patch.object(
+                    sc.market_data_provider,
+                    "stage0_scanner_discovery_details",
+                    AsyncMock(
+                        return_value={
+                            "tickers": ["PFE"],
+                            "source_bucket_counts": {"top_perc_gain": 1},
+                        }
+                    ),
+                )
+            )
+            stack.enter_context(
+                patch.object(
+                    sc.market_data_provider,
+                    "stage1_snapshot_scan",
+                    AsyncMock(return_value=[{"ticker": "PFE", "last": 120.0, "volume": 2_000_000}]),
+                )
+            )
+            stack.enter_context(
+                patch.object(sc.db, "fetch", AsyncMock(side_effect=fetch_side_effect))
+            )
+            stack.enter_context(
+                patch.object(sc.db, "fetchrow", AsyncMock(side_effect=fetchrow_side_effect))
+            )
+            stack.enter_context(
+                patch.object(
+                    sc.regime_classifier, "classify", AsyncMock(side_effect=classify_side_effect)
+                )
+            )
+            stack.enter_context(
+                patch.object(
+                    sc,
+                    "compute_technical_features",
+                    return_value={"atr_14": 5.0, "rsi_14": 60.0, "adx_14": 30.0, "hv_20": 0.20},
+                )
+            )
+            stack.enter_context(patch.object(sc, "check_stage2", return_value=(True, [])))
+            stack.enter_context(
+                patch.object(sc, "check_stage4", return_value=(False, ["not bearish"]))
+            )
+            stack.enter_context(
+                patch("engine.scan_cycle._passes_freshness_gate", return_value=(True, "mocked", {}))
+            )
+            stack.enter_context(
+                patch(
+                    "engine.scan_cycle._apply_freshness_live_data_overrides",
+                    AsyncMock(side_effect=lambda ticker, snap, **kwargs: snap),
+                )
+            )
+            stack.enter_context(
+                patch.object(sc.execution_broker, "get_positions", AsyncMock(return_value=[]))
+            )
+            stack.enter_context(
+                patch.object(
+                    sc.execution_broker,
+                    "get_account",
+                    AsyncMock(return_value=SimpleNamespace(equity=100_000.0)),
+                )
+            )
+            mock_get_chain = stack.enter_context(
+                patch.object(
+                    sc.execution_broker, "get_option_chain", AsyncMock(return_value=long_snaps)
+                )
+            )
+            stack.enter_context(
+                patch.object(sc.signal_gate, "evaluate", AsyncMock(return_value=gate_result))
+            )
+            stack.enter_context(
+                patch(
+                    "engine.scan_cycle.annotate_signal_with_trade_expression",
+                    side_effect=mock_annotate,
+                )
+            )
+            stack.enter_context(
+                patch.object(sc.monitoring_state, "start_scan_cycle", AsyncMock(return_value=126))
+            )
+            mock_finish_cycle = stack.enter_context(
+                patch.object(sc.monitoring_state, "finish_scan_cycle", AsyncMock())
+            )
+            stack.enter_context(patch.object(sc.telegram_alerter, "send_scan_summary", AsyncMock()))
+            stack.enter_context(patch.object(sc.event_bus, "publish", AsyncMock()))
+            stack.enter_context(patch.object(sc.portfolio_risk, "update_positions", Mock()))
+            mock_execute_cs = stack.enter_context(
+                patch.object(sc.order_manager, "execute_credit_spread_entry", AsyncMock())
+            )
+            stack.enter_context(patch.object(sc.execution_service, "execute", AsyncMock()))
+
+            await run_full_scan_cycle(deps)
+    finally:
+        sc.regime_classifier._current_regime = original_regime
+
+    mock_execute_cs.assert_not_awaited()
+    mock_get_chain.assert_not_awaited()
+    mock_finish_cycle.assert_awaited_once()
+    assert mock_finish_cycle.await_args.kwargs["trades_executed_count"] == 0
+
+
+@pytest.mark.asyncio
 async def test_credit_spread_shadow_mode_does_not_execute():
     """
     When shadow_mode=True, the credit spread fast path is skipped entirely.
@@ -878,9 +1074,12 @@ async def test_credit_spread_shadow_mode_does_not_execute():
                     side_effect=lambda sig: sig.fingerprint.update(
                         {
                             "expression_type": "bull_put_spread",
-                            "expression_state": "active",
+                            "expression_state": "late_stable",
                             "expression_confidence": 0.65,
                             "legacy_expression_type": "long_call",
+                            "setup_type": "continuation",
+                            "bars_since_event": 3,
+                            "entry_lane": "confirmed_continuation",
                         }
                     ),
                 )

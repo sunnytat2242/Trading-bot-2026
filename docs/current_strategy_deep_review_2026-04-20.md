@@ -562,6 +562,26 @@ Immediate hard-gate additions should happen before this refactor completes:
 - deletion of the chop-breakout spread shortcut
 - classifier coherence skip
 
+### Phase B1 checkpoint
+
+The first architectural checkpoint should not try to finish the whole spread redesign.
+
+It should do one narrower thing:
+
+- require explicit spread eligibility at runtime before any credit-spread fast path
+  can execute
+
+That means:
+
+- spread expression label alone is not enough
+- `scan_cycle.py` must independently stamp spread eligibility metadata
+- ineligible spread candidates should be blocked before contract fetch
+
+This is the clean handoff between:
+
+- Phase A: quality safeguards
+- Phase B2: true spread-specific strike selection and environment modeling
+
 ### Phase 2: Add a real spread-specific selection model
 
 Before a spread can be entered, require explicit spread edge checks such as:

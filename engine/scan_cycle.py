@@ -129,6 +129,14 @@ class ScanCycleDependencies:
     get_earnings_days: Callable[[str], Awaitable[int | None]] | None = None
 
 
+@dataclass(frozen=True)
+class CreditSpreadEligibilityDecision:
+    eligible: bool
+    status: str
+    reason_codes: tuple[str, ...] = ()
+    block_reason: str | None = None
+
+
 _CREDIT_SPREAD_EXPRESSIONS = frozenset({"bull_put_spread", "bear_call_spread"})
 
 # Move type labels surfaced in block reasons and logs.
@@ -178,6 +186,90 @@ def _credit_spread_expected_value(
     win_prob = max(0.0, 1.0 - short_delta_abs)
     loss_prob = min(max(short_delta_abs, 0.0), 1.0)
     return (win_prob * net_credit) - (loss_prob * max_loss)
+
+
+def _evaluate_credit_spread_eligibility(sig: Signal) -> CreditSpreadEligibilityDecision:
+    fingerprint = sig.fingerprint or {}
+    expr_type = str(fingerprint.get("expression_type") or "").strip().lower()
+    if expr_type not in _CREDIT_SPREAD_EXPRESSIONS:
+        return CreditSpreadEligibilityDecision(
+            eligible=False,
+            status="not_applicable",
+            reason_codes=("not_credit_spread_expression",),
+        )
+
+    state = str(fingerprint.get("expression_state") or "").strip().lower()
+    entry_lane = str(fingerprint.get("entry_lane") or "").strip().lower()
+    setup_type = str(fingerprint.get("setup_type") or "").strip().lower()
+    session_regime = str(fingerprint.get("intraday_session_regime") or "").strip().lower()
+    bars_since_event_raw = fingerprint.get("bars_since_event")
+    bars_since_event = None if bars_since_event_raw is None else int(bars_since_event_raw)
+
+    reason_codes = ["credit_spread_expression_candidate"]
+
+    if state != "late_stable":
+        return CreditSpreadEligibilityDecision(
+            eligible=False,
+            status="blocked",
+            reason_codes=tuple(reason_codes + ["spread_state_not_late_stable"]),
+            block_reason=f"credit spread requires late_stable state (got {state or 'unknown'})",
+        )
+    reason_codes.append("spread_state_late_stable")
+
+    if bars_since_event is None or bars_since_event <= 1:
+        return CreditSpreadEligibilityDecision(
+            eligible=False,
+            status="blocked",
+            reason_codes=tuple(reason_codes + ["spread_bars_since_event_too_early"]),
+            block_reason=(
+                "credit spread requires at least 2 bars since event "
+                f"(got {bars_since_event if bars_since_event is not None else 'unknown'})"
+            ),
+        )
+    reason_codes.append("spread_timing_ok")
+
+    if setup_type == "impulse":
+        return CreditSpreadEligibilityDecision(
+            eligible=False,
+            status="blocked",
+            reason_codes=tuple(reason_codes + ["spread_setup_type_impulse_blocked"]),
+            block_reason="credit spread blocked on impulse setup; continuation required",
+        )
+    reason_codes.append("spread_setup_non_impulse")
+
+    if entry_lane in {"fresh_breakout", "gap_extension"}:
+        return CreditSpreadEligibilityDecision(
+            eligible=False,
+            status="blocked",
+            reason_codes=tuple(reason_codes + ["spread_entry_lane_blocked"]),
+            block_reason=f"credit spread blocked on entry lane {entry_lane}",
+        )
+    reason_codes.append("spread_entry_lane_ok")
+
+    if session_regime == "chop" and state == "early_breakout":
+        return CreditSpreadEligibilityDecision(
+            eligible=False,
+            status="blocked",
+            reason_codes=tuple(reason_codes + ["spread_breakout_chop_conflict"]),
+            block_reason="credit spread blocked on breakout/chop conflict",
+        )
+
+    return CreditSpreadEligibilityDecision(
+        eligible=True,
+        status="eligible",
+        reason_codes=tuple(reason_codes + ["spread_qualified_b1"]),
+    )
+
+
+def _write_credit_spread_eligibility_metadata(
+    sig: Signal, decision: CreditSpreadEligibilityDecision
+) -> None:
+    fingerprint = sig.fingerprint or {}
+    sig.fingerprint = fingerprint
+    fingerprint["spread_eligibility_status"] = decision.status
+    fingerprint["spread_eligibility"] = bool(decision.eligible)
+    fingerprint["spread_eligibility_reason_codes"] = list(decision.reason_codes)
+    fingerprint["spread_eligibility_block_reason"] = decision.block_reason or ""
 
 
 def _validate_credit_spread_entry(
@@ -6616,6 +6708,17 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                 and _cs_expr in _CREDIT_SPREAD_EXPRESSIONS
                 and deps.allow_execution
             ):
+                _cs_eligibility = _evaluate_credit_spread_eligibility(sig)
+                _write_credit_spread_eligibility_metadata(sig, _cs_eligibility)
+                if not _cs_eligibility.eligible:
+                    _cs_reason = _cs_eligibility.block_reason or "credit spread eligibility blocked"
+                    logger.info("  SKIP %s credit spread: %s", sig.ticker, _cs_reason)
+                    _record_hard_block(
+                        scan_summary,
+                        stage="contract_filter",
+                        reason=_cs_reason,
+                    )
+                    continue
                 _cs_result = await _fetch_credit_spread_contracts(
                     sig=sig,
                     snapshot_price=snapshot_price,
