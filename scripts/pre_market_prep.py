@@ -49,6 +49,7 @@ from db.connection import db
 from features.technical import compute_technical_features
 from monitoring.telegram_text import sanitize_telegram_text
 from scripts.uw_next_session_prep import generate_uw_next_session_prep
+from services.unusual_whales_client import unusual_whales
 from strategy.macro_filter import macro_filter
 from strategy.minervini_filter import check_stage2, check_stage4
 
@@ -538,22 +539,63 @@ async def _phase_macro_context() -> dict:
     vix_path = PROJECT_ROOT / "data" / "vix_history.csv"
     vix, vix_stale = await _load_or_refresh_vix_value(vix_path, today=today)
 
-    # Fetch SPY/QQQ/IWM pre-market snapshots from Alpaca.
-    # latestTrade.p is the most recent trade (includes pre-market via SIP feed).
-    # prevDailyBar.c is yesterday's official close.
     premarket_etf: dict[str, dict] = {}
+    etf_symbols = ["SPY", "QQQ", "IWM"]
     try:
-        snaps = await alpaca.get_snapshots(["SPY", "QQQ", "IWM"])
-        for etf in ["SPY", "QQQ", "IWM"]:
+        snaps = await alpaca.get_snapshots(etf_symbols)
+        uw_rows: dict[str, list[dict]] = {}
+
+        async def _fetch_uw_latest_row(symbol: str) -> tuple[str, list[dict]]:
+            rows = await unusual_whales.get_stock_ohlc(
+                symbol,
+                "1m",
+                date=today.isoformat(),
+                limit=1,
+            )
+            return symbol, rows
+
+        if settings.unusual_whales.enabled and settings.unusual_whales.api_key:
+            try:
+                uw_results = await asyncio.gather(
+                    *[_fetch_uw_latest_row(symbol) for symbol in etf_symbols],
+                    return_exceptions=True,
+                )
+                for item in uw_results:
+                    if isinstance(item, Exception):
+                        continue
+                    symbol, rows = item
+                    uw_rows[symbol] = rows
+            except Exception as e:
+                logger.warning("Phase 2 — UW ETF pre-market fetch failed: %s", e)
+
+        for etf in etf_symbols:
             snap = snaps.get(etf, {})
-            last = snap.get("last", 0.0) or 0.0
             prev_close = snap.get("prev_close", 0.0) or 0.0
-            if last > 0 and prev_close > 0:
-                change_pct = (last / prev_close - 1.0) * 100.0
+            if prev_close <= 0:
+                continue
+
+            price = float(snap.get("last", 0.0) or 0.0)
+            source = str(snap.get("source") or "alpaca")
+            as_of = ""
+
+            rows = uw_rows.get(etf) or []
+            if rows:
+                row = rows[0]
+                market_time = str(row.get("market_time") or "").strip().lower()
+                uw_close = float(row.get("close") or 0.0)
+                if market_time == "pr" and uw_close > 0:
+                    price = uw_close
+                    source = "unusual_whales:stock_ohlc_1m"
+                    as_of = str(row.get("end_time") or row.get("start_time") or "")
+
+            if price > 0:
+                change_pct = (price / prev_close - 1.0) * 100.0
                 premarket_etf[etf] = {
-                    "price": round(last, 2),
+                    "price": round(price, 2),
                     "prev_close": round(prev_close, 2),
                     "change_pct": round(change_pct, 2),
+                    "source": source,
+                    "as_of": as_of,
                 }
     except Exception as e:
         logger.warning("Phase 2 — Alpaca pre-market snapshot failed: %s", e)
@@ -999,7 +1041,17 @@ def _summarize_macro_signal(macro: dict[str, object]) -> dict[str, object]:
     changes: list[float] = []
     source = "none"
     if isinstance(premarket_etf, dict) and premarket_etf:
-        source = "alpaca_premarket"
+        sources = {
+            str(payload.get("source") or "")
+            for payload in premarket_etf.values()
+            if isinstance(payload, dict)
+        }
+        if any(src.startswith("unusual_whales") for src in sources):
+            source = "uw_premarket"
+        elif sources and all(src == "alpaca:iex" for src in sources):
+            source = "alpaca_iex_only"
+        else:
+            source = "alpaca_premarket"
         for sym in ("SPY", "QQQ", "IWM"):
             payload = premarket_etf.get(sym)
             if isinstance(payload, dict):
@@ -1151,6 +1203,10 @@ def _build_stale_data_report(briefing: dict[str, object]) -> dict[str, object]:
     macro_signal = briefing.get("macro_signal", {})
     if isinstance(macro_signal, dict) and macro_signal.get("source") == "none":
         items.append("macro: Alpaca pre-market snapshot unavailable — no live directional data")
+    elif isinstance(macro_signal, dict) and macro_signal.get("source") == "alpaca_iex_only":
+        items.append(
+            "macro: ETF pulse using Alpaca IEX fallback — pre-market tape may be incomplete"
+        )
 
     readiness = briefing.get("readiness", {})
     if isinstance(readiness, dict):
@@ -1988,13 +2044,25 @@ async def format_briefing(briefing: dict) -> str:
 
     if premarket_etf:
         etf_parts = []
+        pulse_sources = set()
+        pulse_as_of = []
         for sym in ["SPY", "QQQ", "IWM"]:
             if sym in premarket_etf:
                 e = premarket_etf[sym]
                 arrow = "+" if e["change_pct"] >= 0 else ""
                 etf_parts.append(f"{sym} ${e['price']} ({arrow}{e['change_pct']:.1f}%)")
+                pulse_sources.add(str(e.get("source") or ""))
+                if e.get("as_of"):
+                    pulse_as_of.append(str(e.get("as_of")))
         if etf_parts:
             lines.append(f"  Pre-mkt: {' | '.join(etf_parts)}")
+        if pulse_sources:
+            if any(src.startswith("unusual_whales") for src in pulse_sources):
+                lines.append("  Source: UW 1m pre-market bars")
+            elif pulse_sources == {"alpaca:iex"}:
+                lines.append("  Source: Alpaca IEX snapshot (degraded pre-market coverage)")
+        if pulse_as_of:
+            lines.append(f"  As of: {max(pulse_as_of)}")
     else:
         lines.append("  Pre-mkt: unavailable")
 

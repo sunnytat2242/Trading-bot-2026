@@ -44,6 +44,13 @@ LaunchAgent helper for installing and managing the scheduler on macOS.
 - `test_pipeline.py` — live-path smoke test without normal market-hours gating
 - `monitor_agent.py` — runtime monitoring helper
 
+Operational note:
+
+- `pre_market_prep.py` now prefers Unusual Whales 1-minute pre-market bars for
+  the `SPY` / `QQQ` / `IWM` market-pulse prices, with Alpaca snapshot fallback.
+  This is intentionally limited to three ETF calls per briefing run so the
+  morning pulse stays live without materially increasing UW API usage.
+
 ## Data, Init, And Enrichment Scripts
 
 - `init_db.py` and `init_zero_dte_schema.py` — schema setup

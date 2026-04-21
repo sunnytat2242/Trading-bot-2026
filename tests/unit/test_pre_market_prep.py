@@ -8,6 +8,54 @@ import pytest
 
 
 @pytest.mark.asyncio
+async def test_phase_macro_context_prefers_uw_for_etf_premarket_prices(monkeypatch):
+    import scripts.pre_market_prep as pmp
+
+    monkeypatch.setattr(pmp.settings.unusual_whales, "enabled", True)
+    monkeypatch.setattr(pmp.settings.unusual_whales, "api_key", "test-key")
+    monkeypatch.setattr(
+        pmp.alpaca,
+        "get_snapshots",
+        AsyncMock(
+            return_value={
+                "SPY": {"last": 708.55, "prev_close": 710.06, "source": "alpaca:iex"},
+                "QQQ": {"last": 647.37, "prev_close": 648.73, "source": "alpaca:iex"},
+                "IWM": {"last": 277.21, "prev_close": 275.76, "source": "alpaca:iex"},
+            }
+        ),
+    )
+
+    async def fake_get_stock_ohlc(
+        symbol: str, candle_size: str, *, date: str | None = None, limit: int = 1
+    ):
+        assert candle_size == "1m"
+        assert limit == 1
+        if symbol == "SPY":
+            return [
+                {
+                    "close": "711.60",
+                    "start_time": "2026-04-21T12:00:00Z",
+                    "end_time": "2026-04-21T12:01:00Z",
+                    "market_time": "pr",
+                }
+            ]
+        return []
+
+    monkeypatch.setattr(
+        pmp.unusual_whales,
+        "get_stock_ohlc",
+        AsyncMock(side_effect=fake_get_stock_ohlc),
+    )
+
+    result = await pmp._phase_macro_context()
+
+    assert result["premarket_etf"]["SPY"]["price"] == 711.60
+    assert result["premarket_etf"]["SPY"]["source"] == "unusual_whales:stock_ohlc_1m"
+    assert result["premarket_etf"]["QQQ"]["price"] == 647.37
+    assert result["premarket_etf"]["QQQ"]["source"] == "alpaca:iex"
+
+
+@pytest.mark.asyncio
 async def test_phase_prepare_scan_readiness_enrolls_and_backfills(monkeypatch):
     import scripts.pre_market_prep as pmp
 
@@ -165,6 +213,63 @@ async def test_format_briefing_includes_uw_next_session_board():
     assert "Snapshot persisted for later review" in text
 
 
+@pytest.mark.asyncio
+async def test_format_briefing_shows_etf_premarket_source_and_as_of():
+    import scripts.pre_market_prep as pmp
+
+    briefing = {
+        "date": "Tuesday Apr 21, 2026",
+        "health": {"db": "ok", "alpaca": "ok", "polygon": "ok", "finnhub": "ok"},
+        "macro": {
+            "vix": 17.5,
+            "vix_stale": False,
+            "premarket_etf": {
+                "SPY": {
+                    "price": 711.6,
+                    "prev_close": 710.06,
+                    "change_pct": 0.22,
+                    "source": "unusual_whales:stock_ohlc_1m",
+                    "as_of": "2026-04-21T12:01:00Z",
+                },
+                "QQQ": {
+                    "price": 648.0,
+                    "prev_close": 648.73,
+                    "change_pct": -0.11,
+                    "source": "unusual_whales:stock_ohlc_1m",
+                    "as_of": "2026-04-21T12:01:00Z",
+                },
+                "IWM": {
+                    "price": 274.5,
+                    "prev_close": 275.76,
+                    "change_pct": -0.46,
+                    "source": "unusual_whales:stock_ohlc_1m",
+                    "as_of": "2026-04-21T12:01:00Z",
+                },
+            },
+        },
+        "market_outlook": {},
+        "stale_data": {"items": []},
+        "earnings": [],
+        "gaps": [],
+        "uw_next_session_prep": {"enabled": False, "board": []},
+        "top10": [],
+        "news": [],
+        "analysts": [],
+        "readiness": {"total": 0, "ready": 0, "stale": [], "insufficient": [], "bar_counts": {}},
+        "scan_prep": {
+            "ready_after": 0,
+            "total": 0,
+            "instrument_created": 0,
+            "backfilled_tickers": 0,
+            "backfill_requested": 0,
+        },
+    }
+
+    text = await pmp.format_briefing(briefing)
+    assert "Source: UW 1m pre-market bars" in text
+    assert "As of: 2026-04-21T12:01:00Z" in text
+
+
 def test_build_market_outlook_prefers_macro_news_and_uw_bias():
     import scripts.pre_market_prep as pmp
 
@@ -216,6 +321,22 @@ def test_build_market_outlook_prefers_macro_news_and_uw_bias():
     assert outlook["component_scores"]["news"] < 0
     assert outlook["component_scores"]["uw"] < 0
     assert "UW context" in " | ".join(outlook["drivers"])
+
+
+def test_build_stale_data_report_flags_alpaca_iex_only_macro_source():
+    import scripts.pre_market_prep as pmp
+
+    briefing = {
+        "macro": {"vix_stale": False},
+        "macro_signal": {"source": "alpaca_iex_only"},
+        "readiness": {"stale": []},
+        "uw_next_session_prep": {"enabled": False, "board": []},
+    }
+
+    stale = pmp._build_stale_data_report(briefing)
+
+    assert stale["has_stale"] is True
+    assert any("IEX fallback" in item for item in stale["items"])
 
 
 def test_build_stale_data_report_collects_vix_watchlist_and_uw_flags():
