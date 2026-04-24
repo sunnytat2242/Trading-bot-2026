@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
+from typing import Any
 
 from engines.index_reaction.models import (
     GammaRegimeSnapshot,
@@ -32,6 +33,7 @@ class IndexCorridorPolicy:
     trend_width_scale: float = 1.12
     range_width_scale: float = 0.95
     pin_width_scale: float = 0.90
+    min_neutral_side_credit_share: float = 0.20
 
 
 def _support_reference(zones: tuple[PriceZone, ...], price: float) -> PriceZone | None:
@@ -166,13 +168,15 @@ def explain_index_corridor_range(
 
     zone_strength = min((support.strength + resistance.strength) / 2.0, 1.0)
     gamma_confidence = min(float(gamma.confidence or 0.0), 1.0) if gamma is not None else 0.0
+    # UW flow is additive confirmation (15%), not the primary signal.
+    # Primary signals are gamma positioning (30%) and S/R zone quality (25%).
     confidence = round(
         min(
             0.98,
             0.20
-            + (min(float(positioning.confidence or 0.0), 1.0) * 0.45)
-            + (zone_strength * 0.20)
-            + (gamma_confidence * 0.15)
+            + (gamma_confidence * 0.30)
+            + (zone_strength * 0.25)
+            + (min(float(positioning.confidence or 0.0), 1.0) * 0.15)
             + (min(abs(bias_score), 1.0) * 0.10),
         ),
         4,
@@ -340,6 +344,56 @@ def _entry_credit(
     return round(max(0.0, credit), 4)
 
 
+def _spread_credit(short_quote: OptionChainQuote, long_quote: OptionChainQuote) -> float:
+    return round(max(0.0, float(short_quote.bid) - float(long_quote.ask)), 4)
+
+
+def _side_credit_shares(
+    *,
+    put_credit: float,
+    call_credit: float,
+) -> tuple[float, float]:
+    total_credit = max(put_credit + call_credit, 0.0)
+    if total_credit <= 0.0:
+        return 0.0, 0.0
+    return round(put_credit / total_credit, 4), round(call_credit / total_credit, 4)
+
+
+def _neutral_credit_balance_ok(
+    *,
+    directional_bias: str,
+    put_credit: float,
+    call_credit: float,
+    policy: IndexCorridorPolicy,
+) -> bool:
+    if directional_bias != "neutral":
+        return True
+    put_share, call_share = _side_credit_shares(put_credit=put_credit, call_credit=call_credit)
+    min_share = max(0.0, min(float(policy.min_neutral_side_credit_share or 0.0), 0.49))
+    return min(put_share, call_share) >= min_share
+
+
+def _corridor_score(
+    *,
+    entry_credit: float,
+    width: float,
+    confidence: float,
+    put_credit: float,
+    call_credit: float,
+    directional_bias: str,
+) -> float:
+    base_score = (entry_credit / width) * max(confidence, 0.25)
+    put_share, _ = _side_credit_shares(put_credit=put_credit, call_credit=call_credit)
+    target_put_share = 0.50
+    if directional_bias == "bullish":
+        target_put_share = 0.60
+    elif directional_bias == "bearish":
+        target_put_share = 0.40
+    imbalance = abs(put_share - target_put_share)
+    balance_multiplier = max(0.10, 1.0 - (imbalance * 1.5))
+    return round(base_score * balance_multiplier, 6)
+
+
 def _leg(leg_id: str, action: str, quote: OptionChainQuote) -> OptionLegQuote:
     return OptionLegQuote(
         leg_id=leg_id,
@@ -354,6 +408,140 @@ def _leg(leg_id: str, action: str, quote: OptionChainQuote) -> OptionLegQuote:
         mid=quote.mid,
         delta=quote.delta,
     )
+
+
+def diagnose_iron_corridor_candidate_failure(
+    *,
+    plan: IndexIronCorridorPlan,
+    chain: list[OptionChainQuote],
+    snapshot_time: datetime,
+    policy: IndexCorridorPolicy | None = None,
+) -> dict[str, Any]:
+    """Summarize why a corridor candidate could not be built from the live chain."""
+    cfg = policy or IndexCorridorPolicy(
+        execution_symbol=plan.execution_symbol,
+        target_dte_days=max((plan.expiry - snapshot_time.date()).days, 0),
+        same_day_only=(plan.expiry == snapshot_time.date()),
+        wing_width_points=plan.wing_width_points,
+        min_credit=plan.target_credit_floor,
+    )
+
+    try:
+        expiry = _resolve_target_expiry(chain, snapshot_time=snapshot_time, policy=cfg)
+    except ValueError as exc:
+        return {
+            "reason": str(exc),
+            "expiry": None,
+            "eligible_quotes": 0,
+            "put_candidates": 0,
+            "call_candidates": 0,
+            "combos_considered": 0,
+            "combos_above_credit_floor": 0,
+            "best_credit": None,
+            "credit_floor": plan.target_credit_floor,
+        }
+
+    eligible = _valid_quotes(chain, expiry=expiry)
+    put_candidates = sorted(
+        [quote for quote in eligible if quote.right == "PUT" and quote.strike <= plan.lower_bound],
+        key=lambda quote: quote.strike,
+        reverse=True,
+    )
+    call_candidates = sorted(
+        [quote for quote in eligible if quote.right == "CALL" and quote.strike >= plan.upper_bound],
+        key=lambda quote: quote.strike,
+    )
+    if not put_candidates or not call_candidates:
+        return {
+            "reason": "no short strikes available outside projected corridor bounds",
+            "expiry": expiry.isoformat(),
+            "eligible_quotes": len(eligible),
+            "put_candidates": len(put_candidates),
+            "call_candidates": len(call_candidates),
+            "combos_considered": 0,
+            "combos_above_credit_floor": 0,
+            "best_credit": None,
+            "credit_floor": plan.target_credit_floor,
+        }
+
+    combos_considered = 0
+    combos_above_credit_floor = 0
+    combos_meeting_balance_rule = 0
+    no_long_put_paths = 0
+    no_long_call_paths = 0
+    best_combo: dict[str, float] | None = None
+
+    for short_put in put_candidates:
+        long_put = _pick_long_put(
+            eligible, short_strike=short_put.strike, width_points=cfg.wing_width_points
+        )
+        if long_put is None:
+            no_long_put_paths += len(call_candidates)
+            continue
+        for short_call in call_candidates:
+            long_call = _pick_long_call(
+                eligible,
+                short_strike=short_call.strike,
+                width_points=cfg.wing_width_points,
+            )
+            if long_call is None:
+                no_long_call_paths += 1
+                continue
+            combos_considered += 1
+            put_credit = _spread_credit(short_put, long_put)
+            call_credit = _spread_credit(short_call, long_call)
+            credit = round(put_credit + call_credit, 4)
+            if best_combo is None or credit > best_combo["credit"]:
+                best_combo = {
+                    "credit": credit,
+                    "put_credit": put_credit,
+                    "call_credit": call_credit,
+                    "short_put": short_put.strike,
+                    "long_put": long_put.strike,
+                    "short_call": short_call.strike,
+                    "long_call": long_call.strike,
+                }
+            if credit >= plan.target_credit_floor:
+                combos_above_credit_floor += 1
+                if _neutral_credit_balance_ok(
+                    directional_bias=plan.directional_bias,
+                    put_credit=put_credit,
+                    call_credit=call_credit,
+                    policy=cfg,
+                ):
+                    combos_meeting_balance_rule += 1
+
+    if combos_considered == 0:
+        if no_long_put_paths > 0 and no_long_call_paths == 0:
+            reason = "no long put wing available at required width"
+        elif no_long_call_paths > 0 and no_long_put_paths == 0:
+            reason = "no long call wing available at required width"
+        else:
+            reason = "no wings available at required width"
+    elif combos_above_credit_floor == 0:
+        reason = "all candidate corridors below credit floor"
+    elif combos_meeting_balance_rule == 0 and plan.directional_bias == "neutral":
+        reason = "all neutral candidate corridors too one-sided"
+    else:
+        reason = "candidate unavailable for an unspecified builder constraint"
+
+    return {
+        "reason": reason,
+        "expiry": expiry.isoformat(),
+        "eligible_quotes": len(eligible),
+        "put_candidates": len(put_candidates),
+        "call_candidates": len(call_candidates),
+        "combos_considered": combos_considered,
+        "combos_above_credit_floor": combos_above_credit_floor,
+        "combos_meeting_balance_rule": combos_meeting_balance_rule,
+        "best_credit": best_combo["credit"] if best_combo is not None else None,
+        "best_combo": best_combo,
+        "credit_floor": plan.target_credit_floor,
+        "wing_width_points": cfg.wing_width_points,
+        "min_neutral_side_credit_share": cfg.min_neutral_side_credit_share,
+        "no_long_put_paths": no_long_put_paths,
+        "no_long_call_paths": no_long_call_paths,
+    }
 
 
 def build_iron_corridor_candidate(
@@ -394,6 +582,9 @@ def build_iron_corridor_candidate(
     if not put_candidates or not call_candidates:
         raise ValueError("no short strikes available outside projected corridor bounds")
 
+    best_candidate: StrategyCandidate | None = None
+    best_score: float | None = None
+
     for short_put in put_candidates:
         long_put = _pick_long_put(
             eligible, short_strike=short_put.strike, width_points=cfg.wing_width_points
@@ -408,8 +599,17 @@ def build_iron_corridor_candidate(
             )
             if long_call is None:
                 continue
-            entry_credit = _entry_credit(short_put, long_put, short_call, long_call)
+            put_credit = _spread_credit(short_put, long_put)
+            call_credit = _spread_credit(short_call, long_call)
+            entry_credit = round(put_credit + call_credit, 4)
             if entry_credit < plan.target_credit_floor:
+                continue
+            if not _neutral_credit_balance_ok(
+                directional_bias=plan.directional_bias,
+                put_credit=put_credit,
+                call_credit=call_credit,
+                policy=cfg,
+            ):
                 continue
 
             put_width = short_put.strike - long_put.strike
@@ -429,8 +629,15 @@ def build_iron_corridor_candidate(
                     "short_strikes_outside_projected_range",
                 ]
             )
-            score = round((entry_credit / width) * max(plan.confidence, 0.25), 6)
-            return StrategyCandidate(
+            score = _corridor_score(
+                entry_credit=entry_credit,
+                width=width,
+                confidence=plan.confidence,
+                put_credit=put_credit,
+                call_credit=call_credit,
+                directional_bias=plan.directional_bias,
+            )
+            candidate = StrategyCandidate(
                 candidate_id=f"index_reaction_{trade_suffix}_corridor_candidate",
                 trade_id=f"index_reaction_{trade_suffix}_corridor",
                 strategy=StrategyType.IRON_CONDOR_0DTE,
@@ -449,5 +656,13 @@ def build_iron_corridor_candidate(
                 reason_codes=reason_list,
                 score=score,
             )
+            if best_score is None or score > best_score:
+                best_candidate = candidate
+                best_score = score
 
+    if best_candidate is not None:
+        return best_candidate
+
+    if plan.directional_bias == "neutral":
+        raise ValueError("no balanced neutral iron corridor found outside projected range")
     raise ValueError("no tradable iron corridor found outside projected range")

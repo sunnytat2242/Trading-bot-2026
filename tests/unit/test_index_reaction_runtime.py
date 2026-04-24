@@ -198,6 +198,8 @@ def _make_open_corridor_candidate_data(
     *,
     symbol: str = "SPY",
     expiry: date = date(2026, 4, 13),
+    lower_bound: float = 678.0,
+    upper_bound: float = 683.0,
 ) -> dict:
     return {
         "candidate": {
@@ -206,6 +208,13 @@ def _make_open_corridor_candidate_data(
             "metadata": {
                 "engine": "index_reaction",
                 "source_symbol": "SPY",
+                "projected_range": {
+                    "lower_bound": lower_bound,
+                    "upper_bound": upper_bound,
+                    "midpoint": round((lower_bound + upper_bound) / 2.0, 2),
+                    "directional_bias": "neutral",
+                    "confidence": 0.72,
+                },
             },
         },
         "legs": [
@@ -372,6 +381,7 @@ async def test_runtime_builds_and_loads_snapshot_artifact(tmp_path: Path):
     )
     broker.get_bars = AsyncMock()
     uw_client = AsyncMock()
+    uw_client.get_flow_alerts = AsyncMock(return_value=[])
     uw_client.get_market_tide = AsyncMock(return_value=[])
     runtime = IndexReactionRuntime(
         config=cfg,
@@ -403,7 +413,7 @@ async def test_runtime_builds_and_loads_snapshot_artifact(tmp_path: Path):
     assert "SPY" in loaded
     assert loaded["SPY"].state == built["SPY"].state
     assert loaded["SPY"].resistance_zones
-    uw_client.get_flow_alerts.assert_not_called()
+    uw_client.get_flow_alerts.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -1839,6 +1849,7 @@ async def test_open_position_underlyings_maps_spxw_back_to_spy(tmp_path: Path):
 async def test_runtime_manages_open_corridor_take_profit_outside_entry_window(
     tmp_path: Path,
     monkeypatch,
+    caplog,
 ):
     cfg = IndexReactionConfig(
         symbols=("SPY",),
@@ -1918,7 +1929,20 @@ async def test_runtime_manages_open_corridor_take_profit_outside_entry_window(
             type("Order", (), {"status": "pending_new", "order_id": "c4"})(),
         ]
     )
+    runtime._broker.place_multi_leg_option_order = AsyncMock(
+        side_effect=[
+            type(
+                "Order", (), {"filled_avg_price": 0.13, "status": "filled", "order_id": "put_close"}
+            )(),
+            type(
+                "Order",
+                (),
+                {"filled_avg_price": 0.05, "status": "filled", "order_id": "call_close"},
+            )(),
+        ]
+    )
     runtime._broker.get_positions = AsyncMock(return_value=[])
+    caplog.set_level("INFO")
 
     decisions = await runtime.run_cycle(
         now=datetime(2026, 4, 13, 18, 0, tzinfo=UTC),
@@ -1933,12 +1957,16 @@ async def test_runtime_manages_open_corridor_take_profit_outside_entry_window(
         phase="reduction_window",
     )
     save_close.assert_awaited_once()
-    assert runtime._broker.place_option_order.await_count == 4
-    first_close = runtime._broker.place_option_order.await_args_list[0].kwargs
-    assert first_close["side"] == "buy"
-    assert first_close["position_intent"] == "buy_to_close"
+    runtime._broker.place_option_order.assert_not_called()
+    assert runtime._broker.place_multi_leg_option_order.await_count == 2
+    first_close = runtime._broker.place_multi_leg_option_order.await_args_list[0].kwargs
+    assert first_close["legs"][0]["side"] == "buy"
+    assert first_close["legs"][0]["position_intent"] == "buy_to_close"
     assert first_close["qty"] == 3
-    assert first_close["strike"] == 677.0
+    assert first_close["legs"][0]["strike"] == 677.0
+    assert "debit_total=0.48" in caplog.text
+    assert "debit_per_condor=0.1600" in caplog.text
+    assert "qty=3" in caplog.text
 
 
 @pytest.mark.asyncio
@@ -1967,12 +1995,16 @@ async def test_runtime_corridor_close_persists_actual_fill_debit_over_estimate(
     monkeypatch.setattr(runtime_module.asyncio, "sleep", AsyncMock())
     runtime._broker.get_orders = AsyncMock(return_value=[])
     runtime._broker.get_positions = AsyncMock(return_value=[])
-    runtime._broker.place_option_order = AsyncMock(
+    runtime._broker.place_multi_leg_option_order = AsyncMock(
         side_effect=[
-            type("Order", (), {"filled_avg_price": 0.11, "status": "filled", "order_id": "c1"})(),
-            type("Order", (), {"filled_avg_price": 0.11, "status": "filled", "order_id": "c2"})(),
-            type("Order", (), {"filled_avg_price": 0.02, "status": "filled", "order_id": "c3"})(),
-            type("Order", (), {"filled_avg_price": 0.02, "status": "filled", "order_id": "c4"})(),
+            type(
+                "Order", (), {"filled_avg_price": 0.13, "status": "filled", "order_id": "put_close"}
+            )(),
+            type(
+                "Order",
+                (),
+                {"filled_avg_price": 0.05, "status": "filled", "order_id": "call_close"},
+            )(),
         ]
     )
 
@@ -1988,8 +2020,9 @@ async def test_runtime_corridor_close_persists_actual_fill_debit_over_estimate(
     )
 
     assert closed is True
-    assert runtime._broker.place_option_order.await_count == 4
-    first_close = runtime._broker.place_option_order.await_args_list[0].kwargs
+    assert runtime._broker.place_option_order.await_count == 0
+    assert runtime._broker.place_multi_leg_option_order.await_count == 2
+    first_close = runtime._broker.place_multi_leg_option_order.await_args_list[0].kwargs
     assert first_close["qty"] == 3
     save_close.assert_awaited_once_with(
         trade_id="index_reaction_trade_1",
@@ -1998,6 +2031,167 @@ async def test_runtime_corridor_close_persists_actual_fill_debit_over_estimate(
         exit_reason="take_profit",
         closed_at=datetime(2026, 4, 13, 18, 0, tzinfo=UTC),
     )
+
+
+@pytest.mark.asyncio
+async def test_runtime_corridor_close_uses_vertical_mlegs_to_avoid_uncovered_exit(
+    tmp_path: Path,
+    monkeypatch,
+):
+    cfg = IndexReactionConfig(
+        symbols=("SPY",),
+        snapshot_directory=str(tmp_path),
+        gamma_provider="none",
+        intraday_snapshot_times=(),
+    )
+    runtime = IndexReactionRuntime(
+        config=cfg,
+        broker=AsyncMock(),
+        uw_client=AsyncMock(),
+        gamma_provider=_StaticGammaProvider(None),
+        candidate_selector=AsyncMock(),
+        shared_flow_hydrator=AsyncMock(return_value=0),
+    )
+    position_row = _make_open_corridor_position_row(entry_credit=144.0)
+    candidate_data = _make_open_corridor_candidate_data()
+    save_close = AsyncMock()
+    monkeypatch.setattr(runtime_module.zero_dte_persistence, "save_position_close", save_close)
+    monkeypatch.setattr(runtime_module.asyncio, "sleep", AsyncMock())
+    runtime._broker.get_orders = AsyncMock(return_value=[])
+    runtime._broker.get_positions = AsyncMock(return_value=[])
+    runtime._broker.place_multi_leg_option_order = AsyncMock(
+        side_effect=[
+            type(
+                "Order", (), {"filled_avg_price": 0.22, "status": "filled", "order_id": "put_close"}
+            )(),
+            type(
+                "Order",
+                (),
+                {"filled_avg_price": 0.32, "status": "filled", "order_id": "call_close"},
+            )(),
+        ]
+    )
+
+    closed = await runtime._close_open_corridor_position(
+        position_row=position_row,
+        candidate_data=candidate_data,
+        exit_decision=runtime_module.ExitDecision(
+            action=runtime_module.ExitAction.TAKE_PROFIT,
+            reason_codes=["profit_capture_67%"],
+        ),
+        now_utc=datetime(2026, 4, 13, 18, 0, tzinfo=UTC),
+        estimated_debit_to_close=0.80,
+    )
+
+    assert closed is True
+    runtime._broker.place_option_order.assert_not_called()
+    assert runtime._broker.place_multi_leg_option_order.await_count == 2
+    first_close = runtime._broker.place_multi_leg_option_order.await_args_list[0].kwargs
+    second_close = runtime._broker.place_multi_leg_option_order.await_args_list[1].kwargs
+    assert first_close["legs"] == [
+        {
+            "right": "PUT",
+            "expiry": date(2026, 4, 13),
+            "strike": 677.0,
+            "side": "buy",
+            "position_intent": "buy_to_close",
+        },
+        {
+            "right": "PUT",
+            "expiry": date(2026, 4, 13),
+            "strike": 675.0,
+            "side": "sell",
+            "position_intent": "sell_to_close",
+        },
+    ]
+    assert second_close["legs"] == [
+        {
+            "right": "CALL",
+            "expiry": date(2026, 4, 13),
+            "strike": 684.0,
+            "side": "buy",
+            "position_intent": "buy_to_close",
+        },
+        {
+            "right": "CALL",
+            "expiry": date(2026, 4, 13),
+            "strike": 686.0,
+            "side": "sell",
+            "position_intent": "sell_to_close",
+        },
+    ]
+    save_close.assert_awaited_once_with(
+        trade_id="index_reaction_trade_1",
+        exit_debit=1.62,
+        realized_pnl=-18.0,
+        exit_reason="take_profit",
+        closed_at=datetime(2026, 4, 13, 18, 0, tzinfo=UTC),
+    )
+
+
+@pytest.mark.asyncio
+async def test_runtime_corridor_stop_out_registers_spy_directional_handoff(
+    tmp_path: Path,
+    monkeypatch,
+):
+    cfg = IndexReactionConfig(
+        symbols=("SPY",),
+        snapshot_directory=str(tmp_path),
+        gamma_provider="none",
+        intraday_snapshot_times=(),
+    )
+    runtime = IndexReactionRuntime(
+        config=cfg,
+        broker=AsyncMock(),
+        uw_client=AsyncMock(),
+        gamma_provider=_StaticGammaProvider(None),
+        candidate_selector=AsyncMock(),
+        shared_flow_hydrator=AsyncMock(return_value=0),
+    )
+    position_row = _make_open_corridor_position_row(entry_credit=144.0)
+    candidate_data = _make_open_corridor_candidate_data()
+    save_close = AsyncMock()
+    monkeypatch.setattr(runtime_module.zero_dte_persistence, "save_position_close", save_close)
+    monkeypatch.setattr(runtime_module.asyncio, "sleep", AsyncMock())
+    runtime._broker.get_orders = AsyncMock(return_value=[])
+    runtime._broker.get_positions = AsyncMock(return_value=[])
+    runtime._broker.place_multi_leg_option_order = AsyncMock(
+        side_effect=[
+            type(
+                "Order", (), {"filled_avg_price": 0.22, "status": "filled", "order_id": "put_close"}
+            )(),
+            type(
+                "Order",
+                (),
+                {"filled_avg_price": 0.32, "status": "filled", "order_id": "call_close"},
+            )(),
+        ]
+    )
+    base_time = datetime(2026, 4, 13, 18, 0, tzinfo=UTC)
+    runtime._fetch_recent_bars = AsyncMock(
+        return_value=[
+            _make_bar_at(base_time, 686.8, 1200, 1),
+            _make_bar_at(base_time, 687.6, 1500, 0),
+        ]
+    )
+
+    closed = await runtime._close_open_corridor_position(
+        position_row=position_row,
+        candidate_data=candidate_data,
+        exit_decision=runtime_module.ExitDecision(
+            action=runtime_module.ExitAction.STOP_OUT,
+            reason_codes=["stop_loss_2x_credit"],
+            severity=runtime_module.RiskSeverity.WARNING,
+        ),
+        now_utc=base_time,
+        estimated_debit_to_close=1.62,
+    )
+
+    assert closed is True
+    handoff = runtime._active_corridor_stop_handoff(symbol="SPY", now_utc=base_time)
+    assert handoff is not None
+    assert handoff["direction"] == "up"
+    assert handoff["reference_level"] == pytest.approx(684.0)
 
 
 @pytest.mark.asyncio
@@ -2041,12 +2235,10 @@ async def test_runtime_force_flats_open_corridor_in_force_flat_window(
     monkeypatch.setattr(runtime_module.asyncio, "sleep", AsyncMock())
     runtime._broker.get_orders = AsyncMock(return_value=[])
     runtime._broker.get_option_chain = AsyncMock()
-    runtime._broker.place_option_order = AsyncMock(
+    runtime._broker.place_multi_leg_option_order = AsyncMock(
         side_effect=[
             type("Order", (), {"status": "pending_new", "order_id": "f1"})(),
             type("Order", (), {"status": "pending_new", "order_id": "f2"})(),
-            type("Order", (), {"status": "pending_new", "order_id": "f3"})(),
-            type("Order", (), {"status": "pending_new", "order_id": "f4"})(),
         ]
     )
     runtime._broker.get_positions = AsyncMock(return_value=[])
@@ -2059,11 +2251,11 @@ async def test_runtime_force_flats_open_corridor_in_force_flat_window(
     assert decisions == []
     runtime._broker.get_option_chain.assert_not_called()
     save_close.assert_awaited_once()
-    assert runtime._broker.place_option_order.await_count == 4
-    first_close = runtime._broker.place_option_order.await_args_list[0].kwargs
-    assert first_close["order_type"] == "market"
-    assert first_close["side"] == "buy"
-    assert first_close["strike"] == 677.0
+    assert runtime._broker.place_multi_leg_option_order.await_count == 2
+    first_close = runtime._broker.place_multi_leg_option_order.await_args_list[0].kwargs
+    assert first_close["qty"] == 3
+    assert first_close["legs"][0]["side"] == "buy"
+    assert first_close["legs"][0]["strike"] == 677.0
 
 
 @pytest.mark.asyncio
@@ -2108,6 +2300,199 @@ async def test_runtime_phantom_closes_expired_corridor_without_broker_legs(
         exit_reason="expired_no_broker_position",
         closed_at=datetime(2026, 4, 21, 14, 0, tzinfo=UTC),
     )
+
+
+@pytest.mark.asyncio
+async def test_runtime_exits_open_corridor_when_projected_range_breaks_with_confirmation(
+    tmp_path: Path,
+    monkeypatch,
+):
+    cfg = IndexReactionConfig(
+        symbols=("SPY",),
+        snapshot_directory=str(tmp_path),
+        gamma_provider="none",
+        intraday_snapshot_times=(),
+        breakout_max_distance_pct=0.005,
+        confirmation_bars=2,
+    )
+    runtime = IndexReactionRuntime(
+        config=cfg,
+        broker=AsyncMock(),
+        uw_client=AsyncMock(),
+        gamma_provider=_StaticGammaProvider(None),
+        candidate_selector=AsyncMock(),
+        shared_flow_hydrator=AsyncMock(return_value=0),
+    )
+    position_row = _make_open_corridor_position_row(entry_credit=144.0)
+    candidate_data = _make_open_corridor_candidate_data(lower_bound=678.0, upper_bound=683.0)
+    runtime._broker.get_orders = AsyncMock(return_value=[])
+    runtime._broker.get_positions = AsyncMock(return_value=[])
+    runtime._broker.get_option_chain = AsyncMock()
+    runtime._fetch_recent_bars = AsyncMock(
+        return_value=[
+            BrokerBar(
+                symbol="SPY",
+                timestamp=datetime(2026, 4, 13, 17, 50, tzinfo=UTC),
+                open=686.5,
+                high=686.9,
+                low=686.3,
+                close=686.8,
+                volume=1200,
+            ),
+            BrokerBar(
+                symbol="SPY",
+                timestamp=datetime(2026, 4, 13, 17, 55, tzinfo=UTC),
+                open=687.0,
+                high=687.8,
+                low=686.9,
+                close=687.6,
+                volume=1500,
+            ),
+        ]
+    )
+    close_open = AsyncMock(return_value=True)
+    runtime._close_open_corridor_position = close_open
+
+    closed = await runtime._monitor_open_corridor_position(
+        position_row=position_row,
+        candidate_data=candidate_data,
+        now_utc=datetime(2026, 4, 13, 18, 0, tzinfo=UTC),
+    )
+
+    assert closed is True
+    runtime._broker.get_option_chain.assert_not_called()
+    assert "SPY" in runtime._symbols_in_directional_reentry_cooldown(
+        datetime(2026, 4, 13, 18, 0, tzinfo=UTC)
+    )
+    close_kwargs = close_open.await_args.kwargs
+    assert close_kwargs["exit_decision"].action == runtime_module.ExitAction.STOP_OUT
+    assert close_kwargs["exit_decision"].reason_codes[0] == "range_failed_upside"
+
+
+@pytest.mark.asyncio
+async def test_runtime_execute_decision_blocks_directional_reentry_during_cooldown(tmp_path: Path):
+    cfg = IndexReactionConfig(
+        symbols=("SPY",),
+        snapshot_directory=str(tmp_path),
+        gamma_provider="none",
+        intraday_snapshot_times=(),
+    )
+    runtime = IndexReactionRuntime(
+        config=cfg,
+        broker=AsyncMock(),
+        uw_client=AsyncMock(),
+        gamma_provider=_StaticGammaProvider(None),
+        candidate_selector=AsyncMock(),
+        shared_flow_hydrator=AsyncMock(return_value=0),
+    )
+    runtime._register_directional_reentry_cooldown(
+        symbols={"SPY"},
+        now_utc=datetime(2026, 4, 13, 18, 0, tzinfo=UTC),
+    )
+    decision = IndexEntryDecision(
+        symbol="SPY",
+        decision="enter",
+        reason="bullish_breakout_confirmed",
+        option_type="call",
+        reference_level=683.0,
+        snapshot_state="compression",
+        gamma_regime="trend",
+        confidence=0.72,
+    )
+
+    executed = await runtime.execute_decision(
+        decision=decision,
+        positioning=_make_snapshot(),
+        gamma=None,
+        price=687.0,
+        now=datetime(2026, 4, 13, 18, 1, tzinfo=UTC),
+        dry_run=True,
+    )
+
+    assert executed is False
+
+
+@pytest.mark.asyncio
+async def test_runtime_allows_spy_transition_handoff_after_corridor_stop_out(
+    tmp_path: Path, monkeypatch
+):
+    cfg = IndexReactionConfig(
+        symbols=("SPY",),
+        snapshot_directory=str(tmp_path),
+        gamma_provider="none",
+        dry_run=True,
+        intraday_snapshot_times=(),
+    )
+    trend_gamma = classify_gamma_regime(
+        symbol="SPY",
+        price=510.6,
+        flip_level=509.0,
+        gex_sign="negative",
+        gex_magnitude=4.0,
+        nearest_wall=520.0,
+        as_of=datetime(2026, 3, 31, 14, 0, tzinfo=UTC),
+        config=cfg,
+    )
+    runtime = IndexReactionRuntime(
+        config=cfg,
+        broker=AsyncMock(),
+        uw_client=AsyncMock(),
+        gamma_provider=_StaticGammaProvider(trend_gamma),
+        candidate_selector=AsyncMock(return_value=_make_candidate()),
+        shared_flow_hydrator=AsyncMock(return_value=0),
+    )
+    runtime.load_snapshots = lambda now: {"SPY": _make_snapshot()}
+    runtime._refresh_gamma_snapshot_if_needed = AsyncMock()
+    runtime._manage_open_corridor_positions = AsyncMock(return_value=set())
+    runtime._open_position_underlyings = AsyncMock(return_value=set())
+    base_time = datetime(2026, 3, 31, 14, 0, tzinfo=UTC)
+    runtime._fetch_recent_bars = AsyncMock(
+        return_value=[
+            _make_bar_at(base_time, 510.7, 1_000, 1),
+            _make_bar_at(base_time, 511.1, 1_200, 0),
+        ]
+    )
+    runtime._overlay_shared_intraday_alerts = lambda **kwargs: kwargs["positioning"]
+    runtime._maybe_log_gamma_staleness = lambda **kwargs: []
+    runtime._is_gamma_expired = lambda **kwargs: False
+    runtime._broker.get_snapshots = AsyncMock(
+        return_value={
+            "SPY": BrokerSnapshot(symbol="SPY", last=511.1, bid=511.0, ask=511.2, volume=1_000_000)
+        }
+    )
+    runtime._register_corridor_stop_handoff(
+        symbol="SPY",
+        direction="up",
+        reference_level=510.0,
+        now_utc=datetime(2026, 3, 31, 13, 57, tzinfo=UTC),
+    )
+    execute_mock = AsyncMock(return_value=True)
+    monkeypatch.setattr(runtime, "execute_decision", execute_mock)
+    monkeypatch.setattr(
+        runtime_module,
+        "classify_range_trend_regime",
+        lambda **kwargs: _make_range_trend_regime("transition"),
+    )
+    decision = IndexEntryDecision(
+        symbol="SPY",
+        decision="enter",
+        reason="bullish_breakout_confirmed",
+        option_type="call",
+        reference_level=510.0,
+        snapshot_state="compression",
+        gamma_regime="trend",
+        confidence=0.72,
+    )
+    monkeypatch.setattr(
+        runtime_module,
+        "explain_index_entry_trigger",
+        lambda **kwargs: (decision, []),
+    )
+
+    decisions = await runtime.run_cycle(now=base_time, dry_run=True)
+
+    assert decisions == [decision]
+    execute_mock.assert_awaited_once()
 
 
 @pytest.mark.asyncio

@@ -252,11 +252,13 @@ def qualify_range_session(
             reason_codes=(*bound_reasons, "breakout_risk_too_high"),
         )
 
+    # UW flow is additive confirmation (20%), not the deciding factor.
+    # A clean structural range (gamma + flat + vol + touches) can qualify without UW.
+    # UW absence should not veto a trade that price structure endorses.
     confidence = _clamp(
-        (min(float(positioning.confidence or 0.0), 1.0) * 0.45)
-        + (min(float(gamma.confidence or 0.0), 1.0) * 0.25)
-        + (0.15 if session_regime.structure_flat else 0.0)
-        + (0.10 if session_regime.vol_compressed else 0.0)
+        (min(float(gamma.confidence or 0.0), 1.0) * 0.35)
+        + (0.20 if session_regime.structure_flat else 0.0)
+        + (0.15 if session_regime.vol_compressed else 0.0)
         + (
             min(
                 (
@@ -266,8 +268,9 @@ def qualify_range_session(
                 / 8.0,
                 1.0,
             )
-            * 0.05
-        ),
+            * 0.10
+        )
+        + (min(float(positioning.confidence or 0.0), 1.0) * 0.20),
         0.0,
         1.0,
     )

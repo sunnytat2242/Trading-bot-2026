@@ -17,6 +17,7 @@ from engine.scan_cycle import (
     _evaluate_dealer_tape_flow_thesis,
     _evaluate_macro_momentum_thesis,
     _format_reversal_status_line,
+    _passes_freshness_gate,
     _record_mega_cap_same_bar_override_pass_if_needed,
     _resolve_dealer_tape_discovery_tickers,
     run_full_scan_cycle,
@@ -159,6 +160,34 @@ def _make_gate_uptrend_bars(ticker: str = "TEST", n: int = 300) -> list[Bar]:
                 low=close * 0.99,
                 close=close,
                 volume=1000,
+            )
+        )
+    return bars
+
+
+def _make_call_continuation_gate_bars(ticker: str = "TEST") -> list[Bar]:
+    bars: list[Bar] = []
+    start = datetime(2026, 2, 2, tzinfo=UTC)
+    for index in range(30):
+        if index < 26:
+            close = 100.0 + (index * 0.12)
+            high = close + 0.6
+        else:
+            close = (
+                103.0 if index == 26 else 103.1 if index == 27 else 103.2 if index == 28 else 103.3
+            )
+            high = close + 0.15
+        bars.append(
+            Bar(
+                instrument_id=1,
+                ticker=ticker,
+                timeframe=Timeframe.D1,
+                bar_time=start + timedelta(days=index),
+                open=close - 0.2,
+                high=high,
+                low=close - 0.5,
+                close=close,
+                volume=1_000_000,
             )
         )
     return bars
@@ -413,6 +442,23 @@ def test_evaluate_macro_momentum_thesis_excludes_in_progress_daily_bar_from_base
     finally:
         settings.macro_momentum.enabled = original_enabled
         settings.macro_momentum.tickers = original_tickers
+
+
+def test_passes_freshness_gate_allows_strong_call_continuation(monkeypatch):
+    monkeypatch.setattr("engine.scan_cycle.persist_stale_call_near_miss", lambda **_: None)
+
+    passed, reason, meta = _passes_freshness_gate(
+        ticker="PLTR",
+        option_type=OptionType.CALL,
+        bars=_make_call_continuation_gate_bars("PLTR"),
+        snap={"last": 104.5, "volume": 2_000_000},
+        now_et=datetime(2026, 4, 22, 12, 0, tzinfo=ET),
+    )
+
+    assert passed is True
+    assert "fresh CALL continuation confirmed" in reason
+    assert meta["call_continuation_exception_used"] is True
+    assert meta["entry_lane"] == "call_continuation"
 
 
 @pytest.mark.asyncio

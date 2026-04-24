@@ -8,6 +8,7 @@ from engines.index_reaction.corridor_engine import (
     IndexCorridorPolicy,
     build_index_iron_corridor_plan,
     build_iron_corridor_candidate,
+    diagnose_iron_corridor_candidate_failure,
     explain_index_corridor_range,
 )
 from engines.index_reaction.models import GammaRegimeSnapshot, PriceZone, SessionPositioningSnapshot
@@ -214,3 +215,331 @@ def test_build_index_iron_corridor_plan_can_scale_spy_levels_to_spx_execution_sp
     assert plan.upper_bound > plan.lower_bound
     assert plan.support_reference == pytest.approx(4985.0)
     assert plan.resistance_reference == pytest.approx(5030.0)
+
+
+def test_diagnose_iron_corridor_candidate_failure_reports_credit_floor_shortfall():
+    plan = build_index_iron_corridor_plan(
+        symbol="SPY",
+        price=710.23,
+        positioning=SessionPositioningSnapshot(
+            symbol="SPY",
+            created_at=datetime(2026, 4, 22, 17, 11, tzinfo=UTC),
+            valid_until=datetime(2026, 4, 22, 20, 0, tzinfo=UTC),
+            state="compression",
+            confidence=0.55,
+            pressure_score=0.0,
+            bullish_flow_score=6.0,
+            bearish_flow_score=6.0,
+            support_zones=(
+                PriceZone(
+                    level=707.18,
+                    strength=0.8,
+                    score=5.0,
+                    hit_count=3,
+                    kind="support",
+                    dominant_bias="bullish",
+                ),
+            ),
+            resistance_zones=(
+                PriceZone(
+                    level=712.67,
+                    strength=0.82,
+                    score=5.1,
+                    hit_count=3,
+                    kind="resistance",
+                    dominant_bias="bearish",
+                ),
+            ),
+        ),
+        gamma=GammaRegimeSnapshot(
+            symbol="SPY",
+            as_of=datetime(2026, 4, 22, 17, 11, tzinfo=UTC),
+            flip_level=709.0,
+            price=710.23,
+            distance_from_flip_pct=0.001,
+            gex_sign="positive",
+            gex_magnitude=3.0,
+            nearest_wall=713.0,
+            nearest_wall_distance_pct=0.004,
+            regime="range",
+            confidence=0.55,
+            provider="file",
+        ),
+        as_of=datetime(2026, 4, 22, 17, 11, tzinfo=UTC),
+        policy=IndexCorridorPolicy(
+            execution_symbol="SPY",
+            wing_width_points=5.0,
+            min_credit=0.25,
+        ),
+    )[0]
+
+    assert plan is not None
+
+    chain = [
+        OptionChainQuote(
+            option_symbol="SPY260422P00707000",
+            right="PUT",
+            strike=707.0,
+            expiry=date(2026, 4, 22),
+            bid=0.20,
+            ask=0.21,
+            delta=-0.20,
+        ),
+        OptionChainQuote(
+            option_symbol="SPY260422P00702000",
+            right="PUT",
+            strike=702.0,
+            expiry=date(2026, 4, 22),
+            bid=0.06,
+            ask=0.07,
+            delta=-0.15,
+        ),
+        OptionChainQuote(
+            option_symbol="SPY260422C00713000",
+            right="CALL",
+            strike=713.0,
+            expiry=date(2026, 4, 22),
+            bid=0.03,
+            ask=0.04,
+            delta=0.20,
+        ),
+        OptionChainQuote(
+            option_symbol="SPY260422C00714000",
+            right="CALL",
+            strike=714.0,
+            expiry=date(2026, 4, 22),
+            bid=0.05,
+            ask=0.06,
+            delta=0.18,
+        ),
+        OptionChainQuote(
+            option_symbol="SPY260422C00718000",
+            right="CALL",
+            strike=718.0,
+            expiry=date(2026, 4, 22),
+            bid=0.03,
+            ask=0.04,
+            delta=0.12,
+        ),
+        OptionChainQuote(
+            option_symbol="SPY260422C00719000",
+            right="CALL",
+            strike=719.0,
+            expiry=date(2026, 4, 22),
+            bid=0.03,
+            ask=0.04,
+            delta=0.10,
+        ),
+    ]
+
+    diag = diagnose_iron_corridor_candidate_failure(
+        plan=plan,
+        chain=chain,
+        snapshot_time=datetime(2026, 4, 22, 17, 11, tzinfo=UTC),
+        policy=IndexCorridorPolicy(
+            execution_symbol="SPY",
+            wing_width_points=5.0,
+            min_credit=0.25,
+        ),
+    )
+
+    assert diag["reason"] == "all candidate corridors below credit floor"
+    assert diag["combos_considered"] > 0
+    assert diag["combos_above_credit_floor"] == 0
+    assert diag["best_credit"] == pytest.approx(0.14)
+
+
+def test_build_iron_corridor_candidate_prefers_better_balanced_neutral_structure():
+    plan = build_index_iron_corridor_plan(
+        symbol="SPY",
+        price=710.0,
+        positioning=SessionPositioningSnapshot(
+            symbol="SPY",
+            created_at=datetime(2026, 4, 13, 13, 30, tzinfo=UTC),
+            valid_until=datetime(2026, 4, 13, 20, 0, tzinfo=UTC),
+            state="compression",
+            confidence=0.70,
+            pressure_score=0.0,
+            bullish_flow_score=5.5,
+            bearish_flow_score=5.4,
+            support_zones=(
+                PriceZone(
+                    level=700.0,
+                    strength=0.82,
+                    score=5.0,
+                    hit_count=3,
+                    kind="support",
+                    dominant_bias="bullish",
+                ),
+            ),
+            resistance_zones=(
+                PriceZone(
+                    level=710.0,
+                    strength=0.81,
+                    score=5.0,
+                    hit_count=3,
+                    kind="resistance",
+                    dominant_bias="bearish",
+                ),
+            ),
+        ),
+        gamma=GammaRegimeSnapshot(
+            symbol="SPY",
+            as_of=datetime(2026, 4, 13, 13, 30, tzinfo=UTC),
+            flip_level=709.5,
+            price=710.0,
+            distance_from_flip_pct=0.0007,
+            gex_sign="positive",
+            gex_magnitude=2.5,
+            nearest_wall=712.0,
+            nearest_wall_distance_pct=0.0028,
+            regime="range",
+            confidence=0.60,
+            provider="file",
+        ),
+        as_of=datetime(2026, 4, 13, 13, 30, tzinfo=UTC),
+        policy=IndexCorridorPolicy(
+            execution_symbol="SPY",
+            wing_width_points=5.0,
+            min_credit=0.25,
+            min_neutral_side_credit_share=0.20,
+        ),
+    )[0]
+
+    assert plan is not None
+    assert plan.directional_bias == "neutral"
+
+    chain = [
+        _chain_quote(right="PUT", strike=700.0, bid=0.14, ask=0.15),
+        _chain_quote(right="PUT", strike=699.0, bid=0.34, ask=0.35),
+        _chain_quote(right="PUT", strike=695.0, bid=0.06, ask=0.07),
+        _chain_quote(right="PUT", strike=694.0, bid=0.09, ask=0.10),
+        _chain_quote(right="CALL", strike=712.0, bid=0.72, ask=0.73),
+        _chain_quote(right="CALL", strike=713.0, bid=0.40, ask=0.41),
+        _chain_quote(right="CALL", strike=717.0, bid=0.07, ask=0.08),
+        _chain_quote(right="CALL", strike=718.0, bid=0.04, ask=0.05),
+    ]
+
+    candidate = build_iron_corridor_candidate(
+        plan=plan,
+        chain=chain,
+        snapshot_time=datetime(2026, 4, 13, 13, 30, tzinfo=UTC),
+        policy=IndexCorridorPolicy(
+            execution_symbol="SPY",
+            wing_width_points=5.0,
+            min_credit=0.25,
+            min_neutral_side_credit_share=0.20,
+        ),
+    )
+
+    short_put = next(leg for leg in candidate.legs if leg.leg_id == "short_put")
+    short_call = next(leg for leg in candidate.legs if leg.leg_id == "short_call")
+    long_put = next(leg for leg in candidate.legs if leg.leg_id == "long_put")
+    long_call = next(leg for leg in candidate.legs if leg.leg_id == "long_call")
+    put_credit = short_put.bid - long_put.ask
+    call_credit = short_call.bid - long_call.ask
+
+    assert short_put.strike == pytest.approx(699.0)
+    assert short_call.strike == pytest.approx(712.0)
+    assert candidate.entry_net_credit == pytest.approx(0.88)
+    assert (put_credit / candidate.entry_net_credit) >= 0.20 - 1e-6
+    assert (call_credit / candidate.entry_net_credit) <= 0.80 + 1e-6
+
+
+def test_build_iron_corridor_candidate_rejects_one_sided_neutral_credit_profile():
+    plan = build_index_iron_corridor_plan(
+        symbol="SPY",
+        price=710.0,
+        positioning=SessionPositioningSnapshot(
+            symbol="SPY",
+            created_at=datetime(2026, 4, 13, 13, 30, tzinfo=UTC),
+            valid_until=datetime(2026, 4, 13, 20, 0, tzinfo=UTC),
+            state="compression",
+            confidence=0.68,
+            pressure_score=0.0,
+            bullish_flow_score=5.3,
+            bearish_flow_score=5.3,
+            support_zones=(
+                PriceZone(
+                    level=700.0,
+                    strength=0.80,
+                    score=5.0,
+                    hit_count=3,
+                    kind="support",
+                    dominant_bias="bullish",
+                ),
+            ),
+            resistance_zones=(
+                PriceZone(
+                    level=710.0,
+                    strength=0.80,
+                    score=5.0,
+                    hit_count=3,
+                    kind="resistance",
+                    dominant_bias="bearish",
+                ),
+            ),
+        ),
+        gamma=GammaRegimeSnapshot(
+            symbol="SPY",
+            as_of=datetime(2026, 4, 13, 13, 30, tzinfo=UTC),
+            flip_level=709.5,
+            price=710.0,
+            distance_from_flip_pct=0.0007,
+            gex_sign="positive",
+            gex_magnitude=2.5,
+            nearest_wall=712.0,
+            nearest_wall_distance_pct=0.0028,
+            regime="range",
+            confidence=0.60,
+            provider="file",
+        ),
+        as_of=datetime(2026, 4, 13, 13, 30, tzinfo=UTC),
+        policy=IndexCorridorPolicy(
+            execution_symbol="SPY",
+            wing_width_points=5.0,
+            min_credit=0.25,
+            min_neutral_side_credit_share=0.20,
+        ),
+    )[0]
+
+    assert plan is not None
+
+    chain = [
+        _chain_quote(right="PUT", strike=700.0, bid=0.14, ask=0.15),
+        _chain_quote(right="PUT", strike=695.0, bid=0.06, ask=0.07),
+        _chain_quote(right="CALL", strike=712.0, bid=0.72, ask=0.73),
+        _chain_quote(right="CALL", strike=717.0, bid=0.07, ask=0.08),
+    ]
+
+    with pytest.raises(
+        ValueError,
+        match="no balanced neutral iron corridor found outside projected range",
+    ):
+        build_iron_corridor_candidate(
+            plan=plan,
+            chain=chain,
+            snapshot_time=datetime(2026, 4, 13, 13, 30, tzinfo=UTC),
+            policy=IndexCorridorPolicy(
+                execution_symbol="SPY",
+                wing_width_points=5.0,
+                min_credit=0.25,
+                min_neutral_side_credit_share=0.20,
+            ),
+        )
+
+    diag = diagnose_iron_corridor_candidate_failure(
+        plan=plan,
+        chain=chain,
+        snapshot_time=datetime(2026, 4, 13, 13, 30, tzinfo=UTC),
+        policy=IndexCorridorPolicy(
+            execution_symbol="SPY",
+            wing_width_points=5.0,
+            min_credit=0.25,
+            min_neutral_side_credit_share=0.20,
+        ),
+    )
+
+    assert diag["reason"] == "all neutral candidate corridors too one-sided"
+    assert diag["combos_above_credit_floor"] == 1
+    assert diag["combos_meeting_balance_rule"] == 0
