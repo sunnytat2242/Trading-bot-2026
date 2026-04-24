@@ -1,10 +1,16 @@
 from datetime import datetime
+from pathlib import Path
 from unittest.mock import AsyncMock
 from zoneinfo import ZoneInfo
 
 import pytest
 
-from scripts.monitor_agent import MonitorAgent, parse_log_event
+from scripts.monitor_agent import (
+    MonitorAgent,
+    acquire_instance_lock,
+    parse_log_event,
+    release_instance_lock,
+)
 
 
 def test_parse_trade_rejected_json():
@@ -157,3 +163,19 @@ async def test_once_mode_still_emits_summary_after_hours(monkeypatch):
     agent.build_summary.assert_awaited_once()
     agent._send_message.assert_awaited_once_with("summary")
     assert deadline == 3700.0
+
+
+def test_monitor_agent_single_instance_lock(tmp_path: Path):
+    lock_path = tmp_path / "monitor_agent.lock"
+
+    first = acquire_instance_lock(lock_path)
+    second = acquire_instance_lock(lock_path)
+
+    assert first is not None
+    assert second is None
+
+    release_instance_lock(first)
+
+    third = acquire_instance_lock(lock_path)
+    assert third is not None
+    release_instance_lock(third)

@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import atexit
+import fcntl
 import json
 import logging
 import os
@@ -37,6 +39,8 @@ from db.connection import db
 from monitoring.db_queries import MonitoringQueries
 
 logger = logging.getLogger("monitor_agent")
+LOCK_PATH = LOG_DIR / "monitor_agent.lock"
+_LOCK_HANDLE = None
 
 
 @dataclass
@@ -91,6 +95,33 @@ class LogTail:
             lines = f.readlines()
             self.offset = f.tell()
         return [line.rstrip("\n") for line in lines]
+
+
+def acquire_instance_lock(path: Path = LOCK_PATH):
+    handle = path.open("a+")
+    try:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        handle.close()
+        return None
+    handle.seek(0)
+    handle.truncate()
+    handle.write(str(os.getpid()))
+    handle.flush()
+    return handle
+
+
+def release_instance_lock(handle) -> None:
+    if handle is None:
+        return
+    try:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    except OSError:
+        pass
+    try:
+        handle.close()
+    except OSError:
+        pass
 
 
 def parse_log_event(line: str) -> LogEvent | None:
@@ -433,8 +464,18 @@ async def main() -> None:
     args = parser.parse_args()
 
     setup_logging()
+    global _LOCK_HANDLE
+    _LOCK_HANDLE = acquire_instance_lock()
+    if _LOCK_HANDLE is None:
+        logger.warning("Another monitor_agent instance is already running; exiting.")
+        return
+    atexit.register(release_instance_lock, _LOCK_HANDLE)
     agent = MonitorAgent(send_telegram=args.telegram)
-    await agent.run(args.poll_sec, args.summary_sec, once=args.once)
+    try:
+        await agent.run(args.poll_sec, args.summary_sec, once=args.once)
+    finally:
+        release_instance_lock(_LOCK_HANDLE)
+        _LOCK_HANDLE = None
 
 
 if __name__ == "__main__":

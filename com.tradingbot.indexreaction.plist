@@ -7,8 +7,8 @@
 
     <key>ProgramArguments</key>
     <array>
-        <string>/bin/bash</string>
-        <string>/Users/sirichaparala/Desktop/Trading-bot-2026/scripts/run_index_reaction_launchd.sh</string>
+        <string>/usr/local/bin/python3.11</string>
+        <string>/Users/sirichaparala/Library/Application Support/TradingBot/index_reaction_launchd.py</string>
     </array>
 
     <key>WorkingDirectory</key>
@@ -50,10 +50,13 @@
     <string>/Users/sirichaparala/Desktop/Trading-bot-2026/logs/index_reaction.err.log</string>
 
     <key>RunAtLoad</key>
-    <true/>
+    <false/>
 
     <key>KeepAlive</key>
-    <true/>
+    <false/>
+
+    <key>TimeOut</key>
+    <integer>43200</integer>
 
     <key>EnvironmentVariables</key>
     <dict>
@@ -61,6 +64,8 @@
         <string>/usr/local/bin:/usr/bin:/bin:/Users/sirichaparala/Desktop/Trading-bot-2026/.venv/bin</string>
         <key>PYTHONPATH</key>
         <string>/Users/sirichaparala/Desktop/Trading-bot-2026</string>
+        <key>VIRTUAL_ENV</key>
+        <string>/Users/sirichaparala/Desktop/Trading-bot-2026/.venv</string>
     </dict>
 </dict>
 </plist>
