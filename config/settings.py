@@ -347,6 +347,9 @@ class TradeExpressionConfig(BaseModel):
     # The IV elevation and binary outcome make premium collection unreliable.
     # Set to 0 to disable.
     credit_spread_min_days_from_earnings: int = Field(default=14, ge=0)
+    # Block stock market orders when bid-ask spread exceeds this % of price.
+    # Prevents market-order slippage on wide-spread ETFs like SOXL.
+    max_stock_entry_spread_pct: float = Field(default=0.005, ge=0, le=1.0)
 
     model_config = {"frozen": False}
 
@@ -960,12 +963,19 @@ class FreshnessGateConfig(BaseModel):
     call_fresh_breakout_max_extension_pct: float = Field(default=0.05, gt=0.0, le=0.30)
     call_first_bar_strong_break_distance_min: float = Field(default=0.019, gt=0.0, le=0.20)
     call_first_bar_relaxed_volume_ratio_min: float = Field(default=0.4, gt=0.0, le=10.0)
-    # CALL continuation exception — symmetric with put_continuation_* above.
-    # When no completed close reached the 20-day high within max_bars, allow
-    # entry if the *live* price is above the level with volume and direction.
-    call_continuation_break_distance_min: float = Field(default=0.0075, gt=0.0, le=0.20)
+    # CALL continuation exception standard lane.
+    # Keep this price-confirmed; below-level extreme-flow cases use the
+    # high-RV bypass fields below instead of broadening the standard lane.
+    call_continuation_break_distance_min: float = Field(default=0.005, gt=0.0, le=0.20)
     call_continuation_volume_ratio_min: float = Field(default=1.2, gt=0.0, le=10.0)
-    call_continuation_intraday_follow_through_min: float = Field(default=0.005, gt=0.0, le=0.10)
+    call_continuation_intraday_follow_through_min: float = Field(default=0.002, gt=0.0, le=0.10)
+    # High-RV bypass: extreme institutional flow overrides standard price/intraday thresholds.
+    # Safety bound: stock must not be more than 5% below the 20-day high (excludes deep-pullback misclassifications).
+    call_continuation_high_rv_bypass_min: float = Field(default=5.0, gt=0.0, le=50.0)
+    call_continuation_high_rv_bypass_intraday_min: float = Field(default=0.0, ge=-0.10, le=0.10)
+    call_continuation_high_rv_bypass_min_break_distance: float = Field(
+        default=-0.05, ge=-1.0, le=0.0
+    )
     core_intraday_structure_override_enabled: bool = True
     core_intraday_structure_volume_ratio_min: float = Field(default=1.1, gt=0.0, le=10.0)
     core_intraday_structure_volume_lookback_bars: int = Field(default=3, ge=2, le=10)
@@ -1262,9 +1272,9 @@ class OptionExitExecutionConfig(BaseModel):
 
     tight_spread_pct: float = Field(default=0.05, gt=0.0, le=1.0)
     medium_spread_pct: float = Field(default=0.12, gt=0.0, le=1.0)
-    marketable_timeout_sec: int = Field(default=10, ge=1, le=120)
+    marketable_timeout_sec: int = Field(default=20, ge=1, le=120)
     passive_timeout_sec: int = Field(default=20, ge=1, le=300)
-    passive_retry_timeout_sec: int = Field(default=10, ge=1, le=120)
+    passive_retry_timeout_sec: int = Field(default=20, ge=1, le=120)
     max_exit_retries: int = Field(default=2, ge=0, le=5)
     allow_profit_harvest_passive: bool = True
     stale_quote_max_age_sec: float = Field(default=5.0, ge=0.0, le=60.0)

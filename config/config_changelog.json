@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "description": "Tracks every parameter change made to settings.base.yaml. Each entry is immutable once applied — append only. Comparison reports in review_agent reference these IDs.",
+  "description": "Tracks every parameter change made to settings.base.yaml. Each entry is immutable once applied \u2014 append only. Comparison reports in review_agent reference these IDs.",
   "changes": [
     {
       "id": "chg-001",
@@ -10,13 +10,16 @@
       "config_file": "config/settings.base.yaml",
       "section": "freshness_gate",
       "field": "late_breakout_live_break_min",
-      "old_value": 0.010,
+      "old_value": 0.01,
       "new_value": -0.005,
       "description": "Lower the live_break distance floor for late_after_breakout from +1.0% to -0.5%",
-      "motivation": "84% of freshness rejects across 7 replayed trading days (Apr 6-17) were profitable trades the bot walked away from. Root-cause analysis showed these were not stale breakouts — they were live breakouts where price was within 0.5-1.3% below the 20-day high at scan time. The +1.0% threshold required price to already be 1% ABOVE the level before entry, blocking setups at the exact moment of breakout. Notable examples: Apr 8 gap-up day (VIX -18%, 9 ETF rejects, 89% miss rate), Apr 16 SOXL rejected at $0.02 below the 20-day high.",
+      "motivation": "84% of freshness rejects across 7 replayed trading days (Apr 6-17) were profitable trades the bot walked away from. Root-cause analysis showed these were not stale breakouts \u2014 they were live breakouts where price was within 0.5-1.3% below the 20-day high at scan time. The +1.0% threshold required price to already be 1% ABOVE the level before entry, blocking setups at the exact moment of breakout. Notable examples: Apr 8 gap-up day (VIX -18%, 9 ETF rejects, 89% miss rate), Apr 16 SOXL rejected at $0.02 below the 20-day high.",
       "code_change_required": {
         "file": "engine/scan_cycle.py",
-        "approx_lines": [3319, 3075],
+        "approx_lines": [
+          3319,
+          3075
+        ],
         "description": "Replace hardcoded 1.0% live_break threshold in late_after_breakout (CALL, line ~3319) and late_after_breakdown (PUT, line ~3075) with settings.freshness_gate.late_breakout_live_break_min. The field is already added to settings.base.yaml."
       },
       "hypothesis": "Lowering the threshold to -0.5% will allow entries when price is within 0.5% below the 20-day high, capturing live breakout momentum without requiring prior confirmation. This should recover 12-15 freshness rejects per week based on the Apr 6-17 replay.",
@@ -55,7 +58,10 @@
       "motivation": "The April 20 review showed trades like NKTR were being treated as fresh breakouts even after the stock had already gapped and extended sharply. This field gives the freshness gate a dedicated open-gap threshold for classifying those moves as gap extensions instead of early breakouts.",
       "code_change_required": {
         "file": "engine/scan_cycle.py",
-        "approx_lines": [3240, 3295],
+        "approx_lines": [
+          3240,
+          3295
+        ],
         "description": "Use settings.freshness_gate.call_gap_up_open_extension_min when evaluating same-bar CALL gap-up opens against the prior breakout level."
       },
       "hypothesis": "Explicitly classifying gap-up extensions should reduce false fresh-breakout labels on already-extended same-day movers and prevent late-move entries from flowing into directional or spread expressions.",
@@ -87,7 +93,10 @@
       "motivation": "The bot needed a second guardrail beyond the opening-gap check because some CALL setups were already more than 5% beyond the trigger level by the time they were evaluated. Those moves are late continuation, not early breakout.",
       "code_change_required": {
         "file": "engine/scan_cycle.py",
-        "approx_lines": [3245, 3295],
+        "approx_lines": [
+          3245,
+          3295
+        ],
         "description": "Use settings.freshness_gate.call_fresh_breakout_max_extension_pct when evaluating live break distance for same-bar CALL freshness."
       },
       "hypothesis": "A max-extension threshold should preserve early breakouts while filtering out already-stretched same-bar continuation moves that behave poorly as fresh entries.",
@@ -119,7 +128,10 @@
       "motivation": "The April 20 review showed the original hard stop was too tolerant for losing spreads. Trades like NKTR could deteriorate severely before the stop math forced an exit.",
       "code_change_required": {
         "file": "scripts/run_paper.py",
-        "approx_lines": [1116, 1128],
+        "approx_lines": [
+          1116,
+          1128
+        ],
         "description": "Live monitor must read settings.trade_expression.credit_spread_loss_pct when building ExitRules."
       },
       "hypothesis": "Reducing the hard-stop multiple should cut catastrophic spread losses earlier without materially increasing noise exits.",
@@ -151,7 +163,10 @@
       "motivation": "Third-party and internal review both identified a policy gap between normal hold behavior and the hard stop. A middle-risk exit is needed for spreads that are clearly deteriorating before they reach catastrophic loss levels.",
       "code_change_required": {
         "file": "engines/options/exits.py",
-        "approx_lines": [54, 83],
+        "approx_lines": [
+          54,
+          83
+        ],
         "description": "ExitStrategy must trigger credit_spread_adverse_expansion when current close cost reaches the configured multiple of net credit."
       },
       "hypothesis": "Adding an adverse-expansion layer should reduce the number of materially damaged spreads left open while preserving room for normal spread noise.",
@@ -168,8 +183,8 @@
         "reference_case": "MXL",
         "review_conclusion": "needed a middle-risk exit before the hard stop"
       }
-    }
-  ,{
+    },
+    {
       "id": "chg-006",
       "status": "active",
       "applied_date": "2026-04-20",
@@ -177,11 +192,17 @@
       "config_file": "config/settings.base.yaml",
       "section": "freshness_gate",
       "field": "first_bar_put_relative_volume_ratio_min + first_bar_put_intraday_follow_through_min",
-      "old_value": {"first_bar_put_relative_volume_ratio_min": 1.5, "first_bar_put_intraday_follow_through_min": 0.0075},
-      "new_value": {"first_bar_put_relative_volume_ratio_min": 1.2, "first_bar_put_intraday_follow_through_min": 0.005},
+      "old_value": {
+        "first_bar_put_relative_volume_ratio_min": 1.5,
+        "first_bar_put_intraday_follow_through_min": 0.0075
+      },
+      "new_value": {
+        "first_bar_put_relative_volume_ratio_min": 1.2,
+        "first_bar_put_intraday_follow_through_min": 0.005
+      },
       "description": "Relax first-bar PUT confirmation thresholds to match put_continuation values already in config",
       "motivation": "Apr 20 replay: first_bar_breakdown_lacks_confirmation gate rejected 8 PUT setups, 7 of which (87.5%) would have been winners. Both thresholds are stricter than the already-accepted put_continuation equivalents (volume_ratio_min=1.2, intraday_follow_through_min=0.005) with no documented justification for the discrepancy. Aligning them removes an asymmetry that is blocking high-quality first-bar PUT entries.",
-      "hypothesis": "Lowering relative_volume_ratio_min from 1.5→1.2 and follow_through_min from 0.0075→0.005 will recover 6-8 first-bar PUT setups per week without admitting low-conviction entries, because the strong-break path (first_bar_put_strong_break_distance_min=0.015) remains unchanged as a quality floor.",
+      "hypothesis": "Lowering relative_volume_ratio_min from 1.5\u21921.2 and follow_through_min from 0.0075\u21920.005 will recover 6-8 first-bar PUT setups per week without admitting low-conviction entries, because the strong-break path (first_bar_put_strong_break_distance_min=0.015) remains unchanged as a quality floor.",
       "success_criteria": {
         "first_bar_breakdown_lacks_confirmation_missed_opportunity_pct": "< 0.50 (down from 0.875)",
         "overall_win_rate": ">= 0.37 (must not degrade)",
@@ -201,6 +222,190 @@
         "avg_expectancy_per_day": -1412.33,
         "first_bar_breakdown_rejects": 8,
         "first_bar_breakdown_missed_pct": 0.875
+      }
+    },
+    {
+      "id": "chg-007",
+      "status": "active",
+      "applied_date": "2026-04-21",
+      "applied_by": "sundeep",
+      "config_file": "config/settings.base.yaml",
+      "section": "freshness_gate",
+      "field": "put_continuation_break_distance_min",
+      "old_value": 0.0075,
+      "new_value": 0.005,
+      "description": "84.6% false rejection rate on late_after_breakdown gate (2026-04-21 review, 26 rejects)",
+      "motivation": "84.6% false rejection rate on late_after_breakdown gate (2026-04-21 review, 26 rejects)",
+      "code_change_required": false,
+      "hypothesis": "Lowering break distance from 0.75% to 0.50% will recover missed PUT setups without degrading gate precision",
+      "success_criteria": {
+        "late_after_breakdown_missed_opportunity_pct": "< 0.50 (down from 0.846)",
+        "put_win_rate": ">= 0.30",
+        "evaluation_window_trading_days": 20
+      },
+      "rollback_triggers": [
+        "put win_rate < 0.20 for 5 consecutive trading days",
+        "expectancy negative for 10 consecutive trading days",
+        "late_after_breakdown missed_opportunity_pct rises above 0.846"
+      ],
+      "baseline_metrics": {}
+    },
+    {
+      "id": "chg-008",
+      "status": "active",
+      "applied_date": "2026-04-21",
+      "applied_by": "sundeep",
+      "config_file": "config/settings.base.yaml",
+      "section": "freshness_gate",
+      "field": "put_continuation_intraday_follow_through_min",
+      "old_value": 0.005,
+      "new_value": 0.003,
+      "description": "Secondary driver of late_after_breakdown false rejections (2026-04-21 review)",
+      "motivation": "Secondary driver of late_after_breakdown false rejections (2026-04-21 review)",
+      "code_change_required": false,
+      "hypothesis": "Lowering intraday follow-through from 0.50% to 0.30% admits more continuation PUT setups",
+      "success_criteria": {
+        "late_after_breakdown_missed_opportunity_pct": "< 0.50",
+        "evaluation_window_trading_days": 20
+      },
+      "rollback_triggers": [
+        "put win_rate < 0.20 for 5 consecutive trading days"
+      ],
+      "baseline_metrics": {}
+    },
+    {
+      "id": "chg-009",
+      "status": "active",
+      "applied_date": "2026-04-24",
+      "applied_by": "sundeep",
+      "config_file": "config/settings.base.yaml",
+      "section": "freshness_gate",
+      "field": "max_bars_index_etf",
+      "old_value": 2,
+      "new_value": 3,
+      "description": "late_after_breakout blocked 235/293 rejects (80%) with 34% false rejection rate on 2026-04-23. 2-bar ETF window too tight for continuation CALL setups.",
+      "motivation": "late_after_breakout blocked 235/293 rejects (80%) with 34% false rejection rate on 2026-04-23. 2-bar ETF window too tight for continuation CALL setups.",
+      "code_change_required": false,
+      "hypothesis": "Raising max_bars_index_etf from 2 to 3 will reduce late_after_breakout false rejections and increase trade count without chasing extended entries",
+      "success_criteria": {
+        "late_after_breakout_missed_opportunity_pct": "< 0.25 (down from 0.34)",
+        "win_rate_on_new_call_continuations": ">= 0.55",
+        "evaluation_window_trading_days": 20
+      },
+      "rollback_triggers": [
+        "win_rate on newly-admitted CALL continuations < 0.40 for 5 consecutive trading days",
+        "late_after_breakout missed_opportunity_pct rises above 0.50",
+        "expectancy negative for 10 consecutive trading days"
+      ],
+      "baseline_metrics": {
+        "source": "2026-04-23",
+        "trades": 2,
+        "rejects": 293,
+        "win_rate": 0.5,
+        "expectancy": 840.0,
+        "late_after_breakout_rejects": 235,
+        "late_after_breakout_missed_pct": 0.34
+      }
+    },
+    {
+      "id": "chg-010",
+      "status": "active",
+      "applied_date": "2026-04-24",
+      "applied_by": "sundeep",
+      "config_file": "config/settings.base.yaml",
+      "section": "freshness_gate",
+      "field": "call_continuation_break_distance_min",
+      "old_value": 0.0075,
+      "new_value": 0.005,
+      "description": "Lower the standard CALL continuation break distance floor from +0.75% to +0.50% while keeping the standard lane price-confirmed (2026-04-24 reject analysis, 232 late_after_breakout rejects at 49% false-rejection rate)",
+      "motivation": "49% false-rejection rate on late_after_breakout with 34 strong misses. Standard continuation at +0.75% live price above the 20-day high was too strict, but moving this standard lane all the way to 0.0 would admit lower-conviction barely-at-level setups. The chosen 0.005 threshold preserves a price-confirmed standard lane; below-level or near-level extreme-flow cases are handled separately by the RV bypass in chg-012.",
+      "code_change_required": false,
+      "hypothesis": "Lowering break floor from 0.0075 to 0.005 admits price-confirmed CALL continuations without broadly weakening the gate; chg-012 is the dedicated path for high-RV setups that are still below the 20-day high",
+      "success_criteria": {
+        "late_after_breakout_missed_opportunity_pct": "< 0.40 (down from 0.49)",
+        "win_rate_on_new_call_continuations": ">= 0.50",
+        "evaluation_window_trading_days": 20
+      },
+      "rollback_triggers": [
+        "win_rate on newly-admitted CALL continuations < 0.40 for 5 consecutive trading days",
+        "late_after_breakout missed_opportunity_pct rises above 0.55"
+      ],
+      "baseline_metrics": {
+        "source": "2026-04-24",
+        "rejects": 300,
+        "late_after_breakout_rejects": 232,
+        "late_after_breakout_missed_pct": 0.487,
+        "late_after_breakout_strong_misses": 34
+      }
+    },
+    {
+      "id": "chg-011",
+      "status": "active",
+      "applied_date": "2026-04-24",
+      "applied_by": "sundeep",
+      "config_file": "config/settings.base.yaml",
+      "section": "freshness_gate",
+      "field": "call_continuation_intraday_follow_through_min",
+      "old_value": 0.005,
+      "new_value": 0.002,
+      "description": "Lower CALL continuation intraday follow-through min from +0.50% to +0.20% (2026-04-24 reject analysis)",
+      "motivation": "Most false rejections show intraday_chg between -0.07% and +0.18% with RV 10-45x. Requiring +0.50% intraday move discards high-conviction flow setups where price hasn't yet followed volume. Mirrors chg-008's accepted put_continuation_intraday_follow_through fix.",
+      "code_change_required": false,
+      "hypothesis": "Lowering intraday floor to 0.002 admits flat-tape CALL continuations where volume conviction is extreme, without broadly admitting negative-momentum entries",
+      "success_criteria": {
+        "late_after_breakout_missed_opportunity_pct": "< 0.40",
+        "win_rate_on_new_call_continuations": ">= 0.50",
+        "evaluation_window_trading_days": 20
+      },
+      "rollback_triggers": [
+        "win_rate on newly-admitted CALL continuations < 0.40 for 5 consecutive trading days",
+        "late_after_breakout missed_opportunity_pct rises above 0.55"
+      ],
+      "baseline_metrics": {
+        "source": "2026-04-24",
+        "late_after_breakout_rejects": 232,
+        "late_after_breakout_missed_pct": 0.487
+      }
+    },
+    {
+      "id": "chg-012",
+      "status": "active",
+      "applied_date": "2026-04-24",
+      "applied_by": "sundeep",
+      "config_file": "config/settings.base.yaml",
+      "section": "freshness_gate",
+      "fields": [
+        "call_continuation_high_rv_bypass_min",
+        "call_continuation_high_rv_bypass_intraday_min",
+        "call_continuation_high_rv_bypass_min_break_distance"
+      ],
+      "new_values": {
+        "call_continuation_high_rv_bypass_min": 5.0,
+        "call_continuation_high_rv_bypass_intraday_min": 0.0,
+        "call_continuation_high_rv_bypass_min_break_distance": -0.05
+      },
+      "description": "Add high-RV CALL continuation bypass: extreme institutional flow (rv>=5x) overrides standard break_distance and intraday thresholds when stock is not >5% below 20-day high and intraday is non-negative",
+      "motivation": "Every top false rejection (MRVL 37-45x, GOOGL 15-22x, NEM 20-23x, SLB 14-18x) had rv>=10x but negative break_distance and flat intraday. The standard continuation gate ignores flow conviction entirely. The -5% break_distance safety bound excludes deep-pullback misclassifications (AXTI at -18%); the intraday>=0 guard prevents admitting momentum fades.",
+      "code_change_required": true,
+      "code_change_description": "In engine/scan_cycle.py _passes_freshness_gate CALL branch: add elif clause after standard continuation check; sets call_continuation_exception_used=True, call_continuation_rv_bypass_used=True, entry_lane=call_continuation_rv_bypass. Add call_continuation_rv_bypass_used field to meta dict init.",
+      "hypothesis": "High-RV bypass recovers 60-80 of 113 late_after_breakout false rejections without admitting exhaustion-top or deep-pullback setups",
+      "success_criteria": {
+        "late_after_breakout_missed_opportunity_pct": "< 0.35 (down from 0.49)",
+        "win_rate_on_rv_bypass_entries": ">= 0.50",
+        "evaluation_window_trading_days": 20
+      },
+      "rollback_triggers": [
+        "win_rate on call_continuation_rv_bypass entries < 0.40 for 5 consecutive trading days",
+        "late_after_breakout missed_opportunity_pct rises above 0.55",
+        "expectancy on rv_bypass entries negative for 10 consecutive trading days"
+      ],
+      "baseline_metrics": {
+        "source": "2026-04-24",
+        "late_after_breakout_rejects": 232,
+        "late_after_breakout_false_rejections": 113,
+        "late_after_breakout_missed_pct": 0.487,
+        "top_false_rejection_rv_min": 10.0,
+        "top_false_rejection_rv_max": 45.0
       }
     }
   ]

@@ -3084,6 +3084,27 @@ def _iv_is_too_expensive(quote_iv: float, hv_20: float) -> bool:
     return hv_20 > 0 and quote_iv > hv_20 * _MAX_IV_OVER_HV
 
 
+# Spread threshold above which a first-bar entry without institutional flow is blocked.
+# First-bar breakouts already carry higher fakeout risk; wide spreads compound that risk
+# by making it expensive to exit quickly. Flow confirmation is required to proceed.
+_FIRST_BAR_WIDE_SPREAD_THRESHOLD = 0.08
+
+
+def _first_bar_wide_spread_no_flow(fingerprint: dict, spread_pct: float) -> bool:
+    """Return True when the entry should be blocked.
+
+    Blocks when all three hold:
+    - first_bar_exception was used (same-bar breakout, no confirmation bar)
+    - no UW flow detected for this ticker (no institutional backing)
+    - option spread exceeds threshold (contract is too illiquid for a risky entry)
+    """
+    return (
+        bool(fingerprint.get("first_bar_exception_used", False))
+        and not bool(fingerprint.get("flow_detected", False))
+        and spread_pct > _FIRST_BAR_WIDE_SPREAD_THRESHOLD
+    )
+
+
 # Higher-timeframe SMA period for bias alignment check.
 _HTF_SMA_PERIOD = 50
 _INTRADAY_VOLUME_CURVE = (
@@ -3533,6 +3554,7 @@ def _passes_freshness_gate(
             "first_bar_exception_used": first_bar_exception_used,
             "call_first_bar_relaxed_exception_used": False,
             "call_continuation_exception_used": False,
+            "call_continuation_rv_bypass_used": False,
             "is_index_etf": is_index_etf,
             "is_mega_cap": is_mega_cap,
             "mega_cap_same_bar_override_used": False,
@@ -3557,72 +3579,74 @@ def _passes_freshness_gate(
             if macro_override_ok:
                 meta.update(macro_override_meta)
                 return True, macro_override_reason, meta
-            # CALL continuation exception — disabled.
-            # Fired 0/1964 times across 17 trading days (2026-03-27 to 2026-04-18).
-            # Root cause: live_break >= 1.0% above the 20-day high is unreachable
-            # at open-scan time (9:00-9:03 ET) because intraday momentum hasn't
-            # built yet.  Re-enable when intraday re-scans (11am, 1pm) exist.
-            #
-            # has_live_continuation_break = (
-            #     live_break_distance >= cfg.call_continuation_break_distance_min
-            # )
-            # has_live_continuation_volume = volume_ratio >= cfg.call_continuation_volume_ratio_min
-            # has_live_continuation_intraday = (
-            #     intraday_chg >= cfg.call_continuation_intraday_follow_through_min
-            # )
-            # if (
-            #     has_live_continuation_break
-            #     and has_live_continuation_volume
-            #     and has_live_continuation_intraday
-            # ):
-            #     meta["call_continuation_exception_used"] = True
-            #     meta["entry_lane"] = "call_continuation"
-            # else: (always reject)
-            missing_checks: list[str] = []
-            if live_break_distance < cfg.call_continuation_break_distance_min:
-                missing_checks.append(
-                    f"live_break={live_break_distance:.2%} < "
-                    f"{cfg.call_continuation_break_distance_min:.1%}"
-                )
-            if volume_ratio < cfg.call_continuation_volume_ratio_min:
-                missing_checks.append(
-                    f"rv={volume_ratio:.1f}x < {cfg.call_continuation_volume_ratio_min:.1f}x"
-                )
-            if intraday_chg < cfg.call_continuation_intraday_follow_through_min:
-                missing_checks.append(
-                    f"intraday={intraday_chg:.2%} < "
-                    f"{cfg.call_continuation_intraday_follow_through_min:.2%}"
-                )
-            reason = (
-                f"late_after_breakout: no close at/above 20-day high within "
-                f"{max_bars} bars ({etf_label})"
+            has_live_continuation_break = (
+                live_break_distance >= cfg.call_continuation_break_distance_min
             )
-            if missing_checks:
-                reason = f"{reason}; continuation unmet ({'; '.join(missing_checks)})"
-            near_miss_payload = _resolve_late_near_miss_payload(
-                symbol=ticker,
-                option_type=option_type,
-                now_et=now_et,
-                reason=reason,
-                rv_actual=volume_ratio,
-                rv_threshold=cfg.call_continuation_volume_ratio_min,
-                intraday_chg_actual=intraday_chg,
-                intraday_chg_threshold=cfg.call_continuation_intraday_follow_through_min,
-                break_distance_actual=live_break_distance,
-                break_distance_threshold=cfg.call_continuation_break_distance_min,
-                spot_price_actual=snap_last if snap_last > 0 else None,
-                near_miss_context=near_miss_context,
+            has_live_continuation_volume = volume_ratio >= cfg.call_continuation_volume_ratio_min
+            has_live_continuation_intraday = (
+                intraday_chg >= cfg.call_continuation_intraday_follow_through_min
             )
-            meta["pending_near_miss"] = near_miss_payload
-            if not bool(near_miss_context.get("defer_near_miss_persistence")):
-                persist_stale_call_near_miss(
-                    **{key: value for key, value in near_miss_payload.items() if key != "side"}
+            if (
+                has_live_continuation_break
+                and has_live_continuation_volume
+                and has_live_continuation_intraday
+            ):
+                meta["call_continuation_exception_used"] = True
+                meta["entry_lane"] = "call_continuation"
+            elif (
+                volume_ratio >= cfg.call_continuation_high_rv_bypass_min
+                and intraday_chg >= cfg.call_continuation_high_rv_bypass_intraday_min
+                and live_break_distance >= cfg.call_continuation_high_rv_bypass_min_break_distance
+            ):
+                meta["call_continuation_exception_used"] = True
+                meta["call_continuation_rv_bypass_used"] = True
+                meta["entry_lane"] = "call_continuation_rv_bypass"
+            else:
+                missing_checks: list[str] = []
+                if not has_live_continuation_break:
+                    missing_checks.append(
+                        f"live_break={live_break_distance:.2%} < "
+                        f"{cfg.call_continuation_break_distance_min:.1%}"
+                    )
+                if not has_live_continuation_volume:
+                    missing_checks.append(
+                        f"rv={volume_ratio:.1f}x < {cfg.call_continuation_volume_ratio_min:.1f}x"
+                    )
+                if not has_live_continuation_intraday:
+                    missing_checks.append(
+                        f"intraday={intraday_chg:.2%} < "
+                        f"{cfg.call_continuation_intraday_follow_through_min:.2%}"
+                    )
+                reason = (
+                    f"late_after_breakout: no close at/above 20-day high within "
+                    f"{max_bars} bars ({etf_label})"
                 )
-            return (
-                False,
-                reason,
-                meta,
-            )
+                if missing_checks:
+                    reason = f"{reason}; continuation unmet ({'; '.join(missing_checks)})"
+                near_miss_payload = _resolve_late_near_miss_payload(
+                    symbol=ticker,
+                    option_type=option_type,
+                    now_et=now_et,
+                    reason=reason,
+                    rv_actual=volume_ratio,
+                    rv_threshold=cfg.call_continuation_volume_ratio_min,
+                    intraday_chg_actual=intraday_chg,
+                    intraday_chg_threshold=cfg.call_continuation_intraday_follow_through_min,
+                    break_distance_actual=live_break_distance,
+                    break_distance_threshold=cfg.call_continuation_break_distance_min,
+                    spot_price_actual=snap_last if snap_last > 0 else None,
+                    near_miss_context=near_miss_context,
+                )
+                meta["pending_near_miss"] = near_miss_payload
+                if not bool(near_miss_context.get("defer_near_miss_persistence")):
+                    persist_stale_call_near_miss(
+                        **{key: value for key, value in near_miss_payload.items() if key != "side"}
+                    )
+                return (
+                    False,
+                    reason,
+                    meta,
+                )
         if bse == 0 and (
             open_gap_extension >= cfg.call_gap_up_open_extension_min
             or live_break_distance >= cfg.call_fresh_breakout_max_extension_pct
@@ -3717,9 +3741,7 @@ def _passes_freshness_gate(
                 ),
                 meta,
             )
-        # call_continuation_exception_used is never set while the exception is disabled;
-        # this branch is kept as a no-op so re-enabling the exception above suffices.
-        if meta.get("call_continuation_exception_used"):  # pragma: no cover
+        if meta.get("call_continuation_exception_used"):
             _log_freshness_event(
                 ticker=ticker,
                 option_type=option_type,
@@ -5404,6 +5426,7 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                             "first_bar_exception_used": False,
                             "call_first_bar_relaxed_exception_used": False,
                             "call_continuation_exception_used": False,
+                            "call_continuation_rv_bypass_used": False,
                             "put_continuation_exception_used": False,
                             "put_grinding_continuation_exception_used": False,
                             "is_index_etf": ticker in INDEX_ETF_TICKERS,
@@ -5936,6 +5959,8 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                 "beta_to_spy": float(inst_row["beta_to_spy"] or 1.0),
                 "snapshot_volume": int(snap.get("volume", 0) or 0),
                 "snapshot_price": float(snap.get("last", 0.0) or 0.0),
+                "snapshot_bid": float(snap.get("bid") or 0.0),
+                "snapshot_ask": float(snap.get("ask") or 0.0),
                 "avg_dollar_volume_20": avg_dollar_volume_20,
                 "thesis_source": thesis_source,
                 "bypass_minervini_gate": bypass_minervini_gate,
@@ -7414,6 +7439,22 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
             _sig_is_reversal = bool(sig.fingerprint and sig.fingerprint.get("is_reversal_trade"))
 
             if settings.trade_mode == "stocks" and current_price > 0:
+                snap_bid = float(sig.fingerprint.get("snapshot_bid") or 0.0)
+                snap_ask = float(sig.fingerprint.get("snapshot_ask") or 0.0)
+                if snap_bid > 0 and snap_ask > snap_bid:
+                    spread_pct = (snap_ask - snap_bid) / current_price
+                    max_spread = float(settings.trade_expression.max_stock_entry_spread_pct)
+                    if spread_pct > max_spread:
+                        logger.info(
+                            "  SKIP %s: bid-ask spread %.2f%% > max %.2f%% (bid=%.2f ask=%.2f)",
+                            sig.ticker,
+                            spread_pct * 100,
+                            max_spread * 100,
+                            snap_bid,
+                            snap_ask,
+                        )
+                        continue
+
                 if deps.pre_execute_signal is not None:
                     allowed, reason = await deps.pre_execute_signal(sig, None)
                     if not allowed:
@@ -7525,6 +7566,31 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                             f"IV too expensive: {_quote_iv:.0%} > "
                             f"{_MAX_IV_OVER_HV}x HV20 ({_hv20:.0%})"
                         ),
+                    )
+                    continue
+
+                _exec_spread_pct = float(getattr(option_quote, "spread_pct", 0.0) or 0.0)
+                if _first_bar_wide_spread_no_flow(sig.fingerprint, _exec_spread_pct):
+                    logger.info(
+                        "  SKIP %s: first_bar entry with wide spread (%.1f%%) requires "
+                        "flow confirmation",
+                        sig.ticker,
+                        _exec_spread_pct * 100,
+                    )
+                    contract_blocked_items = scan_summary["contract_blocked"]
+                    assert isinstance(contract_blocked_items, list)
+                    contract_blocked_items.append(
+                        _build_learning_signal_item(
+                            sig,
+                            stage="contract_filter",
+                            reason="first_bar_wide_spread_no_flow",
+                            option_quote=option_quote,
+                        )
+                    )
+                    _record_hard_block(
+                        scan_summary,
+                        stage="contract_filter",
+                        reason="first_bar_wide_spread_no_flow",
                     )
                     continue
 

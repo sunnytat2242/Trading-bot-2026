@@ -123,6 +123,7 @@ trade_expression:
   credit_spread_max_iv_hv_ratio: 2.0
   credit_spread_min_days_from_earnings: 14
   credit_spread_min_ev: 0.0
+  max_stock_entry_spread_pct: 0.005
 
 # ---- Signals ----
 signals:
@@ -294,8 +295,8 @@ index_reaction:
   spy_context_symbols: ["SPX", "SPXW"]
   premarket_snapshot_times: ["08:00", "09:20"]
   intraday_snapshot_times: ["10:00", "11:00", "13:30"]
-  snapshot_lookback_hours: 18
-  snapshot_ttl_hours: 18
+  snapshot_lookback_hours: 28
+  snapshot_ttl_hours: 28
   snapshot_directory: "data/research/index_reaction"
   zone_top_n: 3
   zone_cluster_width_pct: 0.003
@@ -340,7 +341,7 @@ index_reaction:
   range_premium_enabled: false
   range_premium_paper_only: true
   range_premium_allowed_symbols: ["SPY", "QQQ"]
-  range_premium_min_confidence: 0.70
+  range_premium_min_confidence: 0.65
   range_premium_max_breakout_risk: 0.35
   range_premium_min_range_width_pct: 0.003
   range_premium_max_range_width_pct: 0.030
@@ -441,7 +442,7 @@ data:
 # Keeps short-dated premium focused on recent breakouts / breakdowns.
 freshness_gate:
   max_bars_stock: 4                         # stocks: require event within last 4 completed bars
-  max_bars_index_etf: 2                     # broad index ETFs: stricter 2-bar freshness
+  max_bars_index_etf: 3                     # broad index ETFs: stricter 3-bar freshness
   # chg-001 (2026-04-19): lowered from 0.010 (+1.0%) to -0.005 (-0.5%).
   # Allows entry when live price is within 0.5% BELOW the 20-day high (live breakout in progress).
   # Wire-up required: scan_cycle.py ~L3319 (CALL) and ~L3075 (PUT) must read this field
@@ -457,9 +458,9 @@ freshness_gate:
   # chg-006 (2026-04-20): lowered from 0.0075 → 0.005 to match put_continuation_intraday_follow_through_min already in config
   first_bar_put_intraday_follow_through_min: 0.005 # require at least -0.5% live follow-through, unless break is very strong
   first_bar_put_strong_break_distance_min: 0.015 # strong same-day downside dislocation can offset only-moderate RV
-  put_continuation_break_distance_min: 0.0075 # allow stale PUTs only when live price is still >=0.75% through the breakdown level
+  put_continuation_break_distance_min: 0.005 # allow stale PUTs only when live price is still >=0.50% through the breakdown level
   put_continuation_volume_ratio_min: 1.2    # continuation exception still requires elevated time-adjusted RV
-  put_continuation_intraday_follow_through_min: 0.005 # require at least -0.50% live downside follow-through for stale PUT continuations
+  put_continuation_intraday_follow_through_min: 0.003 # require at least -0.30% live downside follow-through for stale PUT continuations
   mega_cap_put_same_bar_relative_volume_ratio_min: 1.8 # mega-cap PUT override needs unusually strong adjusted RV
   mega_cap_put_same_bar_break_distance_min: 0.020 # mega-cap PUT override also needs a deeper break than the general same-bar minimum
   mega_cap_call_same_bar_relative_volume_ratio_min: 1.8 # mega-cap CALL override needs unusually strong adjusted RV
@@ -469,9 +470,12 @@ freshness_gate:
   call_fresh_breakout_max_extension_pct: 0.05 # classify already-extended same-bar CALL moves >5% beyond trigger as gap extension
   call_first_bar_strong_break_distance_min: 0.019 # only very strong first-bar CALL breakouts may use the relaxed path
   call_first_bar_relaxed_volume_ratio_min: 0.4 # relaxed RV floor for those extreme-break CALL setups
-  call_continuation_break_distance_min: 0.0075 # allow stale CALLs only when live price >=0.75% above 20-day high
+  call_continuation_break_distance_min: 0.005  # chg-010: standard lane stays price-confirmed at >=0.50% above 20-day high
   call_continuation_volume_ratio_min: 1.2     # CALL continuation still requires elevated time-adjusted RV
-  call_continuation_intraday_follow_through_min: 0.005 # require at least +0.50% live upside follow-through
+  call_continuation_intraday_follow_through_min: 0.002 # chg-011: lowered from 0.005; mirrors put_continuation_intraday accept in chg-008
+  call_continuation_high_rv_bypass_min: 5.0   # chg-012: extreme-flow bypass handles below-level/near-level CALL continuations
+  call_continuation_high_rv_bypass_intraday_min: 0.0  # chg-012: stock must not be down intraday at bypass entry
+  call_continuation_high_rv_bypass_min_break_distance: -0.05 # chg-012: stock must not be >5% below 20-day high
   core_intraday_structure_override_enabled: true # let strong intraday continuation structure rescue otherwise-late setups
   recovery_breakout_volume_ratio_min: 1.05    # stacked recovery override needs the latest 5m bar to beat recent volume
   recovery_breakout_volume_lookback_bars: 3   # compare the breakout bar against the prior 3 regular-session bars
@@ -649,9 +653,9 @@ option_ev:
 option_exit_execution:
   tight_spread_pct: 0.05
   medium_spread_pct: 0.12
-  marketable_timeout_sec: 10
+  marketable_timeout_sec: 20
   passive_timeout_sec: 20
-  passive_retry_timeout_sec: 10
+  passive_retry_timeout_sec: 20
   max_exit_retries: 2
   allow_profit_harvest_passive: true
   stale_quote_max_age_sec: 5.0

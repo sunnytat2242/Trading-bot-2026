@@ -223,7 +223,7 @@ def test_stale_put_records_near_miss_with_continuation_thresholds(monkeypatch):
     assert captured["rv_actual"] == meta["volume_ratio"]
     assert captured["rv_threshold"] == 1.2
     assert captured["break_distance_actual"] == meta["live_break_distance_pct"]
-    assert captured["break_distance_threshold"] == 0.0075
+    assert captured["break_distance_threshold"] == 0.005  # chg-007 lowered from 0.0075
 
 
 def test_fresh_put_breakdown_3_bars_ago_passes():
@@ -496,11 +496,11 @@ def test_stale_call_captures_live_break_distance_for_flow_override():
     assert _has_intraday_confirmation_for_flow(option_type=OptionType.CALL, freshness_meta=meta)
 
 
-def test_stale_call_blocked_while_continuation_exception_disabled():
-    # CALL continuation exception is disabled (fires 0/1964 times in 17d of data;
-    # unreachable at open-scan time). A live price above the 20d high no longer rescues
-    # stale breakout entries. Re-enable the exception in scan_cycle.py when intraday
-    # re-scans (11am, 1pm) exist — then remove this guard and restore the original test.
+def test_stale_call_continuation_passes_with_looser_thresholds():
+    # chg-010/011 lowered break_distance_min (0.0075→0.005) and intraday_min (0.005→0.002).
+    # snap_last=101.8: live_break=(101.8-101.0)/101.0≈+0.79%>0.5%, intraday=(101.8-100)/100=+1.8%>0.2%
+    # volume_ratio=1.2 (snap 1.2M vs avg 1M, full-day fraction when now_et=None)
+    # All three continuation conditions now pass → exception fires.
     bars = _flat_bars(60, close=100.0)
     passed, reason, meta = _passes_freshness_gate(
         "ROKU",
@@ -508,9 +508,9 @@ def test_stale_call_blocked_while_continuation_exception_disabled():
         bars,
         _snap(last=101.8, volume=1_200_000),
     )
-    assert not passed
-    assert "late_after_breakout" in reason
-    assert meta["call_continuation_exception_used"] is False
+    assert passed, f"Expected continuation exception to pass but got: {reason}"
+    assert meta["call_continuation_exception_used"] is True
+    assert meta["entry_lane"] == "call_continuation"
 
 
 def test_stale_call_passes_when_macro_momentum_thesis_is_still_strong(monkeypatch):
@@ -639,6 +639,82 @@ def test_call_blocked_when_stock_down_intraday():
 
 
 # ---------------------------------------------------------------------------
+# High-RV bypass tests (chg-012)
+# ---------------------------------------------------------------------------
+
+
+def test_stale_call_rv_bypass_passes_with_extreme_flow():
+    """chg-012: rv>=5x, intraday>=0, break_distance>=-5% → admitted via rv bypass."""
+    # bars[-21:-1] highs = 101.0 → prior_high20 = 101.0
+    # No close in last 4 bars reached 101.0 — stale breakout
+    # snap last=99.0: live_break_distance=(99.0-101.0)/101.0 ≈ -1.98% (within -5% bound)
+    # intraday=99.0/100.0-1=-1%  — wait, we need intraday >= 0
+    # Use last=100.5: intraday=(100.5-100.0)/100.0=+0.5%, live_break=(100.5-101.0)/101.0≈-0.5%
+    bars = _flat_bars(60, close=100.0)
+    # volume=6_000_000 → avg_vol_20 ~ 1_000_000 ; volume_ratio depends on time-of-day curve
+    # Use a very large snap volume so ratio >= 5.0 regardless of session fraction
+    passed, reason, meta = _passes_freshness_gate(
+        "MRVL",
+        OptionType.CALL,
+        bars,
+        _snap(last=100.5, volume=50_000_000),
+        now_et=datetime(2026, 4, 24, 10, 30, tzinfo=ET),
+    )
+    assert passed, f"Expected rv bypass to pass but got: {reason}"
+    assert meta["call_continuation_rv_bypass_used"] is True
+    assert meta["call_continuation_exception_used"] is True
+    assert meta["entry_lane"] == "call_continuation_rv_bypass"
+
+
+def test_stale_call_rv_bypass_blocked_when_stock_too_far_below_high():
+    """chg-012: rv>=5x but break_distance < -5% → AXTI-class misclassification blocked."""
+    # prior_high20 = 101.0; snap last=95.0 → live_break=(95-101)/101 ≈ -5.94% < -5%
+    bars = _flat_bars(60, close=100.0)
+    passed, reason, meta = _passes_freshness_gate(
+        "AXTI",
+        OptionType.CALL,
+        bars,
+        _snap(last=95.0, volume=50_000_000),
+        now_et=datetime(2026, 4, 24, 10, 30, tzinfo=ET),
+    )
+    assert not passed
+    assert "late_after_breakout" in reason
+    assert meta["call_continuation_rv_bypass_used"] is False
+
+
+def test_stale_call_rv_bypass_blocked_when_intraday_negative():
+    """chg-012: rv>=5x but intraday < 0 → bypass not triggered (momentum fade protection)."""
+    # snap last=98.5: intraday=(98.5-100.0)/100.0=-1.5% < 0 → blocked
+    bars = _flat_bars(60, close=100.0)
+    passed, reason, meta = _passes_freshness_gate(
+        "MRVL",
+        OptionType.CALL,
+        bars,
+        _snap(last=98.5, volume=50_000_000),
+        now_et=datetime(2026, 4, 24, 10, 30, tzinfo=ET),
+    )
+    assert not passed
+    assert "late_after_breakout" in reason
+    assert meta["call_continuation_rv_bypass_used"] is False
+
+
+def test_stale_call_rv_bypass_blocked_when_rv_too_low():
+    """chg-012: rv < 5x → standard continuation rules apply, no bypass."""
+    # Small snap volume so rv < 5.0; live price flat-positive but no bypass
+    bars = _flat_bars(60, close=100.0)
+    passed, reason, meta = _passes_freshness_gate(
+        "ROKU",
+        OptionType.CALL,
+        bars,
+        _snap(last=100.5, volume=1_200_000),
+        now_et=datetime(2026, 4, 24, 10, 30, tzinfo=ET),
+    )
+    assert not passed
+    assert "late_after_breakout" in reason
+    assert meta["call_continuation_rv_bypass_used"] is False
+
+
+# ---------------------------------------------------------------------------
 # Index ETF tests — stricter 2-bar threshold
 # ---------------------------------------------------------------------------
 
@@ -664,23 +740,33 @@ def test_etf_put_breakdown_2_bars_ago_passes():
     assert "index ETF" in reason
 
 
-def test_etf_put_breakdown_3_bars_ago_blocked():
-    """SPY PUT: breakdown 3 bars ago → outside 2-bar ETF threshold → blocked."""
+def test_etf_put_breakdown_3_bars_ago_passes():
+    """SPY PUT: breakdown 3 bars ago → within 3-bar ETF threshold (chg-009) → passes."""
     bars = _flat_bars(60, close=500.0)
     bars[-3] = _make_bar(498.0, low=498.0)  # sets prior_low20=498.0
-    # closes[-2:] = [500, 500]; none <= 498 → blocked
+    # closes[-3:] includes the 498.0 close → within 3-bar window
+    passed, reason, _ = _passes_freshness_gate("SPY", OptionType.PUT, bars, _snap(last=499.0))
+    assert passed, f"Expected to pass with 3-bar ETF window but got: {reason}"
+    assert "index ETF" in reason
+
+
+def test_etf_put_breakdown_4_bars_ago_blocked():
+    """SPY PUT: breakdown 4 bars ago → outside 3-bar ETF threshold (chg-009) → blocked."""
+    bars = _flat_bars(60, close=500.0)
+    bars[-4] = _make_bar(498.0, low=498.0)  # sets prior_low20=498.0
+    # closes[-3:] = [500, 500, 500]; none <= 498 → blocked
     passed, reason, _ = _passes_freshness_gate("SPY", OptionType.PUT, bars, _snap(last=500.0))
     assert not passed, f"Expected blocked but got: {reason}"
     assert "late_after_breakdown" in reason
     assert "index ETF" in reason
 
 
-def test_qqq_uses_etf_threshold():
-    """QQQ breakdown 3 bars ago is blocked by the 2-bar ETF rule."""
+def test_qqq_uses_3bar_etf_threshold():
+    """QQQ breakdown 3 bars ago passes under the 3-bar ETF window (chg-009)."""
     bars = _flat_bars(60, close=450.0)
     bars[-3] = _make_bar(448.0, low=448.0)
-    passed, reason, _ = _passes_freshness_gate("QQQ", OptionType.PUT, bars, _snap(last=450.0))
-    assert not passed
+    passed, reason, _ = _passes_freshness_gate("QQQ", OptionType.PUT, bars, _snap(last=449.0))
+    assert passed, f"Expected to pass under 3-bar ETF window but got: {reason}"
     assert "index ETF" in reason
 
 
