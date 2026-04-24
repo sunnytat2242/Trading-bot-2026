@@ -495,9 +495,10 @@ async def _fetch_trades(conn: asyncpg.Connection, trade_date: date) -> list[dict
             t.fingerprint
         FROM trades t
         JOIN instruments i USING (instrument_id)
-        WHERE t.entry_time AT TIME ZONE 'America/New_York' >= $1::date
-          AND t.entry_time AT TIME ZONE 'America/New_York' <  $1::date + INTERVAL '1 day'
-        ORDER BY t.entry_time
+        WHERE t.exit_time AT TIME ZONE 'America/New_York' >= $1::date
+          AND t.exit_time AT TIME ZONE 'America/New_York' <  $1::date + INTERVAL '1 day'
+          AND t.status = 'closed'
+        ORDER BY t.exit_time
         """,
         trade_date,
     )
@@ -929,8 +930,131 @@ async def _fetch_outcomes(
 # ── main ─────────────────────────────────────────────────────────────────────
 
 
+async def _fetch_bars_alpaca(tickers: list[str], trade_date: date) -> dict[str, list[dict]]:
+    """Fetch 5m bars from Alpaca as fallback when DB has no data. Tries SIP then IEX."""
+    try:
+        import httpx
+    except ImportError:
+        logger.warning("httpx not installed — Alpaca bar fallback disabled")
+        return {}
+    try:
+        alpaca = settings.alpaca
+        api_key = alpaca.api_key
+        api_secret = alpaca.api_secret
+        data_url = alpaca.data_url
+    except AttributeError:
+        logger.warning("Alpaca settings missing — bar fallback disabled")
+        return {}
+
+    headers = {"APCA-API-KEY-ID": api_key, "APCA-API-SECRET-KEY": api_secret}
+    start = f"{trade_date}T13:30:00Z"
+    end = f"{trade_date}T20:00:00Z"
+    bars_by_ticker: dict[str, list[dict]] = {}
+    chunk_size = 20
+
+    async with httpx.AsyncClient() as client:
+        for feed in ("sip", "iex"):
+            remaining = [t for t in tickers if not bars_by_ticker.get(t)]
+            if not remaining:
+                break
+            for i in range(0, len(remaining), chunk_size):
+                chunk = remaining[i : i + chunk_size]
+                try:
+                    resp = await client.get(
+                        f"{data_url}/v2/stocks/bars",
+                        headers=headers,
+                        params={
+                            "symbols": ",".join(chunk),
+                            "timeframe": "5Min",
+                            "start": start,
+                            "end": end,
+                            "limit": 1000,
+                            "feed": feed,
+                        },
+                        timeout=30,
+                    )
+                    resp.raise_for_status()
+                    for ticker, bars in resp.json().get("bars", {}).items():
+                        if bars and ticker not in bars_by_ticker:
+                            bars_by_ticker[ticker] = bars
+                except Exception as exc:
+                    logger.warning("Alpaca bars fetch failed (feed=%s): %s", feed, exc)
+
+    logger.info(
+        "Alpaca fallback: fetched bars for %d/%d tickers", len(bars_by_ticker), len(tickers)
+    )
+    return bars_by_ticker
+
+
+def _outcomes_from_alpaca_bars(
+    bars_by_ticker: dict[str, list[dict]],
+    trades: list[dict],
+    rejects: list[dict],
+    existing_keys: set[str],
+) -> list[dict]:
+    """Build outcome records from Alpaca bar data for items missing from DB outcomes."""
+
+    def parse_ts(s: str) -> datetime:
+        return datetime.fromisoformat(s.replace("Z", "+00:00"))
+
+    outcomes: list[dict] = []
+
+    def _prices_for(ticker: str, entry_ts_iso: str) -> dict | None:
+        bars = sorted(bars_by_ticker.get(ticker, []), key=lambda b: b["t"])
+        if not bars:
+            return None
+        entry_ts = parse_ts(entry_ts_iso)
+        fwd = [b for b in bars if parse_ts(b["t"]) >= entry_ts]
+        if not fwd:
+            return None
+        t15 = entry_ts + timedelta(minutes=15)
+        bar_15m = next((b for b in fwd if parse_ts(b["t"]) >= t15), fwd[-1])
+        t1h = entry_ts + timedelta(hours=1)
+        fwd_1h = [b for b in fwd if parse_ts(b["t"]) >= t1h]
+        return {
+            "price_15m": float(bar_15m["c"]),
+            "price_1h": float(fwd_1h[0]["c"]) if fwd_1h else float(fwd[-1]["c"]),
+            "price_eod": float(bars[-1]["c"]),
+            "future_prices": [float(b["c"]) for b in fwd],
+        }
+
+    for trade in trades:
+        key = f"{trade['ticker']}|{trade['timestamp']}"
+        if key in existing_keys:
+            continue
+        prices = _prices_for(trade["ticker"], trade["timestamp"])
+        if prices:
+            outcomes.append({"ticker": trade["ticker"], "timestamp": trade["timestamp"], **prices})
+
+    _SIDE_TO_DIRECTION = {"CALL": "long", "PUT": "short", "LONG": "long", "SHORT": "short"}
+    for reject in rejects:
+        key = f"{reject['ticker']}|{reject['timestamp']}"
+        if key in existing_keys:
+            continue
+        try:
+            entry_price = float(reject.get("_spot_price", "") or "")
+        except (TypeError, ValueError):
+            continue
+        direction = _SIDE_TO_DIRECTION.get(reject.get("_side", "").upper(), "long")
+        prices = _prices_for(reject["ticker"], reject["timestamp"])
+        if prices:
+            outcomes.append(
+                {
+                    "ticker": reject["ticker"],
+                    "timestamp": reject["timestamp"],
+                    "entry_price": entry_price,
+                    "direction": direction,
+                    **prices,
+                }
+            )
+
+    return outcomes
+
+
 async def run(trade_date: date, output_dir: Path) -> None:
-    output_dir.mkdir(parents=True, exist_ok=True)
+    # Write into a date-scoped subdirectory so history is preserved
+    date_dir = output_dir / trade_date.isoformat()
+    date_dir.mkdir(parents=True, exist_ok=True)
 
     db = settings.database
     conn = await asyncpg.connect(
@@ -948,19 +1072,38 @@ async def run(trade_date: date, output_dir: Path) -> None:
     finally:
         await conn.close()
 
-    # Only keep rejects that have a corresponding outcome entry (pipeline requires it)
+    # Alpaca fallback: fetch bars for any trade/reject event missing from DB outcomes.
+    # Missingness is event-level, not ticker-level: repeated same-ticker rejects can
+    # have one DB outcome present while later scan timestamps still need bar fallback.
     outcome_keys = {f"{o['ticker']}|{o['timestamp']}" for o in outcomes}
+    missing_tickers = sorted(
+        {
+            item["ticker"]
+            for item in (*trades, *rejects)
+            if f"{item['ticker']}|{item['timestamp']}" not in outcome_keys
+        }
+    )
+    if missing_tickers:
+        logger.info("DB missing bars for %d tickers — fetching from Alpaca", len(missing_tickers))
+        alpaca_bars = await _fetch_bars_alpaca(missing_tickers, trade_date)
+        if alpaca_bars:
+            fallback_outcomes = _outcomes_from_alpaca_bars(
+                alpaca_bars, trades, rejects, outcome_keys
+            )
+            outcomes.extend(fallback_outcomes)
+            outcome_keys = {f"{o['ticker']}|{o['timestamp']}" for o in outcomes}
+            logger.info("Alpaca fallback added %d outcome records", len(fallback_outcomes))
+
+    # Only keep rejects that have a corresponding outcome entry (pipeline requires it)
     matched_rejects = [
         _enrich_reject(r) for r in rejects if f"{r['ticker']}|{r['timestamp']}" in outcome_keys
     ]
 
-    (output_dir / "trades.json").write_text(json.dumps(trades, indent=2, default=str))
-    (output_dir / "open_positions.json").write_text(
-        json.dumps(open_positions, indent=2, default=str)
-    )
-    (output_dir / "rejects.json").write_text(json.dumps(matched_rejects, indent=2, default=str))
-    (output_dir / "outcomes_input.json").write_text(json.dumps(outcomes, indent=2, default=str))
-    export_gate_config(output_dir)
+    (date_dir / "trades.json").write_text(json.dumps(trades, indent=2, default=str))
+    (date_dir / "open_positions.json").write_text(json.dumps(open_positions, indent=2, default=str))
+    (date_dir / "rejects.json").write_text(json.dumps(matched_rejects, indent=2, default=str))
+    (date_dir / "outcomes_input.json").write_text(json.dumps(outcomes, indent=2, default=str))
+    export_gate_config(date_dir)
 
     logger.info(
         "Wrote %d trades, %d broker open positions, %d/%d rejects (with outcomes), %d outcomes → %s",
@@ -969,7 +1112,7 @@ async def run(trade_date: date, output_dir: Path) -> None:
         len(matched_rejects),
         len(rejects),
         len(outcomes),
-        output_dir,
+        date_dir,
     )
 
 

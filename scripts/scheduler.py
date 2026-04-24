@@ -110,6 +110,64 @@ signal.signal(signal.SIGTERM, handle_sigterm)
 # ---------------------------------------------------------------------------
 
 
+def _format_review_for_telegram(report_md: str, trade_date: str) -> str:
+    """Convert the markdown daily report into Telegram HTML."""
+    import html as _html
+
+    section_icons = {
+        "Summary": "\U0001f4ca",
+        "Biggest Mistake": "\U0001f534",
+        "Missed Opportunity": "\U0001f7e1",
+        "Recommendation": "\U0001f4a1",
+        "Risk": "⚠️",
+    }
+
+    lines = report_md.splitlines()
+    out: list[str] = [f"\U0001f4ca <b>Daily Review — {trade_date}</b>\n"]
+    current_section = None
+
+    for line in lines:
+        if line.startswith("## "):
+            current_section = line[3:].strip()
+            icon = section_icons.get(current_section, "•")
+            out.append(f"\n{icon} <b>{_html.escape(current_section)}</b>")
+        elif line.startswith("# "):
+            pass  # skip h1 title, already in header
+        elif line.startswith("- "):
+            out.append(f"  • {_html.escape(line[2:])}")
+        elif line.strip():
+            # Body text — wrap long recommendation/risk paragraphs in italic
+            if current_section in ("Recommendation", "Risk"):
+                out.append(f"<i>{_html.escape(line)}</i>")
+            else:
+                out.append(_html.escape(line))
+
+    text = "\n".join(out)
+    # Telegram HTML max is 4096 chars; trim at last newline before limit
+    if len(text) > 4000:
+        text = text[:4000].rsplit("\n", 1)[0] + "\n…"
+    return text
+
+
+async def _send_telegram_html(text: str) -> None:
+    """Send an HTML-formatted message to Telegram. Fire-and-forget."""
+    if not settings.telegram.enabled or not settings.telegram.bot_token:
+        logger.info("[telegram-skip] %s", text[:80])
+        return
+    try:
+        import telegram as tg
+
+        bot = tg.Bot(token=settings.telegram.bot_token)
+        await bot.send_message(
+            chat_id=settings.telegram.chat_id,
+            text=text,
+            parse_mode="HTML",
+        )
+        logger.debug("Telegram HTML sent (%d chars)", len(text))
+    except Exception as e:
+        logger.warning("Telegram HTML send failed: %s", e)
+
+
 async def send_telegram(text: str) -> None:
     """Send a message to Telegram. Fire-and-forget, don't crash on failure."""
     safe_text = sanitize_telegram_text(text)
@@ -124,6 +182,34 @@ async def send_telegram(text: str) -> None:
         logger.debug(f"Telegram sent: {safe_text[:80]}")
     except Exception as e:
         logger.warning(f"Telegram send failed: {e}")
+
+
+async def _run_captured_command(
+    command: list[str],
+    *,
+    timeout: int,
+    cwd: Path,
+    env: dict[str, str] | None = None,
+) -> tuple[int, str, str]:
+    """Run a subprocess without blocking the scheduler event loop."""
+    proc = await asyncio.create_subprocess_exec(
+        *command,
+        cwd=str(cwd),
+        env=env,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        stdout_bytes, stderr_bytes = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except TimeoutError:
+        proc.kill()
+        await proc.wait()
+        raise
+    return (
+        int(proc.returncode or 0),
+        stdout_bytes.decode(errors="replace"),
+        stderr_bytes.decode(errors="replace"),
+    )
 
 
 async def wait_until_et(time_str: str) -> None:
@@ -372,11 +458,7 @@ async def launch_index_reaction_engine() -> subprocess.Popen:
 
 
 async def launch_zero_dte_session(*, dry_run: bool = True) -> subprocess.Popen:
-    """Launch run_zero_dte_session.py as a subprocess.
-
-    Runs with --dry-run by default: evaluates signals and persists candidates
-    but does not place real orders. The script self-terminates after 15:30 ET.
-    """
+    """Launch run_zero_dte_session.py as a subprocess."""
     global _zero_dte_proc
 
     python = PROJECT_DIR / ".venv" / "bin" / "python"
@@ -551,7 +633,6 @@ async def main() -> None:
         index_proc = await launch_index_reaction_engine()
     monitor_proc = await launch_monitor_agent()
     zero_dte_proc = await launch_zero_dte_session(dry_run=False)
-
     # 8. Monitor subprocesses during market hours
     restart_count = 0
     index_restart_count = 0
@@ -646,7 +727,6 @@ async def main() -> None:
                 zero_dte_proc.returncode,
             )
             zero_dte_proc = subprocess.Popen(["/usr/bin/true"])  # noqa: ASYNC101
-
         await asyncio.sleep(60)
 
     # 9. Graceful shutdown of trading bot + monitor agent
@@ -697,8 +777,79 @@ async def main() -> None:
             logger.warning("0DTE session did not exit within 15s — killing")
             zero_dte_proc.kill()
             zero_dte_proc.wait()
+    # 10. Export today's data for the review agent
+    from datetime import date as _date
 
-    # 10. Day complete
+    _review_agent_root = PROJECT_DIR.parent / "review_agent--2026" / "review_agent--2026"
+    _review_agent_python = _review_agent_root / ".venv" / "bin" / "python"
+    _trade_date = _date.today().isoformat()
+    _date_data_path = str(_review_agent_root / "data" / _trade_date)
+    _date_report_path = str(_review_agent_root / "reports" / _trade_date)
+
+    logger.info("Running post-market export for review agent...")
+    _export_ok = False
+    try:
+        export_returncode, _export_stdout, export_stderr = await _run_captured_command(
+            [sys.executable, str(PROJECT_DIR / "scripts" / "export_to_review_agent.py")],
+            timeout=180,
+            cwd=PROJECT_DIR,
+        )
+        if export_returncode == 0:
+            logger.info("Export to review agent complete")
+            _export_ok = True
+        else:
+            logger.error(
+                "Export to review agent failed (code %s): %s",
+                export_returncode,
+                export_stderr[-2000:] if export_stderr else "",
+            )
+    except TimeoutError:
+        logger.error("Export to review agent timed out after 180s")
+    except Exception as exc:
+        logger.error("Export to review agent error: %s", exc)
+
+    # 11. Run daily review pipeline
+    _report_path = None
+    if _export_ok and _review_agent_python.exists():
+        logger.info("Running daily review pipeline...")
+        _review_env = {
+            **os.environ,
+            "DATA_PATH": _date_data_path,
+            "REPORT_PATH": _date_report_path,
+            "PYTHONPATH": str(_review_agent_root / "src"),
+        }
+        try:
+            review_returncode, _review_stdout, review_stderr = await _run_captured_command(
+                [str(_review_agent_python), "-m", "strategy_lab.jobs"],
+                timeout=180,
+                cwd=_review_agent_root,
+                env=_review_env,
+            )
+            if review_returncode == 0:
+                _report_path = Path(_date_report_path) / "daily_strategy_report.md"
+                logger.info("Review pipeline complete → %s", _report_path)
+            else:
+                logger.error(
+                    "Review pipeline failed (code %s): %s",
+                    review_returncode,
+                    review_stderr[-2000:] if review_stderr else "",
+                )
+        except TimeoutError:
+            logger.error("Review pipeline timed out after 180s")
+        except Exception as exc:
+            logger.error("Review pipeline error: %s", exc)
+
+    # 12. Publish review to Telegram
+    if _report_path and _report_path.exists():
+        try:
+            _report_text = _report_path.read_text(encoding="utf-8")
+            _tg_msg = _format_review_for_telegram(_report_text, _trade_date)
+            await _send_telegram_html(_tg_msg)
+            logger.info("Review published to Telegram")
+        except Exception as exc:
+            logger.error("Failed to publish review to Telegram: %s", exc)
+
+    # 13. Day complete
     await send_telegram("\u2705 Day complete. Scheduler shutting down.")
     logger.info("Scheduler shutting down — day complete")
 

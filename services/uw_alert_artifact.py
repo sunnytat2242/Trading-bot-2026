@@ -8,7 +8,11 @@ from pathlib import Path
 from typing import Any
 
 from config.settings import IndexReactionConfig, settings
+from services.uw_parsers import coerce_float as _coerce_float
 from services.uw_parsers import extract_ticker
+from services.uw_parsers import normalize_text as _normalize_text
+from services.uw_parsers import parse_timestamp as _parse_timestamp
+from services.uw_parsers import resolve_strike as _resolve_strike
 from services.uw_parsers import row_timestamp as _row_timestamp
 
 _ARTIFACT_FILENAME = "uw_index_trade_alerts.json"
@@ -183,6 +187,104 @@ def load_index_alert_records(
     newer_than: datetime | None = None,
 ) -> list[dict[str, Any]]:
     return load_index_flow_records(config=config, symbols=symbols, newer_than=newer_than)
+
+
+def _resolve_record_side(row: dict[str, Any]) -> str:
+    explicit = _normalize_text(row.get("side"))
+    if explicit in {"ask", "bid", "mid"}:
+        return explicit
+    ask_premium = _coerce_float(row.get("total_ask_side_prem")) or 0.0
+    bid_premium = _coerce_float(row.get("total_bid_side_prem")) or 0.0
+    mid_premium = _coerce_float(row.get("total_mid_side_prem")) or 0.0
+    if ask_premium > max(bid_premium, mid_premium):
+        return "ask"
+    if bid_premium > max(ask_premium, mid_premium):
+        return "bid"
+    return "mid"
+
+
+def _timestamp_matches(row: dict[str, Any], target: datetime | str | None) -> bool:
+    if target is None:
+        return True
+    row_ts = _row_timestamp(row)
+    target_ts = _parse_timestamp(target)
+    if row_ts is None or target_ts is None:
+        return False
+    return row_ts.astimezone(UTC).replace(microsecond=0) == target_ts.astimezone(UTC).replace(
+        microsecond=0
+    )
+
+
+def _float_matches(lhs: float | None, rhs: float | None, *, tolerance: float = 1e-9) -> bool:
+    if rhs is None:
+        return True
+    if lhs is None:
+        return False
+    return abs(lhs - rhs) <= tolerance
+
+
+def find_matching_index_alert_record(
+    *,
+    symbol: str,
+    config: IndexReactionConfig | None = None,
+    timestamp: datetime | str | None = None,
+    expiration: str | None = None,
+    strike: float | None = None,
+    option_type: str | None = None,
+    total_premium: float | None = None,
+    side: str | None = None,
+    search_archive: bool = True,
+) -> dict[str, Any] | None:
+    normalized_symbol = str(symbol or "").strip().upper()
+    if not normalized_symbol:
+        return None
+
+    candidate_groups = [load_index_alert_records(config=config, symbols=(normalized_symbol,))]
+    if search_archive:
+        candidate_groups.append(
+            load_index_flow_archive_records(config=config, symbols=(normalized_symbol,))
+        )
+
+    normalized_option_type = _normalize_text(option_type) if option_type else ""
+    normalized_expiration = str(expiration or "").strip()
+    normalized_side = _normalize_text(side) if side else ""
+    normalized_premium = float(total_premium) if total_premium is not None else None
+
+    for records in candidate_groups:
+        for record in records:
+            if extract_ticker(record) != normalized_symbol:
+                continue
+            if not _timestamp_matches(record, timestamp):
+                continue
+            if normalized_expiration:
+                record_expiration = str(
+                    record.get("expiration")
+                    or record.get("expiry")
+                    or record.get("expiration_date")
+                    or ""
+                ).strip()
+                if record_expiration != normalized_expiration:
+                    continue
+            if (
+                normalized_option_type
+                and _normalize_text(record.get("type")) != normalized_option_type
+            ):
+                continue
+            if strike is not None and not _float_matches(
+                _resolve_strike(record),
+                float(strike),
+            ):
+                continue
+            if normalized_premium is not None and not _float_matches(
+                _coerce_float(record.get("total_premium")),
+                normalized_premium,
+                tolerance=0.5,
+            ):
+                continue
+            if normalized_side and _resolve_record_side(record) != normalized_side:
+                continue
+            return record
+    return None
 
 
 def summarize_index_flow_artifact(
