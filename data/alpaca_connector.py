@@ -191,6 +191,11 @@ class AlpacaConnector:
                     vol = daily.get("v", 0)
                     spread = (ask - bid) if (ask and bid and ask > 0 and bid > 0) else None
 
+                    # During pre-market, dailyBar = yesterday's completed session.
+                    # prevDailyBar = two days ago. Use dailyBar.c as prev_close so
+                    # gap calculations compare against the actual prior close, not T-2.
+                    prev_close_val = daily.get("c") or prev.get("c")
+
                     if last and last > 0:
                         all_results[sym] = {
                             "ticker": sym,
@@ -203,7 +208,7 @@ class AlpacaConnector:
                             "day_open": float(daily.get("o")) if daily.get("o") else None,
                             "day_high": float(daily.get("h")) if daily.get("h") else None,
                             "day_low": float(daily.get("l")) if daily.get("l") else None,
-                            "prev_close": float(prev.get("c")) if prev.get("c") else None,
+                            "prev_close": float(prev_close_val) if prev_close_val else None,
                             "source": f"alpaca:{feed}",
                         }
 

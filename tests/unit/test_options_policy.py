@@ -14,8 +14,8 @@ def test_default_aggressive_policy_matches_current_options_defaults():
     policy = resolve_options_policy()
 
     assert policy.mode_name == "aggressive"
-    assert policy.max_risk_per_trade_pct == 0.04
-    assert policy.force_market_entry is True
+    assert policy.max_risk_per_trade_pct == 0.10
+    assert policy.force_market_entry is False
     assert policy.max_open_positions == 8
     assert policy.max_per_sector == 2
     assert policy.portfolio_beta_cap == 5.0

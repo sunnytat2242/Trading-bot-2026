@@ -93,7 +93,7 @@ def resolve_options_policy(
         return OptionsModePolicy(
             mode_name="aggressive",
             max_risk_per_trade_pct=cfg.options.aggressive_max_risk_per_trade_pct,
-            force_market_entry=True,
+            force_market_entry=False,
             max_open_positions=8,
             max_per_sector=2,
             portfolio_beta_cap=5.0,

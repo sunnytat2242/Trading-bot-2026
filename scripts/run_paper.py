@@ -2242,6 +2242,11 @@ async def shutdown():
     finally:
         clear_runtime_state()
         release_instance_lock()
+        # Cancel any remaining background tasks so the event loop can exit cleanly
+        current = asyncio.current_task()
+        for task in asyncio.all_tasks():
+            if task is not current:
+                task.cancel()
 
 
 async def run(off_hours_test: bool = False):

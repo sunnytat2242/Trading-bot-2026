@@ -212,7 +212,7 @@ async def _compute_trade_realized_pnl(trade_id: int) -> float | None:
 _MARKETABLE_SPREAD_PCT = 0.05  # <= 5%: marketable limit
 _PASSIVE_SPREAD_PCT = 0.10  # 5-10%: passive limit with timeout
 _PASSIVE_TIMEOUT_SEC = 30  # seconds to wait for passive fill
-_PASSIVE_RETRY_MARKET_MAX_SPREAD_PCT = 0.09  # aggressive paper only
+_PASSIVE_RETRY_MARKET_MAX_SPREAD_PCT = 0.06  # aggressive paper only; wider spreads are abandoned
 _RETRY_MARKET_TIMEOUT_SEC = 15
 
 
@@ -634,6 +634,64 @@ class OrderManager:
             underlying_price=0.0,
             available_greeks=available_greeks,
             source=getattr(snapshot.contract, "exchange", "") or "broker",
+        )
+
+    def _build_matching_alpaca_option_quote(
+        self,
+        *,
+        ticker: str,
+        option_type: str,
+        strike: float,
+        expiry: date,
+        snapshots: list[object] | None,
+        fetched_at: datetime,
+    ) -> OptionQuote | None:
+        right = "C" if option_type in ("call", "c") else "P"
+        for snap in snapshots or []:
+            contract = getattr(snap, "contract", None)
+            if contract is None:
+                continue
+            if (
+                str(getattr(contract, "right", "") or "").upper() == right
+                and getattr(contract, "expiry", None) == expiry
+                and abs(float(getattr(contract, "strike", 0.0) or 0.0) - strike) < 0.01
+            ):
+                return self._build_option_exit_quote(
+                    ticker=ticker,
+                    option_type=option_type,
+                    strike=strike,
+                    expiry=expiry,
+                    snapshot=snap,
+                    fetched_at=fetched_at,
+                )
+        return None
+
+    async def _refresh_alpaca_option_entry_quote(
+        self,
+        *,
+        ticker: str,
+        option_type: OptionType,
+        strike: float,
+        expiry: date,
+    ) -> OptionQuote | None:
+        try:
+            snapshots = await execution_broker.get_option_chain(ticker)
+        except Exception as exc:
+            logger.warning(
+                "Failed to refresh option chain for entry quote %s exp=%s strike=%s: %s",
+                ticker,
+                expiry,
+                strike,
+                exc,
+            )
+            return None
+        return self._build_matching_alpaca_option_quote(
+            ticker=ticker,
+            option_type=option_type.value,
+            strike=strike,
+            expiry=expiry,
+            snapshots=snapshots,
+            fetched_at=datetime.now(UTC),
         )
 
     async def _load_option_exit_quote_context(
@@ -1549,9 +1607,10 @@ class OrderManager:
                 f"market ({action.value})" if order_type == "market" else f"limit={limit_price:.2f}"
             )
             logger.info(
-                f"Placing {order_type}/{action.value} option entry via {execution_broker.__class__.__name__}: "
+                f"Placing option entry via {execution_broker.__class__.__name__}: "
                 f"{side} {contracts}x {ticker} {right} ${option_quote.strike} "
                 f"exp={expiry} @ {price_label} "
+                f"(classified={action.value} routed={order_type}) "
                 f"(mid={option_quote.mid:.2f} spread={spread_pct:.1%})"
             )
 
@@ -1634,11 +1693,132 @@ class OrderManager:
             if partial_fill_result is not None:
                 await execution_broker.cancel_order(order_id)
                 return partial_fill_result
-            elif self._should_retry_alpaca_option_entry_as_market(action, spread_pct):
-                await execution_broker.cancel_order(order_id)
+            await execution_broker.cancel_order(order_id)
+
+            active_limit_price = limit_price
+            active_spread_pct = spread_pct
+            timeout_reason = "fill timeout"
+            final_broker_order_id = order_id
+
+            if action == OrderAction.PASSIVE_LIMIT:
+                refreshed_quote = await self._refresh_alpaca_option_entry_quote(
+                    ticker=ticker,
+                    option_type=entry_signal.option_type,
+                    strike=option_quote.strike,
+                    expiry=expiry,
+                )
+                if (
+                    refreshed_quote is not None
+                    and refreshed_quote.spread_pct <= _PASSIVE_SPREAD_PCT
+                ):
+                    active_spread_pct = refreshed_quote.spread_pct
+                    active_limit_price = self._compute_limit_price(
+                        action=OrderAction.MARKETABLE_LIMIT,
+                        mid=refreshed_quote.mid,
+                        ask=refreshed_quote.ask,
+                        bid=refreshed_quote.bid,
+                        direction=signal.direction,
+                    )
+                    timeout_reason = "fill timeout after repriced limit retry"
+                    logger.warning(
+                        "Option entry timeout for %s — retrying once with refreshed limit "
+                        "(old_spread=%.1f%% new_spread=%.1f%% limit=%.2f)",
+                        ticker,
+                        spread_pct * 100.0,
+                        active_spread_pct * 100.0,
+                        active_limit_price,
+                    )
+
+                    repriced_order = await execution_broker.place_option_order(
+                        symbol=ticker,
+                        right=right,
+                        expiry=expiry,
+                        strike=option_quote.strike,
+                        qty=contracts,
+                        side=side,
+                        order_type="limit",
+                        limit_price=active_limit_price,
+                        position_intent=position_intent,
+                    )
+                    repriced_order_id = repriced_order.order_id
+                    final_broker_order_id = repriced_order_id
+
+                    await self._publish_order_placed_event(
+                        ticker=ticker,
+                        side=side,
+                        quantity=contracts,
+                        order_type="limit",
+                        order_id=repriced_order_id,
+                        limit_price=active_limit_price,
+                        action=f"{action.value}_repriced_limit",
+                        leg=leg,
+                        asset_class="option",
+                    )
+
+                    repriced_filled, repriced_fill_price = await alpaca_conn.wait_for_fill(
+                        repriced_order_id, timeout_sec=_PASSIVE_TIMEOUT_SEC
+                    )
+
+                    if repriced_filled:
+                        slippage = round(repriced_fill_price - active_limit_price, 4)
+                        trade_id = await self._record_trade_entry(
+                            signal=entry_signal,
+                            fill_price=repriced_fill_price,
+                            contracts=contracts,
+                            slippage=slippage,
+                            leg=leg,
+                            structure_plan=structure_plan,
+                        )
+                        await self._publish_fill_received_event(
+                            ticker=ticker,
+                            asset_class="option",
+                            side=side,
+                            quantity=contracts,
+                            fill_price=repriced_fill_price,
+                            order_id=repriced_order_id,
+                            trade_id=trade_id,
+                            reason="entry_fill_after_reprice",
+                            expiry=expiry,
+                            strike=option_quote.strike,
+                            right=right,
+                        )
+                        logger.info(
+                            f"Option entry filled after repriced passive retry: {ticker} "
+                            f"{contracts}x @ ${repriced_fill_price:.2f} "
+                            f"(slippage={slippage:+.4f}, trade_id={trade_id})"
+                        )
+                        return OrderResult(
+                            success=True,
+                            trade_id=trade_id,
+                            fill_price=repriced_fill_price,
+                            contracts=contracts,
+                            slippage=slippage,
+                            action_taken=f"{action.value}_repriced_limit",
+                            reason="filled_after_reprice",
+                            broker_order_id=repriced_order_id,
+                            requested_qty=contracts,
+                            filled_qty=contracts,
+                        )
+                    partial_repriced_fill = await self._record_alpaca_partial_option_fill(
+                        order_id=repriced_order_id,
+                        requested_contracts=contracts,
+                        limit_price=active_limit_price,
+                        signal=entry_signal,
+                        leg=leg,
+                        action_taken=f"{action.value}_repriced_limit",
+                        reason="partial_fill_timeout_after_reprice",
+                        structure_plan=structure_plan,
+                    )
+                    if partial_repriced_fill is not None:
+                        await execution_broker.cancel_order(repriced_order_id)
+                        return partial_repriced_fill
+
+                    await execution_broker.cancel_order(repriced_order_id)
+
+            if self._should_retry_alpaca_option_entry_as_market(action, active_spread_pct):
                 logger.warning(
                     f"Option entry timeout for {ticker} — retrying once as market "
-                    f"(spread={spread_pct:.1%})"
+                    f"(spread={active_spread_pct:.1%})"
                 )
 
                 retry_order = await execution_broker.place_option_order(
@@ -1671,7 +1851,7 @@ class OrderManager:
                 )
 
                 if retry_filled:
-                    slippage = round(retry_fill_price - limit_price, 4)
+                    slippage = round(retry_fill_price - active_limit_price, 4)
                     trade_id = await self._record_trade_entry(
                         signal=entry_signal,
                         fill_price=retry_fill_price,
@@ -1713,7 +1893,7 @@ class OrderManager:
                 partial_retry_fill = await self._record_alpaca_partial_option_fill(
                     order_id=retry_order_id,
                     requested_contracts=contracts,
-                    limit_price=limit_price,
+                    limit_price=active_limit_price,
                     signal=entry_signal,
                     leg=leg,
                     action_taken=f"{action.value}_retry_market",
@@ -1737,20 +1917,19 @@ class OrderManager:
                     broker_order_id=retry_order_id,
                     requested_qty=contracts,
                 )
-            else:
-                await execution_broker.cancel_order(order_id)
-                logger.warning(f"Option entry timeout for {ticker} — cancelled")
-                return OrderResult(
-                    success=False,
-                    trade_id=None,
-                    fill_price=0.0,
-                    contracts=0,
-                    slippage=0.0,
-                    action_taken="cancelled",
-                    reason="fill timeout",
-                    broker_order_id=order_id,
-                    requested_qty=contracts,
-                )
+
+            logger.warning(f"Option entry timeout for {ticker} — cancelled")
+            return OrderResult(
+                success=False,
+                trade_id=None,
+                fill_price=0.0,
+                contracts=0,
+                slippage=0.0,
+                action_taken="cancelled",
+                reason=timeout_reason,
+                broker_order_id=final_broker_order_id,
+                requested_qty=contracts,
+            )
 
         except Exception as e:
             logger.error(f"Option execution failed for {ticker}: {e}", exc_info=True)

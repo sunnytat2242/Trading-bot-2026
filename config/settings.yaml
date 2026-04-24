@@ -32,7 +32,7 @@ overrides:
     max_single_expiry_premium_pct_equity: 0.20
     max_front_week_premium_pct_equity: 0.20
   options:
-    aggressive_max_risk_per_trade_pct: 0.04
+    aggressive_max_risk_per_trade_pct: 0.10
     premium_decay_stop_pct: 0.20
   regime:
     update_interval_min: 30

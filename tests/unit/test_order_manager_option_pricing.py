@@ -115,7 +115,7 @@ def test_profit_protection_exit_classifies_as_profit_harvest_exit():
     )
 
 
-def test_marketable_alpaca_option_entry_uses_market_in_aggressive_mode():
+def test_marketable_alpaca_option_entry_keeps_limit_in_aggressive_mode():
     om = OrderManager()
 
     with _temporary_trade_settings(mode="paper", trade_mode="options", options_mode="aggressive"):
@@ -125,8 +125,8 @@ def test_marketable_alpaca_option_entry_uses_market_in_aggressive_mode():
             limit_price=5.63,
         )
 
-    assert order_type == "market"
-    assert limit_price is None
+    assert order_type == "limit"
+    assert limit_price == 5.63
 
 
 def test_marketable_alpaca_option_entry_keeps_limit_in_stable_mode():
@@ -213,7 +213,7 @@ async def test_record_trade_entry_without_structure_plan_skips_structure_persist
     persist_mock.assert_not_awaited()
 
 
-def test_passive_alpaca_option_entry_uses_market_in_aggressive_mode():
+def test_passive_alpaca_option_entry_keeps_mid_limit_in_aggressive_mode():
     om = OrderManager()
 
     with _temporary_trade_settings(mode="paper", trade_mode="options", options_mode="aggressive"):
@@ -223,11 +223,11 @@ def test_passive_alpaca_option_entry_uses_market_in_aggressive_mode():
             limit_price=4.56,
         )
 
-    assert order_type == "market"
-    assert limit_price is None
+    assert order_type == "limit"
+    assert limit_price == 4.56
 
 
-def test_marketable_alpaca_option_entry_uses_market_in_live_aggressive_mode():
+def test_marketable_alpaca_option_entry_keeps_limit_in_live_aggressive_mode():
     om = OrderManager()
 
     with _temporary_trade_settings(mode="live", trade_mode="options", options_mode="aggressive"):
@@ -237,8 +237,8 @@ def test_marketable_alpaca_option_entry_uses_market_in_live_aggressive_mode():
             limit_price=5.63,
         )
 
-    assert order_type == "market"
-    assert limit_price is None
+    assert order_type == "limit"
+    assert limit_price == 5.63
 
 
 def _make_signal(
@@ -333,7 +333,7 @@ def _make_open_trade_row(
 
 
 @pytest.mark.asyncio
-async def test_execute_option_entry_uses_market_order_for_aggressive_paper(monkeypatch):
+async def test_execute_option_entry_uses_limit_order_for_aggressive_paper(monkeypatch):
     import execution.order_manager as om_mod
 
     om = OrderManager()
@@ -377,11 +377,11 @@ async def test_execute_option_entry_uses_market_order_for_aggressive_paper(monke
     assert result.success is True
     assert captured["side"] == "buy"
     assert captured["right"] == "P"
-    assert captured["order_type"] == "market"
-    assert captured["limit_price"] is None
+    assert captured["order_type"] == "limit"
+    assert captured["limit_price"] == 5.64
     assert captured["position_intent"] == "buy_to_open"
     assert any(
-        payload["order_type"] == "market" and payload["limit_price"] is None
+        payload["order_type"] == "limit" and payload["limit_price"] == 5.64
         for _, payload in published_events
     )
     assert any(
@@ -445,7 +445,7 @@ async def test_execute_option_entry_keeps_limit_order_for_stable_mode(monkeypatc
 
 
 @pytest.mark.asyncio
-async def test_execute_option_entry_uses_market_order_for_aggressive_paper_long(monkeypatch):
+async def test_execute_option_entry_uses_limit_order_for_aggressive_paper_long(monkeypatch):
     import execution.order_manager as om_mod
 
     om = OrderManager()
@@ -479,8 +479,8 @@ async def test_execute_option_entry_uses_market_order_for_aggressive_paper_long(
         result = await om.execute_option_entry(signal, 2, quote)
 
     assert result.success is True
-    assert captured["order_type"] == "market"
-    assert captured["limit_price"] is None
+    assert captured["order_type"] == "limit"
+    assert captured["limit_price"] == 2.28
 
 
 @pytest.mark.asyncio
@@ -527,7 +527,9 @@ async def test_execute_option_entry_enriches_missing_signal_expiry_from_option_q
 
 
 @pytest.mark.asyncio
-async def test_execute_option_entry_does_not_retry_when_aggressive_already_uses_market(monkeypatch):
+async def test_execute_option_entry_retries_passive_aggressive_limit_as_market_after_timeout(
+    monkeypatch,
+):
     import execution.order_manager as om_mod
 
     om = OrderManager()
@@ -555,21 +557,89 @@ async def test_execute_option_entry_does_not_retry_when_aggressive_already_uses_
 
     monkeypatch.setattr(broker, "place_option_order", fake_place_option_order)
     monkeypatch.setattr(broker, "cancel_order", fake_cancel_order)
+    monkeypatch.setattr(broker, "get_option_chain", AsyncMock(return_value=[]))
     monkeypatch.setattr(om_mod, "execution_broker", broker)
     monkeypatch.setattr(om_mod, "alpaca_conn", SimpleNamespace(wait_for_fill=fake_wait_for_fill))
     monkeypatch.setattr(om_mod.event_bus, "publish", fake_publish)
     monkeypatch.setattr(om, "_record_trade_entry", fake_record_trade_entry)
 
     signal = _make_signal(direction=Direction.LONG)
-    quote = _make_option_quote(bid=1.02, ask=1.10, option_type=OptionType.CALL)
+    # bid=1.02, ask=1.08 → spread_pct=5.71% (PASSIVE zone, below 6% retry cap)
+    quote = _make_option_quote(bid=1.02, ask=1.08, option_type=OptionType.CALL)
 
     with _temporary_trade_settings(mode="paper", trade_mode="options", options_mode="aggressive"):
         result = await om.execute_option_entry(signal, 2, quote)
 
     assert result.success is False
-    assert [p["order_type"] for p in placements] == ["market"]
-    assert placements[0]["limit_price"] is None
+    assert [p["order_type"] for p in placements] == ["limit", "market"]
+    assert placements[0]["limit_price"] == 1.05
+    assert placements[1]["limit_price"] is None
     assert cancellations == ["order-1"]
+
+
+@pytest.mark.asyncio
+async def test_execute_option_entry_reprices_wide_passive_limit_before_cancelling(monkeypatch):
+    import execution.order_manager as om_mod
+
+    om = OrderManager()
+    broker = AlpacaBroker()
+    placements: list[dict[str, object]] = []
+    cancellations: list[str] = []
+
+    async def fake_place_option_order(**kwargs):
+        placements.append(dict(kwargs))
+        return SimpleNamespace(order_id=f"order-{len(placements)}")
+
+    async def fake_cancel_order(order_id):
+        cancellations.append(order_id)
+        return True
+
+    async def fake_wait_for_fill(order_id, timeout_sec):
+        if order_id == "order-1":
+            return False, 0.0
+        assert order_id == "order-2"
+        assert timeout_sec == 30
+        return True, 1.08
+
+    async def fake_record_trade_entry(**kwargs):
+        return 205
+
+    async def fake_publish(*args, **kwargs):
+        return None
+
+    signal = _make_signal(direction=Direction.LONG)
+    quote = _make_option_quote(bid=1.02, ask=1.10, option_type=OptionType.CALL)
+
+    monkeypatch.setattr(broker, "place_option_order", fake_place_option_order)
+    monkeypatch.setattr(broker, "cancel_order", fake_cancel_order)
+    monkeypatch.setattr(
+        broker,
+        "get_option_chain",
+        AsyncMock(
+            return_value=[
+                _make_option_snapshot(
+                    bid=1.04,
+                    ask=1.08,
+                    strike=quote.strike,
+                    expiry=quote.expiry,
+                )
+            ]
+        ),
+    )
+    monkeypatch.setattr(om_mod, "execution_broker", broker)
+    monkeypatch.setattr(om_mod, "alpaca_conn", SimpleNamespace(wait_for_fill=fake_wait_for_fill))
+    monkeypatch.setattr(om_mod.event_bus, "publish", fake_publish)
+    monkeypatch.setattr(om, "_record_trade_entry", fake_record_trade_entry)
+
+    with _temporary_trade_settings(mode="paper", trade_mode="options", options_mode="aggressive"):
+        result = await om.execute_option_entry(signal, 2, quote)
+
+    assert result.success is True
+    assert [p["order_type"] for p in placements] == ["limit", "limit"]
+    assert [p["limit_price"] for p in placements] == [1.06, 1.08]
+    assert cancellations == ["order-1"]
+    assert result.action_taken == "passive_limit_repriced_limit"
+    assert result.reason == "filled_after_reprice"
 
 
 @pytest.mark.asyncio
@@ -723,6 +793,7 @@ async def test_execute_option_entry_records_partial_fill_on_market_timeout(monke
 
     monkeypatch.setattr(broker, "place_option_order", fake_place_option_order)
     monkeypatch.setattr(broker, "cancel_order", fake_cancel_order)
+    monkeypatch.setattr(broker, "get_option_chain", AsyncMock(return_value=[]))
     monkeypatch.setattr(om_mod, "execution_broker", broker)
     monkeypatch.setattr(
         om_mod,
@@ -733,6 +804,7 @@ async def test_execute_option_entry_records_partial_fill_on_market_timeout(monke
     monkeypatch.setattr(om, "_record_trade_entry", fake_record_trade_entry)
 
     signal = _make_signal(direction=Direction.LONG)
+    # bid=1.02, ask=1.10 → spread_pct=7.5% (PASSIVE zone, above 6% retry cap)
     quote = _make_option_quote(bid=1.02, ask=1.10, option_type=OptionType.CALL)
 
     with _temporary_trade_settings(mode="paper", trade_mode="options", options_mode="aggressive"):
@@ -743,7 +815,9 @@ async def test_execute_option_entry_records_partial_fill_on_market_timeout(monke
     assert result.filled_qty == 1
     assert result.requested_qty == 2
     assert result.reason == "partial_fill_timeout"
-    assert [p["order_type"] for p in placements] == ["market"]
+    # Wide spread (7.5%) → initial order is a passive limit, not a market order.
+    # Partial fill fires before the market retry check, so only one placement.
+    assert [p["order_type"] for p in placements] == ["limit"]
     assert cancellations == ["order-1"]
     assert any(
         event_type == EventType.FILL_RECEIVED
@@ -779,6 +853,7 @@ async def test_execute_option_entry_does_not_retry_passive_stable_mode(monkeypat
 
     monkeypatch.setattr(broker, "place_option_order", fake_place_option_order)
     monkeypatch.setattr(broker, "cancel_order", fake_cancel_order)
+    monkeypatch.setattr(broker, "get_option_chain", AsyncMock(return_value=[]))
     monkeypatch.setattr(om_mod, "execution_broker", broker)
     monkeypatch.setattr(om_mod, "alpaca_conn", SimpleNamespace(wait_for_fill=fake_wait_for_fill))
     monkeypatch.setattr(om_mod.event_bus, "publish", fake_publish)
@@ -1441,3 +1516,67 @@ async def test_execute_credit_spread_exit_recovers_when_only_long_leg_remains(mo
     assert db_updates
     assert db_updates[0][1] == pytest.approx(10.25)
     assert db_updates[0][2] == pytest.approx(-7880.0)
+
+
+# ---------------------------------------------------------------------------
+# Market-retry spread cap tests
+# ---------------------------------------------------------------------------
+
+
+def test_market_retry_allowed_for_narrow_spread_passive_limit():
+    om = OrderManager()
+    with _temporary_trade_settings(mode="paper", trade_mode="options", options_mode="aggressive"):
+        result = om._should_retry_alpaca_option_entry_as_market(
+            action=OrderAction.PASSIVE_LIMIT,
+            spread_pct=0.05,
+        )
+    assert result is True
+
+
+def test_market_retry_blocked_for_wide_spread():
+    # Spread of 0.07 (7%) exceeds _PASSIVE_RETRY_MARKET_MAX_SPREAD_PCT (0.06).
+    # A wide-spread passive limit that didn't fill should not chase with a market order.
+    om = OrderManager()
+    with _temporary_trade_settings(mode="paper", trade_mode="options", options_mode="aggressive"):
+        result = om._should_retry_alpaca_option_entry_as_market(
+            action=OrderAction.PASSIVE_LIMIT,
+            spread_pct=0.07,
+        )
+    assert result is False
+
+
+def test_market_retry_blocked_at_boundary_spread():
+    # Exactly at threshold (0.06) should still be allowed (<=).
+    om = OrderManager()
+    with _temporary_trade_settings(mode="paper", trade_mode="options", options_mode="aggressive"):
+        at_threshold = om._should_retry_alpaca_option_entry_as_market(
+            action=OrderAction.PASSIVE_LIMIT,
+            spread_pct=0.06,
+        )
+        above_threshold = om._should_retry_alpaca_option_entry_as_market(
+            action=OrderAction.PASSIVE_LIMIT,
+            spread_pct=0.061,
+        )
+    assert at_threshold is True
+    assert above_threshold is False
+
+
+def test_market_retry_blocked_for_stable_mode():
+    om = OrderManager()
+    with _temporary_trade_settings(mode="paper", trade_mode="options", options_mode="stable"):
+        result = om._should_retry_alpaca_option_entry_as_market(
+            action=OrderAction.PASSIVE_LIMIT,
+            spread_pct=0.03,
+        )
+    assert result is False
+
+
+def test_market_retry_blocked_for_marketable_limit_action():
+    # Only PASSIVE_LIMIT entries are eligible for market retry.
+    om = OrderManager()
+    with _temporary_trade_settings(mode="paper", trade_mode="options", options_mode="aggressive"):
+        result = om._should_retry_alpaca_option_entry_as_market(
+            action=OrderAction.MARKETABLE_LIMIT,
+            spread_pct=0.03,
+        )
+    assert result is False

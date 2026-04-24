@@ -112,7 +112,46 @@ class ZeroDTELiveSession:
                 )
             )
 
+        if len(chain) < 4:
+            diagnostics = self._describe_same_day_chain(raw_chain, today)
+            logger.info(
+                "[0DTE] %s: limited same-day chain raw=%d same_day=%d same_day_with_quotes=%d "
+                "expiries=%s",
+                symbol,
+                diagnostics["raw_total"],
+                diagnostics["same_day_total"],
+                diagnostics["same_day_with_quotes"],
+                diagnostics["expiry_sample"],
+            )
+
         return snapshot, intraday_bars, chain
+
+    def _describe_same_day_chain(self, raw_chain: list[object], today) -> dict[str, object]:
+        expiry_counts: dict[str, int] = {}
+        same_day_total = 0
+        same_day_with_quotes = 0
+
+        for snap in raw_chain:
+            expiry = getattr(getattr(snap, "contract", None), "expiry", None)
+            if expiry is None:
+                continue
+            expiry_key = str(expiry)
+            expiry_counts[expiry_key] = expiry_counts.get(expiry_key, 0) + 1
+            if expiry != today:
+                continue
+            same_day_total += 1
+            bid = getattr(snap, "bid", None)
+            ask = getattr(snap, "ask", None)
+            if bid is not None and ask is not None and ask > 0:
+                same_day_with_quotes += 1
+
+        expiry_sample = sorted(expiry_counts)[:6]
+        return {
+            "raw_total": len(raw_chain),
+            "same_day_total": same_day_total,
+            "same_day_with_quotes": same_day_with_quotes,
+            "expiry_sample": expiry_sample,
+        }
 
     async def _estimate_vix(self, broker: AlpacaBroker) -> tuple[float | None, float | None]:
         """Use VXX price as a VIX proxy (VXX ≈ 0.85x VIX historically).

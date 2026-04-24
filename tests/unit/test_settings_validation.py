@@ -269,6 +269,8 @@ class TestOptionExitExecutionConfigValidation:
         config = OptionExitExecutionConfig()
         assert config.tight_spread_pct == 0.05
         assert config.medium_spread_pct > config.tight_spread_pct
+        assert config.marketable_timeout_sec == 20
+        assert config.passive_retry_timeout_sec == 20
         assert config.max_exit_retries >= 0
 
     def test_invalid_spread_bucket_order_rejected(self):

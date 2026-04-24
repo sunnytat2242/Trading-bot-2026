@@ -15,18 +15,19 @@ The script self-manages the full session lifecycle:
 All decisions and outcomes are persisted to zero_dte_* DB tables.
 Accumulated data becomes the replay dataset for future backtesting.
 
-Default symbols (0DTE availability):
-  SPY, QQQ          — daily Mon–Fri
-  IWM, TSLA, AAPL   — Mon/Wed/Fri
-  NVDA               — Tue/Thu/Fri
+Default symbols (liquid intraday options universe):
+  SPY, QQQ, IWM, TSLA, NVDA, AAPL
+Same-day expiries are broker- and date-dependent, so availability is verified
+from the live option chain rather than assumed from a static schedule.
 """
+
 from __future__ import annotations
 
 import argparse
 import asyncio
 import logging
 import sys
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -34,8 +35,8 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from db.connection import db
 from data.brokers.alpaca import AlpacaBroker
+from db.connection import db
 from engines.zero_dte.models import ExitAction, ExitDecision, PositionState, RiskSeverity
 from engines.zero_dte.timing import zero_dte_timing_engine
 from services.zero_dte.live_session import zero_dte_live_session
@@ -66,7 +67,7 @@ async def run_session(symbols: list[str], max_positions: int, dry_run: bool) -> 
     )
 
     while True:
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         now_et = now.astimezone(ET)
         phase = zero_dte_timing_engine.get_phase(now)
 
@@ -96,9 +97,7 @@ async def run_session(symbols: list[str], max_positions: int, dry_run: bool) -> 
                         candidate_result.selection.confidence,
                     )
                 else:
-                    position = await zero_dte_live_session.run_entry_window(
-                        broker, sym, now
-                    )
+                    position = await zero_dte_live_session.run_entry_window(broker, sym, now)
                     if position:
                         open_positions.append(position)
                         logger.info("[0DTE] Entered %s → trade=%s", sym, position.trade_id[:8])
@@ -131,7 +130,9 @@ async def run_session(symbols: list[str], max_positions: int, dry_run: bool) -> 
             )
             for position in open_positions:
                 if not dry_run:
-                    await zero_dte_live_session.close_position(broker, position, force_decision, now)
+                    await zero_dte_live_session.close_position(
+                        broker, position, force_decision, now
+                    )
                 else:
                     logger.info("[0DTE] DRY RUN — would force-flat %s", position.symbol)
             open_positions = []
