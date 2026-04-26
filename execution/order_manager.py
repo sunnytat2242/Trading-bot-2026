@@ -307,7 +307,7 @@ class OrderManager:
                 structure_id BIGINT NOT NULL REFERENCES trade_structures(structure_id) ON DELETE CASCADE,
                 leg_id TEXT NOT NULL,
                 action TEXT NOT NULL,
-                right TEXT NOT NULL,
+                "right" TEXT NOT NULL,
                 quantity_ratio INTEGER NOT NULL DEFAULT 1,
                 role TEXT,
                 target_delta NUMERIC(12,6),
@@ -395,7 +395,7 @@ class OrderManager:
             await db.execute(
                 """
                 INSERT INTO trade_structure_legs (
-                    structure_id, leg_id, action, right, quantity_ratio,
+                    structure_id, leg_id, action, "right", quantity_ratio,
                     role, target_delta, target_width, metadata
                 ) VALUES (
                     $1, $2, $3, $4, $5,
