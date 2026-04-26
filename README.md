@@ -329,13 +329,13 @@ venv/bin/python scripts/enrich_near_miss_report.py
 
 Output:
 
-- [logs/near_miss_rejections_enriched.csv](/Users/sirichaparala/Desktop/Trading-bot-2026/logs/near_miss_rejections_enriched.csv)
+- `logs/near_miss_rejections_enriched.csv` after enrichment has been run
 
 ### Mega-Cap Override Review
 
 Live CSV output:
 
-- [logs/mega_cap_same_bar_overrides.csv](/Users/sirichaparala/Desktop/Trading-bot-2026/logs/mega_cap_same_bar_overrides.csv)
+- `logs/mega_cap_same_bar_overrides.csv` when override events have been recorded
 
 Enrich and summarize:
 
@@ -406,8 +406,8 @@ That is expected. Off-hours mode is intentionally non-executing.
 Use these review artifacts before tuning thresholds:
 
 - [logs/near_miss_rejections.csv](/Users/sirichaparala/Desktop/Trading-bot-2026/logs/near_miss_rejections.csv)
-- [logs/near_miss_rejections_enriched.csv](/Users/sirichaparala/Desktop/Trading-bot-2026/logs/near_miss_rejections_enriched.csv)
-- [logs/mega_cap_same_bar_overrides.csv](/Users/sirichaparala/Desktop/Trading-bot-2026/logs/mega_cap_same_bar_overrides.csv)
+- `logs/near_miss_rejections_enriched.csv` after enrichment has been run
+- `logs/mega_cap_same_bar_overrides.csv` when override events have been recorded
 
 ### Runtime state looks inconsistent after a restart
 
@@ -423,7 +423,7 @@ The runtime state file and startup reconciliation are designed to recover cleanl
 ## Related Docs
 
 - [docs/options_flow.md](/Users/sirichaparala/Desktop/Trading-bot-2026/docs/options_flow.md): detailed options scan-to-exit flow
-- [docs/ARCHITECTURE_DIAGRAM.md](/Users/sirichaparala/Desktop/Trading-bot-2026/docs/ARCHITECTURE_DIAGRAM.md): architecture diagrams
+- [docs/design_document_full.md](/Users/sirichaparala/Desktop/Trading-bot-2026/docs/design_document_full.md): current architecture overview
 - [docs/agent_workflow_standard.md](/Users/sirichaparala/Desktop/Trading-bot-2026/docs/agent_workflow_standard.md): coding workflow standard
 
 ## Short Version

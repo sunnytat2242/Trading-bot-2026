@@ -1,5 +1,17 @@
 # Phase B2 Implementation Spec - 2026-04-20
 
+Status as of 2026-04-26: partially implemented.
+
+Implemented in code:
+
+- `engine/credit_spread_b2.py` contains the B2 environment decision and multi-strike spread selector.
+- `tests/unit/test_credit_spread_b2_selector.py` covers environment blocking, ranking, and metadata persistence.
+
+Not yet wired into the live scan path:
+
+- `engine/scan_cycle.py` still calls the legacy `_fetch_credit_spread_contracts(...)` fast path before `_validate_credit_spread_entry(...)`.
+- Treat this document as the active wiring checklist until `engine/scan_cycle.py` uses `select_credit_spread_contracts(...)`.
+
 ## Purpose
 
 This document defines the implementation scope for Phase B2 of the spread-strategy

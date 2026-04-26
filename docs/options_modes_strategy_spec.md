@@ -1,7 +1,7 @@
 # Options Modes Strategy Specification
 **Branch:** `architecture/phased-production-hardening`  
 **Status:** Draft implementation spec  
-**Related docs:** [`docs/options_modes_rollout_plan.md`](/Users/sirichaparala/Desktop/Trading-bot-2026/docs/options_modes_rollout_plan.md), [`docs/workflow_spec.md`](/Users/sirichaparala/Desktop/Trading-bot-2026/docs/workflow_spec.md), [`docs/fellow_trader_feedback_response.md`](/Users/sirichaparala/Desktop/Trading-bot-2026/docs/fellow_trader_feedback_response.md)
+**Related docs:** [`docs/archive/old-rollout-plans/options_modes_rollout_plan.md`](/Users/sirichaparala/Desktop/Trading-bot-2026/docs/archive/old-rollout-plans/options_modes_rollout_plan.md), [`docs/workflow_spec.md`](/Users/sirichaparala/Desktop/Trading-bot-2026/docs/workflow_spec.md), [`docs/fellow_trader_feedback_response.md`](/Users/sirichaparala/Desktop/Trading-bot-2026/docs/fellow_trader_feedback_response.md)
 
 ## Purpose
 
