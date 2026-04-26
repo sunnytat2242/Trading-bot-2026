@@ -57,6 +57,7 @@ def _first_present(row: dict[str, Any], names: tuple[str, ...]) -> object:
 def load_shadow_promotion_events(
     sources: tuple[Path, ...] = DEFAULT_SHADOW_SOURCES,
 ) -> list[ShadowPromotionEvent]:
+    seen: set[tuple[str, str, str]] = set()
     events: list[ShadowPromotionEvent] = []
     for source in sources:
         if not source.exists():
@@ -73,6 +74,10 @@ def load_shadow_promotion_events(
                 lane = str(
                     _first_present(row, ("lane", "entry_lane", "hm_mode")) or "unknown"
                 ).strip()
+                dedup_key = (trade_date[:10], symbol, lane)
+                if dedup_key in seen:
+                    continue
+                seen.add(dedup_key)
                 option_return = _to_float(
                     _first_present(
                         row,
@@ -276,10 +281,10 @@ def apply_paper_promotion_if_allowed(
         "# ============================================================",
         "",
     ]
-    config_path.write_text(
-        "\n".join(header) + yaml.safe_dump(data, sort_keys=False),
-        encoding="utf-8",
-    )
+    content = "\n".join(header) + yaml.safe_dump(data, sort_keys=False)
+    tmp = config_path.with_suffix(".tmp")
+    tmp.write_text(content, encoding="utf-8")
+    tmp.replace(config_path)
     return config_path
 
 

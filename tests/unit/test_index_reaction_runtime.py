@@ -3328,3 +3328,37 @@ def test_runtime_resets_daily_trade_state_on_new_trading_day(tmp_path: Path):
     assert runtime._entered_trade_count == 0
     assert runtime._completed_premarket_snapshot_slots == set()
     assert runtime._last_intraday_alert_at == {}
+
+
+def test_stop_lockout_persists_and_reloads_on_same_day(tmp_path: Path):
+    cfg = IndexReactionConfig(
+        symbols=("SPY",),
+        snapshot_directory=str(tmp_path),
+        gamma_provider="none",
+    )
+    runtime = IndexReactionRuntime(config=cfg, broker=AsyncMock(), uw_client=AsyncMock())
+    runtime._corridor_stop_lockout_file = tmp_path / "stop_lockout.json"
+    runtime._state_trading_day = date(2026, 4, 26)
+    runtime._corridor_stopped_out_symbols.add("SPY")
+    runtime._persist_stop_lockout()
+
+    runtime2 = IndexReactionRuntime(config=cfg, broker=AsyncMock(), uw_client=AsyncMock())
+    runtime2._corridor_stop_lockout_file = tmp_path / "stop_lockout.json"
+    reloaded = runtime2._load_stop_lockout_for_day(date(2026, 4, 26))
+    assert reloaded == {"SPY"}
+
+
+def test_stop_lockout_not_reloaded_on_new_day(tmp_path: Path):
+    cfg = IndexReactionConfig(
+        symbols=("SPY",),
+        snapshot_directory=str(tmp_path),
+        gamma_provider="none",
+    )
+    runtime = IndexReactionRuntime(config=cfg, broker=AsyncMock(), uw_client=AsyncMock())
+    runtime._corridor_stop_lockout_file = tmp_path / "stop_lockout.json"
+    runtime._state_trading_day = date(2026, 4, 25)
+    runtime._corridor_stopped_out_symbols.add("SPY")
+    runtime._persist_stop_lockout()
+
+    reloaded = runtime._load_stop_lockout_for_day(date(2026, 4, 26))
+    assert reloaded == set()

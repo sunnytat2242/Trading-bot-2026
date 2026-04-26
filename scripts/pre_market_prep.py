@@ -1425,7 +1425,9 @@ def _persist_morning_market_bias(briefing: dict[str, object]) -> None:
     }
     try:
         output_path.parent.mkdir(parents=True, exist_ok=True)
-        output_path.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
+        tmp = output_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
+        tmp.replace(output_path)
         logger.info("Persisted morning market bias to %s", output_path)
     except Exception as exc:
         logger.warning("Unable to persist morning market bias: %s", exc)

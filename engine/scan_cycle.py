@@ -3356,6 +3356,8 @@ def _passes_freshness_gate(
                 intraday_chg=intraday_chg,
             )
             if live_break_distance < cfg.late_continuation_min_live_break_distance_pct:
+                meta["rv_bypass_shadow_admit"] = False
+                meta["rv_bypass_active_admit"] = False
                 meta["break_distance_sanity_reject"] = True
                 meta["entry_lane"] = "recovery_reroute"
                 reason = (
@@ -3383,6 +3385,7 @@ def _passes_freshness_gate(
                     )
                 return False, reason, meta
             if rv_bypass_tier and not cfg.rv_bypass_shadow_mode:
+                meta["put_continuation_exception_used"] = True
                 meta["entry_lane"] = f"put_continuation_{rv_bypass_tier}_rv_bypass"
                 return (
                     True,
@@ -3654,6 +3657,8 @@ def _passes_freshness_gate(
                 intraday_chg=intraday_chg,
             )
             if live_break_distance < cfg.late_continuation_min_live_break_distance_pct:
+                meta["rv_bypass_shadow_admit"] = False
+                meta["rv_bypass_active_admit"] = False
                 meta["break_distance_sanity_reject"] = True
                 meta["entry_lane"] = "recovery_reroute"
                 reason = (
@@ -3681,6 +3686,7 @@ def _passes_freshness_gate(
                     )
                 return False, reason, meta
             if rv_bypass_tier and not cfg.rv_bypass_shadow_mode:
+                meta["call_continuation_exception_used"] = True
                 meta["entry_lane"] = f"call_continuation_{rv_bypass_tier}_rv_bypass"
                 return (
                     True,
