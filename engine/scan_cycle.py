@@ -2438,6 +2438,35 @@ def _resolve_late_near_miss_payload(
     }
 
 
+def _annotate_rv_bypass_candidate(
+    *,
+    meta: dict,
+    option_type: OptionType,
+    volume_ratio: float,
+    intraday_chg: float,
+) -> str | None:
+    cfg = settings.freshness_gate
+    direction_confirmed = (
+        intraday_chg >= cfg.rv_bypass_tier1_intraday_min
+        if option_type == OptionType.CALL
+        else intraday_chg <= -cfg.rv_bypass_tier1_intraday_min
+    )
+    tier: str | None = None
+    if volume_ratio >= cfg.rv_bypass_tier2_rv_threshold:
+        tier = "tier2"
+    elif volume_ratio >= cfg.rv_bypass_tier1_rv_threshold and direction_confirmed:
+        tier = "tier1"
+
+    meta["rv_bypass_shadow_admit"] = bool(tier and cfg.rv_bypass_shadow_mode)
+    meta["rv_bypass_active_admit"] = bool(tier and not cfg.rv_bypass_shadow_mode)
+    meta["rv_bypass_tier"] = tier
+    meta["rv_bypass_direction_confirmed"] = direction_confirmed
+    meta["rv_bypass_shadow_mode"] = cfg.rv_bypass_shadow_mode
+    if tier:
+        meta["rv_bypass_reason"] = f"{tier}_rv_bypass"
+    return tier
+
+
 def _persist_late_near_miss_with_diagnostics(
     *,
     near_miss_payload: dict[str, object] | None,
@@ -3320,6 +3349,46 @@ def _passes_freshness_gate(
             if macro_override_ok:
                 meta.update(macro_override_meta)
                 return True, macro_override_reason, meta
+            rv_bypass_tier = _annotate_rv_bypass_candidate(
+                meta=meta,
+                option_type=option_type,
+                volume_ratio=volume_ratio,
+                intraday_chg=intraday_chg,
+            )
+            if live_break_distance < cfg.late_continuation_min_live_break_distance_pct:
+                meta["break_distance_sanity_reject"] = True
+                meta["entry_lane"] = "recovery_reroute"
+                reason = (
+                    f"late_breakdown_recovery_reroute: live_break={live_break_distance:.2%} "
+                    f"< {cfg.late_continuation_min_live_break_distance_pct:.1%}"
+                )
+                near_miss_payload = _resolve_late_near_miss_payload(
+                    symbol=ticker,
+                    option_type=option_type,
+                    now_et=now_et,
+                    reason=reason,
+                    rv_actual=volume_ratio,
+                    rv_threshold=cfg.rv_bypass_tier1_rv_threshold,
+                    intraday_chg_actual=intraday_chg,
+                    intraday_chg_threshold=-cfg.rv_bypass_tier1_intraday_min,
+                    break_distance_actual=live_break_distance,
+                    break_distance_threshold=cfg.late_continuation_min_live_break_distance_pct,
+                    spot_price_actual=snap_last if snap_last > 0 else None,
+                    near_miss_context=near_miss_context,
+                )
+                meta["pending_near_miss"] = near_miss_payload
+                if not bool(near_miss_context.get("defer_near_miss_persistence")):
+                    persist_same_bar_bearish_near_miss(
+                        **{key: value for key, value in near_miss_payload.items() if key != "side"}
+                    )
+                return False, reason, meta
+            if rv_bypass_tier and not cfg.rv_bypass_shadow_mode:
+                meta["entry_lane"] = f"put_continuation_{rv_bypass_tier}_rv_bypass"
+                return (
+                    True,
+                    f"fresh PUT RV bypass confirmed ({etf_label}, {rv_bypass_tier}, rv={volume_ratio:.1f}x)",
+                    meta,
+                )
             has_live_continuation_break = (
                 live_break_distance >= cfg.put_continuation_break_distance_min
             )
@@ -3449,8 +3518,7 @@ def _passes_freshness_gate(
                 meta["mega_cap_same_bar_override_used"] = True
             else:
                 confirmed = has_min_break and (
-                    (has_rel_vol and has_intraday_follow_through)
-                    or (has_strong_break and (has_rel_vol or has_intraday_follow_through))
+                    has_rel_vol and (has_intraday_follow_through or has_strong_break)
                 )
 
                 if not confirmed:
@@ -3460,7 +3528,7 @@ def _passes_freshness_gate(
                             f"{ticker} below trigger by only {live_break_distance:.2%} "
                             f"(need >{cfg.first_bar_exception_break_distance_min:.1%})"
                         )
-                    elif not has_rel_vol and not has_intraday_follow_through:
+                    elif not has_rel_vol:
                         reason = (
                             "low_relative_volume_for_time_of_day: "
                             f"{ticker} PUT breakdown on bar[-1] "
@@ -3579,6 +3647,46 @@ def _passes_freshness_gate(
             if macro_override_ok:
                 meta.update(macro_override_meta)
                 return True, macro_override_reason, meta
+            rv_bypass_tier = _annotate_rv_bypass_candidate(
+                meta=meta,
+                option_type=option_type,
+                volume_ratio=volume_ratio,
+                intraday_chg=intraday_chg,
+            )
+            if live_break_distance < cfg.late_continuation_min_live_break_distance_pct:
+                meta["break_distance_sanity_reject"] = True
+                meta["entry_lane"] = "recovery_reroute"
+                reason = (
+                    f"late_breakout_recovery_reroute: live_break={live_break_distance:.2%} "
+                    f"< {cfg.late_continuation_min_live_break_distance_pct:.1%}"
+                )
+                near_miss_payload = _resolve_late_near_miss_payload(
+                    symbol=ticker,
+                    option_type=option_type,
+                    now_et=now_et,
+                    reason=reason,
+                    rv_actual=volume_ratio,
+                    rv_threshold=cfg.rv_bypass_tier1_rv_threshold,
+                    intraday_chg_actual=intraday_chg,
+                    intraday_chg_threshold=cfg.rv_bypass_tier1_intraday_min,
+                    break_distance_actual=live_break_distance,
+                    break_distance_threshold=cfg.late_continuation_min_live_break_distance_pct,
+                    spot_price_actual=snap_last if snap_last > 0 else None,
+                    near_miss_context=near_miss_context,
+                )
+                meta["pending_near_miss"] = near_miss_payload
+                if not bool(near_miss_context.get("defer_near_miss_persistence")):
+                    persist_stale_call_near_miss(
+                        **{key: value for key, value in near_miss_payload.items() if key != "side"}
+                    )
+                return False, reason, meta
+            if rv_bypass_tier and not cfg.rv_bypass_shadow_mode:
+                meta["entry_lane"] = f"call_continuation_{rv_bypass_tier}_rv_bypass"
+                return (
+                    True,
+                    f"fresh CALL RV bypass confirmed ({etf_label}, {rv_bypass_tier}, rv={volume_ratio:.1f}x)",
+                    meta,
+                )
             has_live_continuation_break = (
                 live_break_distance >= cfg.call_continuation_break_distance_min
             )

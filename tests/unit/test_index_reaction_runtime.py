@@ -293,9 +293,9 @@ def _make_corridor_candidate(
                 strike=675.0,
                 expiry=expiry,
                 quantity=quantity,
-                bid=0.01,
-                ask=0.03,
-                mid=0.02,
+                bid=0.08,
+                ask=0.10,
+                mid=0.09,
             ),
             OptionLegQuote(
                 leg_id="long_call",
@@ -315,9 +315,9 @@ def _make_corridor_candidate(
                 strike=680.0,
                 expiry=expiry,
                 quantity=quantity,
-                bid=0.02,
-                ask=0.04,
-                mid=0.03,
+                bid=0.40,
+                ask=0.42,
+                mid=0.41,
             ),
             OptionLegQuote(
                 leg_id="short_call",
@@ -331,10 +331,81 @@ def _make_corridor_candidate(
                 mid=0.41,
             ),
         ],
-        entry_net_credit=0.80,
+        entry_net_credit=0.60,
         width_points=5.0,
-        max_loss=420.0,
+        max_loss=440.0,
         reason_codes=["test_corridor"],
+    )
+
+
+def _make_call_heavy_corridor_candidate(
+    *,
+    symbol: str = "SPY",
+    expiry: date = date(2026, 4, 24),
+    quantity: int = 20,
+) -> StrategyCandidate:
+    candidate = _make_corridor_candidate(symbol=symbol, expiry=expiry, quantity=quantity)
+    candidate.legs = [
+        leg.model_copy(update={"bid": 0.06, "ask": 0.07, "mid": 0.065})
+        if leg.leg_id == "long_put"
+        else leg.model_copy(update={"bid": 0.14, "ask": 0.15, "mid": 0.145})
+        if leg.leg_id == "short_put"
+        else leg.model_copy(update={"bid": 0.07, "ask": 0.08, "mid": 0.075})
+        if leg.leg_id == "long_call"
+        else leg.model_copy(update={"bid": 0.72, "ask": 0.74, "mid": 0.73})
+        if leg.leg_id == "short_call"
+        else leg
+        for leg in candidate.legs
+    ]
+    candidate.entry_net_credit = 0.71
+    candidate.max_loss = 429.0
+    return candidate
+
+
+def _write_morning_bias(
+    path: Path,
+    *,
+    trading_day: date,
+    direction: str,
+    confidence: str = "medium",
+    uw_actionable: bool = False,
+) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(
+            {
+                "date": trading_day.isoformat(),
+                "generated_at": datetime.combine(trading_day, datetime.min.time(), UTC).isoformat(),
+                "direction": direction,
+                "confidence": confidence,
+                "score": 2.7 if direction == "bullish" else 0.0,
+                "component_scores": {"macro": 2.0, "news": 0.7, "uw": 0.0},
+                "drivers": ["test"],
+                "uw_actionable": uw_actionable,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+def _make_corridor_plan() -> IndexIronCorridorPlan:
+    return IndexIronCorridorPlan(
+        underlying_symbol="SPY",
+        execution_symbol="SPY",
+        as_of=datetime(2026, 4, 24, 13, 46, tzinfo=UTC),
+        expiry=date(2026, 4, 24),
+        price=713.2,
+        lower_bound=700.66,
+        upper_bound=711.10,
+        midpoint=705.88,
+        directional_bias="neutral",
+        confidence=0.51,
+        wing_width_points=5.0,
+        target_credit_floor=0.25,
+        support_reference=700.66,
+        resistance_reference=711.10,
+        gamma_regime="trend",
+        reasons=("test_corridor",),
     )
 
 
@@ -1584,6 +1655,147 @@ async def test_runtime_skips_fallback_compression_corridor_without_actionable_fl
     assert "SPY" not in runtime._last_corridor_plan_by_symbol
     assert "SPY" not in runtime._last_corridor_candidate_by_symbol
     runtime._broker.get_option_chain.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_runtime_blocks_call_heavy_corridor_against_bullish_morning_bias(
+    tmp_path: Path,
+    monkeypatch,
+):
+    bias_path = tmp_path / "morning_market_bias.json"
+    _write_morning_bias(bias_path, trading_day=date(2026, 4, 24), direction="bullish")
+    cfg = IndexReactionConfig(
+        symbols=("SPY",),
+        snapshot_directory=str(tmp_path),
+        gamma_provider="none",
+        dry_run=True,
+        corridor_morning_bias_path=str(bias_path),
+        intraday_snapshot_times=(),
+    )
+    runtime = IndexReactionRuntime(
+        config=cfg,
+        broker=AsyncMock(),
+        uw_client=AsyncMock(),
+        gamma_provider=_StaticGammaProvider(None),
+        candidate_selector=AsyncMock(),
+        shared_flow_hydrator=AsyncMock(return_value=0),
+    )
+    save_candidate = AsyncMock()
+    save_risk_decision = AsyncMock()
+    monkeypatch.setattr(runtime_module.zero_dte_persistence, "save_candidate", save_candidate)
+    monkeypatch.setattr(
+        runtime_module.zero_dte_persistence,
+        "save_risk_decision",
+        save_risk_decision,
+    )
+
+    handled = await runtime._execute_iron_corridor_candidate(
+        source_symbol="SPY",
+        candidate=_make_call_heavy_corridor_candidate(),
+        plan=_make_corridor_plan(),
+        gamma=None,
+        price=713.2,
+        now_utc=datetime(2026, 4, 24, 13, 46, tzinfo=UTC),
+        dry_run=True,
+        positioning=_make_snapshot(),
+        bars=[
+            _make_bar_at(datetime(2026, 4, 24, 13, 46, tzinfo=UTC), 712.8, 1000, 2),
+            _make_bar_at(datetime(2026, 4, 24, 13, 46, tzinfo=UTC), 713.0, 1100, 1),
+            _make_bar_at(datetime(2026, 4, 24, 13, 46, tzinfo=UTC), 713.2, 1200, 0),
+        ],
+        session_regime=_make_range_trend_regime("range"),
+    )
+
+    assert handled is True
+    assert runtime._entered_trade_count == 0
+    save_candidate.assert_awaited_once()
+    save_risk_decision.assert_awaited_once()
+    decision = save_risk_decision.await_args.kwargs["decision"]
+    assert decision.approved is False
+    assert "call_heavy_corridor_against_bullish_bias" in decision.risk_reason_codes
+
+
+@pytest.mark.asyncio
+async def test_runtime_allows_balanced_corridor_with_neutral_morning_bias(
+    tmp_path: Path,
+    monkeypatch,
+):
+    bias_path = tmp_path / "morning_market_bias.json"
+    _write_morning_bias(bias_path, trading_day=date(2026, 4, 24), direction="neutral")
+    cfg = IndexReactionConfig(
+        symbols=("SPY",),
+        snapshot_directory=str(tmp_path),
+        gamma_provider="none",
+        dry_run=True,
+        corridor_morning_bias_path=str(bias_path),
+        intraday_snapshot_times=(),
+    )
+    runtime = IndexReactionRuntime(
+        config=cfg,
+        broker=AsyncMock(),
+        uw_client=AsyncMock(),
+        gamma_provider=_StaticGammaProvider(None),
+        candidate_selector=AsyncMock(),
+        shared_flow_hydrator=AsyncMock(return_value=0),
+    )
+    monkeypatch.setattr(runtime_module.zero_dte_persistence, "save_candidate", AsyncMock())
+    monkeypatch.setattr(runtime_module.zero_dte_persistence, "save_risk_decision", AsyncMock())
+
+    handled = await runtime._execute_iron_corridor_candidate(
+        source_symbol="SPY",
+        candidate=_make_corridor_candidate(),
+        plan=_make_corridor_plan(),
+        gamma=None,
+        price=705.8,
+        now_utc=datetime(2026, 4, 24, 13, 46, tzinfo=UTC),
+        dry_run=True,
+        positioning=None,
+        bars=[],
+        session_regime=_make_range_trend_regime("range"),
+    )
+
+    assert handled is True
+    assert runtime._entered_trade_count == 1
+    assert "SPY" in runtime._entered_symbols
+
+
+@pytest.mark.asyncio
+async def test_runtime_blocks_corridor_reentry_after_same_day_stop_out(
+    tmp_path: Path,
+    monkeypatch,
+):
+    cfg = IndexReactionConfig(
+        symbols=("SPY",),
+        snapshot_directory=str(tmp_path),
+        gamma_provider="none",
+        dry_run=True,
+        intraday_snapshot_times=(),
+    )
+    runtime = IndexReactionRuntime(
+        config=cfg,
+        broker=AsyncMock(),
+        uw_client=AsyncMock(),
+        gamma_provider=_StaticGammaProvider(None),
+        candidate_selector=AsyncMock(),
+        shared_flow_hydrator=AsyncMock(return_value=0),
+    )
+    save_candidate = AsyncMock()
+    monkeypatch.setattr(runtime_module.zero_dte_persistence, "save_candidate", save_candidate)
+    runtime._corridor_stopped_out_symbols.add("SPY")
+
+    handled = await runtime._execute_iron_corridor_candidate(
+        source_symbol="SPY",
+        candidate=_make_corridor_candidate(),
+        plan=_make_corridor_plan(),
+        gamma=None,
+        price=705.8,
+        now_utc=datetime(2026, 4, 24, 18, 0, tzinfo=UTC),
+        dry_run=True,
+    )
+
+    assert handled is True
+    assert runtime._entered_trade_count == 0
+    save_candidate.assert_not_awaited()
 
 
 @pytest.mark.asyncio

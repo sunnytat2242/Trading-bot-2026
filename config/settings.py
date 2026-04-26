@@ -487,6 +487,26 @@ class AnthropicConfig(BaseModel):
     model_config = {"frozen": False}
 
 
+class AutoLearningConfig(BaseModel):
+    enabled: bool = True
+    promotion_evaluator_enabled: bool = True
+    use_ai_review_context: bool = True
+    auto_apply_paper_promotions: bool = False
+    human_approval_required_for_live: bool = True
+    min_shadow_trading_days: int = Field(default=5, ge=1, le=60)
+    min_shadow_trades: int = Field(default=15, ge=1, le=500)
+    min_option_30m_win_rate: float = Field(default=0.55, ge=0.0, le=1.0)
+    min_avg_option_30m_return: float = Field(default=0.0, ge=-1.0, le=10.0)
+    min_median_option_30m_return: float = Field(default=0.0, ge=-1.0, le=10.0)
+    max_severe_fakeouts: int = Field(default=2, ge=0, le=100)
+    severe_fakeout_option_return: float = Field(default=-0.35, ge=-1.0, le=0.0)
+    paper_max_trades_per_day: int = Field(default=1, ge=1, le=10)
+    paper_max_starter_risk_pct: float = Field(default=0.025, gt=0.0, le=0.10)
+    promotion_output_dir: str = "data/learning_reviews"
+
+    model_config = {"frozen": False}
+
+
 class FinnhubConfig(BaseModel):
     api_key: str = ""
     base_url: str = "https://finnhub.io"
@@ -646,6 +666,15 @@ class IndexReactionConfig(BaseModel):
     late_entry_block_pct: float = Field(default=0.015, gt=0.0, le=0.10)
     corridor_min_confidence: float = Field(default=0.50, ge=0.0, le=1.0)
     corridor_block_fallback_compression: bool = True
+    corridor_bias_guard_enabled: bool = True
+    corridor_morning_bias_path: str = "data/runtime/morning_market_bias.json"
+    corridor_live_trend_guard_enabled: bool = True
+    corridor_neutral_min_side_credit_share: float = Field(default=0.30, ge=0.0, le=0.50)
+    corridor_no_uw_min_side_credit_share: float = Field(default=0.35, ge=0.0, le=0.50)
+    corridor_directional_max_opposing_side_credit_share: float = Field(
+        default=0.55, ge=0.50, le=1.0
+    )
+    corridor_stop_out_locks_symbol_for_day: bool = True
     range_premium_enabled: bool = False
     range_premium_paper_only: bool = True
     range_premium_allowed_symbols: tuple[str, ...] = ("SPY", "QQQ")
@@ -976,6 +1005,11 @@ class FreshnessGateConfig(BaseModel):
     call_continuation_high_rv_bypass_min_break_distance: float = Field(
         default=-0.05, ge=-1.0, le=0.0
     )
+    rv_bypass_shadow_mode: bool = True
+    rv_bypass_tier1_rv_threshold: float = Field(default=10.0, gt=0.0, le=100.0)
+    rv_bypass_tier1_intraday_min: float = Field(default=0.001, ge=0.0, le=0.10)
+    rv_bypass_tier2_rv_threshold: float = Field(default=30.0, gt=0.0, le=250.0)
+    late_continuation_min_live_break_distance_pct: float = Field(default=-0.06, ge=-1.0, le=0.0)
     core_intraday_structure_override_enabled: bool = True
     core_intraday_structure_volume_ratio_min: float = Field(default=1.1, gt=0.0, le=10.0)
     core_intraday_structure_volume_lookback_bars: int = Field(default=3, ge=2, le=10)
@@ -1015,6 +1049,22 @@ class FreshnessGateConfig(BaseModel):
     # A large earnings-day drop overrides the structural bull thesis.
     intraday_crash_flip_enabled: bool = True
     intraday_crash_flip_min_pct: float = Field(default=0.02, ge=0.01, le=0.30)
+
+    model_config = {"frozen": False}
+
+
+class EarlySectorMomentumConfig(BaseModel):
+    enabled: bool = False
+    shadow_mode: bool = True
+    paper_only: bool = True
+    min_sector_heat_score: float = Field(default=70.0, ge=0.0, le=100.0)
+    min_entry_score: float = Field(default=80.0, ge=0.0, le=100.0)
+    max_candidates_per_day: int = Field(default=2, ge=1, le=20)
+    max_trades_per_day: int = Field(default=1, ge=1, le=10)
+    max_starter_risk_pct: float = Field(default=0.025, gt=0.0, le=0.10)
+    require_orb: bool = True
+    require_vwap: bool = True
+    block_leveraged_etf_options: bool = True
 
     model_config = {"frozen": False}
 
@@ -1358,6 +1408,7 @@ class Settings:
         self.market_hours = MarketHoursConfig(**raw.get("market_hours", {}))
         self.data = DataConfig(**raw.get("data", {}))
         self.anthropic = AnthropicConfig(**raw.get("anthropic", {}))
+        self.auto_learning = AutoLearningConfig(**raw.get("auto_learning", {}))
         self.finnhub = FinnhubConfig(**raw.get("finnhub", {}))
         self.whale_engine = WhaleEngineConfig(**raw.get("whale_engine", {}))
         self.unusual_whales = UnusualWhalesConfig(**raw.get("unusual_whales", {}))
@@ -1371,6 +1422,9 @@ class Settings:
         self.profit_taking = ProfitTakingConfig(**raw.get("profit_taking", {}))
         self.reversal = ReversalConfig(**raw.get("reversal", {}))
         self.freshness_gate = FreshnessGateConfig(**raw.get("freshness_gate", {}))
+        self.early_sector_momentum = EarlySectorMomentumConfig(
+            **raw.get("early_sector_momentum", {})
+        )
         self.intraday_trigger = IntradayTriggerConfig(**raw.get("intraday_trigger", {}))
         self.entry_dte_floor = EntryDteFloorConfig(**raw.get("entry_dte_floor", {}))
         self.macro_momentum = MacroMomentumConfig(**raw.get("macro_momentum", {}))
@@ -1413,6 +1467,7 @@ class Settings:
             ("market_hours", self.market_hours),
             ("data", self.data),
             ("anthropic", self.anthropic),
+            ("auto_learning", self.auto_learning),
             ("finnhub", self.finnhub),
             ("whale_engine", self.whale_engine),
             ("unusual_whales", self.unusual_whales),
@@ -1426,6 +1481,7 @@ class Settings:
             ("profit_taking", self.profit_taking),
             ("reversal", self.reversal),
             ("freshness_gate", self.freshness_gate),
+            ("early_sector_momentum", self.early_sector_momentum),
             ("macro_momentum", self.macro_momentum),
             ("dealer_tape_flow", self.dealer_tape_flow),
             ("whale_filter", self.whale_filter),

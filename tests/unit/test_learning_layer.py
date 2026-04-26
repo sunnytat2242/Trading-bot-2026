@@ -9,6 +9,11 @@ from learning.analyzer import (
     detect_forward_return_column,
     detect_reason_column,
 )
+from learning.auto_promotion import (
+    ShadowPromotionEvent,
+    apply_paper_promotion_if_allowed,
+    build_promotion_review,
+)
 from learning.learning_runner import (
     already_ran_today,
     build_report,
@@ -206,3 +211,70 @@ def test_daily_guard_uses_et_date(tmp_path: Path):
     )
     state = json.loads(state_path.read_text(encoding="utf-8"))
     assert already_ran_today(state=state, run_date_et=state["run_date_et"]) is True
+
+
+def test_auto_promotion_keeps_shadow_when_sample_is_small():
+    review = build_promotion_review(
+        events=[
+            ShadowPromotionEvent(
+                trade_date="2026-04-20",
+                symbol="AMD",
+                side="CALL",
+                lane="early_sector_momentum",
+                option_return_30m=0.10,
+                underlying_return_30m=0.01,
+                source_file="unit.csv",
+            )
+        ]
+    )
+
+    assert review["status"] == "keep_shadow"
+    assert review["deterministic_pass"] is False
+    assert review["paper_config_patch"] == {}
+
+
+def test_auto_promotion_proposes_paper_patch_with_strong_shadow_sample():
+    events = [
+        ShadowPromotionEvent(
+            trade_date=f"2026-04-{20 + (idx % 5):02d}",
+            symbol="AMD" if idx % 2 else "INTC",
+            side="CALL",
+            lane="early_sector_momentum",
+            option_return_30m=0.04 if idx < 14 else -0.01,
+            underlying_return_30m=0.005,
+            source_file="unit.csv",
+        )
+        for idx in range(15)
+    ]
+
+    review = build_promotion_review(events=events)
+
+    assert review["status"] == "promote_to_paper_proposed"
+    assert review["deterministic_pass"] is True
+    assert review["paper_config_patch"]["early_sector_momentum"]["shadow_mode"] is False
+    assert review["paper_config_patch"]["early_sector_momentum"]["paper_only"] is True
+
+
+def test_auto_promotion_apply_updates_settings_yaml_when_allowed(tmp_path: Path):
+    config_path = tmp_path / "settings.yaml"
+    config_path.write_text(
+        "profiles:\n  - paper\n\noverrides:\n  options:\n    premium_decay_stop_pct: 0.20\n",
+        encoding="utf-8",
+    )
+    review = {
+        "auto_apply_allowed_now": True,
+        "paper_config_patch": {
+            "early_sector_momentum": {
+                "enabled": True,
+                "shadow_mode": False,
+                "paper_only": True,
+            }
+        },
+    }
+
+    applied = apply_paper_promotion_if_allowed(review, config_path=config_path)
+    text = config_path.read_text(encoding="utf-8")
+
+    assert applied == config_path
+    assert "early_sector_momentum:" in text
+    assert "shadow_mode: false" in text

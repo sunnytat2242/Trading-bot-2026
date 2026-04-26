@@ -196,6 +196,29 @@ def test_stale_put_blocked_when_no_recent_breakdown():
     assert "late_after_breakdown" in reason
 
 
+def test_stale_put_tier1_rv_shadow_requires_negative_intraday():
+    bars = [_make_bar(105.0, low=99.0, high=106.0) for _ in range(60)]
+    passed, reason, meta = _passes_freshness_gate(
+        "ROKU",
+        OptionType.PUT,
+        bars,
+        _snap(last=104.5, volume=10_000_000),
+    )
+    assert not passed, reason
+    assert meta["rv_bypass_shadow_admit"] is True
+    assert meta["rv_bypass_tier"] == "tier1"
+
+    passed, reason, meta = _passes_freshness_gate(
+        "ROKU",
+        OptionType.PUT,
+        bars,
+        _snap(last=105.2, volume=10_000_000),
+    )
+    assert not passed, reason
+    assert meta["rv_bypass_shadow_admit"] is False
+    assert meta["rv_bypass_tier"] is None
+
+
 def test_stale_put_records_near_miss_with_continuation_thresholds(monkeypatch):
     captured: dict = {}
 
@@ -467,6 +490,58 @@ def test_stale_call_blocked():
     passed, reason, _ = _passes_freshness_gate("ROKU", OptionType.CALL, bars, _snap(last=100.5))
     assert not passed, f"Expected blocked but got: {reason}"
     assert "late_after_breakout" in reason
+
+
+def test_stale_call_extreme_rv_is_shadow_admit_not_live_entry():
+    bars = [_make_bar(95.0, low=94.0, high=101.0) for _ in range(60)]
+    passed, reason, meta = _passes_freshness_gate(
+        "ROKU",
+        OptionType.CALL,
+        bars,
+        _snap(last=95.0, volume=30_000_000),
+    )
+    assert not passed, reason
+    assert "late_after_breakout" in reason
+    assert meta["rv_bypass_shadow_admit"] is True
+    assert meta["rv_bypass_tier"] == "tier2"
+    assert meta["entry_lane"] == "fresh_breakout"
+
+
+def test_stale_call_tier1_rv_shadow_requires_positive_intraday():
+    bars = [_make_bar(95.0, low=94.0, high=101.0) for _ in range(60)]
+    passed, reason, meta = _passes_freshness_gate(
+        "ROKU",
+        OptionType.CALL,
+        bars,
+        _snap(last=95.5, volume=10_000_000),
+    )
+    assert not passed, reason
+    assert meta["rv_bypass_shadow_admit"] is True
+    assert meta["rv_bypass_tier"] == "tier1"
+
+    passed, reason, meta = _passes_freshness_gate(
+        "ROKU",
+        OptionType.CALL,
+        bars,
+        _snap(last=94.9, volume=10_000_000),
+    )
+    assert not passed, reason
+    assert meta["rv_bypass_shadow_admit"] is False
+    assert meta["rv_bypass_tier"] is None
+
+
+def test_stale_call_deep_negative_break_distance_is_recovery_reroute():
+    bars = [_make_bar(94.0, low=93.0, high=101.0) for _ in range(60)]
+    passed, reason, meta = _passes_freshness_gate(
+        "ROKU",
+        OptionType.CALL,
+        bars,
+        _snap(last=93.5, volume=30_000_000),
+    )
+    assert not passed, reason
+    assert "late_breakout_recovery_reroute" in reason
+    assert meta["break_distance_sanity_reject"] is True
+    assert meta["entry_lane"] == "recovery_reroute"
 
 
 def test_call_breakout_5_bars_ago_passes_in_high_vol_chop():

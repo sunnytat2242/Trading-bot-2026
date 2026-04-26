@@ -1498,6 +1498,204 @@ async def cmd_spend(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("\n".join(lines), parse_mode="HTML")
 
 
+# ================================================================
+# Review Agent Commands
+# ================================================================
+
+_REVIEW_AGENT_ROOT = (
+    Path(__file__).parent.parent.parent / "review_agent--2026" / "review_agent--2026"
+)
+
+
+def _latest_report_date() -> str | None:
+    report_root = _REVIEW_AGENT_ROOT / "reports"
+    date_dirs = sorted(report_root.glob("20*"), reverse=True)
+    return date_dirs[0].name if date_dirs else None
+
+
+async def cmd_review(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Send the latest daily strategy report to Telegram."""
+    if not auth_check(update):
+        return
+
+    date = _latest_report_date()
+    if not date:
+        await update.message.reply_text("No reports found.")
+        return
+
+    report_path = _REVIEW_AGENT_ROOT / "reports" / date / "daily_strategy_report.md"
+    if not report_path.exists():
+        await update.message.reply_text(f"Report for {date} not found.")
+        return
+
+    import html as _html
+
+    report_md = report_path.read_text()
+    section_icons = {
+        "Summary": "📊",
+        "Biggest Mistake": "🔴",
+        "Missed Opportunity": "🟡",
+        "Recommendation": "💡",
+        "Risk": "⚠️",
+        "Exit Quality": "📈",
+    }
+    lines = report_md.splitlines()
+    out = [f"📊 <b>Daily Review — {date}</b>\n"]
+    current_section = None
+    for line in lines:
+        if line.startswith("## "):
+            current_section = line[3:].strip()
+            icon = section_icons.get(current_section, "•")
+            out.append(f"\n{icon} <b>{_html.escape(current_section)}</b>")
+        elif line.startswith("# "):
+            pass
+        elif line.startswith("- "):
+            out.append(f"  • {_html.escape(line[2:])}")
+        elif line.startswith("**") and current_section == "Exit Quality":
+            out.append(_html.escape(line))
+        elif line.strip():
+            if current_section in ("Recommendation", "Risk"):
+                out.append(f"<i>{_html.escape(line)}</i>")
+            else:
+                out.append(_html.escape(line))
+
+    text = "\n".join(out)
+    if len(text) > 4000:
+        text = text[:4000].rsplit("\n", 1)[0] + "\n…"
+
+    await update.message.reply_text(text, parse_mode="HTML")
+
+
+async def cmd_gates(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Show rolling gate performance summary."""
+    if not auth_check(update):
+        return
+
+    import sys as _sys
+
+    _sys.path.insert(0, str(_REVIEW_AGENT_ROOT / "src"))
+    try:
+        from strategy_lab.rolling_context import format_for_prompt, load_rolling_context
+
+        ctx = load_rolling_context(_REVIEW_AGENT_ROOT / "reports")
+        text = format_for_prompt(ctx)
+        if len(text) > 4000:
+            text = text[:4000].rsplit("\n", 1)[0] + "\n…"
+        await update.message.reply_text(f"<pre>{text}</pre>", parse_mode="HTML")
+    except Exception as e:
+        await update.message.reply_text(f"Error loading gate history: {e}")
+
+
+async def cmd_expectancy(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Show rolling expectancy trend across all available days."""
+    if not auth_check(update):
+        return
+
+    import sys as _sys
+
+    _sys.path.insert(0, str(_REVIEW_AGENT_ROOT / "src"))
+    try:
+        from strategy_lab.rolling_context import load_rolling_context
+
+        ctx = load_rolling_context(_REVIEW_AGENT_ROOT / "reports", lookback=30)
+        history = ctx.get("daily_trend", [])
+
+        if not history:
+            await update.message.reply_text("No history available yet.")
+            return
+
+        import html as _html
+
+        lines = ["📈 <b>Expectancy Trend</b>\n"]
+        for d in history:
+            n = d["sample_size"]
+            er = d["expectancy_r"]
+            trades = d["trades"]
+            conf = "🟢" if n >= 15 else ("🟡" if n >= 5 else "🔴")
+            lines.append(
+                f"{conf} <b>{_html.escape(d['date'])}</b>: "
+                f"{er:+.2f}R (n={trades}), win={d['win_rate']:.0%}, miss={d['miss_rate']:.0%}"
+            )
+
+        total = sum(d["trades"] for d in history)
+        lines.append(f"\n<i>Total trades in window: {total}. 🔴=n&lt;5, 🟡=n&lt;15, 🟢=n≥15</i>")
+        await update.message.reply_text("\n".join(lines), parse_mode="HTML")
+    except Exception as e:
+        await update.message.reply_text(f"Error: {e}")
+
+
+async def cmd_approve(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Approve a gate proposal by ID: /approve <proposal-id>"""
+    if not auth_check(update):
+        return
+
+    import sys as _sys
+
+    _sys.path.insert(0, str(_REVIEW_AGENT_ROOT / "src"))
+    from strategy_lab.gate_proposals import load_proposals, save_proposals
+
+    args = context.args
+    if not args:
+        await update.message.reply_text("Usage: /approve <proposal-id>")
+        return
+
+    proposal_id = args[0]
+    proposals = load_proposals(_REVIEW_AGENT_ROOT / "reports")
+    found = False
+    for p in proposals:
+        if p.get("id") == proposal_id and p.get("status") == "pending":
+            p["status"] = "approved"
+            found = True
+            break
+
+    if not found:
+        await update.message.reply_text(f"Proposal '{proposal_id}' not found or already actioned.")
+        return
+
+    save_proposals(_REVIEW_AGENT_ROOT / "reports", proposals)
+    p = next(p for p in proposals if p["id"] == proposal_id)
+    import html as _html
+
+    await update.message.reply_text(
+        f"✅ Approved: <code>{_html.escape(p['config_field'])}</code> "
+        f"{p['current_value']} → <b>{p['recommended_value']}</b>\n"
+        f"<i>Apply this change manually in the trading bot config.</i>",
+        parse_mode="HTML",
+    )
+
+
+async def cmd_dismiss(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Dismiss a gate proposal by ID: /dismiss <proposal-id>"""
+    if not auth_check(update):
+        return
+
+    import sys as _sys
+
+    _sys.path.insert(0, str(_REVIEW_AGENT_ROOT / "src"))
+    from strategy_lab.gate_proposals import load_proposals, save_proposals
+
+    args = context.args
+    if not args:
+        await update.message.reply_text("Usage: /dismiss <proposal-id>")
+        return
+
+    proposal_id = args[0]
+    proposals = load_proposals(_REVIEW_AGENT_ROOT / "reports")
+    found = False
+    for p in proposals:
+        if p.get("id") == proposal_id and p.get("status") == "pending":
+            p["status"] = "dismissed"
+            found = True
+            break
+
+    if not found:
+        await update.message.reply_text(f"Proposal '{proposal_id}' not found or already actioned.")
+        return
+
+    save_proposals(_REVIEW_AGENT_ROOT / "reports", proposals)
+    await update.message.reply_text(f"❌ Dismissed proposal {proposal_id}.")
+
+
 async def unknown_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not auth_check(update):
         return
@@ -1561,6 +1759,12 @@ def main():
     app.add_handler(CommandHandler("watchlist", cmd_watchlist))
     app.add_handler(CommandHandler("add", cmd_add))
     app.add_handler(CommandHandler("spend", cmd_spend))
+    # Review agent commands
+    app.add_handler(CommandHandler("review", cmd_review))
+    app.add_handler(CommandHandler("gates", cmd_gates))
+    app.add_handler(CommandHandler("expectancy", cmd_expectancy))
+    app.add_handler(CommandHandler("approve", cmd_approve))
+    app.add_handler(CommandHandler("dismiss", cmd_dismiss))
     app.add_handler(MessageHandler(filters.COMMAND, unknown_command))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, plain_text))
 

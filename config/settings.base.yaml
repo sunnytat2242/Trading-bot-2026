@@ -43,7 +43,7 @@ telegram:
 
 # ---- Risk Parameters ----
 risk:
-  max_risk_per_trade_pct: 0.10
+  max_risk_per_trade_pct: 0.05
   daily_loss_cap_pct: 0.05
   kill_switch_on_trigger: block_only  # block_only = no new entries, let stops run | block_and_close = exit all positions immediately
   daily_protect_trigger_usd: 500
@@ -251,6 +251,24 @@ anthropic:
   daily_cost_limit_usd: 5.00
   enabled: true
 
+# ---- Auto Learning / Promotion ----
+auto_learning:
+  enabled: true
+  promotion_evaluator_enabled: true
+  use_ai_review_context: true
+  auto_apply_paper_promotions: false
+  human_approval_required_for_live: true
+  min_shadow_trading_days: 5
+  min_shadow_trades: 15
+  min_option_30m_win_rate: 0.55
+  min_avg_option_30m_return: 0.0
+  min_median_option_30m_return: 0.0
+  max_severe_fakeouts: 2
+  severe_fakeout_option_return: -0.35
+  paper_max_trades_per_day: 1
+  paper_max_starter_risk_pct: 0.025
+  promotion_output_dir: "data/learning_reviews"
+
 # ---- Finnhub ----
 finnhub:
   api_key: "${FINNHUB_API_KEY}"
@@ -338,6 +356,13 @@ index_reaction:
   late_entry_block_pct: 0.015
   corridor_min_confidence: 0.50    # skip low-conviction corridors before option selection/execution
   corridor_block_fallback_compression: true  # do not trade compression corridors built only from fallback price levels
+  corridor_bias_guard_enabled: true
+  corridor_morning_bias_path: "data/runtime/morning_market_bias.json"
+  corridor_live_trend_guard_enabled: true
+  corridor_neutral_min_side_credit_share: 0.30
+  corridor_no_uw_min_side_credit_share: 0.35
+  corridor_directional_max_opposing_side_credit_share: 0.55
+  corridor_stop_out_locks_symbol_for_day: true
   range_premium_enabled: false
   range_premium_paper_only: true
   range_premium_allowed_symbols: ["SPY", "QQQ"]
@@ -476,6 +501,11 @@ freshness_gate:
   call_continuation_high_rv_bypass_min: 5.0   # chg-012: extreme-flow bypass handles below-level/near-level CALL continuations
   call_continuation_high_rv_bypass_intraday_min: 0.0  # chg-012: stock must not be down intraday at bypass entry
   call_continuation_high_rv_bypass_min_break_distance: -0.05 # chg-012: stock must not be >5% below 20-day high
+  rv_bypass_shadow_mode: true                  # chg-013: observe 10x/30x institutional-flow rescue before live admission
+  rv_bypass_tier1_rv_threshold: 10.0           # tier 1 requires directional intraday confirmation
+  rv_bypass_tier1_intraday_min: 0.001          # CALL >= +0.10%; PUT <= -0.10%
+  rv_bypass_tier2_rv_threshold: 30.0           # tier 2 extreme flow, shadow only by default
+  late_continuation_min_live_break_distance_pct: -0.06 # re-route deep recovery moves instead of treating as late breakout/down
   core_intraday_structure_override_enabled: true # let strong intraday continuation structure rescue otherwise-late setups
   recovery_breakout_volume_ratio_min: 1.05    # stacked recovery override needs the latest 5m bar to beat recent volume
   recovery_breakout_volume_lookback_bars: 3   # compare the breakout bar against the prior 3 regular-session bars
@@ -500,6 +530,20 @@ freshness_gate:
   high_momentum_continuation_min_adv20: 50000000.0 # liquid names only for the first paper-trading rollout
   intraday_crash_flip_enabled: true
   intraday_crash_flip_min_pct: 0.02  # 2% intraday drop flips Stage 2 CALL → PUT evaluation
+
+# ---- Early Sector Momentum ----
+early_sector_momentum:
+  enabled: false
+  shadow_mode: true
+  paper_only: true
+  min_sector_heat_score: 70.0
+  min_entry_score: 80.0
+  max_candidates_per_day: 2
+  max_trades_per_day: 1
+  max_starter_risk_pct: 0.025
+  require_orb: true
+  require_vwap: true
+  block_leveraged_etf_options: true
 
 # ---- Optional Macro Momentum Thesis Path ----
 # Disabled by default. When enabled, only these allowlisted names may bypass
