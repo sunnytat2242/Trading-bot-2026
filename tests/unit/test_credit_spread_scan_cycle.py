@@ -225,6 +225,7 @@ async def _run_credit_spread_cycle(
         sig.fingerprint["setup_type"] = "continuation"
         sig.fingerprint["bars_since_event"] = 3
         sig.fingerprint["entry_lane"] = "confirmed_continuation"
+        sig.fingerprint["hv_20"] = 0.20  # realistic HV so IV/HV gate (2.0x) does not fire
 
     async def fetch_quote_side_effect(sig, snapshot_price):
         # Return short-leg quote only when fetching PUT (credit spread path)
@@ -493,6 +494,7 @@ async def test_bear_call_spread_executes_in_mechanical_mode():
         sig.fingerprint["setup_type"] = "continuation"
         sig.fingerprint["bars_since_event"] = 3
         sig.fingerprint["entry_lane"] = "confirmed_continuation"
+        sig.fingerprint["hv_20"] = 0.20  # realistic HV so IV/HV gate (2.0x) does not fire
 
     logger = Mock()
     logger.info = Mock()
