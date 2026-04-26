@@ -29,6 +29,14 @@ from data.execution import execution_broker
 from data.historical import backfill
 from data.market import market_data_provider
 from db.connection import db
+from engine.early_momentum import (
+    EarlyMomentumCandidate,
+    EarlyMomentumCandidateInput,
+    append_shadow_event_row,
+    build_shadow_event_row,
+    evaluate_early_momentum_candidate,
+    merge_orb_result,
+)
 from engine.intraday_session_regime import (
     classify_intraday_session_regime,
     resolve_intraday_session_regime_size_multiplier,
@@ -36,6 +44,12 @@ from engine.intraday_session_regime import (
 from engine.intraday_trigger import detect_orb_trigger
 from engine.mega_cap_override_tracker import persist_mega_cap_same_bar_override_pass
 from engine.near_miss import persist_same_bar_bearish_near_miss, persist_stale_call_near_miss
+from engine.sector_heat import (
+    SectorBasket,
+    SectorHeatResult,
+    SectorMemberSnapshot,
+    rank_hot_sectors,
+)
 from engine.trade_expression import annotate_signal_with_trade_expression
 from engine.whale_engine import whale_engine
 from engines.index_reaction.gamma_regime import build_gamma_snapshot_from_uw, classify_gamma_regime
@@ -101,6 +115,45 @@ _UW_PHASE2_PREP_DIR = (
 )
 _UW_PHASE2_EARLY_SESSION_MAX_MIN = 120
 logger = logging.getLogger(__name__)
+_EARLY_SECTOR_BASKETS = (
+    SectorBasket(
+        name="semiconductors",
+        etf="SMH",
+        members=(
+            "SMH",
+            "SOXX",
+            "SOXL",
+            "NVDA",
+            "AMD",
+            "INTC",
+            "MU",
+            "AVGO",
+            "ASML",
+            "ARM",
+            "QCOM",
+            "TSM",
+        ),
+    ),
+    SectorBasket(
+        name="mega_cap_tech",
+        etf="XLK",
+        members=("QQQ", "XLK", "AAPL", "MSFT", "NVDA", "META", "GOOGL", "AMZN"),
+    ),
+    SectorBasket(
+        name="financials",
+        etf="XLF",
+        members=("XLF", "JPM", "GS", "BAC", "MS", "C"),
+    ),
+    SectorBasket(
+        name="energy",
+        etf="XLE",
+        members=("XLE", "XOM", "CVX", "COP"),
+    ),
+)
+_EARLY_SECTOR_TICKER_TO_BASKET = {
+    symbol: basket.name for basket in _EARLY_SECTOR_BASKETS for symbol in basket.members
+}
+_LEVERAGED_ETF_TICKERS = frozenset({"SOXL", "SOXS", "TQQQ", "SQQQ", "UPRO", "SPXU", "TNA", "TZA"})
 _FUNNEL_STAGE_KEYS = (
     "candidates_found",
     "passed_signal_gate",
@@ -3189,6 +3242,189 @@ def _time_adjusted_relative_volume(
     return volume_ratio, expected_volume_now, curve_fraction
 
 
+def _snapshot_return(snapshot: dict) -> float:
+    for key in ("change_pct", "change_percent", "pct_change", "percent_change"):
+        raw = snapshot.get(key)
+        if raw is None:
+            continue
+        value = float(raw or 0.0)
+        return value / 100.0 if abs(value) > 1.0 else value
+    last = float(snapshot.get("last") or 0.0)
+    prev_close = float(
+        snapshot.get("prev_close")
+        or snapshot.get("previous_close")
+        or snapshot.get("prior_close")
+        or 0.0
+    )
+    return (last / prev_close) - 1.0 if last > 0 and prev_close > 0 else 0.0
+
+
+def _snapshot_above_vwap(snapshot: dict) -> bool:
+    last = float(snapshot.get("last") or 0.0)
+    vwap = float(snapshot.get("vwap") or snapshot.get("session_vwap") or 0.0)
+    if last <= 0 or vwap <= 0:
+        return _snapshot_return(snapshot) >= 0
+    return last >= vwap
+
+
+def _snapshot_option_spread_pct(snapshot: dict) -> float:
+    bid = float(snapshot.get("bid") or 0.0)
+    ask = float(snapshot.get("ask") or 0.0)
+    if bid <= 0 or ask <= 0 or ask < bid:
+        return 0.0
+    mid = (bid + ask) / 2.0
+    return (ask - bid) / mid if mid > 0 else 0.0
+
+
+def _build_sector_member_snapshots(
+    snapshots_by_ticker: dict[str, dict],
+) -> dict[str, SectorMemberSnapshot]:
+    rows: dict[str, SectorMemberSnapshot] = {}
+    now_et = market_clock.now_et()
+    for ticker, snapshot in snapshots_by_ticker.items():
+        ticker_upper = str(ticker or "").upper()
+        intraday_return = _snapshot_return(snapshot)
+        volume_ratio = float(snapshot.get("relative_volume") or snapshot.get("rvol") or 0.0)
+        if volume_ratio <= 0:
+            volume_ratio, _, _ = _time_adjusted_relative_volume(
+                avg_daily_volume=float(
+                    snapshot.get("avg_volume_20") or snapshot.get("avg_volume") or 0.0
+                ),
+                intraday_volume=float(snapshot.get("volume") or 0.0),
+                now_et=now_et,
+            )
+        rows[ticker_upper] = SectorMemberSnapshot(
+            ticker=ticker_upper,
+            intraday_return=intraday_return,
+            volume_ratio=volume_ratio,
+            above_vwap=_snapshot_above_vwap(snapshot),
+            is_green=intraday_return > 0,
+        )
+    return rows
+
+
+def _rank_early_sector_heat_from_snapshots(
+    snapshots_by_ticker: dict[str, dict],
+) -> list[SectorHeatResult]:
+    if not bool(settings.early_sector_momentum.enabled):
+        return []
+    member_snapshots = _build_sector_member_snapshots(snapshots_by_ticker)
+    qqq_return = member_snapshots.get("QQQ").intraday_return if "QQQ" in member_snapshots else 0.0
+    spy_return = member_snapshots.get("SPY").intraday_return if "SPY" in member_snapshots else 0.0
+    return rank_hot_sectors(
+        baskets=_EARLY_SECTOR_BASKETS,
+        snapshots=member_snapshots,
+        qqq_return=qqq_return,
+        spy_return=spy_return,
+        min_heat_score=float(settings.early_sector_momentum.min_sector_heat_score),
+    )[: int(settings.early_sector_momentum.max_hot_sectors)]
+
+
+async def _evaluate_early_sector_shadow_candidate(
+    *,
+    ticker: str,
+    snap: dict,
+    bars: list[Bar],
+    sector_heat_by_name: dict[str, SectorHeatResult],
+    avg_dollar_volume_20: float,
+    intraday_bar_cache: dict[str, list[object] | None],
+    scan_summary: dict,
+) -> EarlyMomentumCandidate | None:
+    cfg = settings.early_sector_momentum
+    if not (settings.trade_mode == "options" and cfg.enabled and cfg.shadow_mode):
+        return None
+    ticker_upper = ticker.upper()
+    basket_name = _EARLY_SECTOR_TICKER_TO_BASKET.get(ticker_upper)
+    if not basket_name:
+        return None
+    sector_heat = sector_heat_by_name.get(basket_name)
+    if sector_heat is None or not sector_heat.is_hot:
+        return None
+    if len(bars) < 22:
+        return None
+
+    snap_last = float(snap.get("last") or 0.0)
+    prev_close = float(bars[-1].close or 0.0)
+    prior_high20 = max(float(bar.high) for bar in bars[-21:-1])
+    intraday_return = (snap_last / prev_close) - 1.0 if snap_last > 0 and prev_close > 0 else 0.0
+    distance_to_20d_high_pct = (
+        (snap_last / prior_high20) - 1.0 if snap_last > 0 and prior_high20 > 0 else 0.0
+    )
+    time_adjusted_rvol, _, _ = _time_adjusted_relative_volume(
+        avg_daily_volume=sum(float(bar.volume) for bar in bars[-21:-1]) / 20.0,
+        intraday_volume=float(snap.get("volume") or 0.0),
+        now_et=market_clock.now_et(),
+    )
+    candidate = evaluate_early_momentum_candidate(
+        EarlyMomentumCandidateInput(
+            ticker=ticker_upper,
+            sector_name=basket_name,
+            sector_heat_score=sector_heat.heat_score,
+            sector_heat_rank=sector_heat.rank,
+            intraday_return=intraday_return,
+            relative_strength_vs_sector=intraday_return - sector_heat.etf_return,
+            distance_to_20d_high_pct=distance_to_20d_high_pct,
+            vwap_relation_pct=(
+                (snap_last / float(snap.get("vwap") or snap.get("session_vwap") or snap_last)) - 1.0
+                if snap_last > 0
+                else 0.0
+            ),
+            time_adjusted_rvol=time_adjusted_rvol,
+            avg_dollar_volume_20=avg_dollar_volume_20,
+            option_spread_pct=_snapshot_option_spread_pct(snap),
+            is_leveraged_etf=ticker_upper in _LEVERAGED_ETF_TICKERS,
+        ),
+        min_sector_heat_score=float(cfg.min_sector_heat_score),
+        min_entry_score=float(cfg.min_entry_score),
+        min_time_adjusted_rvol=float(cfg.min_time_adjusted_rvol),
+        min_intraday_move_pct=float(cfg.min_intraday_move_pct),
+        min_avg_dollar_volume_20=float(cfg.min_avg_dollar_volume_20),
+        min_distance_to_20d_high_pct=float(cfg.min_distance_to_20d_high_pct),
+        max_distance_above_20d_high_pct=float(cfg.max_distance_above_20d_high_pct),
+        block_leveraged_etf_options=bool(cfg.block_leveraged_etf_options),
+    )
+    candidate.fingerprint["entry_underlying_price"] = snap_last
+    scan_summary["early_sector_shadow_evaluated_count"] = (
+        int(scan_summary.get("early_sector_shadow_evaluated_count", 0) or 0) + 1
+    )
+    if not candidate.admitted:
+        reject_reasons = scan_summary.setdefault("early_sector_shadow_reject_reasons", {})
+        if isinstance(reject_reasons, dict):
+            reason = candidate.reason_codes[0] if candidate.reason_codes else "unknown"
+            reject_reasons[reason] = int(reject_reasons.get(reason, 0) or 0) + 1
+        return candidate
+
+    if bool(cfg.require_orb):
+        if not market_clock.is_market_open(market_clock.now_et()):
+            return candidate
+        bars_5m = await _load_regular_session_intraday_bars(
+            ticker=ticker_upper,
+            now_et=market_clock.now_et(),
+            cache=intraday_bar_cache,
+            lookback_days=1,
+        )
+        orb_result = await detect_orb_trigger(
+            ticker=ticker_upper,
+            bars_5m=bars_5m,
+            stage2=True,
+            stage4=False,
+            now_et=market_clock.now_et(),
+            opening_range_bars=int(cfg.opening_range_bars),
+            volume_multiple=float(cfg.orb_volume_multiple),
+            latest_entry_minute=int(cfg.latest_orb_entry_minute),
+        )
+        candidate = merge_orb_result(candidate, orb_result)
+
+    if candidate.admitted:
+        append_shadow_event_row(
+            build_shadow_event_row(candidate, observed_at=datetime.now(UTC)),
+        )
+        scan_summary["early_sector_shadow_admitted_count"] = (
+            int(scan_summary.get("early_sector_shadow_admitted_count", 0) or 0) + 1
+        )
+    return candidate
+
+
 def _record_mega_cap_same_bar_override_pass_if_needed(
     *,
     ticker: str,
@@ -4984,6 +5220,28 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
     recovery_regime_active = bool(recovery_diagnostics.get("recovery_regime_active", False))
     recovery_intraday_bar_cache: dict[str, list[object] | None] = {}
     dealer_tape_gamma_cache: dict[str, dict[str, object]] = {}
+    early_sector_heat_ranked = _rank_early_sector_heat_from_snapshots(snap_prices)
+    early_sector_heat_by_name = {item.basket_name: item for item in early_sector_heat_ranked}
+    if early_sector_heat_ranked:
+        scan_summary["early_sector_hot_sectors"] = [
+            {
+                "basket": item.basket_name,
+                "score": item.heat_score,
+                "rank": item.rank,
+                "etf": item.etf,
+            }
+            for item in early_sector_heat_ranked
+            if item.is_hot
+        ]
+        logger.info(
+            "Early sector shadow hot sectors: %s",
+            ", ".join(
+                f"{item.basket_name}={item.heat_score:.1f}"
+                for item in early_sector_heat_ranked
+                if item.is_hot
+            )
+            or "none",
+        )
     scan_summary["recovery_regime_detected"] = recovery_regime_active
     scan_summary["recovery_regime_diagnostics"] = recovery_diagnostics
     logger.info(
@@ -5067,6 +5325,18 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
         s2_pass, s2_fails = check_stage2(bar_list)
         s4_pass, s4_fails = check_stage4(bar_list)
         avg_dollar_volume_20 = _average_dollar_volume_lookback(bar_list, lookback=20)
+        try:
+            await _evaluate_early_sector_shadow_candidate(
+                ticker=ticker,
+                snap=snap,
+                bars=bar_list,
+                sector_heat_by_name=early_sector_heat_by_name,
+                avg_dollar_volume_20=avg_dollar_volume_20,
+                intraday_bar_cache=recovery_intraday_bar_cache,
+                scan_summary=scan_summary,
+            )
+        except Exception as exc:
+            logger.warning("Early sector shadow evaluation failed for %s: %s", ticker, exc)
         thesis_source = "minervini"
         bypass_minervini_gate = False
         macro_momentum_meta: dict[str, float | str] = {}

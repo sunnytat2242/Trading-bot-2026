@@ -16,6 +16,8 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from config.settings import settings  # noqa: E402
 from core.clock import market_clock  # noqa: E402
+from data.execution import execution_broker  # noqa: E402
+from engine.early_momentum import DEFAULT_SHADOW_EVENT_PATH, enrich_shadow_event_csv  # noqa: E402
 from learning.ai_reviewer import ai_learning_reviewer  # noqa: E402
 from learning.analyzer import analyze_rejections, load_rejected_rows  # noqa: E402
 from learning.auto_promotion import (  # noqa: E402
@@ -424,6 +426,11 @@ async def run(
     promotion_review = None
     if settings.auto_learning.enabled and settings.auto_learning.promotion_evaluator_enabled:
         try:
+            if DEFAULT_SHADOW_EVENT_PATH.exists():
+                await enrich_shadow_event_csv(
+                    input_path=DEFAULT_SHADOW_EVENT_PATH,
+                    fetch_bars=execution_broker.get_bars,
+                )
             promotion_review = build_promotion_review(ai_review=ai_review)
             save_promotion_review(promotion_review)
             applied_path = apply_paper_promotion_if_allowed(promotion_review)
