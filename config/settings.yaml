@@ -55,6 +55,10 @@ overrides:
     core_intraday_structure_override_enabled: true
   intraday_trigger:
     orb_enabled: true
+  early_sector_momentum:
+    enabled: true
+    shadow_mode: true
+    paper_only: true
   index_reaction:
     enabled: true
     runtime_enabled: true

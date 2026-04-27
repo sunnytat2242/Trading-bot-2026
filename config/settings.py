@@ -1059,12 +1059,25 @@ class EarlySectorMomentumConfig(BaseModel):
     paper_only: bool = True
     min_sector_heat_score: float = Field(default=70.0, ge=0.0, le=100.0)
     min_entry_score: float = Field(default=80.0, ge=0.0, le=100.0)
+    max_hot_sectors: int = Field(default=2, ge=1, le=20)
+    max_watchlist_names_per_sector: int = Field(default=5, ge=1, le=50)
     max_candidates_per_day: int = Field(default=2, ge=1, le=20)
     max_trades_per_day: int = Field(default=1, ge=1, le=10)
     max_starter_risk_pct: float = Field(default=0.025, gt=0.0, le=0.10)
     require_orb: bool = True
     require_vwap: bool = True
+    latest_orb_entry_minute: int = Field(default=120, ge=15, le=390)
+    opening_range_bars: int = Field(default=3, ge=1, le=6)
+    orb_volume_multiple: float = Field(default=1.3, gt=0.0, le=10.0)
+    min_time_adjusted_rvol: float = Field(default=1.2, gt=0.0, le=20.0)
+    min_intraday_move_pct: float = Field(default=0.003, ge=0.0, le=1.0)
+    min_avg_dollar_volume_20: float = Field(default=100_000_000.0, ge=0.0)
+    min_distance_to_20d_high_pct: float = Field(default=-0.02, ge=-1.0, le=1.0)
+    max_distance_above_20d_high_pct: float = Field(default=0.01, ge=-1.0, le=1.0)
+    reserved_premium_capacity_pct: float = Field(default=0.30, ge=0.0, le=1.0)
+    reservation_release_time_et: str = "11:30"
     block_leveraged_etf_options: bool = True
+    allow_credit_spreads: bool = False
 
     model_config = {"frozen": False}
 
