@@ -73,7 +73,7 @@ from execution.pyramid_manager import pyramid_manager
 from execution.reconciliation import broker_identity
 from execution.service import execution_service
 from execution.stop_manager import stop_manager
-from features.technical import compute_technical_features
+from features.technical import compute_confirming_indicators, compute_technical_features
 from monitoring.service_health import monitoring_state
 from monitoring.telegram_alerts import telegram_alerter
 from risk.portfolio_risk import (
@@ -5598,6 +5598,44 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
         except Exception as e:
             logger.warning(f"Feature computation failed for {ticker}: {e}")
             features = {}
+
+        # Compute confirming indicators independently of the full ML feature pipeline.
+        # compute_confirming_indicators needs only 35 bars (vs 200 for the full pipeline).
+        # For bars < 35, fall back to Alpaca's indicator API so data gaps never block trades.
+        if features:
+            # Full features available — extract the four confirming keys directly.
+            confirming_features: dict[str, float] = {
+                k: features[k]
+                for k in ("rsi_14", "macd_histogram", "adx_14", "volume_surge")
+                if k in features
+            }
+        elif len(bar_list) >= 35:
+            try:
+                confirming_features = compute_confirming_indicators(bar_list)
+            except Exception as e:
+                logger.warning("Confirming indicator compute failed for %s: %s", ticker, e)
+                confirming_features = {}
+        else:
+            # Fewer than 35 bars — use Alpaca's indicator API as a last resort.
+            try:
+                from data.alpaca_connector import alpaca as _alpaca_conn
+
+                confirming_features = await _alpaca_conn.get_indicators(ticker)
+                if confirming_features:
+                    logger.info(
+                        "  %s: confirming indicators sourced from Alpaca API "
+                        "(only %d bars in DB)",
+                        ticker,
+                        len(bar_list),
+                    )
+            except Exception as e:
+                logger.warning(
+                    "  %s: Alpaca indicator fallback failed (%s) — confirming_features={}",
+                    ticker,
+                    e,
+                )
+                confirming_features = {}
+
         if settings.trade_mode == "options":
             features["vix"] = _resolve_live_vix_value(
                 features=features,
@@ -5611,11 +5649,35 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
             # Reversal mode: override Minervini direction with market-level counter-trend
             # signal when DirectionEngine detected a high-confidence bounce or fade.
             if _direction_decision is not None and _direction_decision.is_reversal:
-                option_type = (
+                _reversal_opt_type = (
                     OptionType.CALL
                     if _direction_decision.bias == MarketBias.BULLISH
                     else OptionType.PUT
                 )
+                # Structural alignment gate (Minervini-thesis tickers only).
+                # A CALL bounce requires S2 (bullish structure); a PUT fade requires S4.
+                # Bypass-path tickers (uw_flow, dealer_tape, macro_momentum) are exempt —
+                # they have an independent directional signal that supersedes Minervini.
+                if thesis_source == "minervini":
+                    _struct_ok = (
+                        _reversal_opt_type == OptionType.CALL and s2_pass and not s4_pass
+                    ) or (_reversal_opt_type == OptionType.PUT and s4_pass and not s2_pass)
+                    if not _struct_ok:
+                        _reversal_stage = "S2" if s2_pass else ("S4" if s4_pass else "none")
+                        _reversal_dir = (
+                            "CALL bounce" if _reversal_opt_type == OptionType.CALL else "PUT fade"
+                        )
+                        logger.info(
+                            "  %s: reversal %s skipped — per-stock structure (%s) contradicts macro thesis",
+                            ticker,
+                            _reversal_dir,
+                            _reversal_stage,
+                        )
+                        scan_summary["reversal_structural_block_count"] = (
+                            int(scan_summary.get("reversal_structural_block_count", 0) or 0) + 1
+                        )
+                        continue
+                option_type = _reversal_opt_type
                 _is_reversal_trade = True
             elif thesis_source == "macro_momentum" and macro_momentum_match is not None:
                 option_type = macro_momentum_match["option_type"]
@@ -6333,6 +6395,7 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                 "snap": snap,
                 "bars": bar_list,
                 "features": features,
+                "confirming_features": confirming_features,
                 "direction": direction,
                 "thesis_direction": thesis_direction,
                 "option_type": option_type,
@@ -6719,6 +6782,7 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
 
         price = candidate["snap"].get("last", 0.0)
         features = candidate["features"]
+        confirming_features = candidate.get("confirming_features") or {}
         _sig_closes = [b.close for b in candidate["bars"]]
         _sig_hv20 = _compute_hv(_sig_closes)
         _freshness_meta = candidate.get("freshness_meta", {}) or {}
@@ -6753,7 +6817,7 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
             dte=21,
             ml_confidence=0.65,
             confirming_indicators=_extract_confirming_indicators(
-                features,
+                confirming_features,
                 option_type=candidate["option_type"],
             ),
             expected_return=features.get("atr_14", 0.0) * 2 if features.get("atr_14") else None,
@@ -7627,10 +7691,21 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                 )
                 ai_rejected_items = scan_summary["ai_rejected"]
                 assert isinstance(ai_rejected_items, list)
-                if verdict.key_risk == "ai_timeout":
+                _AI_UNAVAILABLE_KEYS = frozenset(
+                    {"ai_timeout", "api_billing", "api_error", "budget_exceeded"}
+                )
+                if verdict.key_risk in _AI_UNAVAILABLE_KEYS:
                     scan_summary["ai_timeouts"] = int(scan_summary["ai_timeouts"]) + 1
-                    rejection_reason: str = f"timeout -> reject (threshold {min_ai_conviction}%)"
-                    rejection_reason_code = "ai_timeout"
+                    scan_summary["ai_unavailable_count"] = (
+                        int(scan_summary.get("ai_unavailable_count", 0) or 0) + 1
+                    )
+                    rejection_reason: str = f"AI unavailable ({verdict.key_risk}) -> reject"
+                    rejection_reason_code = "ai_unavailable"
+                    logger.warning(
+                        "  %s: AI unavailable (%s) — trade blocked by ai_unavailable_policy",
+                        sig.ticker,
+                        verdict.key_risk,
+                    )
                 elif _v == "reject":
                     rejection_reason = verdict.reasoning[:80] or "AI vetoed"
                     rejection_reason_code = "ai_explicit_reject"
@@ -7677,12 +7752,25 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
     logger.info("Step 5: %s signals %s", len(ai_approved), approval_label)
 
     if not ai_approved:
-        approval_skip_reason = (
-            "Mechanical preflight did not approve any gated signals."
-            if scan_summary.get("approval_mode") == "mechanical_options"
-            else "AI did not approve any gated signals."
-        )
-        logger.info(approval_skip_reason)
+        _ai_unavailable = int(scan_summary.get("ai_unavailable_count", 0) or 0)
+        _ai_evaluated = int(scan_summary.get("ai_evaluated", 0) or 0)
+        if scan_summary.get("approval_mode") == "mechanical_options":
+            approval_skip_reason = "Mechanical preflight did not approve any gated signals."
+        elif _ai_unavailable > 0 and _ai_unavailable == _ai_evaluated:
+            approval_skip_reason = (
+                f"AI unavailable (API error) — {_ai_unavailable} signal(s) blocked by "
+                "ai_unavailable_policy. Check API key / billing status."
+            )
+            logger.warning(approval_skip_reason)
+        elif _ai_unavailable > 0:
+            approval_skip_reason = (
+                f"AI did not approve any gated signals "
+                f"({_ai_unavailable}/{_ai_evaluated} blocked by API unavailability)."
+            )
+        else:
+            approval_skip_reason = "AI did not approve any gated signals."
+        if scan_summary.get("approval_mode") != "mechanical_options":
+            logger.info(approval_skip_reason)
         await finalize_cycle(approval_skip_reason)
         await send_scan_summary(approval_skip_reason)
         return

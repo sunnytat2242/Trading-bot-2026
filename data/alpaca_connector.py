@@ -218,6 +218,72 @@ class AlpacaConnector:
         logger.info(f"Alpaca snapshots: {len(all_results)}/{len(symbols)} tickers priced")
         return all_results
 
+    async def get_indicators(self, symbol: str) -> dict[str, float]:
+        """Fetch RSI-14, MACD histogram, and ADX-14 from Alpaca's indicator API.
+
+        Used as a fallback when local bar history is insufficient for
+        compute_confirming_indicators() (<35 bars).  Returns {} on any failure
+        so the caller can gracefully degrade without blocking a trade.
+
+        Note: Alpaca uses standard EMA smoothing (α=2/15) rather than Wilder's
+        (α=1/14).  For RSI ≥/≤ 50 thresholds the difference is ~2–3 points —
+        only relevant when RSI sits exactly at 50, which is the least actionable
+        case anyway.
+        """
+        result: dict[str, float] = {}
+        try:
+            client = await self.data_client()
+            feed = settings.alpaca.stock_feed
+
+            rsi_resp, macd_resp, adx_resp = await asyncio.gather(
+                client.get(
+                    f"/v2/stocks/{symbol}/indicators/rsi",
+                    params={"timeframe": "1Day", "period": 14, "limit": 1, "feed": feed},
+                ),
+                client.get(
+                    f"/v2/stocks/{symbol}/indicators/macd",
+                    params={
+                        "timeframe": "1Day",
+                        "fast_period": 12,
+                        "slow_period": 26,
+                        "signal_period": 9,
+                        "limit": 1,
+                        "feed": feed,
+                    },
+                ),
+                client.get(
+                    f"/v2/stocks/{symbol}/indicators/adx",
+                    params={"timeframe": "1Day", "period": 14, "limit": 1, "feed": feed},
+                ),
+                return_exceptions=True,
+            )
+
+            if not isinstance(rsi_resp, Exception) and rsi_resp.status_code == 200:
+                rsi_data = rsi_resp.json()
+                rsi_values = rsi_data.get("values", []) if isinstance(rsi_data, dict) else []
+                if rsi_values:
+                    result["rsi_14"] = float(rsi_values[0].get("value", 50.0))
+
+            if not isinstance(macd_resp, Exception) and macd_resp.status_code == 200:
+                macd_data = macd_resp.json()
+                macd_values = macd_data.get("values", []) if isinstance(macd_data, dict) else []
+                if macd_values:
+                    v = macd_values[0]
+                    macd_line = float(v.get("macd", 0.0))
+                    signal_line = float(v.get("signal", 0.0))
+                    result["macd_histogram"] = macd_line - signal_line
+
+            if not isinstance(adx_resp, Exception) and adx_resp.status_code == 200:
+                adx_data = adx_resp.json()
+                adx_values = adx_data.get("values", []) if isinstance(adx_data, dict) else []
+                if adx_values:
+                    result["adx_14"] = float(adx_values[0].get("value", 0.0))
+
+        except Exception as e:
+            logger.debug("Alpaca indicator fetch failed for %s: %s", symbol, e)
+
+        return result
+
     # ---- Positions ----
 
     async def get_positions(self) -> list[dict]:

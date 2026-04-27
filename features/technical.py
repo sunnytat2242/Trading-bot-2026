@@ -24,6 +24,43 @@ import numpy as np
 from core.models import Bar
 
 
+def compute_confirming_indicators(bars: list[Bar]) -> dict[str, float]:
+    """Compute only the four indicators used by the signal gate confirming-indicators check.
+
+    Requires 35 bars (MACD worst case).  Returns {} only when bars are truly
+    insufficient — far below the 200-bar gate on the full ML feature pipeline.
+
+    Keys returned: rsi_14, macd_histogram, adx_14, volume_surge.
+    """
+    if len(bars) < 35:
+        return {}
+
+    closes = np.array([b.close for b in bars], dtype=float)
+    highs = np.array([b.high for b in bars], dtype=float)
+    lows = np.array([b.low for b in bars], dtype=float)
+    volumes = np.array([b.volume for b in bars], dtype=float)
+
+    valid = ~(np.isnan(closes) | np.isnan(highs) | np.isnan(lows) | np.isnan(volumes))
+    if not valid.all():
+        closes = closes[valid]
+        highs = highs[valid]
+        lows = lows[valid]
+        volumes = volumes[valid]
+        if len(closes) < 35:
+            return {}
+
+    features: dict[str, float] = {}
+    features["rsi_14"] = _rsi(closes, 14)
+    _, _, histogram = _macd(closes, 12, 26, 9)
+    features["macd_histogram"] = histogram
+    features["adx_14"] = _adx(highs, lows, closes, 14)
+
+    vol_20_avg = float(np.mean(volumes[-20:])) if len(volumes) >= 20 else 0.0
+    features["volume_surge"] = float(volumes[-1] / vol_20_avg) if vol_20_avg > 0 else 1.0
+
+    return features
+
+
 def compute_technical_features(bars: list[Bar]) -> dict[str, float]:
     """
     Compute all technical features from a list of bars.
