@@ -3620,3 +3620,332 @@ def test_stop_lockout_not_reloaded_on_new_day(tmp_path: Path):
 
     reloaded = runtime._load_stop_lockout_for_day(date(2026, 4, 26))
     assert reloaded == set()
+
+
+# ---------------------------------------------------------------------------
+# _hydrate_entered_trade_count_if_needed tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_entered_trade_count_hydrated_from_db_on_day_start(
+    tmp_path: Path,
+    monkeypatch,
+):
+    """On the first cycle after startup, _entered_trade_count is loaded from DB
+    so a restart on the same day does not reset the daily budget.
+    """
+    cfg = IndexReactionConfig(
+        symbols=("SPY",),
+        snapshot_directory=str(tmp_path),
+        gamma_provider="none",
+        dry_run=True,
+        max_trades_per_day=2,
+    )
+    runtime = IndexReactionRuntime(
+        config=cfg,
+        broker=AsyncMock(),
+        uw_client=AsyncMock(),
+    )
+    get_count = AsyncMock(return_value=2)
+    monkeypatch.setattr(
+        runtime_module.zero_dte_persistence,
+        "get_todays_trade_count",
+        get_count,
+    )
+
+    await runtime._hydrate_entered_trade_count_if_needed(date(2026, 4, 27))
+
+    assert runtime._entered_trade_count == 2
+    assert runtime._count_hydrated_for_day is True
+    get_count.assert_awaited_once_with(
+        trading_day=date(2026, 4, 27),
+        symbols=["SPY"],
+    )
+
+
+@pytest.mark.asyncio
+async def test_count_hydration_skipped_on_subsequent_calls(tmp_path: Path, monkeypatch):
+    """Hydration only queries DB once per trading day; further calls are no-ops."""
+    cfg = IndexReactionConfig(
+        symbols=("SPY",),
+        snapshot_directory=str(tmp_path),
+        gamma_provider="none",
+        dry_run=True,
+    )
+    runtime = IndexReactionRuntime(
+        config=cfg,
+        broker=AsyncMock(),
+        uw_client=AsyncMock(),
+    )
+    runtime._count_hydrated_for_day = True
+    runtime._entered_trade_count = 1
+
+    get_count = AsyncMock(return_value=99)
+    monkeypatch.setattr(
+        runtime_module.zero_dte_persistence,
+        "get_todays_trade_count",
+        get_count,
+    )
+
+    await runtime._hydrate_entered_trade_count_if_needed(date(2026, 4, 27))
+
+    get_count.assert_not_awaited()
+    assert runtime._entered_trade_count == 1
+
+
+@pytest.mark.asyncio
+async def test_max_trades_per_day_enforced_after_count_hydration(
+    tmp_path: Path,
+    monkeypatch,
+):
+    """After DB hydration returns count == max_trades_per_day, a new corridor
+    entry is blocked — simulating a restart after two same-day entries.
+
+    The public entry point (execute_decision / run_cycle) calls hydration;
+    we verify that by calling _hydrate_entered_trade_count_if_needed directly,
+    then confirming _execute_iron_corridor_candidate honours the updated count.
+    """
+    cfg = IndexReactionConfig(
+        symbols=("SPY",),
+        snapshot_directory=str(tmp_path),
+        gamma_provider="none",
+        dry_run=True,
+        max_trades_per_day=2,
+        intraday_snapshot_times=(),
+    )
+    runtime = IndexReactionRuntime(
+        config=cfg,
+        broker=AsyncMock(),
+        uw_client=AsyncMock(),
+        gamma_provider=_StaticGammaProvider(None),
+        candidate_selector=AsyncMock(),
+        shared_flow_hydrator=AsyncMock(return_value=0),
+    )
+    monkeypatch.setattr(
+        runtime_module.zero_dte_persistence,
+        "get_todays_trade_count",
+        AsyncMock(return_value=2),
+    )
+    save_candidate = AsyncMock()
+    monkeypatch.setattr(runtime_module.zero_dte_persistence, "save_candidate", save_candidate)
+    monkeypatch.setattr(runtime_module.zero_dte_persistence, "save_risk_decision", AsyncMock())
+    runtime._broker.get_positions = AsyncMock(return_value=[])
+
+    # Simulate what run_cycle / execute_decision does: hydrate first
+    assert runtime._entered_trade_count == 0
+    await runtime._hydrate_entered_trade_count_if_needed(date(2026, 4, 27))
+    assert runtime._entered_trade_count == 2
+
+    handled = await runtime._execute_iron_corridor_candidate(
+        source_symbol="SPY",
+        candidate=_make_corridor_candidate(),
+        plan=_make_corridor_plan(),
+        gamma=None,
+        price=705.8,
+        now_utc=datetime(2026, 4, 27, 14, 0, tzinfo=UTC),
+        dry_run=True,
+    )
+
+    # Entry is blocked because count == max_trades_per_day
+    assert handled is True
+    save_candidate.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_daily_reset_clears_count_hydration_flag(tmp_path: Path):
+    """When the trading day rolls over, _count_hydrated_for_day is reset so
+    the new day gets a fresh DB query.
+    """
+    cfg = IndexReactionConfig(
+        symbols=("SPY",),
+        snapshot_directory=str(tmp_path),
+        gamma_provider="none",
+    )
+    runtime = IndexReactionRuntime(config=cfg, broker=AsyncMock(), uw_client=AsyncMock())
+    runtime._state_trading_day = date(2026, 4, 26)
+    runtime._count_hydrated_for_day = True
+    runtime._entered_trade_count = 2
+
+    runtime._reset_daily_state_if_needed(datetime(2026, 4, 27, 13, 30, tzinfo=UTC))
+
+    assert runtime._count_hydrated_for_day is False
+    assert runtime._entered_trade_count == 0
+
+
+# ---------------------------------------------------------------------------
+# corridor_min_entry_net_credit gate tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_corridor_min_entry_net_credit_blocks_thin_premium(
+    tmp_path: Path,
+    monkeypatch,
+):
+    """A candidate with net_credit below corridor_min_entry_net_credit is blocked
+    before any DB persistence or broker call, reproducing the T2/T3 scenario where
+    compressed premium degraded the risk-reward ratio.
+    """
+    cfg = IndexReactionConfig(
+        symbols=("SPY",),
+        snapshot_directory=str(tmp_path),
+        gamma_provider="none",
+        dry_run=True,
+        corridor_min_entry_net_credit=0.40,
+        intraday_snapshot_times=(),
+    )
+    runtime = IndexReactionRuntime(
+        config=cfg,
+        broker=AsyncMock(),
+        uw_client=AsyncMock(),
+        gamma_provider=_StaticGammaProvider(None),
+        candidate_selector=AsyncMock(),
+        shared_flow_hydrator=AsyncMock(return_value=0),
+    )
+    monkeypatch.setattr(
+        runtime_module.zero_dte_persistence,
+        "get_todays_trade_count",
+        AsyncMock(return_value=0),
+    )
+    save_candidate = AsyncMock()
+    monkeypatch.setattr(
+        runtime_module.zero_dte_persistence,
+        "save_candidate",
+        save_candidate,
+    )
+    runtime._broker.get_positions = AsyncMock(return_value=[])
+
+    thin_candidate = _make_corridor_candidate()
+    thin_candidate.entry_net_credit = 0.27  # below 0.40 floor
+
+    handled = await runtime._execute_iron_corridor_candidate(
+        source_symbol="SPY",
+        candidate=thin_candidate,
+        plan=_make_corridor_plan(),
+        gamma=None,
+        price=705.8,
+        now_utc=datetime(2026, 4, 27, 13, 43, tzinfo=UTC),
+        dry_run=True,
+    )
+
+    assert handled is True
+    assert runtime._entered_trade_count == 0
+    save_candidate.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_corridor_min_entry_net_credit_allows_adequate_premium(
+    tmp_path: Path,
+    monkeypatch,
+):
+    """A candidate with net_credit at or above corridor_min_entry_net_credit passes
+    the gate and proceeds to the normal entry flow.
+    """
+    cfg = IndexReactionConfig(
+        symbols=("SPY",),
+        snapshot_directory=str(tmp_path),
+        gamma_provider="none",
+        dry_run=True,
+        corridor_min_entry_net_credit=0.40,
+        intraday_snapshot_times=(),
+    )
+    runtime = IndexReactionRuntime(
+        config=cfg,
+        broker=AsyncMock(),
+        uw_client=AsyncMock(),
+        gamma_provider=_StaticGammaProvider(None),
+        candidate_selector=AsyncMock(),
+        shared_flow_hydrator=AsyncMock(return_value=0),
+    )
+    monkeypatch.setattr(
+        runtime_module.zero_dte_persistence,
+        "get_todays_trade_count",
+        AsyncMock(return_value=0),
+    )
+    save_candidate = AsyncMock()
+    monkeypatch.setattr(
+        runtime_module.zero_dte_persistence,
+        "save_candidate",
+        save_candidate,
+    )
+    monkeypatch.setattr(
+        runtime_module.zero_dte_persistence,
+        "save_risk_decision",
+        AsyncMock(),
+    )
+    runtime._broker.get_positions = AsyncMock(return_value=[])
+
+    adequate_candidate = _make_corridor_candidate()
+    adequate_candidate.entry_net_credit = 0.74  # above 0.40 floor
+
+    await runtime._execute_iron_corridor_candidate(
+        source_symbol="SPY",
+        candidate=adequate_candidate,
+        plan=_make_corridor_plan(),
+        gamma=None,
+        price=705.8,
+        now_utc=datetime(2026, 4, 27, 10, 15, tzinfo=UTC),
+        dry_run=True,
+    )
+
+    # Gate passed — save_candidate was called (trade entered the normal path)
+    save_candidate.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_corridor_min_entry_net_credit_zero_disables_gate(
+    tmp_path: Path,
+    monkeypatch,
+):
+    """corridor_min_entry_net_credit=0 disables the minimum-credit check entirely,
+    allowing thin-credit candidates through (legacy behavior).
+    """
+    cfg = IndexReactionConfig(
+        symbols=("SPY",),
+        snapshot_directory=str(tmp_path),
+        gamma_provider="none",
+        dry_run=True,
+        corridor_min_entry_net_credit=0.0,
+        intraday_snapshot_times=(),
+    )
+    runtime = IndexReactionRuntime(
+        config=cfg,
+        broker=AsyncMock(),
+        uw_client=AsyncMock(),
+        gamma_provider=_StaticGammaProvider(None),
+        candidate_selector=AsyncMock(),
+        shared_flow_hydrator=AsyncMock(return_value=0),
+    )
+    monkeypatch.setattr(
+        runtime_module.zero_dte_persistence,
+        "get_todays_trade_count",
+        AsyncMock(return_value=0),
+    )
+    save_candidate = AsyncMock()
+    monkeypatch.setattr(
+        runtime_module.zero_dte_persistence,
+        "save_candidate",
+        save_candidate,
+    )
+    monkeypatch.setattr(
+        runtime_module.zero_dte_persistence,
+        "save_risk_decision",
+        AsyncMock(),
+    )
+    runtime._broker.get_positions = AsyncMock(return_value=[])
+
+    thin_candidate = _make_corridor_candidate()
+    thin_candidate.entry_net_credit = 0.05  # very thin but gate is disabled
+
+    await runtime._execute_iron_corridor_candidate(
+        source_symbol="SPY",
+        candidate=thin_candidate,
+        plan=_make_corridor_plan(),
+        gamma=None,
+        price=705.8,
+        now_utc=datetime(2026, 4, 27, 10, 15, tzinfo=UTC),
+        dry_run=True,
+    )
+
+    save_candidate.assert_awaited_once()

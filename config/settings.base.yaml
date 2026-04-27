@@ -363,6 +363,13 @@ index_reaction:
   corridor_no_uw_min_side_credit_share: 0.35
   corridor_directional_max_opposing_side_credit_share: 0.55
   corridor_stop_out_locks_symbol_for_day: true
+  corridor_min_entry_net_credit: 0.40
+  corridor_profit_target_pct: 0.75
+  corridor_profit_runner_enabled: true
+  corridor_profit_runner_activation_pct: 0.50
+  corridor_profit_runner_trailing_floor_pct: 0.40
+  corridor_profit_runner_min_short_distance_pct: 0.0025
+  corridor_profit_runner_latest_hold_time: "14:15"
   range_premium_enabled: false
   range_premium_paper_only: true
   range_premium_allowed_symbols: ["SPY", "QQQ"]
@@ -501,6 +508,10 @@ freshness_gate:
   call_continuation_high_rv_bypass_min: 5.0   # chg-012: extreme-flow bypass handles below-level/near-level CALL continuations
   call_continuation_high_rv_bypass_intraday_min: 0.0  # chg-012: stock must not be down intraday at bypass entry
   call_continuation_high_rv_bypass_min_break_distance: -0.05 # chg-012: stock must not be >5% below 20-day high
+  call_continuation_rv_bypass_near_trigger_min: -0.005 # require near-trigger price unless real flow confirms
+  call_continuation_rv_bypass_max_bars_since_event: 10 # stale high-RV continuation needs flow or near-trigger confirmation
+  call_continuation_rv_bypass_require_flow_or_near_trigger: true # high RV alone is not institutional-flow proof
+  call_continuation_rv_bypass_block_chop_without_flow: true # block no-flow RV bypasses in chop unless near trigger
   rv_bypass_shadow_mode: true                  # chg-013: observe 10x/30x institutional-flow rescue before live admission
   rv_bypass_tier1_rv_threshold: 10.0           # tier 1 requires directional intraday confirmation
   rv_bypass_tier1_intraday_min: 0.001          # CALL >= +0.10%; PUT <= -0.10%

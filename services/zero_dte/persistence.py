@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -479,6 +479,26 @@ class ZeroDTEPersistence:
             "SELECT * FROM zero_dte_positions WHERE status = 'open' ORDER BY opened_at DESC"
         )
         return [dict(row) for row in rows]
+
+    async def get_todays_trade_count(
+        self,
+        *,
+        trading_day: date,
+        symbols: list[str],
+    ) -> int:
+        """Return how many positions were opened for the given symbols on trading_day (ET)."""
+        await self.ensure_schema()
+        result = await db.fetchval(
+            """
+            SELECT COUNT(*)
+            FROM zero_dte_positions
+            WHERE (opened_at AT TIME ZONE 'US/Eastern')::date = $1
+              AND symbol = ANY($2)
+            """,
+            trading_day,
+            symbols,
+        )
+        return int(result or 0)
 
 
 zero_dte_persistence = ZeroDTEPersistence()

@@ -675,6 +675,13 @@ class IndexReactionConfig(BaseModel):
         default=0.55, ge=0.50, le=1.0
     )
     corridor_stop_out_locks_symbol_for_day: bool = True
+    corridor_min_entry_net_credit: float = Field(default=0.0, ge=0.0)
+    corridor_profit_target_pct: float = Field(default=0.50, gt=0.0, le=1.0)
+    corridor_profit_runner_enabled: bool = False
+    corridor_profit_runner_activation_pct: float = Field(default=0.50, gt=0.0, le=1.0)
+    corridor_profit_runner_trailing_floor_pct: float = Field(default=0.40, gt=0.0, le=1.0)
+    corridor_profit_runner_min_short_distance_pct: float = Field(default=0.0025, ge=0.0, le=0.05)
+    corridor_profit_runner_latest_hold_time: str = "14:15"
     range_premium_enabled: bool = False
     range_premium_paper_only: bool = True
     range_premium_allowed_symbols: tuple[str, ...] = ("SPY", "QQQ")
@@ -1000,11 +1007,16 @@ class FreshnessGateConfig(BaseModel):
     call_continuation_intraday_follow_through_min: float = Field(default=0.002, gt=0.0, le=0.10)
     # High-RV bypass: extreme institutional flow overrides standard price/intraday thresholds.
     # Safety bound: stock must not be more than 5% below the 20-day high (excludes deep-pullback misclassifications).
+    # Production guard rails keep this from treating high relative volume as standalone flow.
     call_continuation_high_rv_bypass_min: float = Field(default=5.0, gt=0.0, le=50.0)
     call_continuation_high_rv_bypass_intraday_min: float = Field(default=0.0, ge=-0.10, le=0.10)
     call_continuation_high_rv_bypass_min_break_distance: float = Field(
         default=-0.05, ge=-1.0, le=0.0
     )
+    call_continuation_rv_bypass_near_trigger_min: float = Field(default=-0.005, ge=-1.0, le=0.0)
+    call_continuation_rv_bypass_max_bars_since_event: int = Field(default=10, ge=1, le=100)
+    call_continuation_rv_bypass_require_flow_or_near_trigger: bool = True
+    call_continuation_rv_bypass_block_chop_without_flow: bool = True
     rv_bypass_shadow_mode: bool = True
     rv_bypass_tier1_rv_threshold: float = Field(default=10.0, gt=0.0, le=100.0)
     rv_bypass_tier1_intraday_min: float = Field(default=0.001, ge=0.0, le=0.10)

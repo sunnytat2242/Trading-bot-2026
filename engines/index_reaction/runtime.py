@@ -360,6 +360,7 @@ class IndexReactionRuntime:
         )
         self._entered_symbols: set[str] = set()
         self._entered_trade_count = 0
+        self._count_hydrated_for_day: bool = False
         self._state_trading_day: date | None = None
         self._completed_premarket_snapshot_slots: set[str] = set()
         self._completed_intraday_snapshot_slots: set[str] = set()
@@ -939,6 +940,15 @@ class IndexReactionRuntime:
             logger.info(
                 "[index_reaction] Corridor blocked %s max_trades_per_day_reached",
                 source_symbol,
+            )
+            return True
+        min_credit = self.config.corridor_min_entry_net_credit
+        if min_credit > 0.0 and candidate.entry_net_credit < min_credit:
+            logger.info(
+                "[index_reaction] Corridor blocked %s thin_net_credit=%.4f min=%.4f",
+                source_symbol,
+                candidate.entry_net_credit,
+                min_credit,
             )
             return True
         broker_open_symbols = await self._open_position_underlyings()
@@ -2510,6 +2520,7 @@ class IndexReactionRuntime:
         self._state_trading_day = trading_day
         self._entered_symbols.clear()
         self._entered_trade_count = 0
+        self._count_hydrated_for_day = False
         self._completed_premarket_snapshot_slots.clear()
         self._completed_intraday_snapshot_slots.clear()
         self._last_intraday_alert_at.clear()
@@ -2521,6 +2532,39 @@ class IndexReactionRuntime:
         self._last_corridor_plan_by_symbol.clear()
         self._last_corridor_candidate_by_symbol.clear()
         self._directional_reentry_cooldown_until.clear()
+
+    async def _hydrate_entered_trade_count_if_needed(self, trading_day: date) -> None:
+        """Sync _entered_trade_count from DB once per trading day.
+
+        Called at the start of run_cycle and execute_decision so that a runtime
+        restart on the same day picks up the count of already-executed trades and
+        does not bypass max_trades_per_day.
+
+        Fails open on DB error: logs a warning and leaves the in-memory count
+        unchanged (matching the pre-fix behaviour). The flag is not set on
+        failure so the next cycle retries.
+        """
+        if self._count_hydrated_for_day:
+            return
+        try:
+            count = await zero_dte_persistence.get_todays_trade_count(
+                trading_day=trading_day,
+                symbols=list(self.symbols),
+            )
+            self._entered_trade_count = count
+            self._count_hydrated_for_day = True
+            logger.info(
+                "[index_reaction] Hydrated entered_trade_count=%d for %s from DB",
+                self._entered_trade_count,
+                trading_day,
+            )
+        except Exception as exc:
+            logger.warning(
+                "[index_reaction] Could not hydrate entered_trade_count from DB (%s) "
+                "— using in-memory value %d; will retry next cycle",
+                exc,
+                self._entered_trade_count,
+            )
 
     async def _refresh_gamma_snapshot_if_needed(self, now_utc: datetime) -> bool:
         if self.config.gamma_provider != "file":
@@ -3633,6 +3677,7 @@ class IndexReactionRuntime:
     ) -> bool:
         current_time = now or datetime.now(UTC)
         self._reset_daily_state_if_needed(current_time)
+        await self._hydrate_entered_trade_count_if_needed(market_clock.to_et(current_time).date())
         if self._entered_trade_count >= self.config.max_trades_per_day:
             return False
         if self._directional_reentry_cooldown_reason(
@@ -3783,6 +3828,7 @@ class IndexReactionRuntime:
     ) -> list[IndexEntryDecision]:
         now_utc = now or datetime.now(UTC)
         self._reset_daily_state_if_needed(now_utc)
+        await self._hydrate_entered_trade_count_if_needed(market_clock.to_et(now_utc).date())
         now_et = market_clock.to_et(now_utc)
         managed_symbols = await self._manage_open_corridor_positions(now_utc=now_utc)
         if managed_symbols:
