@@ -219,70 +219,56 @@ class AlpacaConnector:
         return all_results
 
     async def get_indicators(self, symbol: str) -> dict[str, float]:
-        """Fetch RSI-14, MACD histogram, and ADX-14 from Alpaca's indicator API.
+        """Fetch recent daily bars from Alpaca and compute RSI-14, MACD histogram, ADX-14 locally.
 
-        Used as a fallback when local bar history is insufficient for
-        compute_confirming_indicators() (<35 bars).  Returns {} on any failure
-        so the caller can gracefully degrade without blocking a trade.
-
-        Note: Alpaca uses standard EMA smoothing (α=2/15) rather than Wilder's
-        (α=1/14).  For RSI ≥/≤ 50 thresholds the difference is ~2–3 points —
-        only relevant when RSI sits exactly at 50, which is the least actionable
-        case anyway.
+        Used as a fallback when the DB bar cache has fewer than 35 bars for a ticker
+        (e.g. newly added watchlist members).  Fetches 60 bars (enough for full ADX warmup)
+        via the proven /v2/stocks/{symbol}/bars endpoint and runs compute_confirming_indicators
+        on the result.  Returns {} on any failure so the caller degrades gracefully.
         """
-        result: dict[str, float] = {}
         try:
+            from collections import namedtuple
+
+            from features.technical import compute_confirming_indicators
+
             client = await self.data_client()
             feed = settings.alpaca.stock_feed
-
-            rsi_resp, macd_resp, adx_resp = await asyncio.gather(
-                client.get(
-                    f"/v2/stocks/{symbol}/indicators/rsi",
-                    params={"timeframe": "1Day", "period": 14, "limit": 1, "feed": feed},
-                ),
-                client.get(
-                    f"/v2/stocks/{symbol}/indicators/macd",
-                    params={
-                        "timeframe": "1Day",
-                        "fast_period": 12,
-                        "slow_period": 26,
-                        "signal_period": 9,
-                        "limit": 1,
-                        "feed": feed,
-                    },
-                ),
-                client.get(
-                    f"/v2/stocks/{symbol}/indicators/adx",
-                    params={"timeframe": "1Day", "period": 14, "limit": 1, "feed": feed},
-                ),
-                return_exceptions=True,
+            resp = await client.get(
+                f"/v2/stocks/{symbol}/bars",
+                params={
+                    "timeframe": "1Day",
+                    "limit": 60,
+                    "adjustment": "all",
+                    "feed": feed,
+                },
             )
+            if resp.status_code != 200:
+                logger.debug("Alpaca bars fetch failed for %s: %s", symbol, resp.status_code)
+                return {}
 
-            if not isinstance(rsi_resp, Exception) and rsi_resp.status_code == 200:
-                rsi_data = rsi_resp.json()
-                rsi_values = rsi_data.get("values", []) if isinstance(rsi_data, dict) else []
-                if rsi_values:
-                    result["rsi_14"] = float(rsi_values[0].get("value", 50.0))
+            data = resp.json()
+            raw_bars = data.get("bars", []) if isinstance(data, dict) else []
+            if not raw_bars:
+                return {}
 
-            if not isinstance(macd_resp, Exception) and macd_resp.status_code == 200:
-                macd_data = macd_resp.json()
-                macd_values = macd_data.get("values", []) if isinstance(macd_data, dict) else []
-                if macd_values:
-                    v = macd_values[0]
-                    macd_line = float(v.get("macd", 0.0))
-                    signal_line = float(v.get("signal", 0.0))
-                    result["macd_histogram"] = macd_line - signal_line
-
-            if not isinstance(adx_resp, Exception) and adx_resp.status_code == 200:
-                adx_data = adx_resp.json()
-                adx_values = adx_data.get("values", []) if isinstance(adx_data, dict) else []
-                if adx_values:
-                    result["adx_14"] = float(adx_values[0].get("value", 0.0))
+            # compute_confirming_indicators only accesses .open/.high/.low/.close/.volume
+            _Bar = namedtuple("_Bar", ["open", "high", "low", "close", "volume", "vwap"])
+            bars = [
+                _Bar(
+                    open=float(b.get("o", 0.0)),
+                    high=float(b.get("h", 0.0)),
+                    low=float(b.get("l", 0.0)),
+                    close=float(b.get("c", 0.0)),
+                    volume=int(b.get("v", 0)),
+                    vwap=None,
+                )
+                for b in raw_bars
+            ]
+            return compute_confirming_indicators(bars)
 
         except Exception as e:
-            logger.debug("Alpaca indicator fetch failed for %s: %s", symbol, e)
-
-        return result
+            logger.debug("Alpaca indicator fallback failed for %s: %s", symbol, e)
+            return {}
 
     # ---- Positions ----
 

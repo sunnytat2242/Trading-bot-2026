@@ -5602,13 +5602,10 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
         # Compute confirming indicators independently of the full ML feature pipeline.
         # compute_confirming_indicators needs only 35 bars (vs 200 for the full pipeline).
         # For bars < 35, fall back to Alpaca's indicator API so data gaps never block trades.
-        if features:
-            # Full features available — extract the four confirming keys directly.
-            confirming_features: dict[str, float] = {
-                k: features[k]
-                for k in ("rsi_14", "macd_histogram", "adx_14", "volume_surge")
-                if k in features
-            }
+        _CONFIRMING_KEYS = ("rsi_14", "macd_histogram", "adx_14", "volume_surge")
+        if all(k in features for k in _CONFIRMING_KEYS):
+            # All four confirming keys present in the full feature dict — use them directly.
+            confirming_features: dict[str, float] = {k: features[k] for k in _CONFIRMING_KEYS}
         elif len(bar_list) >= 35:
             try:
                 confirming_features = compute_confirming_indicators(bar_list)
@@ -7692,10 +7689,12 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                 ai_rejected_items = scan_summary["ai_rejected"]
                 assert isinstance(ai_rejected_items, list)
                 _AI_UNAVAILABLE_KEYS = frozenset(
-                    {"ai_timeout", "api_billing", "api_error", "budget_exceeded"}
+                    {"ai_timeout", "parse_error", "api_billing", "api_error", "budget_exceeded"}
                 )
+                _AI_TIMEOUT_KEYS = frozenset({"ai_timeout", "parse_error"})
                 if verdict.key_risk in _AI_UNAVAILABLE_KEYS:
-                    scan_summary["ai_timeouts"] = int(scan_summary["ai_timeouts"]) + 1
+                    if verdict.key_risk in _AI_TIMEOUT_KEYS:
+                        scan_summary["ai_timeouts"] = int(scan_summary["ai_timeouts"]) + 1
                     scan_summary["ai_unavailable_count"] = (
                         int(scan_summary.get("ai_unavailable_count", 0) or 0) + 1
                     )
