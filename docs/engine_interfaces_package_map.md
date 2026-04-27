@@ -261,6 +261,6 @@ Future implementation is aligned only if:
 ## Related Docs
 
 - [engine_separation_architecture.md](/Users/sirichaparala/Desktop/Trading-bot-2026/docs/engine_separation_architecture.md)
-- [engine_separation_migration_plan.md](/Users/sirichaparala/Desktop/Trading-bot-2026/docs/engine_separation_migration_plan.md)
+- [engine_separation_migration_plan.md](/Users/sirichaparala/Desktop/Trading-bot-2026/docs/archive/old-rollout-plans/engine_separation_migration_plan.md)
 - [stock_parity_contract.md](/Users/sirichaparala/Desktop/Trading-bot-2026/docs/stock_parity_contract.md)
 - [options_engine_target_spec.md](/Users/sirichaparala/Desktop/Trading-bot-2026/docs/options_engine_target_spec.md)

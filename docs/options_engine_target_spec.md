@@ -179,7 +179,7 @@ That means:
 
 Current docs remain valid as the bridge-phase plan:
 
-- [options_modes_rollout_plan.md](/Users/sirichaparala/Desktop/Trading-bot-2026/docs/options_modes_rollout_plan.md)
+- [options_modes_rollout_plan.md](/Users/sirichaparala/Desktop/Trading-bot-2026/docs/archive/old-rollout-plans/options_modes_rollout_plan.md)
 - [options_modes_strategy_spec.md](/Users/sirichaparala/Desktop/Trading-bot-2026/docs/options_modes_strategy_spec.md)
 
 This target spec adds the next architectural step:
@@ -208,6 +208,6 @@ The options engine is ready only when:
 ## Related Docs
 
 - [engine_separation_architecture.md](/Users/sirichaparala/Desktop/Trading-bot-2026/docs/engine_separation_architecture.md)
-- [engine_separation_migration_plan.md](/Users/sirichaparala/Desktop/Trading-bot-2026/docs/engine_separation_migration_plan.md)
+- [engine_separation_migration_plan.md](/Users/sirichaparala/Desktop/Trading-bot-2026/docs/archive/old-rollout-plans/engine_separation_migration_plan.md)
 - [stock_parity_contract.md](/Users/sirichaparala/Desktop/Trading-bot-2026/docs/stock_parity_contract.md)
 - [options_modes_strategy_spec.md](/Users/sirichaparala/Desktop/Trading-bot-2026/docs/options_modes_strategy_spec.md)

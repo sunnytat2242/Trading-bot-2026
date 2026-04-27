@@ -239,8 +239,8 @@ This architecture was shaped by:
 
 ## Related Docs
 
-- [options_modes_rollout_plan.md](/Users/sirichaparala/Desktop/Trading-bot-2026/docs/options_modes_rollout_plan.md)
+- [options_modes_rollout_plan.md](/Users/sirichaparala/Desktop/Trading-bot-2026/docs/archive/old-rollout-plans/options_modes_rollout_plan.md)
 - [options_modes_strategy_spec.md](/Users/sirichaparala/Desktop/Trading-bot-2026/docs/options_modes_strategy_spec.md)
 - [stock_parity_contract.md](/Users/sirichaparala/Desktop/Trading-bot-2026/docs/stock_parity_contract.md)
-- [engine_separation_migration_plan.md](/Users/sirichaparala/Desktop/Trading-bot-2026/docs/engine_separation_migration_plan.md)
+- [engine_separation_migration_plan.md](/Users/sirichaparala/Desktop/Trading-bot-2026/docs/archive/old-rollout-plans/engine_separation_migration_plan.md)
 - [options_engine_target_spec.md](/Users/sirichaparala/Desktop/Trading-bot-2026/docs/options_engine_target_spec.md)

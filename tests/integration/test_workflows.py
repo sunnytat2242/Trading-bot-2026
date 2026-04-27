@@ -253,9 +253,9 @@ class TestStopTriggers:
         result = self.sm.check_stops(TRADE_ID, UNDERLYING_PRICE, decayed_premium)
         assert result == StopType.PREMIUM_DECAY
 
-    def test_premium_decay_stop_no_trigger_at_30pct_loss(self):
-        # 30% decay is below the 40% threshold — should not trigger
-        decayed_premium = OPTION_PREMIUM * 0.70
+    def test_premium_decay_stop_no_trigger_at_10pct_loss(self):
+        # 10% decay is below the 20% threshold — should not trigger
+        decayed_premium = OPTION_PREMIUM * 0.90
         result = self.sm.check_stops(TRADE_ID, UNDERLYING_PRICE, decayed_premium)
         assert result is None
 

@@ -17,6 +17,7 @@ class TestBasicSizing:
             stop_price=3.00,
             spread_cost=0.10,
             regime_multiplier=1.0,
+            max_risk_pct=0.10,
         )
         # risk_budget = 100k * 0.10 * 0.50 (entry_1) = $5000
         # effective_stop = |5-3| + 0.10 = $2.10
@@ -296,6 +297,7 @@ class TestPyramiding:
             spread_cost=0.10,
             regime_multiplier=1.0,
             leg="options_entry",
+            max_risk_pct=0.10,
         )
         # 100% of full budget: 100k * 0.10 = $10,000
         assert result.risk_budget == pytest.approx(10_000.0)
@@ -309,6 +311,7 @@ class TestPyramiding:
             spread_cost=0.10,
             regime_multiplier=1.0,
             leg="stock_entry",
+            max_risk_pct=0.10,
         )
         assert result.risk_budget == pytest.approx(10_000.0)
 
@@ -344,6 +347,7 @@ class TestPyramiding:
             spread_cost=0.10,
             regime_multiplier=1.0,
             leg="entry_1",
+            max_risk_pct=0.10,
         )
         # 50% of full budget
         assert result.risk_budget == pytest.approx(5000.0)
@@ -356,6 +360,7 @@ class TestPyramiding:
             spread_cost=0.10,
             regime_multiplier=1.0,
             leg="pyramid_2",
+            max_risk_pct=0.10,
         )
         assert result.risk_budget == pytest.approx(3000.0)
 
@@ -367,6 +372,7 @@ class TestPyramiding:
             spread_cost=0.10,
             regime_multiplier=1.0,
             leg="pyramid_3",
+            max_risk_pct=0.10,
         )
         assert result.risk_budget == pytest.approx(2000.0)
 

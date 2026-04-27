@@ -18,6 +18,12 @@ from config.settings import settings  # noqa: E402
 from core.clock import market_clock  # noqa: E402
 from learning.ai_reviewer import ai_learning_reviewer  # noqa: E402
 from learning.analyzer import analyze_rejections, load_rejected_rows  # noqa: E402
+from learning.auto_promotion import (  # noqa: E402
+    apply_paper_promotion_if_allowed,
+    build_promotion_review,
+    render_promotion_review,
+    save_promotion_review,
+)
 from learning.recommender import build_recommendations  # noqa: E402
 from monitoring.telegram_alerts import telegram_alerter  # noqa: E402
 
@@ -77,6 +83,7 @@ def build_report(
     recommendations: list[dict[str, Any]],
     source_path: Path,
     ai_review: dict[str, Any] | None = None,
+    promotion_review: dict[str, Any] | None = None,
     phase: str = "manual",
 ) -> str:
     lines = [
@@ -128,6 +135,8 @@ def build_report(
             if item.get("exact_condition"):
                 lines.append(f"  Condition: {item.get('exact_condition')}")
         lines.append("Human review required before any change.")
+    if promotion_review:
+        lines.append(render_promotion_review(promotion_review))
     return "\n".join(lines)
 
 
@@ -168,6 +177,7 @@ def save_recommendations(
     recommendations: list[dict[str, Any]],
     source_path: Path,
     ai_review: dict[str, Any] | None = None,
+    promotion_review: dict[str, Any] | None = None,
     phase: str = "manual",
     run_date_et: str,
 ) -> dict[str, Any]:
@@ -182,6 +192,7 @@ def save_recommendations(
         "phase": phase,
         "recommendations": recommendations,
         "ai_review": ai_review,
+        "promotion_review": promotion_review,
         "human_review_required": True,
     }
 
@@ -276,6 +287,7 @@ def save_review_artifacts(
     recommendations: list[dict[str, Any]],
     source_path: Path,
     ai_review: dict[str, Any] | None = None,
+    promotion_review: dict[str, Any] | None = None,
     phase: str = "manual",
     run_date_et: str,
     review_dir: Path = REVIEW_DIR,
@@ -298,6 +310,7 @@ def save_review_artifacts(
         recommendations=recommendations,
         source_path=source_path,
         ai_review=ai_review,
+        promotion_review=promotion_review,
         phase=phase,
         run_date_et=run_date_et,
     )
@@ -408,11 +421,22 @@ async def run(
             )
         except Exception as exc:
             logger.warning("Failed to run AI learning review: %s", exc)
+    promotion_review = None
+    if settings.auto_learning.enabled and settings.auto_learning.promotion_evaluator_enabled:
+        try:
+            promotion_review = build_promotion_review(ai_review=ai_review)
+            save_promotion_review(promotion_review)
+            applied_path = apply_paper_promotion_if_allowed(promotion_review)
+            if applied_path is not None:
+                promotion_review["auto_applied_config_path"] = str(applied_path)
+        except Exception as exc:
+            logger.warning("Failed to run auto-promotion evaluator: %s", exc)
     report = build_report(
         analysis=analysis,
         recommendations=recommendations,
         source_path=input_path,
         ai_review=ai_review,
+        promotion_review=promotion_review,
         phase=phase,
     )
     saved_paths: dict[str, Path] | None = None
@@ -422,6 +446,7 @@ async def run(
             recommendations=recommendations,
             source_path=input_path,
             ai_review=ai_review,
+            promotion_review=promotion_review,
             phase=phase,
             run_date_et=run_date_et,
         )

@@ -362,6 +362,7 @@ class IndexReactionRuntime:
         self._last_strike_warning_at: dict[str, datetime] = {}
         self._directional_reentry_cooldown_until: dict[str, datetime] = {}
         self._corridor_stop_handoff_by_symbol: dict[str, dict[str, Any]] = {}
+        self._corridor_stopped_out_symbols: set[str] = set()
 
     async def close(self) -> None:
         gamma_close = getattr(self._gamma_provider, "close", None)
@@ -525,6 +526,156 @@ class IndexReactionRuntime:
         if raw_price is None or float(raw_price or 0.0) <= 0.0:
             return None
         return round(float(raw_price), 2)
+
+    def _corridor_side_credit_profile(self, candidate: StrategyCandidate) -> dict[str, Any]:
+        legs_by_id = {str(leg.leg_id or ""): leg for leg in candidate.legs}
+
+        def spread_credit(short_id: str, long_id: str) -> float | None:
+            short_price = self._corridor_limit_price(legs_by_id[short_id])
+            long_price = self._corridor_limit_price(legs_by_id[long_id])
+            if short_price is None or long_price is None:
+                return None
+            return round(max(short_price - long_price, 0.0), 4)
+
+        required = {"short_put", "long_put", "short_call", "long_call"}
+        if not required.issubset(legs_by_id):
+            return {"valid": False, "reason": "missing_corridor_legs"}
+        put_credit = spread_credit("short_put", "long_put")
+        call_credit = spread_credit("short_call", "long_call")
+        if put_credit is None or call_credit is None:
+            return {"valid": False, "reason": "missing_corridor_limit_prices"}
+        total_credit = round(put_credit + call_credit, 4)
+        if total_credit <= 0.0:
+            return {
+                "valid": False,
+                "reason": "non_positive_corridor_side_credit",
+                "put_credit": put_credit,
+                "call_credit": call_credit,
+                "total_credit": total_credit,
+            }
+        return {
+            "valid": True,
+            "put_credit": put_credit,
+            "call_credit": call_credit,
+            "total_credit": total_credit,
+            "put_share": round(put_credit / total_credit, 4),
+            "call_share": round(call_credit / total_credit, 4),
+        }
+
+    def _load_morning_market_bias(self, now_utc: datetime) -> dict[str, Any]:
+        path = Path(str(self.config.corridor_morning_bias_path or "")).expanduser()
+        if not path.is_absolute():
+            path = Path.cwd() / path
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return {"direction": "neutral", "confidence": "missing", "source": "missing"}
+        except Exception as exc:
+            return {
+                "direction": "neutral",
+                "confidence": "invalid",
+                "source": "invalid",
+                "error": str(exc),
+            }
+        trading_day = market_clock.to_et(now_utc).date().isoformat()
+        if str(payload.get("date") or "") != trading_day:
+            return {
+                "direction": "neutral",
+                "confidence": "stale",
+                "source": "stale",
+                "artifact_date": payload.get("date"),
+            }
+        direction = str(payload.get("direction") or "neutral").strip().lower()
+        if direction not in {"bullish", "bearish", "neutral"}:
+            direction = "neutral"
+        return {
+            "direction": direction,
+            "confidence": str(payload.get("confidence") or "low").strip().lower(),
+            "score": float(payload.get("score", 0.0) or 0.0),
+            "uw_actionable": bool(payload.get("uw_actionable", False)),
+            "source": "artifact",
+            "generated_at": payload.get("generated_at"),
+        }
+
+    def _live_trend_bias(
+        self,
+        *,
+        bars: list[Any] | None,
+        session_regime: RangeTrendRegimeSnapshot | None,
+    ) -> str:
+        if not bool(self.config.corridor_live_trend_guard_enabled):
+            return "neutral"
+        if not bars or len(bars) < 3:
+            return "neutral"
+        try:
+            first_close = float(bars[0].close)
+            last_close = float(bars[-1].close)
+        except Exception:
+            return "neutral"
+        if first_close <= 0.0:
+            return "neutral"
+        move_pct = (last_close - first_close) / first_close
+        regime = str(getattr(session_regime, "regime", "") or "").lower()
+        threshold = 0.001 if regime == "trend" else 0.002
+        if move_pct >= threshold:
+            return "bullish"
+        if move_pct <= -threshold:
+            return "bearish"
+        return "neutral"
+
+    def _corridor_bias_guard_reason(
+        self,
+        *,
+        source_symbol: str,
+        candidate: StrategyCandidate,
+        positioning: SessionPositioningSnapshot | None,
+        bars: list[Any] | None,
+        session_regime: RangeTrendRegimeSnapshot | None,
+        now_utc: datetime,
+    ) -> tuple[str | None, dict[str, Any]]:
+        profile = self._corridor_side_credit_profile(candidate)
+        morning_bias = self._load_morning_market_bias(now_utc)
+        live_bias = self._live_trend_bias(bars=bars, session_regime=session_regime)
+        actionable_flow_count = (
+            int(positioning.actionable_flow_count or 0) if positioning is not None else 0
+        )
+        uw_actionable = bool(morning_bias.get("uw_actionable")) or actionable_flow_count > 0
+        metadata = {
+            "engine": "index_reaction",
+            "source_symbol": source_symbol,
+            "execution_symbol": candidate.symbol,
+            "side_credit_profile": profile,
+            "morning_bias": morning_bias,
+            "live_trend_bias": live_bias,
+            "actionable_flow_count": actionable_flow_count,
+            "uw_actionable": uw_actionable,
+        }
+        if not bool(self.config.corridor_bias_guard_enabled):
+            return None, metadata
+        if not bool(profile.get("valid")):
+            return str(profile.get("reason") or "invalid_corridor_side_credit"), metadata
+
+        call_share = float(profile["call_share"])
+        put_share = float(profile["put_share"])
+        max_opposing = float(self.config.corridor_directional_max_opposing_side_credit_share)
+        active_biases = {
+            bias
+            for bias in {str(morning_bias.get("direction") or "neutral"), live_bias}
+            if bias in {"bullish", "bearish"}
+        }
+        if "bullish" in active_biases and call_share > max_opposing:
+            return "call_heavy_corridor_against_bullish_bias", metadata
+        if "bearish" in active_biases and put_share > max_opposing:
+            return "put_heavy_corridor_against_bearish_bias", metadata
+
+        min_share = (
+            float(self.config.corridor_neutral_min_side_credit_share)
+            if uw_actionable
+            else float(self.config.corridor_no_uw_min_side_credit_share)
+        )
+        if not active_biases and min(put_share, call_share) < min_share:
+            return "unbalanced_neutral_corridor_side_credit", metadata
+        return None, metadata
 
     async def _persist_corridor_candidate(
         self,
@@ -753,6 +904,9 @@ class IndexReactionRuntime:
         price: float,
         now_utc: datetime,
         dry_run: bool | None = None,
+        positioning: SessionPositioningSnapshot | None = None,
+        bars: list[Any] | None = None,
+        session_regime: RangeTrendRegimeSnapshot | None = None,
     ) -> bool:
         is_dry_run = self.config.dry_run if dry_run is None else dry_run
         owner_symbols = self._corridor_owner_symbols(
@@ -763,6 +917,15 @@ class IndexReactionRuntime:
             logger.info(
                 "[index_reaction] Corridor blocked %s max_trades_per_day_reached",
                 source_symbol,
+            )
+            return True
+        if bool(self.config.corridor_stop_out_locks_symbol_for_day) and any(
+            symbol in self._corridor_stopped_out_symbols for symbol in owner_symbols
+        ):
+            logger.info(
+                "[index_reaction] Corridor blocked %s post_stop_out_lockout owners=%s",
+                source_symbol,
+                sorted(owner_symbols),
             )
             return True
         if any(symbol in self._entered_symbols for symbol in owner_symbols):
@@ -780,6 +943,34 @@ class IndexReactionRuntime:
             gamma=gamma,
             price=price,
         )
+
+        bias_block_reason, bias_metadata = self._corridor_bias_guard_reason(
+            source_symbol=source_symbol,
+            candidate=candidate,
+            positioning=positioning,
+            bars=bars,
+            session_regime=session_regime,
+            now_utc=now_utc,
+        )
+        logger.info(
+            "[index_reaction] Corridor bias guard %s exec=%s reason=%s profile=%s morning=%s live=%s",
+            source_symbol,
+            candidate.symbol,
+            bias_block_reason or "pass",
+            bias_metadata.get("side_credit_profile"),
+            bias_metadata.get("morning_bias"),
+            bias_metadata.get("live_trend_bias"),
+        )
+        if bias_block_reason is not None:
+            await self._persist_corridor_risk(
+                candidate=candidate,
+                approved=False,
+                position_size=0,
+                risk_budget_used_pct=0.0,
+                reason_codes=[bias_block_reason],
+                metadata=bias_metadata,
+            )
+            return True
 
         policy = resolve_options_policy(settings_obj=settings)
         now_et = market_clock.to_et(now_utc)
@@ -1195,6 +1386,32 @@ class IndexReactionRuntime:
                 now_utc=now_utc,
             )
 
+    def _register_corridor_stop_lockout(
+        self,
+        *,
+        position_row: dict[str, Any],
+        candidate_data: dict[str, Any] | None,
+        exit_decision: ExitDecision,
+    ) -> None:
+        if not bool(self.config.corridor_stop_out_locks_symbol_for_day):
+            return
+        if exit_decision.action != ExitAction.STOP_OUT:
+            return
+        symbol = str(position_row.get("symbol") or "").strip().upper()
+        execution_symbol = symbol
+        if isinstance(candidate_data, dict):
+            execution_symbol = str(candidate_data.get("symbol") or symbol).strip().upper()
+        owners = self._corridor_owner_symbols(
+            source_symbol=symbol,
+            execution_symbol=execution_symbol,
+        )
+        self._corridor_stopped_out_symbols.update(owners)
+        logger.info(
+            "[index_reaction] Corridor stop-out lockout registered trade=%s owners=%s",
+            str(position_row.get("trade_id") or "")[:8],
+            sorted(owners),
+        )
+
     async def _corridor_range_failure_exit_decision(
         self,
         *,
@@ -1482,6 +1699,11 @@ class IndexReactionRuntime:
                 exit_reason=exit_decision.action.value,
                 closed_at=now_utc,
             )
+            self._register_corridor_stop_lockout(
+                position_row=position_row,
+                candidate_data=candidate_data,
+                exit_decision=exit_decision,
+            )
             symbol = str(position_row.get("symbol") or "")
             outcome = "WIN" if realized_pnl >= 0 else "LOSS"
             asyncio.create_task(
@@ -1704,6 +1926,11 @@ class IndexReactionRuntime:
             position_row=position_row,
             candidate_data=candidate_data,
             now_utc=now_utc,
+            exit_decision=exit_decision,
+        )
+        self._register_corridor_stop_lockout(
+            position_row=position_row,
+            candidate_data=candidate_data,
             exit_decision=exit_decision,
         )
         logger.info(
@@ -2058,6 +2285,7 @@ class IndexReactionRuntime:
         self._last_no_trade_signature.clear()
         self._last_gamma_warning_signature.clear()
         self._last_gamma_refresh_attempt_at = None
+        self._corridor_stopped_out_symbols.clear()
         self._last_corridor_plan_by_symbol.clear()
         self._last_corridor_candidate_by_symbol.clear()
         self._directional_reentry_cooldown_until.clear()
@@ -3490,6 +3718,9 @@ class IndexReactionRuntime:
                                 price=float(snapshot.last),
                                 now_utc=now_utc,
                                 dry_run=effective_dry_run,
+                                positioning=positioning,
+                                bars=bars,
+                                session_regime=session_regime,
                             )
                         continue
                     await self._preview_iron_corridor_candidate(
@@ -3510,6 +3741,9 @@ class IndexReactionRuntime:
                             price=float(snapshot.last),
                             now_utc=now_utc,
                             dry_run=dry_run,
+                            positioning=positioning,
+                            bars=bars,
+                            session_regime=session_regime,
                         )
                         continue
                     if stop_handoff is None:

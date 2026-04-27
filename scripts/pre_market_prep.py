@@ -1395,6 +1395,42 @@ def _build_market_outlook(briefing: dict[str, object]) -> dict[str, object]:
     }
 
 
+def _persist_morning_market_bias(briefing: dict[str, object]) -> None:
+    """Persist the briefing's directional bias for intraday index execution guards."""
+    outlook = briefing.get("market_outlook", {})
+    if not isinstance(outlook, dict):
+        return
+    output_path = PROJECT_ROOT / settings.index_reaction.corridor_morning_bias_path
+    generated_at = datetime.now(UTC)
+    uw_score = 0.0
+    component_scores = outlook.get("component_scores", {})
+    if isinstance(component_scores, dict):
+        uw_score = float(component_scores.get("uw", 0.0) or 0.0)
+    macro = briefing.get("macro", {})
+    premarket_etf = macro.get("premarket_etf", {}) if isinstance(macro, dict) else {}
+    payload = {
+        "date": generated_at.astimezone(ET).date().isoformat(),
+        "generated_at": generated_at.isoformat(),
+        "direction": str(outlook.get("direction") or "neutral").lower(),
+        "confidence": str(outlook.get("confidence") or "low").lower(),
+        "score": float(outlook.get("score", 0.0) or 0.0),
+        "component_scores": component_scores if isinstance(component_scores, dict) else {},
+        "drivers": list(outlook.get("drivers", []))
+        if isinstance(outlook.get("drivers"), list)
+        else [],
+        "uw_actionable": abs(uw_score) > 0.0,
+        "uw_headline": str(outlook.get("uw_headline") or ""),
+        "stale_data_count": int(outlook.get("stale_data_count", 0) or 0),
+        "premarket_etf": premarket_etf if isinstance(premarket_etf, dict) else {},
+    }
+    try:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
+        logger.info("Persisted morning market bias to %s", output_path)
+    except Exception as exc:
+        logger.warning("Unable to persist morning market bias: %s", exc)
+
+
 # ══════════════════════════════════════════════════════════════════
 # Phase 8: Top 10 Trending Stocks
 # ══════════════════════════════════════════════════════════════════
@@ -2114,6 +2150,7 @@ async def run() -> dict:
 
         briefing["stale_data"] = _build_stale_data_report(briefing)
         briefing["market_outlook"] = _build_market_outlook(briefing)
+        _persist_morning_market_bias(briefing)
 
         return briefing
     finally:

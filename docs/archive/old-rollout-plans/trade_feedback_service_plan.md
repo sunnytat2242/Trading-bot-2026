@@ -202,4 +202,3 @@ The service is successful when:
 - it can explain winners, losers, skips, and cancellations
 - it produces concrete weekly recommendations
 - it does not disturb the live trading path
-

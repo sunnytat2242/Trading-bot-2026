@@ -78,6 +78,25 @@ def _reset_regime_settings_for_tests():
 
 
 @pytest.fixture(autouse=True)
+def _reset_trade_expression_settings_for_tests():
+    """Set trade_expression to shadow mode so the expression layer never hard-blocks signals.
+
+    Why: classify_setup_state returns INVALID when bars_since_event < 0. The mocked
+    _passes_freshness_gate returns an empty dict, so bars_since_event defaults to -1,
+    causing expression_type="reject". With shadow_mode=False (default) and
+    fail_closed_on_missing_inputs=True (default), this blocks the signal before
+    fetch_live_option_quote is ever called — breaking all off-hours scan tests.
+
+    Tests that explicitly test expression-layer blocking behavior set shadow_mode=False
+    themselves (see test_credit_spread_scan_cycle.py), which overrides this fixture.
+    """
+    orig_shadow_mode = settings.trade_expression.shadow_mode
+    settings.trade_expression.shadow_mode = True
+    yield
+    settings.trade_expression.shadow_mode = orig_shadow_mode
+
+
+@pytest.fixture(autouse=True)
 def _reset_ai_mode_settings_for_tests():
     """Reset approval-mode settings overridden by active local profiles."""
     orig_mech = settings.ai_verdict.paper_aggressive_mechanical_approval_enabled

@@ -200,6 +200,9 @@ class SignalRecord(NamedTuple):
     fresh_reason: str
     # CALL continuation: did the BEFORE code rescue it?
     cont_exception_before: bool  # True = would have rescued (all 3 thresholds met)
+    rv_bypass_shadow_admit: bool
+    rv_bypass_tier: str | None
+    break_distance_sanity_reject: bool
     # Selected contract
     contract_dte: int | None
     contract_delta: float | None
@@ -350,6 +353,15 @@ def run_replay(
                             fresh_pass=False,
                             fresh_reason=fresh_reason[:80],
                             cont_exception_before=cont_before,
+                            rv_bypass_shadow_admit=bool(fresh_meta.get("rv_bypass_shadow_admit")),
+                            rv_bypass_tier=(
+                                str(fresh_meta.get("rv_bypass_tier"))
+                                if fresh_meta.get("rv_bypass_tier")
+                                else None
+                            ),
+                            break_distance_sanity_reject=bool(
+                                fresh_meta.get("break_distance_sanity_reject")
+                            ),
                             contract_dte=None,
                             contract_delta=None,
                             contract_mid=None,
@@ -426,6 +438,15 @@ def run_replay(
                         fresh_pass=fresh_ok,
                         fresh_reason=fresh_reason[:80],
                         cont_exception_before=cont_before,
+                        rv_bypass_shadow_admit=bool(fresh_meta.get("rv_bypass_shadow_admit")),
+                        rv_bypass_tier=(
+                            str(fresh_meta.get("rv_bypass_tier"))
+                            if fresh_meta.get("rv_bypass_tier")
+                            else None
+                        ),
+                        break_distance_sanity_reject=bool(
+                            fresh_meta.get("break_distance_sanity_reject")
+                        ),
                         contract_dte=contract_dte,
                         contract_delta=contract_delta,
                         contract_mid=contract_mid,
@@ -488,6 +509,20 @@ def _cont_exception_analysis(records: list[SignalRecord]) -> dict:
     }
 
 
+def _rv_bypass_shadow_analysis(records: list[SignalRecord]) -> dict:
+    shadowed = [r for r in records if r.stage_pass and r.rv_bypass_shadow_admit]
+    tier_counts: dict[str, int] = defaultdict(int)
+    for record in shadowed:
+        tier_counts[str(record.rv_bypass_tier or "unknown")] += 1
+    return {
+        "shadowed": len(shadowed),
+        "tier_counts": dict(sorted(tier_counts.items())),
+        "break_distance_sanity_rejects": sum(
+            1 for r in records if r.stage_pass and r.break_distance_sanity_reject
+        ),
+    }
+
+
 def _dte_breakdown(records: list[SignalRecord]) -> list[tuple]:
     """BEFORE-admitted signals grouped by DTE bucket."""
     buckets: dict[str, list[float]] = defaultdict(list)
@@ -539,6 +574,7 @@ def write_report(records: list[SignalRecord], output_dir: Path) -> None:
     before = _agg(stage_ok, before=True)
     after = _agg(stage_ok, before=False)
     cont = _cont_exception_analysis(stage_ok)
+    rv_shadow = _rv_bypass_shadow_analysis(stage_ok)
     dte_bkdn = _dte_breakdown(stage_ok)
     only_before = _count_only_before(stage_ok)
     only_after = _count_only_after(stage_ok)
@@ -571,6 +607,11 @@ def write_report(records: list[SignalRecord], output_dir: Path) -> None:
         f"- Rescued trades with fwd return: {cont['rescued_fwd_n']}",
         f"- Rescued win rate: {_pct(cont['rescued_win_rate'])}",
         f"- Rescued avg fwd return: {_pct(cont['rescued_avg_fwd'])}",
+        "",
+        "### RV bypass shadow telemetry",
+        f"- Shadow admits: {rv_shadow['shadowed']:,}",
+        f"- Shadow admits by tier: {rv_shadow['tier_counts'] or 'none'}",
+        f"- Break-distance sanity re-routes: {rv_shadow['break_distance_sanity_rejects']:,}",
         "",
         "### Admitted signals (post freshness + DTE floor)",
         "",

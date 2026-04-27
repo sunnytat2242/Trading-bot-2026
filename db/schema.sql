@@ -266,7 +266,7 @@ CREATE TABLE IF NOT EXISTS trade_structure_legs (
     structure_id     BIGINT NOT NULL REFERENCES trade_structures(structure_id) ON DELETE CASCADE,
     leg_id           TEXT NOT NULL,
     action           TEXT NOT NULL,
-    right            TEXT NOT NULL,
+    "right"          TEXT NOT NULL,
     quantity_ratio   INTEGER NOT NULL DEFAULT 1,
     role             TEXT,
     target_delta     NUMERIC(12,6),

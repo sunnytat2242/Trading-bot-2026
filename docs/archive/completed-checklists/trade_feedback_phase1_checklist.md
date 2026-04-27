@@ -94,4 +94,3 @@ Phase 2 should focus on additive telemetry improvements:
 - structured exit reasons
 - more complete order attempt payloads
 - options-specific contract metadata snapshots
-

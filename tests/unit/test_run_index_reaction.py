@@ -22,6 +22,9 @@ async def test_run_index_reaction_disconnects_cleanly_when_runtime_init_fails():
     )
 
     with (
+        patch.object(mod.db, "init", AsyncMock()),
+        patch.object(mod, "_write_service_status", AsyncMock()),
+        patch.object(mod.index_monitoring_state, "ensure_schema", AsyncMock()),
         patch.object(mod, "_build_index_broker", return_value=None),
         patch.object(mod.execution_broker, "connect", AsyncMock(return_value=True)),
         patch.object(mod.execution_broker, "disconnect", AsyncMock()) as mock_disconnect,
@@ -58,6 +61,9 @@ async def test_run_index_reaction_disconnects_dedicated_broker_when_runtime_init
     )()
 
     with (
+        patch.object(mod.db, "init", AsyncMock()),
+        patch.object(mod, "_write_service_status", AsyncMock()),
+        patch.object(mod.index_monitoring_state, "ensure_schema", AsyncMock()),
         patch.object(mod, "_build_index_broker", return_value=dedicated_broker),
         patch.object(
             mod,

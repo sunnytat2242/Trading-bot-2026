@@ -318,7 +318,7 @@ async def _load_trade_structure_context_map(trade_ids: list[int]) -> dict[int, d
             ts.trade_id,
             tsl.leg_id,
             tsl.action,
-            tsl.right,
+            tsl."right",
             tsl.quantity_ratio,
             tsl.role,
             tsl.target_delta,

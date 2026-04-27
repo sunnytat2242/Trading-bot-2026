@@ -303,12 +303,12 @@ class TestFreshnessGatePut:
 
 
 class TestFreshnessGatePutIndexEtf:
-    def test_put_etf_uses_two_bar_window(self):
-        """SPY/QQQ use max_bars=2; breakdown at bar[-3] is outside the window."""
-        bars = _bars_with_put_breakdown(n=25, breakdown_idx=-3, ticker="SPY")
+    def test_put_etf_uses_three_bar_window(self):
+        """SPY/QQQ use max_bars=3; breakdown at bar[-4] is outside the window."""
+        bars = _bars_with_put_breakdown(n=25, breakdown_idx=-4, ticker="SPY")
         snap = {"last": 99.0, "volume": 200_000}
         passed, reason, meta = _passes_freshness_gate("SPY", OptionType.PUT, bars, snap)
-        # bar[-3] is 3 bars back — outside the 2-bar ETF window → should fail
+        # bar[-4] is 4 bars back — outside the 3-bar ETF window → should fail
         assert passed is False
 
     def test_put_etf_passes_when_breakdown_within_two_bars(self):
@@ -376,9 +376,9 @@ class TestFreshnessGateCall:
 
 
 class TestFreshnessGateCallIndexEtf:
-    def test_call_etf_uses_two_bar_window(self):
-        """SPY/QQQ use max_bars=2; breakout at bar[-3] is outside the window."""
-        bars = _bars_with_call_breakout(n=25, breakout_idx=-3, ticker="SPY")
+    def test_call_etf_uses_three_bar_window(self):
+        """SPY/QQQ use max_bars=3; breakout at bar[-4] is outside the window."""
+        bars = _bars_with_call_breakout(n=25, breakout_idx=-4, ticker="SPY")
         snap = {"last": 101.0, "volume": 200_000}
         passed, reason, _ = _passes_freshness_gate("SPY", OptionType.CALL, bars, snap)
         assert passed is False
@@ -439,10 +439,10 @@ class TestFreshnessGateEdgeCases:
     def test_stock_and_etf_same_bars_different_outcome(self):
         """Same bar set gives different result for stock vs index ETF due to window size.
 
-        Breakdown at bar[-3]: passes for stock (4-bar window) but fails for ETF (2-bar window).
+        Breakdown at bar[-4]: passes for stock (4-bar window) but fails for ETF (3-bar window).
         """
-        bars_xom = _bars_with_put_breakdown(n=25, breakdown_idx=-3, ticker="XOM")
-        bars_spy = _bars_with_put_breakdown(n=25, breakdown_idx=-3, ticker="SPY")
+        bars_xom = _bars_with_put_breakdown(n=25, breakdown_idx=-4, ticker="XOM")
+        bars_spy = _bars_with_put_breakdown(n=25, breakdown_idx=-4, ticker="SPY")
         snap = {"last": 99.0, "volume": 200_000}
 
         passed_stock, _, _ = _passes_freshness_gate("XOM", OptionType.PUT, bars_xom, snap)
