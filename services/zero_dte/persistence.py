@@ -358,6 +358,8 @@ class ZeroDTEPersistence:
         debit_to_close: float,
         pnl: float,
         phase: str,
+        short_put_distance_points: float | None = None,
+        short_call_distance_points: float | None = None,
     ) -> None:
         await self.ensure_schema()
         now = datetime.now(UTC)
@@ -365,26 +367,33 @@ class ZeroDTEPersistence:
             await conn.execute(
                 """
                 INSERT INTO zero_dte_marks (
-                    trade_id, mark_time, debit_to_close, pnl, session_phase, metadata
-                ) VALUES ($1, $2, $3, $4, $5, $6::jsonb)
+                    trade_id, mark_time, debit_to_close, pnl, session_phase,
+                    short_put_distance_points, short_call_distance_points, metadata
+                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb)
                 """,
                 trade_id,
                 now,
                 debit_to_close,
                 pnl,
                 phase,
+                short_put_distance_points,
+                short_call_distance_points,
                 "{}",
             )
             await conn.execute(
                 """
                 UPDATE zero_dte_positions
-                SET current_debit_to_close = $2, current_pnl = $3, updated_at = $4
+                SET current_debit_to_close = $2, current_pnl = $3, updated_at = $4,
+                    short_put_distance_points = COALESCE($5, short_put_distance_points),
+                    short_call_distance_points = COALESCE($6, short_call_distance_points)
                 WHERE trade_id = $1
                 """,
                 trade_id,
                 debit_to_close,
                 pnl,
                 now,
+                short_put_distance_points,
+                short_call_distance_points,
             )
 
     async def save_position_legs(

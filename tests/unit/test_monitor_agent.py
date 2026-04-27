@@ -75,6 +75,22 @@ async def test_build_summary_uses_authoritative_open_position_count():
         async def get_latest_service_heartbeat(self, service_name):
             return None
 
+        async def get_index_engine_summary(self):
+            return {
+                "closed_trades": 0,
+                "winners": 0,
+                "win_rate": 0.0,
+                "realized_pnl": 0.0,
+                "avg_pnl": 0.0,
+                "best_pnl": 0.0,
+                "worst_pnl": 0.0,
+                "open_count": 0,
+                "open_positions": [],
+                "risk_events": [],
+                "candidates_built": 1,
+                "candidates_approved": 1,
+            }
+
     agent = MonitorAgent()
     agent.queries = StubQueries()
 

@@ -515,6 +515,95 @@ class MonitoringQueries:
             logger.error(f"get_weekly_stats failed: {e}")
             return {"error": str(e)}
 
+    # ── Index engine (zero-DTE) ───────────────────────────────────
+
+    async def get_index_engine_summary(self) -> dict[str, Any]:
+        """Today's P&L, trade counts, and open positions from zero_dte_* tables."""
+        try:
+            closed_row = await db.fetchrow("""
+                SELECT
+                    COUNT(*)                                           AS total,
+                    COUNT(*) FILTER (WHERE realized_pnl > 0)          AS winners,
+                    ROUND(SUM(realized_pnl)::numeric, 2)              AS realized_pnl,
+                    ROUND(AVG(realized_pnl)::numeric, 2)              AS avg_pnl,
+                    ROUND(MAX(realized_pnl)::numeric, 2)              AS best_pnl,
+                    ROUND(MIN(realized_pnl)::numeric, 2)              AS worst_pnl
+                FROM zero_dte_positions
+                WHERE status = 'closed'
+                  AND closed_at >= CURRENT_DATE
+            """)
+
+            open_rows = await db.fetch("""
+                SELECT trade_id, symbol, strategy_type, entry_credit,
+                       current_pnl, opened_at,
+                       short_put_distance_points, short_call_distance_points
+                FROM zero_dte_positions
+                WHERE status = 'open'
+                ORDER BY opened_at
+            """)
+
+            risk_events_today = await db.fetch("""
+                SELECT severity, reason_code, COUNT(*) AS cnt
+                FROM zero_dte_risk_events
+                WHERE event_time >= CURRENT_DATE
+                GROUP BY severity, reason_code
+                ORDER BY cnt DESC
+            """)
+
+            candidates_today = (
+                await db.fetchval("""
+                SELECT COUNT(*)
+                FROM zero_dte_candidates
+                WHERE created_at >= CURRENT_DATE
+            """)
+                or 0
+            )
+
+            approved_today = (
+                await db.fetchval("""
+                SELECT COUNT(*)
+                FROM zero_dte_candidates
+                WHERE created_at >= CURRENT_DATE
+                  AND risk_approved = TRUE
+            """)
+                or 0
+            )
+
+            total = int(closed_row["total"] or 0) if closed_row else 0
+            winners = int(closed_row["winners"] or 0) if closed_row else 0
+            return {
+                "closed_trades": total,
+                "winners": winners,
+                "win_rate": round(winners / total, 3) if total else 0.0,
+                "realized_pnl": float(closed_row["realized_pnl"] or 0) if closed_row else 0.0,
+                "avg_pnl": float(closed_row["avg_pnl"] or 0) if closed_row else 0.0,
+                "best_pnl": float(closed_row["best_pnl"] or 0) if closed_row else 0.0,
+                "worst_pnl": float(closed_row["worst_pnl"] or 0) if closed_row else 0.0,
+                "open_count": len(open_rows),
+                "open_positions": [
+                    {
+                        "trade_id": r["trade_id"],
+                        "symbol": r["symbol"],
+                        "strategy": r["strategy_type"],
+                        "credit": float(r["entry_credit"] or 0),
+                        "current_pnl": float(r["current_pnl"] or 0),
+                        "put_dist": float(r["short_put_distance_points"] or 0),
+                        "call_dist": float(r["short_call_distance_points"] or 0),
+                        "opened_at": r["opened_at"],
+                    }
+                    for r in open_rows
+                ],
+                "risk_events": [
+                    {"severity": r["severity"], "code": r["reason_code"], "count": int(r["cnt"])}
+                    for r in risk_events_today
+                ],
+                "candidates_built": int(candidates_today),
+                "candidates_approved": int(approved_today),
+            }
+        except Exception as e:
+            logger.error("get_index_engine_summary failed: %s", e)
+            return {"error": str(e)}
+
 
 # ── Singleton ─────────────────────────────────────────────────
 monitoring_queries = MonitoringQueries()

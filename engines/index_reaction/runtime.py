@@ -111,6 +111,14 @@ def _parse_time_string(value: str) -> tuple[int, int]:
     return int(hour_str), int(minute_str)
 
 
+def _parse_time(value: str, *, fallback: time) -> time:
+    try:
+        hour, minute = _parse_time_string(value)
+        return time(hour, minute)
+    except Exception:
+        return fallback
+
+
 def _bar_interval_minutes(timeframe: str) -> int:
     normalized = str(timeframe or "").strip().lower()
     digits = "".join(ch for ch in normalized if ch.isdigit())
@@ -933,20 +941,13 @@ class IndexReactionRuntime:
                 source_symbol,
             )
             return True
-        if bool(self.config.corridor_stop_out_locks_symbol_for_day) and any(
-            symbol in self._corridor_stopped_out_symbols for symbol in owner_symbols
-        ):
+        broker_open_symbols = await self._open_position_underlyings()
+        open_owner_symbols = owner_symbols & broker_open_symbols
+        if open_owner_symbols:
             logger.info(
-                "[index_reaction] Corridor blocked %s post_stop_out_lockout owners=%s",
+                "[index_reaction] Corridor blocked %s open_broker_position owners=%s",
                 source_symbol,
-                sorted(owner_symbols),
-            )
-            return True
-        if any(symbol in self._entered_symbols for symbol in owner_symbols):
-            logger.info(
-                "[index_reaction] Corridor blocked %s already_entered owners=%s",
-                source_symbol,
-                sorted(owner_symbols),
+                sorted(open_owner_symbols),
             )
             return True
 
@@ -1268,6 +1269,96 @@ class IndexReactionRuntime:
                 short_call = strike
         return short_put, short_call
 
+    def _corridor_profit_target_pct(self) -> float:
+        return float(getattr(self.config, "corridor_profit_target_pct", CORRIDOR_PROFIT_TARGET_PCT))
+
+    def _corridor_runner_activation_pct(self) -> float:
+        return float(
+            getattr(
+                self.config,
+                "corridor_profit_runner_activation_pct",
+                CORRIDOR_PROFIT_TARGET_PCT,
+            )
+        )
+
+    def _corridor_runner_trailing_floor_pct(self) -> float:
+        activation = self._corridor_runner_activation_pct()
+        configured = float(
+            getattr(self.config, "corridor_profit_runner_trailing_floor_pct", activation)
+        )
+        return min(configured, activation)
+
+    def _corridor_runner_latest_hold_time(self) -> time:
+        return _parse_time(
+            str(getattr(self.config, "corridor_profit_runner_latest_hold_time", "14:15")),
+            fallback=time(14, 15),
+        )
+
+    def _corridor_previous_profit_capture(
+        self,
+        *,
+        position_row: dict[str, Any],
+        entry_credit: float,
+    ) -> float | None:
+        if entry_credit <= 0.0:
+            return None
+        try:
+            current_pnl = position_row.get("current_pnl")
+            if current_pnl is None:
+                return None
+            return float(current_pnl) / entry_credit
+        except (TypeError, ValueError):
+            return None
+
+    async def _corridor_runner_hold_reason(
+        self,
+        *,
+        position_row: dict[str, Any],
+        candidate_data: dict[str, Any],
+        now_utc: datetime,
+    ) -> tuple[bool, str]:
+        if not bool(getattr(self.config, "corridor_profit_runner_enabled", False)):
+            return False, "runner_disabled"
+
+        latest_hold_time = self._corridor_runner_latest_hold_time()
+        if now_utc.astimezone(ET).time() >= latest_hold_time:
+            return False, f"runner_time_expired_{latest_hold_time.strftime('%H:%M')}"
+
+        short_put, short_call = self._corridor_leg_strikes(candidate_data)
+        if short_put is None or short_call is None:
+            return False, "runner_missing_short_strikes"
+
+        symbol = str(position_row.get("symbol") or "").strip().upper()
+        if not symbol:
+            return False, "runner_missing_symbol"
+        try:
+            bars = await self._fetch_recent_bars(symbol, now_utc)
+        except Exception as exc:
+            logger.debug(
+                "[index_reaction] Corridor runner bar fetch failed trade=%s: %s",
+                str(position_row.get("trade_id") or "")[:8],
+                exc,
+            )
+            return False, "runner_bar_fetch_failed"
+        if not bars:
+            return False, "runner_missing_bars"
+
+        latest_close = float(getattr(bars[-1], "close", 0.0) or 0.0)
+        if latest_close <= 0.0:
+            return False, "runner_invalid_price"
+
+        distance_points = min(short_call - latest_close, latest_close - short_put)
+        distance_pct = distance_points / latest_close
+        min_distance_pct = float(
+            getattr(self.config, "corridor_profit_runner_min_short_distance_pct", 0.0025)
+        )
+        if distance_points <= 0.0 or distance_pct < min_distance_pct:
+            return (
+                False,
+                f"runner_short_distance_{distance_pct:.2%}<{min_distance_pct:.2%}",
+            )
+        return True, f"runner_hold_distance_{distance_pct:.2%}"
+
     def _corridor_stop_handoff_cooldown_minutes(self, symbol: str) -> int:
         normalized = str(symbol or "").strip().upper()
         if normalized == "SPY":
@@ -1410,6 +1501,20 @@ class IndexReactionRuntime:
         except (FileNotFoundError, Exception):
             return set()
 
+    def _discard_persisted_stop_lockout(self) -> None:
+        """Remove the legacy local lockout file.
+
+        Corridor re-entry protection now comes from live broker positions, not a
+        persisted local marker.  Keeping the old file around makes restarts look
+        like they inherited a same-day stop when the broker has no open legs.
+        """
+        try:
+            self._corridor_stop_lockout_file.unlink()
+        except FileNotFoundError:
+            pass
+        except Exception as exc:
+            logger.warning("Could not remove legacy corridor stop lockout: %s", exc)
+
     def _persist_stop_lockout(self) -> None:
         try:
             self._corridor_stop_lockout_file.parent.mkdir(parents=True, exist_ok=True)
@@ -1445,10 +1550,9 @@ class IndexReactionRuntime:
             source_symbol=symbol,
             execution_symbol=execution_symbol,
         )
-        self._corridor_stopped_out_symbols.update(owners)
-        self._persist_stop_lockout()
         logger.info(
-            "[index_reaction] Corridor stop-out lockout registered trade=%s owners=%s",
+            "[index_reaction] Corridor stop-out observed trade=%s owners=%s "
+            "(broker positions remain source of truth for re-entry blocks)",
             str(position_row.get("trade_id") or "")[:8],
             sorted(owners),
         )
@@ -1613,6 +1717,16 @@ class IndexReactionRuntime:
             if symbol in leg_symbols:
                 return True
         return False
+
+    def _underlying_price_from_chain(self, raw_chain: list[Any]) -> float | None:
+        """Extract underlying price from the first chain item's modelGreeks.undPrice."""
+        for snap in raw_chain:
+            greeks = getattr(snap, "modelGreeks", None)
+            if greeks is not None:
+                und = getattr(greeks, "undPrice", None)
+                if und is not None and float(und) > 0:
+                    return round(float(und), 4)
+        return None
 
     def _corridor_chain_map(
         self,
@@ -2134,11 +2248,27 @@ class IndexReactionRuntime:
         profit_capture = current_pnl / entry_credit if entry_credit > 0 else 0.0
         leg_quantity = max(int(legs[0].get("quantity") or 0), 1)
         debit_per_condor = round(debit_to_close / leg_quantity, 4)
+
+        underlying_price = self._underlying_price_from_chain(raw_chain)
+        short_put_dist: float | None = None
+        short_call_dist: float | None = None
+        if underlying_price is not None:
+            for leg in legs:
+                action = str(leg.get("action") or "").strip().upper()
+                right = str(leg.get("right_type") or "").strip().upper()
+                strike = float(leg.get("strike") or 0.0)
+                if action == "SELL" and right == "PUT" and strike > 0:
+                    short_put_dist = round(underlying_price - strike, 4)
+                elif action == "SELL" and right == "CALL" and strike > 0:
+                    short_call_dist = round(strike - underlying_price, 4)
+
         await zero_dte_persistence.save_position_mark(
             trade_id=str(position_row.get("trade_id") or ""),
             debit_to_close=debit_to_close,
             pnl=current_pnl,
             phase=phase.value,
+            short_put_distance_points=short_put_dist,
+            short_call_distance_points=short_call_dist,
         )
         logger.info(
             "[index_reaction] Corridor mark trade=%s debit_total=%.2f debit_per_condor=%.4f qty=%d pnl=%+.2f capture=%.0f%%",
@@ -2150,13 +2280,73 @@ class IndexReactionRuntime:
             profit_capture * 100.0,
         )
 
-        if profit_capture >= CORRIDOR_PROFIT_TARGET_PCT:
+        target_pct = self._corridor_profit_target_pct()
+        runner_enabled = bool(getattr(self.config, "corridor_profit_runner_enabled", False))
+        runner_activation_pct = self._corridor_runner_activation_pct()
+        runner_floor_pct = self._corridor_runner_trailing_floor_pct()
+        previous_capture = self._corridor_previous_profit_capture(
+            position_row=position_row,
+            entry_credit=entry_credit,
+        )
+        high_capture = max(
+            profit_capture,
+            previous_capture if previous_capture is not None else profit_capture,
+        )
+
+        if (
+            runner_enabled
+            and high_capture >= runner_activation_pct
+            and profit_capture <= runner_floor_pct
+        ):
+            return await self._close_open_corridor_position(
+                position_row=position_row,
+                candidate_data=candidate_data,
+                exit_decision=ExitDecision(
+                    action=ExitAction.TAKE_PROFIT,
+                    reason_codes=[
+                        f"profit_trailing_floor_{profit_capture:.0%}",
+                        f"high_capture_{high_capture:.0%}",
+                    ],
+                ),
+                now_utc=now_utc,
+                estimated_debit_to_close=debit_to_close,
+            )
+
+        if profit_capture >= target_pct:
             return await self._close_open_corridor_position(
                 position_row=position_row,
                 candidate_data=candidate_data,
                 exit_decision=ExitDecision(
                     action=ExitAction.TAKE_PROFIT,
                     reason_codes=[f"profit_capture_{profit_capture:.0%}"],
+                ),
+                now_utc=now_utc,
+                estimated_debit_to_close=debit_to_close,
+            )
+        if runner_enabled and profit_capture >= runner_activation_pct:
+            runner_hold, runner_reason = await self._corridor_runner_hold_reason(
+                position_row=position_row,
+                candidate_data=candidate_data,
+                now_utc=now_utc,
+            )
+            if runner_hold:
+                logger.info(
+                    "[index_reaction] Corridor runner holding trade=%s capture=%.0f%% target=%.0f%% reason=%s",
+                    str(position_row.get("trade_id") or "")[:8],
+                    profit_capture * 100.0,
+                    target_pct * 100.0,
+                    runner_reason,
+                )
+                return False
+            return await self._close_open_corridor_position(
+                position_row=position_row,
+                candidate_data=candidate_data,
+                exit_decision=ExitDecision(
+                    action=ExitAction.TAKE_PROFIT,
+                    reason_codes=[
+                        f"profit_capture_{profit_capture:.0%}",
+                        runner_reason,
+                    ],
                 ),
                 now_utc=now_utc,
                 estimated_debit_to_close=debit_to_close,
@@ -2326,7 +2516,8 @@ class IndexReactionRuntime:
         self._last_no_trade_signature.clear()
         self._last_gamma_warning_signature.clear()
         self._last_gamma_refresh_attempt_at = None
-        self._corridor_stopped_out_symbols = self._load_stop_lockout_for_day(trading_day)
+        self._corridor_stopped_out_symbols.clear()
+        self._discard_persisted_stop_lockout()
         self._last_corridor_plan_by_symbol.clear()
         self._last_corridor_candidate_by_symbol.clear()
         self._directional_reentry_cooldown_until.clear()

@@ -371,8 +371,10 @@ class MonitorAgent:
         latest_cycle = await self.queries.get_latest_scan_cycle()
         primary_service = await self._collect_service_health("run_paper")
         index_service = None
+        index_summary: dict = {}
         if settings.index_reaction.enabled and settings.index_reaction.runtime_enabled:
             index_service = await self._collect_service_health("index_reaction")
+            index_summary = await self.queries.get_index_engine_summary()
 
         skipped_top = (
             ", ".join(f"{gate}={count}" for gate, count in self.skipped.most_common(3)) or "none"
@@ -393,19 +395,48 @@ class MonitorAgent:
                 f"executed={latest_cycle['trades_executed_count']}"
             )
 
-        return (
-            "Monitor Summary\n"
-            f"Service: {primary_service.summary}\n"
-            f"Index reaction: {index_service.summary if index_service else 'disabled'}\n"
-            f"Trades today: {daily.get('trade_count', 0)}\n"
-            f"Open positions: {open_position_count}\n"
-            f"Realized PnL: {daily.get('realized_pnl', 0)}\n"
-            f"Top traded: {traded_top}\n"
-            f"Top skipped: {skipped_top}\n"
-            f"Top exits: {exited_top}\n"
-            f"Latest cycle: {latest_cycle_summary}\n"
-            f"Recent warnings/errors: {health.get('recent_errors_1h', 0)} db, {self.warnings} log"
-        )
+        lines = [
+            "Monitor Summary",
+            f"Service: {primary_service.summary}",
+            f"Index reaction: {index_service.summary if index_service else 'disabled'}",
+            f"Trades today: {daily.get('trade_count', 0)}",
+            f"Open positions: {open_position_count}",
+            f"Realized PnL: {daily.get('realized_pnl', 0)}",
+            f"Top traded: {traded_top}",
+            f"Top skipped: {skipped_top}",
+            f"Top exits: {exited_top}",
+            f"Latest cycle: {latest_cycle_summary}",
+            f"Recent warnings/errors: {health.get('recent_errors_1h', 0)} db, {self.warnings} log",
+        ]
+
+        if index_summary and "error" not in index_summary:
+            closed = index_summary["closed_trades"]
+            win_rate = index_summary["win_rate"]
+            pnl = index_summary["realized_pnl"]
+            open_cnt = index_summary["open_count"]
+            cands = index_summary["candidates_built"]
+            approved = index_summary["candidates_approved"]
+            lines.append(
+                f"Index engine: {closed} closed "
+                f"({win_rate:.0%} win) PnL=${pnl:+.0f} | "
+                f"{open_cnt} open | "
+                f"candidates {approved}/{cands} approved"
+            )
+            if index_summary["open_positions"]:
+                for pos in index_summary["open_positions"]:
+                    pnl_sign = "+" if pos["current_pnl"] >= 0 else ""
+                    lines.append(
+                        f"  {pos['symbol']} {pos['strategy']} "
+                        f"credit={pos['credit']:.2f} "
+                        f"pnl={pnl_sign}{pos['current_pnl']:.0f} "
+                        f"put_dist={pos['put_dist']:.1f} call_dist={pos['call_dist']:.1f}"
+                    )
+            risk_critical = [e for e in index_summary["risk_events"] if e["severity"] == "critical"]
+            if risk_critical:
+                codes = ", ".join(f"{e['code']}x{e['count']}" for e in risk_critical)
+                lines.append(f"  RISK EVENTS: {codes}")
+
+        return "\n".join(lines)
 
     async def _maybe_emit_summary(
         self,

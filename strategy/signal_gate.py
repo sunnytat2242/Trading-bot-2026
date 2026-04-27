@@ -140,7 +140,16 @@ class SignalGate:
         # 5. Edge threshold
         self._check_edge_threshold(signal, passed, failed, asset_class=asset_class)
 
-        # 6. Portfolio risk
+        # 6. Live option contract quality
+        self._check_option_contract_quality(
+            signal,
+            passed,
+            failed,
+            asset_class=asset_class,
+            options_policy=options_policy,
+        )
+
+        # 7. Portfolio risk
         self._check_portfolio_risk(
             signal,
             daily_returns,
@@ -152,13 +161,13 @@ class SignalGate:
             fail_closed_on_missing_option_greeks=fail_closed_on_missing_option_greeks,
         )
 
-        # 7. Kill switch
+        # 8. Kill switch
         self._check_kill_switch(risk_state, passed, failed)
 
-        # 8. Drawdown
+        # 9. Drawdown
         self._check_drawdown(passed, failed)
 
-        # 9. PDT
+        # 10. PDT
         self._check_pdt(
             signal,
             risk_state,
@@ -167,7 +176,7 @@ class SignalGate:
             mechanical_approval_mode=mechanical_approval_mode,
         )
 
-        # 10. Reversal-specific constraints (time window, max concurrent, enabled flag)
+        # 11. Reversal-specific constraints (time window, max concurrent, enabled flag)
         if is_reversal:
             self._check_reversal_constraints(signal, open_positions, options_policy, passed, failed)
 
@@ -341,6 +350,74 @@ class SignalGate:
                 f"edge_threshold: expected_return {signal.expected_return} "
                 f"< 2x execution_cost {signal.execution_cost}"
             )
+
+    def _check_option_contract_quality(
+        self,
+        signal: Signal,
+        passed: list[str],
+        failed: list[str],
+        *,
+        asset_class: str = "stock",
+        options_policy: OptionsModePolicy | None = None,
+    ) -> None:
+        """Fail closed when gate-time option preflight already shows bad economics."""
+        if asset_class != "option" or options_policy is None:
+            return
+
+        fingerprint = signal.fingerprint or {}
+
+        def _safe_float(key: str) -> float | None:
+            value = fingerprint.get(key)
+            if value is None:
+                return None
+            try:
+                return float(value)
+            except (TypeError, ValueError):
+                return None
+
+        local_failures: list[str] = []
+        spread_pct = _safe_float("gate_quote_spread_pct")
+        if spread_pct is not None and spread_pct > options_policy.max_spread_pct:
+            local_failures.append(
+                "option_contract_quality: spread "
+                f"{spread_pct:.1%} > {options_policy.max_spread_pct:.1%}"
+            )
+
+        # EV proxy is skipped when hv_20 < 5% annualised: bars are insufficient
+        # (synthetic test data or new tickers) and the IV-richness penalty inflates
+        # the proxy to a meaninglessly negative value.
+        hv_20 = _safe_float("hv_20")
+        ev_proxy_reliable = hv_20 is None or hv_20 >= 0.05
+
+        ev_proxy = _safe_float("gate_ev_proxy")
+        if (
+            ev_proxy_reliable
+            and ev_proxy is not None
+            and ev_proxy < settings.option_ev.min_ev_proxy_dollars
+        ):
+            local_failures.append(
+                "option_contract_quality: EV proxy "
+                f"${ev_proxy:.0f}/contract < ${settings.option_ev.min_ev_proxy_dollars:.0f}"
+            )
+
+        ev_proxy_ratio = _safe_float("gate_ev_proxy_ratio")
+        if (
+            ev_proxy_reliable
+            and ev_proxy_ratio is not None
+            and ev_proxy_ratio < settings.option_ev.min_ev_proxy_premium_ratio
+        ):
+            local_failures.append(
+                "option_contract_quality: EV proxy ratio "
+                f"{ev_proxy_ratio:.2f} < {settings.option_ev.min_ev_proxy_premium_ratio:.2f}"
+            )
+
+        if local_failures:
+            failed.extend(local_failures)
+        elif any(
+            key in fingerprint
+            for key in ("gate_quote_spread_pct", "gate_ev_proxy", "gate_ev_proxy_ratio")
+        ):
+            passed.append("option_contract_quality")
 
     def _check_portfolio_risk(
         self,

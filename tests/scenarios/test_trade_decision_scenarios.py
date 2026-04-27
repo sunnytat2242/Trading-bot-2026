@@ -232,6 +232,12 @@ async def test_real_bar_stage2_setup_still_routes_to_call_in_bearish_market_cont
                     macro_result=make_macro_result(),
                     use_real_stage_checks=True,
                     use_real_features=True,
+                    # Use IV close to synthetic HV (~11%) so EV proxy check passes.
+                    option_quote=make_option_quote(
+                        ticker="ANET",
+                        underlying_price=round(stronger_breakout_close * 1.01, 2),
+                        implied_vol=0.12,
+                    ),
                 ),
             ),
         )
@@ -629,10 +635,15 @@ async def test_wide_spread_contract_is_rejected_late_with_explicit_reason():
 
     trace = result.trace("CRM")
 
-    _assert_late_contract_failure(
-        trace,
-        reason="wide spread: 24.0% / $1.20 exceeds 10.0% / $0.40",
-    )
+    # Wide spread is caught at the signal gate by _check_option_contract_quality,
+    # which enforces spread limits before AI evaluation.
+    assert trace.option_type == "CALL"
+    assert trace.gate_result is not None and not trace.gate_result.passed
+    assert "option_contract_quality: spread 24.0% > 10.0%" in trace.gate_result.checks_failed
+    assert trace.allocated is False
+    assert trace.executed is False
+    assert trace.final_stage == "signal_gate"
+    assert trace.final_rejection_reason == "option_contract_quality: spread 24.0% > 10.0%"
 
 
 @pytest.mark.asyncio
@@ -701,10 +712,14 @@ async def test_unusable_quote_is_rejected_late_with_explicit_reason():
 
     trace = result.trace("PANW")
 
-    _assert_late_contract_failure(
-        trace,
-        reason="quote unusable: invalid bid/ask",
-    )
+    # bid=0 produces a 200% spread, which the gate catches via option_contract_quality
+    # before reaching the pre-execute "invalid bid/ask" path.
+    assert trace.option_type == "CALL"
+    assert trace.gate_result is not None and not trace.gate_result.passed
+    assert any("spread" in f for f in trace.gate_result.checks_failed)
+    assert trace.allocated is False
+    assert trace.executed is False
+    assert trace.final_stage == "signal_gate"
 
 
 @pytest.mark.asyncio
@@ -752,10 +767,15 @@ async def test_awkward_dte_contract_is_rejected_late_with_explicit_reason():
 
     trace = result.trace("ZS")
 
-    _assert_late_contract_failure(
-        trace,
-        reason="DTE out of range: 7 not in [14, 45]",
-    )
+    # DTE=7 is caught by the scan-cycle DTE floor (enabled in paper settings,
+    # floor=15) before reaching the pre-execute hook.
+    assert trace.option_type == "CALL"
+    assert trace.gate_result is not None and trace.gate_result.passed
+    assert trace.allocated is True
+    assert trace.executed is False
+    assert trace.pre_execute_allowed is None
+    assert trace.final_stage == "dte_floor"
+    assert "DTE 7" in str(trace.final_rejection_reason)
 
 
 @pytest.mark.asyncio
