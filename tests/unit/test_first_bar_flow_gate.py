@@ -30,14 +30,41 @@ def test_blocks_at_exact_spread_threshold_boundary():
 # ---------------------------------------------------------------------------
 
 
-def test_passes_when_flow_detected():
-    fingerprint = {"first_bar_exception_used": True, "flow_detected": True}
+def test_passes_when_flow_qualifies():
+    fingerprint = {"first_bar_exception_used": True, "flow_detected": True, "flow_qualified": True}
     assert _first_bar_wide_spread_no_flow(fingerprint, 0.12) is False
+
+
+def test_blocks_soxx_like_rejected_flow_wide_spread_first_bar():
+    # SOXX 2026-04-24: flow_detected=True but flow_rejected_low_quality, spread ~8.5%.
+    # Rejected flow must not count as institutional backing — gate must fire.
+    fingerprint = {"first_bar_exception_used": True, "flow_detected": True, "flow_qualified": False}
+    assert _first_bar_wide_spread_no_flow(fingerprint, 0.085) is True
+
+
+def test_blocks_rejected_flow_gap_extension_wide_spread():
+    # Same invariant via gap_extension lane instead of first_bar flag.
+    fingerprint = {
+        "entry_lane": "gap_extension",
+        "gap_extension_classified": True,
+        "flow_detected": True,
+        "flow_qualified": False,
+    }
+    assert _first_bar_wide_spread_no_flow(fingerprint, 0.10) is True
 
 
 def test_passes_when_not_first_bar_exception():
     fingerprint = {"first_bar_exception_used": False, "flow_detected": False}
     assert _first_bar_wide_spread_no_flow(fingerprint, 0.12) is False
+
+
+def test_blocks_gap_extension_with_wide_spread_no_flow():
+    fingerprint = {
+        "entry_lane": "gap_extension",
+        "gap_extension_classified": True,
+        "flow_detected": False,
+    }
+    assert _first_bar_wide_spread_no_flow(fingerprint, 0.30) is True
 
 
 def test_passes_when_spread_is_narrow():

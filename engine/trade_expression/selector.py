@@ -31,6 +31,46 @@ def _has_breakout_regime_conflict(signal: Signal, state: SetupState) -> bool:
     return session_regime == "chop"
 
 
+def _has_stale_rv_bypass_continuation_risk(signal: Signal, state: SetupState) -> bool:
+    if state != SetupState.EXTENDED_CONTINUATION or _normalize_option_type(signal) != "call":
+        return False
+
+    fingerprint = signal.fingerprint or {}
+    entry_lane = str(fingerprint.get("entry_lane") or "").strip().lower()
+    if "rv_bypass" not in entry_lane and entry_lane != "call_continuation":
+        return False
+
+    cfg = settings.freshness_gate
+    try:
+        bars_since_event = int(fingerprint.get("bars_since_event", -1) or -1)
+    except (TypeError, ValueError):
+        bars_since_event = -1
+    try:
+        break_distance = float(
+            fingerprint.get("live_break_distance_pct", fingerprint.get("break_distance_pct", 0.0))
+            or 0.0
+        )
+    except (TypeError, ValueError):
+        break_distance = 0.0
+
+    stale_event = (
+        bars_since_event < 0
+        or bars_since_event > cfg.call_continuation_rv_bypass_max_bars_since_event
+    )
+    no_flow = not bool(fingerprint.get("flow_qualified", False))
+    session_regime = str(fingerprint.get("intraday_session_regime") or "").strip().lower()
+    below_near_trigger = break_distance < cfg.call_continuation_rv_bypass_near_trigger_min
+    no_core_structure = not bool(fingerprint.get("core_intraday_structure_confirmed", False))
+
+    return (
+        stale_event
+        and no_flow
+        and no_core_structure
+        and below_near_trigger
+        and session_regime == "chop"
+    )
+
+
 def resolve_trade_expression(signal: Signal) -> ExpressionDecision:
     classification = classify_setup_state(signal)
     legacy = _legacy_expression(signal)
@@ -73,6 +113,18 @@ def resolve_trade_expression(signal: Signal) -> ExpressionDecision:
             legacy_expression=legacy,
             confidence=classification.confidence,
             reason_codes=classification.reason_codes + ("breakout_regime_conflict",),
+            missing_inputs=classification.missing_inputs,
+            exit_policy="no_trade",
+            metadata={"shadow_only": bool(cfg.shadow_mode)},
+        )
+
+    if _has_stale_rv_bypass_continuation_risk(signal, classification.state):
+        return ExpressionDecision(
+            state=classification.state,
+            expression=TradeExpression.REJECT,
+            legacy_expression=legacy,
+            confidence=classification.confidence,
+            reason_codes=classification.reason_codes + ("stale_rv_bypass_no_flow_chop",),
             missing_inputs=classification.missing_inputs,
             exit_policy="no_trade",
             metadata={"shadow_only": bool(cfg.shadow_mode)},

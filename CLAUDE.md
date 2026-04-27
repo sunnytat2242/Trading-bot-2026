@@ -140,6 +140,30 @@ Both `scanning.py._score_underlying_setup` and `features/technical.py` (ML featu
 `scan_cycle.py` confirming-indicators lookup uses. Previously a silent mismatch meant volume
 surge never appeared in confirming indicators.
 
+### `flow_qualified` vs `flow_detected` — these are different fields
+`flow_detected=True` means the engine *saw flow data rows* for the ticker. It is `True` for
+rejected flow (`flow_rejected_low_quality`, `flow_missing_data_blocked`, `flow_conflict_blocked`)
+as well as qualified flow. It is `False` only when no flow rows exist at all.
+
+`flow_qualified=True` means the flow *passed all quality filters* (premium ≥ min, ask-side,
+volume > OI, DTE ≤ 60, not too far OTM, single direction). Emitted as `flow_primary_result.qualifies`.
+
+**Always use `flow_qualified` in gates that require institutional backing.**
+`flow_detected` is useful for logging and near-miss reporting only.
+
+Invariant: *Never allow a first-bar or gap-extension options entry with a wide spread unless
+`flow_qualified=True`. Rejected flow (`flow_detected=True, flow_qualified=False`) must not
+count as institutional backing.*
+
+Root cause of SOXX 2026-04-24: entry had `flow_detected=True, flow_qualified=False` (rejected
+low quality), spread ~8.5% > 8% threshold, `first_bar_exception_used=True`. The
+`_first_bar_wide_spread_no_flow` gate checked `flow_detected` instead of `flow_qualified`,
+so the gate didn't fire.
+
+Gates that enforce this correctly (both use `flow_qualified`):
+- `engine/scan_cycle._first_bar_wide_spread_no_flow` — blocks first-bar/gap-extension wide-spread entries
+- `engine/trade_expression/selector._has_stale_rv_bypass_continuation_risk` — blocks stale chop continuations
+
 ### Freshness gate: event-based entry filter (not condition-based)
 Minervini Stage 2/4 is a multi-week condition. Options are time-limited; entering without a
 recent price catalyst means paying theta for stale momentum. The freshness gate blocks options

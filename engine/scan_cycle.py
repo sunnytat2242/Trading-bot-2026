@@ -2520,6 +2520,34 @@ def _annotate_rv_bypass_candidate(
     return tier
 
 
+def _call_rv_bypass_block_reason(
+    *,
+    bars_since_event: int,
+    live_break_distance: float,
+    near_miss_context: dict[str, float | str | bool | None],
+    session_regime_label: str | None,
+) -> str | None:
+    cfg = settings.freshness_gate
+    flow_detected = bool(near_miss_context.get("flow_primary_detected", False))
+    near_trigger = live_break_distance >= cfg.call_continuation_rv_bypass_near_trigger_min
+    stale_event = (
+        bars_since_event < 0
+        or bars_since_event > cfg.call_continuation_rv_bypass_max_bars_since_event
+    )
+    session_regime = str(session_regime_label or "").strip().lower()
+
+    if flow_detected or near_trigger:
+        return None
+
+    if cfg.call_continuation_rv_bypass_block_chop_without_flow and session_regime == "chop":
+        return "rv_bypass_blocked_chop_no_flow_below_trigger"
+    if cfg.call_continuation_rv_bypass_require_flow_or_near_trigger and stale_event:
+        return "rv_bypass_blocked_stale_no_flow_below_trigger"
+    if cfg.call_continuation_rv_bypass_require_flow_or_near_trigger:
+        return "rv_bypass_blocked_no_flow_below_trigger"
+    return None
+
+
 def _persist_late_near_miss_with_diagnostics(
     *,
     near_miss_payload: dict[str, object] | None,
@@ -3176,13 +3204,17 @@ def _first_bar_wide_spread_no_flow(fingerprint: dict, spread_pct: float) -> bool
     """Return True when the entry should be blocked.
 
     Blocks when all three hold:
-    - first_bar_exception was used (same-bar breakout, no confirmation bar)
-    - no UW flow detected for this ticker (no institutional backing)
+    - entry is same-bar / gap-extension risk, with no confirmation bar
+    - no qualified UW flow for this ticker (flow_detected but rejected does not count)
     - option spread exceeds threshold (contract is too illiquid for a risky entry)
     """
+    first_bar_or_gap_extension = bool(fingerprint.get("first_bar_exception_used", False)) or bool(
+        fingerprint.get("gap_extension_classified", False)
+        or str(fingerprint.get("entry_lane") or "").strip().lower() == "gap_extension"
+    )
     return (
-        bool(fingerprint.get("first_bar_exception_used", False))
-        and not bool(fingerprint.get("flow_detected", False))
+        first_bar_or_gap_extension
+        and not bool(fingerprint.get("flow_qualified", False))
         and spread_pct > _FIRST_BAR_WIDE_SPREAD_THRESHOLD
     )
 
@@ -3892,6 +3924,15 @@ def _passes_freshness_gate(
                 volume_ratio=volume_ratio,
                 intraday_chg=intraday_chg,
             )
+            call_rv_bypass_block_reason = _call_rv_bypass_block_reason(
+                bars_since_event=bse,
+                live_break_distance=live_break_distance,
+                near_miss_context=near_miss_context,
+                session_regime_label=session_regime_label,
+            )
+            if call_rv_bypass_block_reason:
+                meta["call_continuation_rv_bypass_blocked"] = True
+                meta["call_continuation_rv_bypass_block_reason"] = call_rv_bypass_block_reason
             if live_break_distance < cfg.late_continuation_min_live_break_distance_pct:
                 meta["rv_bypass_shadow_admit"] = False
                 meta["rv_bypass_active_admit"] = False
@@ -3921,7 +3962,7 @@ def _passes_freshness_gate(
                         **{key: value for key, value in near_miss_payload.items() if key != "side"}
                     )
                 return False, reason, meta
-            if rv_bypass_tier and not cfg.rv_bypass_shadow_mode:
+            if rv_bypass_tier and not cfg.rv_bypass_shadow_mode and not call_rv_bypass_block_reason:
                 meta["call_continuation_exception_used"] = True
                 meta["entry_lane"] = f"call_continuation_{rv_bypass_tier}_rv_bypass"
                 return (
@@ -3947,6 +3988,7 @@ def _passes_freshness_gate(
                 volume_ratio >= cfg.call_continuation_high_rv_bypass_min
                 and intraday_chg >= cfg.call_continuation_high_rv_bypass_intraday_min
                 and live_break_distance >= cfg.call_continuation_high_rv_bypass_min_break_distance
+                and not call_rv_bypass_block_reason
             ):
                 meta["call_continuation_exception_used"] = True
                 meta["call_continuation_rv_bypass_used"] = True
@@ -3967,6 +4009,8 @@ def _passes_freshness_gate(
                         f"intraday={intraday_chg:.2%} < "
                         f"{cfg.call_continuation_intraday_follow_through_min:.2%}"
                     )
+                if call_rv_bypass_block_reason:
+                    missing_checks.append(call_rv_bypass_block_reason)
                 reason = (
                     f"late_after_breakout: no close at/above 20-day high within "
                     f"{max_bars} bars ({etf_label})"
@@ -6442,6 +6486,7 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                     dealer_tape_meta.get("thesis_size_multiplier", 1.0) or 1.0
                 ),
                 "flow_detected": flow_primary_result.flow_detected,
+                "flow_qualified": flow_primary_result.qualifies,
                 "flow_primary_confidence": flow_primary_result.confidence,
                 "flow_primary_premium": flow_primary_result.premium,
                 "flow_primary_direction": flow_primary_result.direction,
@@ -6907,6 +6952,7 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                 "dealer_tape_gamma_confidence": candidate.get("dealer_tape_gamma_confidence", 0.0),
                 "thesis_size_multiplier": candidate.get("thesis_size_multiplier", 1.0),
                 "flow_detected": candidate.get("flow_detected", False),
+                "flow_qualified": candidate.get("flow_qualified", False),
                 "flow_primary_confidence": candidate.get("flow_primary_confidence", 0.0),
                 "flow_primary_premium": candidate.get("flow_primary_premium", 0.0),
                 "flow_primary_direction": candidate.get("flow_primary_direction", ""),

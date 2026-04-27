@@ -244,3 +244,77 @@ def test_annotate_signal_writes_reject_metadata_for_breakout_regime_conflict():
     assert sig.fingerprint["expression_type"] == "reject"
     assert "breakout_regime_conflict" in sig.fingerprint["expression_reason_codes"]
     assert sig.fingerprint["expression_exit_policy"] == "no_trade"
+
+
+def test_annotate_signal_rejects_stale_rv_bypass_no_flow_chop():
+    sig = _signal(
+        fingerprint={
+            "setup_type": "continuation",
+            "entry_lane": "call_continuation_rv_bypass",
+            "bars_since_event": 49,
+            "entry_intraday_chg": 0.0,
+            "entry_volume_ratio": 16.1,
+            "break_distance_pct": -0.034,
+            "flow_detected": False,
+            "flow_qualified": False,
+            "core_intraday_structure_confirmed": False,
+            "intraday_session_regime": "chop",
+        }
+    )
+    with _temporary_trade_expression_settings(enabled=True, shadow_mode=False):
+        annotate_signal_with_trade_expression(sig)
+
+    assert sig.fingerprint["expression_state"] == "extended_continuation"
+    assert sig.fingerprint["expression_type"] == "reject"
+    assert "stale_rv_bypass_no_flow_chop" in sig.fingerprint["expression_reason_codes"]
+    assert sig.fingerprint["expression_exit_policy"] == "no_trade"
+
+
+def test_annotate_signal_rejects_stale_rv_bypass_rejected_flow_chop():
+    # flow_detected=True (data present) but flow_qualified=False (rejected quality) —
+    # rejected flow must not rescue a stale chop continuation.
+    sig = _signal(
+        fingerprint={
+            "setup_type": "continuation",
+            "entry_lane": "call_continuation_rv_bypass",
+            "bars_since_event": 49,
+            "entry_intraday_chg": 0.0,
+            "entry_volume_ratio": 16.1,
+            "break_distance_pct": -0.034,
+            "flow_detected": True,
+            "flow_qualified": False,
+            "core_intraday_structure_confirmed": False,
+            "intraday_session_regime": "chop",
+        }
+    )
+    with _temporary_trade_expression_settings(enabled=True, shadow_mode=False):
+        annotate_signal_with_trade_expression(sig)
+
+    assert sig.fingerprint["expression_type"] == "reject"
+    assert "stale_rv_bypass_no_flow_chop" in sig.fingerprint["expression_reason_codes"]
+
+
+def test_annotate_signal_allows_stale_rv_bypass_qualified_flow_chop():
+    # Qualified flow is genuine institutional backing — stale chop continuation should pass.
+    sig = _signal(
+        fingerprint={
+            "setup_type": "continuation",
+            "entry_lane": "call_continuation_rv_bypass",
+            "bars_since_event": 49,
+            "entry_intraday_chg": 0.0,
+            "entry_volume_ratio": 16.1,
+            "break_distance_pct": -0.034,
+            "flow_detected": True,
+            "flow_qualified": True,
+            "core_intraday_structure_confirmed": False,
+            "intraday_session_regime": "chop",
+        }
+    )
+    with _temporary_trade_expression_settings(enabled=True, shadow_mode=False):
+        annotate_signal_with_trade_expression(sig)
+
+    assert sig.fingerprint[
+        "expression_type"
+    ] != "reject" or "stale_rv_bypass_no_flow_chop" not in sig.fingerprint.get(
+        "expression_reason_codes", ()
+    )
