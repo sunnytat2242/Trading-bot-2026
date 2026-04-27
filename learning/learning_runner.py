@@ -425,10 +425,10 @@ async def run(
     if settings.auto_learning.enabled and settings.auto_learning.promotion_evaluator_enabled:
         try:
             promotion_review = build_promotion_review(ai_review=ai_review)
-            save_promotion_review(promotion_review)
             applied_path = apply_paper_promotion_if_allowed(promotion_review)
             if applied_path is not None:
                 promotion_review["auto_applied_config_path"] = str(applied_path)
+            save_promotion_review(promotion_review)
         except Exception as exc:
             logger.warning("Failed to run auto-promotion evaluator: %s", exc)
     report = build_report(

@@ -1502,9 +1502,12 @@ async def cmd_spend(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # Review Agent Commands
 # ================================================================
 
-_REVIEW_AGENT_ROOT = (
+_DEFAULT_REVIEW_AGENT_ROOT = (
     Path(__file__).parent.parent.parent / "review_agent--2026" / "review_agent--2026"
 )
+_REVIEW_AGENT_ROOT = Path(
+    str(getattr(settings.telegram, "review_agent_root", None) or _DEFAULT_REVIEW_AGENT_ROOT)
+).expanduser()
 
 
 def _latest_report_date() -> str | None:
@@ -1626,13 +1629,20 @@ async def cmd_expectancy(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def cmd_approve(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Approve a gate proposal by ID: /approve <proposal-id>"""
+    if ALLOWED_CHAT_ID is None:
+        await update.message.reply_text("⛔ /approve requires TELEGRAM_CHAT_ID to be configured.")
+        return
     if not auth_check(update):
         return
 
     import sys as _sys
 
     _sys.path.insert(0, str(_REVIEW_AGENT_ROOT / "src"))
-    from strategy_lab.gate_proposals import load_proposals, save_proposals
+    try:
+        from strategy_lab.gate_proposals import load_proposals, save_proposals
+    except ImportError:
+        await update.message.reply_text("⚠️ review_agent module not available in this environment.")
+        return
 
     args = context.args
     if not args:
@@ -1666,13 +1676,20 @@ async def cmd_approve(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def cmd_dismiss(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Dismiss a gate proposal by ID: /dismiss <proposal-id>"""
+    if ALLOWED_CHAT_ID is None:
+        await update.message.reply_text("⛔ /dismiss requires TELEGRAM_CHAT_ID to be configured.")
+        return
     if not auth_check(update):
         return
 
     import sys as _sys
 
     _sys.path.insert(0, str(_REVIEW_AGENT_ROOT / "src"))
-    from strategy_lab.gate_proposals import load_proposals, save_proposals
+    try:
+        from strategy_lab.gate_proposals import load_proposals, save_proposals
+    except ImportError:
+        await update.message.reply_text("⚠️ review_agent module not available in this environment.")
+        return
 
     args = context.args
     if not args:

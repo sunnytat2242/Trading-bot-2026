@@ -82,6 +82,8 @@ from strategy.options_policy import resolve_options_policy
 
 logger = logging.getLogger(__name__)
 
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
+
 
 async def _tg(text: str) -> None:
     """Fire-and-forget Telegram notification. Never raises."""
@@ -363,6 +365,7 @@ class IndexReactionRuntime:
         self._directional_reentry_cooldown_until: dict[str, datetime] = {}
         self._corridor_stop_handoff_by_symbol: dict[str, dict[str, Any]] = {}
         self._corridor_stopped_out_symbols: set[str] = set()
+        self._corridor_stop_lockout_file = _PROJECT_ROOT / "logs" / "corridor_stop_lockout.json"
 
     async def close(self) -> None:
         gamma_close = getattr(self._gamma_provider, "close", None)
@@ -565,7 +568,7 @@ class IndexReactionRuntime:
     def _load_morning_market_bias(self, now_utc: datetime) -> dict[str, Any]:
         path = Path(str(self.config.corridor_morning_bias_path or "")).expanduser()
         if not path.is_absolute():
-            path = Path.cwd() / path
+            path = _PROJECT_ROOT / path
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
         except FileNotFoundError:
@@ -576,6 +579,13 @@ class IndexReactionRuntime:
                 "confidence": "invalid",
                 "source": "invalid",
                 "error": str(exc),
+            }
+        if not isinstance(payload, dict):
+            return {
+                "direction": "neutral",
+                "confidence": "invalid",
+                "source": "invalid",
+                "error": f"unexpected JSON type: {type(payload).__name__}",
             }
         trading_day = market_clock.to_et(now_utc).date().isoformat()
         if str(payload.get("date") or "") != trading_day:
@@ -588,10 +598,14 @@ class IndexReactionRuntime:
         direction = str(payload.get("direction") or "neutral").strip().lower()
         if direction not in {"bullish", "bearish", "neutral"}:
             direction = "neutral"
+        try:
+            score = float(payload.get("score") or 0.0)
+        except (TypeError, ValueError):
+            score = 0.0
         return {
             "direction": direction,
             "confidence": str(payload.get("confidence") or "low").strip().lower(),
-            "score": float(payload.get("score", 0.0) or 0.0),
+            "score": score,
             "uw_actionable": bool(payload.get("uw_actionable", False)),
             "source": "artifact",
             "generated_at": payload.get("generated_at"),
@@ -1386,6 +1400,32 @@ class IndexReactionRuntime:
                 now_utc=now_utc,
             )
 
+    def _load_stop_lockout_for_day(self, trading_day: date) -> set[str]:
+        try:
+            raw = json.loads(self._corridor_stop_lockout_file.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict) or raw.get("date") != trading_day.isoformat():
+                return set()
+            symbols = raw.get("symbols")
+            return set(symbols) if isinstance(symbols, list) else set()
+        except (FileNotFoundError, Exception):
+            return set()
+
+    def _persist_stop_lockout(self) -> None:
+        try:
+            self._corridor_stop_lockout_file.parent.mkdir(parents=True, exist_ok=True)
+            day = (self._state_trading_day or date.today()).isoformat()
+            tmp = self._corridor_stop_lockout_file.with_suffix(".tmp")
+            tmp.write_text(
+                json.dumps(
+                    {"date": day, "symbols": sorted(self._corridor_stopped_out_symbols)},
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+            tmp.replace(self._corridor_stop_lockout_file)
+        except Exception as exc:
+            logger.warning("Could not persist corridor stop lockout: %s", exc)
+
     def _register_corridor_stop_lockout(
         self,
         *,
@@ -1406,6 +1446,7 @@ class IndexReactionRuntime:
             execution_symbol=execution_symbol,
         )
         self._corridor_stopped_out_symbols.update(owners)
+        self._persist_stop_lockout()
         logger.info(
             "[index_reaction] Corridor stop-out lockout registered trade=%s owners=%s",
             str(position_row.get("trade_id") or "")[:8],
@@ -2285,7 +2326,7 @@ class IndexReactionRuntime:
         self._last_no_trade_signature.clear()
         self._last_gamma_warning_signature.clear()
         self._last_gamma_refresh_attempt_at = None
-        self._corridor_stopped_out_symbols.clear()
+        self._corridor_stopped_out_symbols = self._load_stop_lockout_for_day(trading_day)
         self._last_corridor_plan_by_symbol.clear()
         self._last_corridor_candidate_by_symbol.clear()
         self._directional_reentry_cooldown_until.clear()

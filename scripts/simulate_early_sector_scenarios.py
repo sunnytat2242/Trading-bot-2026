@@ -87,6 +87,11 @@ def _load_csv(path: Path) -> list[dict[str, str]]:
 
 def load_reference_distributions(path: Path) -> ReferenceDistributions:
     rows = _load_csv(path)
+    if not rows:
+        raise ValueError(
+            f"Reference CSV at '{path}' is missing or empty — "
+            "cannot run scenario simulation without outcome distributions."
+        )
     buckets: dict[str, dict[str, list[float]]] = defaultdict(lambda: defaultdict(list))
     for row in rows:
         mode = str(row.get("hm_mode") or "unclassified_hm")
@@ -176,7 +181,7 @@ def evaluate_scenario(
         reason_codes.append("option_spread_too_wide")
     if scenario.gross_capacity_used_pct >= 0.75:
         reason_codes.append("risk_capacity_reserved_or_full")
-    if scenario.is_leveraged_etf and scenario.option_spread_pct > 0.05:
+    if scenario.is_leveraged_etf:
         reason_codes.append("leveraged_etf_options_blocked")
 
     score = 0.0
@@ -221,8 +226,6 @@ def evaluate_scenario(
     else:
         decision = "starter_entry"
         size_mult = 0.25
-        if scenario.is_leveraged_etf:
-            size_mult = 0.10
         if scenario.gross_capacity_used_pct > 0.50:
             size_mult *= 0.5
         underlying, option = sample_outcome(scenario, refs, rng)
