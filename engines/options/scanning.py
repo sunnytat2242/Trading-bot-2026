@@ -331,6 +331,10 @@ def veto_reason_for_option_economics(metrics: dict[str, float]) -> str | None:
 
 
 class ScanFilterEngine:
+    # NOT called by engine/scan_cycle.py (the live options scan loop).
+    # The live tape gate is _passes_freshness_gate() in engine/scan_cycle.py.
+    # Any tape-gating logic meant to affect live trades must be added there.
+    # This class is used by engines/options/orchestrator.py and live_selection.py.
     def __init__(
         self,
         broker: BrokerBase,

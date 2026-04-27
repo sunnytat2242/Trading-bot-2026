@@ -183,6 +183,39 @@ class KillSwitch:
         except Exception as e:
             logger.warning("Could not load kill switch state from DB: %s", e)
 
+    async def restore_pnl_on_startup(self, *, timeout_sec: float = 10.0) -> None:
+        """Restore today's P&L from the broker after connect.
+
+        Must be called after execution_broker.connect() succeeds.  If the
+        broker does not respond within timeout_sec, we fail closed — the kill
+        switch is treated as triggered so no new trades run on stale zero P&L.
+        """
+        if self.triggered:
+            return  # already blocked, nothing to restore
+        try:
+            await asyncio.wait_for(self._refresh_pnl_from_account(), timeout=timeout_sec)
+            logger.info(
+                "Kill switch P&L restored from broker on startup: "
+                "realized=%.2f unrealized=%.2f (kill_switch_pnl=%.2f)",
+                self.daily_realized_pnl,
+                self.daily_unrealized_pnl,
+                self.kill_switch_pnl,
+            )
+        except TimeoutError:
+            self.triggered = True
+            logger.critical(
+                "Kill switch: broker did not respond within %.0fs on startup — "
+                "failing closed (triggered=True) to prevent trading on zero P&L",
+                timeout_sec,
+            )
+        except Exception as e:
+            self.triggered = True
+            logger.critical(
+                "Kill switch: P&L restore failed on startup (%s) — "
+                "failing closed (triggered=True)",
+                e,
+            )
+
     async def _persist_triggered(self) -> None:
         """Write triggered=True to daily_state for crash/restart recovery."""
         try:

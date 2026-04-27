@@ -218,6 +218,58 @@ class AlpacaConnector:
         logger.info(f"Alpaca snapshots: {len(all_results)}/{len(symbols)} tickers priced")
         return all_results
 
+    async def get_indicators(self, symbol: str) -> dict[str, float]:
+        """Fetch recent daily bars from Alpaca and compute RSI-14, MACD histogram, ADX-14 locally.
+
+        Used as a fallback when the DB bar cache has fewer than 35 bars for a ticker
+        (e.g. newly added watchlist members).  Fetches 60 bars (enough for full ADX warmup)
+        via the proven /v2/stocks/{symbol}/bars endpoint and runs compute_confirming_indicators
+        on the result.  Returns {} on any failure so the caller degrades gracefully.
+        """
+        try:
+            from collections import namedtuple
+
+            from features.technical import compute_confirming_indicators
+
+            client = await self.data_client()
+            feed = settings.alpaca.stock_feed
+            resp = await client.get(
+                f"/v2/stocks/{symbol}/bars",
+                params={
+                    "timeframe": "1Day",
+                    "limit": 60,
+                    "adjustment": "all",
+                    "feed": feed,
+                },
+            )
+            if resp.status_code != 200:
+                logger.debug("Alpaca bars fetch failed for %s: %s", symbol, resp.status_code)
+                return {}
+
+            data = resp.json()
+            raw_bars = data.get("bars", []) if isinstance(data, dict) else []
+            if not raw_bars:
+                return {}
+
+            # compute_confirming_indicators only accesses .open/.high/.low/.close/.volume
+            _Bar = namedtuple("_Bar", ["open", "high", "low", "close", "volume", "vwap"])
+            bars = [
+                _Bar(
+                    open=float(b.get("o", 0.0)),
+                    high=float(b.get("h", 0.0)),
+                    low=float(b.get("l", 0.0)),
+                    close=float(b.get("c", 0.0)),
+                    volume=int(b.get("v", 0)),
+                    vwap=None,
+                )
+                for b in raw_bars
+            ]
+            return compute_confirming_indicators(bars)
+
+        except Exception as e:
+            logger.debug("Alpaca indicator fallback failed for %s: %s", symbol, e)
+            return {}
+
     # ---- Positions ----
 
     async def get_positions(self) -> list[dict]:

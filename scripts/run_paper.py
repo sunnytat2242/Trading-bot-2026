@@ -1630,6 +1630,15 @@ async def startup() -> bool:
             f"equity=${acct.equity:,.0f} buying_power=${acct.buying_power:,.0f}"
         )
 
+        # Restore today's P&L from broker before allowing any scan cycle to run.
+        # Fail-closed: if broker doesn't respond, kill switch triggers to prevent
+        # trading on zero P&L after a mid-session restart.
+        await kill_switch.restore_pnl_on_startup()
+        if kill_switch.triggered:
+            logger.warning(
+                "Kill switch triggered after P&L restore — no new entries will be placed"
+            )
+
         reconciliation_summary = await _run_startup_reconciliation()
 
         # Evaluate inherited positions from prior sessions against today's tape.
