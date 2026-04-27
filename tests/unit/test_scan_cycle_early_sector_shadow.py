@@ -72,7 +72,7 @@ class _SettingsPatch:
 async def test_scan_cycle_early_sector_shadow_writes_row_without_execution(monkeypatch):
     writer = Mock()
     monkeypatch.setattr(sc, "append_shadow_event_row", writer)
-    monkeypatch.setattr(sc.market_clock, "now_et", lambda: datetime(2026, 4, 24, 10, 0))
+    monkeypatch.setattr(sc.market_clock, "now_et", lambda: datetime(2026, 4, 24, 14, 0, tzinfo=UTC))
     monkeypatch.setattr(sc.market_clock, "is_market_open", lambda *_: True)
 
     with _SettingsPatch(
