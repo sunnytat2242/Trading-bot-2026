@@ -1,6 +1,6 @@
 # Module Doc: `engines/options/direction.py`
 
-> **Last updated**: 2026-03-30
+> **Last updated**: 2026-04-28 (strategy-audit H2: symmetric direction scoring)
 > **Lines**: 449
 > **Entry point**: `DirectionEngine(broker).assess()` — instantiated per session in scan_cycle
 

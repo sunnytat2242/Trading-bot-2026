@@ -182,9 +182,15 @@ def test_aggressive_reversal_overrides_use_short_dte_window():
     """
     aggressive = resolve_options_policy("aggressive")
 
-    # Reversal must have a positive lower DTE bound (no same-day expiry).
-    assert aggressive.reversal_min_dte >= 1
-    # And a real upper bound that isn't pathologically large.
+    # Lock the exact aggressive reversal override window. If a future config
+    # change widens or shrinks these bounds, this test must be updated in the
+    # same commit and the docstring above re-justified.
+    assert aggressive.reversal_min_dte == 5
+    assert aggressive.reversal_max_dte == 14
+
+    # Structural invariants: reversal window must sit fully BELOW the standard
+    # min_dte=14 floor (i.e. it is a short-horizon override, not a widening of
+    # the standard 14-45 swing window).
     assert aggressive.reversal_max_dte >= aggressive.reversal_min_dte
     assert aggressive.reversal_max_dte <= aggressive.min_dte, (
         f"reversal_max_dte={aggressive.reversal_max_dte} should sit BELOW the standard "
