@@ -123,6 +123,44 @@ def test_unknown_policy_mode_fails_clearly():
         raise AssertionError("resolve_options_policy should reject unknown mode")
 
 
+def test_dte_policy_is_swing_not_zero_dte():
+    """Strategy-audit C1 invariant: the bot is a 14+ DTE swing options bot,
+    NOT a 0-DTE bot. CLAUDE.md previously claimed 0-DTE focus; this test guards
+    against any future regression that would lower min_dte below the 14-day floor.
+
+    If a 0-DTE strategy is ever genuinely intended, update this test in the same
+    commit that lowers min_dte and update CLAUDE.md / README to match.
+    """
+    aggressive = resolve_options_policy("aggressive")
+    stable = resolve_options_policy("stable")
+
+    # Both modes must enter at least 14 DTE — the swing-options floor.
+    assert aggressive.min_dte >= 14, (
+        f"aggressive.min_dte={aggressive.min_dte} below 14-day swing floor; "
+        "CLAUDE.md describes a 14-45 DTE swing bot, not 0-DTE"
+    )
+    assert stable.min_dte >= 14, f"stable.min_dte={stable.min_dte} below 14-day swing floor"
+
+    # max_dte must be a real positive horizon (i.e. NOT same-day expiry).
+    assert aggressive.max_dte >= aggressive.min_dte
+    assert stable.max_dte >= stable.min_dte
+    assert aggressive.max_dte >= 14
+    assert stable.max_dte >= 14
+
+    # Preferred window must sit inside [min_dte, max_dte].
+    assert (
+        aggressive.min_dte
+        <= aggressive.preferred_dte_min
+        <= aggressive.preferred_dte_max
+        <= aggressive.max_dte
+    )
+    assert stable.min_dte <= stable.preferred_dte_min <= stable.preferred_dte_max <= stable.max_dte
+
+    # Time stop must be a multi-day window — incompatible with 0-DTE same-day expiry.
+    assert aggressive.time_stop_days >= 1
+    assert stable.time_stop_days >= 1
+
+
 def test_policy_can_resolve_from_injected_settings(tmp_path):
     (tmp_path / "settings.yaml").write_text(
         """
