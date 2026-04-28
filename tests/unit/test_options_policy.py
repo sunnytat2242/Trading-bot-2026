@@ -182,6 +182,10 @@ def test_aggressive_reversal_overrides_use_short_dte_window():
     """
     aggressive = resolve_options_policy("aggressive")
 
+    # Reversal mode must actually be on; otherwise the window values are moot
+    # and the test below would silently pass against a disabled feature.
+    assert aggressive.reversal_enabled is True
+
     # Lock the exact aggressive reversal override window. If a future config
     # change widens or shrinks these bounds, this test must be updated in the
     # same commit and the docstring above re-justified.
