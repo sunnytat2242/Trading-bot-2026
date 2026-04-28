@@ -870,12 +870,26 @@ def test_load_underlying_shifted_extremes_exclude_today():
 
     The fix removed those columns and routes every entry rule through the
     shifted, high/low-based `prior_*` columns. This test simulates a known
-    breakout day and asserts the prior-extreme columns NEVER include today's
-    high or low, regardless of how dramatic the breakout is.
+    breakout day and asserts the prior-extreme columns the **actual production
+    `_load_underlying`** emits NEVER include today's high or low, regardless
+    of how dramatic the breakout is.
+
+    The test deliberately drives `_load_underlying` end-to-end (via a temp
+    parquet, same pattern as `test_load_underlying_applies_split_adjustment`)
+    rather than rebuilding the indicator block inline. A regression
+    re-introducing `high20` / `low20` / `high252` / `low252` inside
+    `_load_underlying`, or breaking the `shift(1)` on `prior_*`, must fail
+    this test.
     """
+    import tempfile
+    from pathlib import Path
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
     # 30 prior bars at price 100 (high 101, low 99), then a single breakout bar
     # at high 200, low 195. If any prior-extreme column on the breakout row
-    # included today's bar, prior_high20 / prior_high252 would jump to 200.
+    # included today's bar, prior_high20 would jump to 200.
     bars = []
     base_date = pd.Timestamp("2024-01-02")
     for i in range(30):
@@ -892,7 +906,7 @@ def test_load_underlying_shifted_extremes_exclude_today():
                 "volume": 1_000_000,
             }
         )
-    # Breakout day — high jumps to 200, low jumps to 195, close to 198.
+    # Breakout day — high jumps to 200, low to 195, close to 198.
     breakout_date = base_date + pd.Timedelta(days=30)
     bars.append(
         {
@@ -907,22 +921,15 @@ def test_load_underlying_shifted_extremes_exclude_today():
         }
     )
     raw = pd.DataFrame(bars)
+    table = pa.Table.from_pandas(raw)
 
-    # Replicate the indicator-derivation block from `_load_underlying` directly
-    # against an in-memory DataFrame, since the production loader expects a
-    # parquet dataset on disk.  We're testing the column-derivation invariants,
-    # not the parquet plumbing.
-    df = raw.sort_values("date").copy()
-    df["sma20"] = df["close"].rolling(20).mean()
-    df["sma50"] = df["close"].rolling(50).mean()
-    df["sma200"] = df["close"].rolling(200).mean()
-    df["volume_sma20"] = df["volume"].rolling(20).mean()
-    df["prev_high"] = df["high"].shift(1)
-    df["prev_low"] = df["low"].shift(1)
-    df["prior_high20"] = df["high"].rolling(20).max().shift(1)
-    df["prior_low20"] = df["low"].rolling(20).min().shift(1)
-    df["prior_high252"] = df["high"].rolling(252).max().shift(1)
-    df["prior_low252"] = df["low"].rolling(252).min().shift(1)
+    with tempfile.TemporaryDirectory() as tmpdir:
+        pq.write_table(table, f"{tmpdir}/part.parquet")
+        df = mod._load_underlying(
+            Path(tmpdir),
+            start_date="2024-01-01",
+            end_date="2024-03-01",
+        )
 
     breakout_row = df[df["date"] == breakout_date].iloc[0]
 
@@ -954,9 +961,10 @@ def test_load_underlying_shifted_extremes_exclude_today():
     assert breakout_row["prev_high"] == 101.0
     assert breakout_row["prev_low"] == 99.0
 
-    # The legacy close-based columns must NOT be in the post-fix indicator set.
-    # If a future change re-introduces them, treat it as a regression and route
-    # the corresponding entry rule through the prior_* version instead.
+    # The legacy close-based columns must NOT be in `_load_underlying` output.
+    # A regression that re-introduced any of them would re-introduce the
+    # audit-C4 look-ahead (production code reads these by column name when
+    # they exist).
     forbidden = {"high20", "low20", "high252", "low252"}
     assert forbidden.isdisjoint(df.columns), (
         f"_load_underlying must not expose close-based, un-shifted columns: "
