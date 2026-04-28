@@ -192,13 +192,16 @@ def test_aggressive_reversal_overrides_use_short_dte_window():
     assert aggressive.reversal_min_dte == 5
     assert aggressive.reversal_max_dte == 14
 
-    # Structural invariants: reversal window must sit fully BELOW the standard
+    # Structural invariants: reversal window must sit at or below the standard
     # min_dte=14 floor (i.e. it is a short-horizon override, not a widening of
-    # the standard 14-45 swing window).
+    # the standard 14-45 swing window). Equality at min_dte=14 is allowed and
+    # matches the current policy: a 14-DTE option is the boundary case where
+    # `is_reversal_trade` decides which path applies.
     assert aggressive.reversal_max_dte >= aggressive.reversal_min_dte
     assert aggressive.reversal_max_dte <= aggressive.min_dte, (
-        f"reversal_max_dte={aggressive.reversal_max_dte} should sit BELOW the standard "
-        f"min_dte={aggressive.min_dte}; reversal is intentionally a short-horizon override."
+        f"reversal_max_dte={aggressive.reversal_max_dte} should sit at or below the "
+        f"standard min_dte={aggressive.min_dte}; reversal is intentionally a "
+        "short-horizon override, not a widening of the swing window."
     )
 
 
