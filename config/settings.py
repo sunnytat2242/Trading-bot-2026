@@ -640,6 +640,7 @@ class IndexReactionConfig(BaseModel):
     )
     gamma_warn_age_hours: int = Field(default=8, ge=1, le=72)
     gamma_max_age_hours: int = Field(default=24, ge=1, le=168)
+    gamma_refresh_cooldown_sec: int = Field(default=300, ge=60, le=3600)
     gamma_near_flip_pct: float = Field(default=0.003, gt=0.0, le=0.05)
     gamma_near_wall_pct: float = Field(default=0.003, gt=0.0, le=0.05)
     artifact_max_total_records: int = Field(default=200, ge=20, le=2000)

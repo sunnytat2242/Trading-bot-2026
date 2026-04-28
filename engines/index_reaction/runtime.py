@@ -28,7 +28,6 @@ from engines.index_reaction.corridor_engine import (
 from engines.index_reaction.gamma_regime import (
     GammaProvider,
     build_gamma_provider,
-    describe_gamma_snapshot_source,
     refresh_gamma_snapshot_from_uw,
 )
 from engines.index_reaction.models import (
@@ -2569,12 +2568,9 @@ class IndexReactionRuntime:
     async def _refresh_gamma_snapshot_if_needed(self, now_utc: datetime) -> bool:
         if self.config.gamma_provider != "file":
             return False
-        status = describe_gamma_snapshot_source(config=self.config, as_of=now_utc)
-        if status.get("exists") and not status.get("warn_stale"):
-            return False
         if self._last_gamma_refresh_attempt_at is not None:
             elapsed = (now_utc - self._last_gamma_refresh_attempt_at).total_seconds()
-            if elapsed < 3600:
+            if elapsed < self.config.gamma_refresh_cooldown_sec:
                 return False
         self._last_gamma_refresh_attempt_at = now_utc
         try:
@@ -3496,25 +3492,8 @@ class IndexReactionRuntime:
             except Exception as exc:
                 logger.debug("[index_reaction] Artifact persist failed: %s", exc)
 
-        newer_than = now_utc - timedelta(hours=self.config.snapshot_lookback_hours)
         flow_rows = live_rows
         flow_source = "live"
-        if not flow_rows:
-            flow_source = "artifact"
-            flow_rows = load_index_flow_records(
-                config=self.config,
-                symbols=allowed_symbols,
-                newer_than=newer_than,
-            )
-        if not flow_rows:
-            hydrated_rows = await self._shared_flow_hydrator()
-            if hydrated_rows:
-                flow_source = "hydrated_artifact"
-                flow_rows = load_index_flow_records(
-                    config=self.config,
-                    symbols=allowed_symbols,
-                    newer_than=newer_than,
-                )
         grouped, grouped_summary = self._build_grouped_flow_rows(flow_rows=flow_rows)
         market_tide_raw = await self._uw_client.get_market_tide(interval_5m=True)
         market_tide_rows = market_tide_raw if isinstance(market_tide_raw, list) else []
@@ -3837,19 +3816,7 @@ class IndexReactionRuntime:
             return []
         await self._refresh_gamma_snapshot_if_needed(now_utc)
 
-        positioning_map: dict[str, SessionPositioningSnapshot]
-        if self._should_run_intraday_snapshot(now_utc):
-            positioning_map = await self.build_and_persist_snapshots(now=now_utc)
-            slot_key = self._active_intraday_snapshot_slot(now_et)
-            if slot_key is not None and positioning_map:
-                self._completed_intraday_snapshot_slots.add(slot_key)
-        else:
-            positioning_map = self.load_snapshots(now=now_utc)
-            expected_symbols = {symbol.upper() for symbol in self.symbols}
-            if not positioning_map or any(
-                symbol not in positioning_map for symbol in expected_symbols
-            ):
-                positioning_map = await self.build_and_persist_snapshots(now=now_utc)
+        positioning_map = await self.build_and_persist_snapshots(now=now_utc)
 
         stock_snapshots = await self._broker.get_snapshots(list(self.symbols))
         blocked_symbols = await self._open_position_underlyings()

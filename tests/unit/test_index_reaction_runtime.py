@@ -458,16 +458,8 @@ async def test_runtime_builds_and_loads_snapshot_artifact(tmp_path: Path):
     )
     broker.get_bars = AsyncMock()
     uw_client = AsyncMock()
-    uw_client.get_flow_alerts = AsyncMock(return_value=[])
-    uw_client.get_market_tide = AsyncMock(return_value=[])
-    runtime = IndexReactionRuntime(
-        config=cfg,
-        broker=broker,
-        uw_client=uw_client,
-        shared_flow_hydrator=AsyncMock(return_value=0),
-    )
-    persist_index_flow_records(
-        [
+    uw_client.get_flow_alerts = AsyncMock(
+        return_value=[
             {
                 "ticker": "SPY",
                 "type": "call",
@@ -479,8 +471,14 @@ async def test_runtime_builds_and_loads_snapshot_artifact(tmp_path: Path):
                 "expiration": "2026-04-04",
                 "created_at": "2026-03-31T08:15:00Z",
             }
-        ],
+        ]
+    )
+    uw_client.get_market_tide = AsyncMock(return_value=[])
+    runtime = IndexReactionRuntime(
         config=cfg,
+        broker=broker,
+        uw_client=uw_client,
+        shared_flow_hydrator=AsyncMock(return_value=0),
     )
 
     built = await runtime.build_and_persist_snapshots(now=datetime(2026, 3, 31, 13, 30, tzinfo=UTC))
@@ -508,15 +506,8 @@ async def test_runtime_builds_spy_snapshot_from_spx_context_rows(tmp_path: Path)
         }
     )
     uw_client = AsyncMock()
-    uw_client.get_market_tide = AsyncMock(return_value=[])
-    runtime = IndexReactionRuntime(
-        config=cfg,
-        broker=broker,
-        uw_client=uw_client,
-        shared_flow_hydrator=AsyncMock(return_value=0),
-    )
-    persist_index_flow_records(
-        [
+    uw_client.get_flow_alerts = AsyncMock(
+        return_value=[
             {
                 "ticker": "SPX",
                 "type": "put",
@@ -528,8 +519,14 @@ async def test_runtime_builds_spy_snapshot_from_spx_context_rows(tmp_path: Path)
                 "expiration": "2026-04-04",
                 "created_at": "2026-03-31T08:15:00Z",
             }
-        ],
+        ]
+    )
+    uw_client.get_market_tide = AsyncMock(return_value=[])
+    runtime = IndexReactionRuntime(
         config=cfg,
+        broker=broker,
+        uw_client=uw_client,
+        shared_flow_hydrator=AsyncMock(return_value=0),
     )
 
     built = await runtime.build_and_persist_snapshots(now=datetime(2026, 3, 31, 13, 30, tzinfo=UTC))
@@ -664,8 +661,7 @@ async def test_runtime_blocks_spy_entries_during_transition_regime(
         candidate_selector=AsyncMock(return_value=_make_candidate()),
         shared_flow_hydrator=AsyncMock(return_value=0),
     )
-    runtime.load_snapshots = lambda now: {"SPY": _make_snapshot()}
-    runtime._refresh_gamma_snapshot_if_needed = AsyncMock()
+    runtime.build_and_persist_snapshots = AsyncMock(return_value={"SPY": _make_snapshot()})
     runtime._manage_open_corridor_positions = AsyncMock(return_value=set())
     runtime._open_position_underlyings = AsyncMock(return_value=set())
     runtime._fetch_recent_bars = AsyncMock(return_value=[_make_bar(510.0, 1_000, 0)])
@@ -721,8 +717,7 @@ async def test_runtime_routes_spy_range_regime_to_corridor_only(tmp_path: Path, 
         candidate_selector=AsyncMock(return_value=_make_candidate()),
         shared_flow_hydrator=AsyncMock(return_value=0),
     )
-    runtime.load_snapshots = lambda now: {"SPY": _make_snapshot()}
-    runtime._refresh_gamma_snapshot_if_needed = AsyncMock()
+    runtime.build_and_persist_snapshots = AsyncMock(return_value={"SPY": _make_snapshot()})
     runtime._manage_open_corridor_positions = AsyncMock(return_value=set())
     runtime._open_position_underlyings = AsyncMock(return_value=set())
     runtime._fetch_recent_bars = AsyncMock(return_value=[_make_bar(510.0, 1_000, 0)])
@@ -798,8 +793,9 @@ async def test_runtime_routes_enabled_range_premium_without_legacy_corridor(
         candidate_selector=AsyncMock(return_value=_make_candidate()),
         shared_flow_hydrator=AsyncMock(return_value=0),
     )
-    runtime.load_snapshots = lambda now: {"SPY": replace(_make_snapshot(), state="compression")}
-    runtime._refresh_gamma_snapshot_if_needed = AsyncMock()
+    runtime.build_and_persist_snapshots = AsyncMock(
+        return_value={"SPY": replace(_make_snapshot(), state="compression")}
+    )
     runtime._manage_open_corridor_positions = AsyncMock(return_value=set())
     runtime._open_position_underlyings = AsyncMock(return_value=set())
     runtime._fetch_recent_bars = AsyncMock(return_value=[_make_bar(510.0, 1_000, 0)])
@@ -883,8 +879,9 @@ async def test_runtime_blocks_directional_trade_when_regime_is_range(
         candidate_selector=AsyncMock(return_value=_make_candidate()),
         shared_flow_hydrator=AsyncMock(return_value=0),
     )
-    runtime.load_snapshots = lambda now: {"QQQ": replace(_make_snapshot(), symbol="QQQ")}
-    runtime._refresh_gamma_snapshot_if_needed = AsyncMock()
+    runtime.build_and_persist_snapshots = AsyncMock(
+        return_value={"QQQ": replace(_make_snapshot(), symbol="QQQ")}
+    )
     runtime._manage_open_corridor_positions = AsyncMock(return_value=set())
     runtime._open_position_underlyings = AsyncMock(return_value=set())
     runtime._fetch_recent_bars = AsyncMock(return_value=[_make_bar(510.0, 1_000, 0)])
@@ -941,8 +938,7 @@ async def test_runtime_allows_spy_directional_trade_when_regime_is_trend(
         shared_flow_hydrator=AsyncMock(return_value=0),
     )
     trend_snapshot = replace(_make_snapshot(), actionable_flow_count=0)
-    runtime.load_snapshots = lambda now: {"SPY": trend_snapshot}
-    runtime._refresh_gamma_snapshot_if_needed = AsyncMock()
+    runtime.build_and_persist_snapshots = AsyncMock(return_value={"SPY": trend_snapshot})
     runtime._manage_open_corridor_positions = AsyncMock(return_value=set())
     runtime._open_position_underlyings = AsyncMock(return_value=set())
     runtime._fetch_recent_bars = AsyncMock(return_value=[_make_bar(510.0, 1_000, 0)])
@@ -1073,7 +1069,21 @@ async def test_runtime_run_cycle_executes_dry_run_entry(tmp_path: Path, monkeypa
         lambda **kwargs: _make_range_trend_regime("trend"),
     )
 
-    await runtime.build_and_persist_snapshots(now=datetime(2026, 3, 31, 13, 30, tzinfo=UTC))
+    runtime._uw_client.get_flow_alerts = AsyncMock(
+        return_value=[
+            {
+                "ticker": "QQQ",
+                "type": "call",
+                "strike": 510.0,
+                "total_premium": 12_000_000.0,
+                "side": "ask",
+                "volume": 3000,
+                "open_interest": 1000,
+                "expiration": "2026-04-04",
+                "created_at": "2026-03-31T08:15:00Z",
+            }
+        ]
+    )
     decisions = await runtime.run_cycle(now=datetime(2026, 3, 31, 14, 0, tzinfo=UTC), dry_run=True)
 
     assert len(decisions) == 1
@@ -1267,7 +1277,6 @@ async def test_runtime_logs_no_trade_reasons_for_neutral_spy(tmp_path: Path, cap
     )
 
     with caplog.at_level("INFO"):
-        await runtime.build_and_persist_snapshots(now=datetime(2026, 4, 1, 17, 30, tzinfo=UTC))
         decisions = await runtime.run_cycle(
             now=datetime(2026, 4, 1, 18, 0, tzinfo=UTC), dry_run=True
         )
@@ -1364,14 +1373,11 @@ async def test_runtime_skips_duplicate_symbol_when_open_position_exists(tmp_path
         ]
     )
 
-    await runtime.build_and_persist_snapshots(now=datetime(2026, 3, 31, 13, 30, tzinfo=UTC))
-    runtime._broker.get_bars.reset_mock()
     decisions = await runtime.run_cycle(now=datetime(2026, 3, 31, 14, 0, tzinfo=UTC), dry_run=True)
 
     assert decisions == []
     assert "SPY" in runtime._entered_symbols
     runtime._candidate_selector.assert_not_awaited()
-    runtime._broker.get_bars.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -1526,7 +1532,32 @@ async def test_runtime_logs_spx_iron_corridor_candidate_preview(
         lambda **kwargs: _make_range_trend_regime("range"),
     )
 
-    await runtime.build_and_persist_snapshots(now=datetime(2026, 3, 31, 13, 30, tzinfo=UTC))
+    runtime._uw_client.get_flow_alerts = AsyncMock(
+        return_value=[
+            {
+                "ticker": "SPY",
+                "type": "put",
+                "strike": 508.0,
+                "total_premium": 11_000_000.0,
+                "side": "ask",
+                "volume": 2800,
+                "open_interest": 1200,
+                "expiration": "2026-03-31",
+                "created_at": "2026-03-31T13:20:00Z",
+            },
+            {
+                "ticker": "SPY",
+                "type": "call",
+                "strike": 512.0,
+                "total_premium": 12_500_000.0,
+                "side": "ask",
+                "volume": 3100,
+                "open_interest": 1400,
+                "expiration": "2026-03-31",
+                "created_at": "2026-03-31T13:24:00Z",
+            },
+        ]
+    )
 
     with caplog.at_level("INFO"):
         decisions = await runtime.run_cycle(
@@ -2023,7 +2054,32 @@ async def test_runtime_executes_spxw_corridor_entry_for_spy(tmp_path: Path, monk
         lambda **kwargs: _make_range_trend_regime("range"),
     )
 
-    await runtime.build_and_persist_snapshots(now=datetime(2026, 3, 31, 13, 30, tzinfo=UTC))
+    runtime._uw_client.get_flow_alerts = AsyncMock(
+        return_value=[
+            {
+                "ticker": "SPY",
+                "type": "put",
+                "strike": 508.0,
+                "total_premium": 11_000_000.0,
+                "side": "ask",
+                "volume": 2800,
+                "open_interest": 1200,
+                "expiration": "2026-03-31",
+                "created_at": "2026-03-31T13:20:00Z",
+            },
+            {
+                "ticker": "SPY",
+                "type": "call",
+                "strike": 512.0,
+                "total_premium": 12_500_000.0,
+                "side": "ask",
+                "volume": 3100,
+                "open_interest": 1400,
+                "expiration": "2026-03-31",
+                "created_at": "2026-03-31T13:24:00Z",
+            },
+        ]
+    )
     decisions = await runtime.run_cycle(
         now=datetime(2026, 3, 31, 14, 0, tzinfo=UTC),
         dry_run=False,
@@ -2910,8 +2966,7 @@ async def test_runtime_allows_spy_transition_handoff_after_corridor_stop_out(
         candidate_selector=AsyncMock(return_value=_make_candidate()),
         shared_flow_hydrator=AsyncMock(return_value=0),
     )
-    runtime.load_snapshots = lambda now: {"SPY": _make_snapshot()}
-    runtime._refresh_gamma_snapshot_if_needed = AsyncMock()
+    runtime.build_and_persist_snapshots = AsyncMock(return_value={"SPY": _make_snapshot()})
     runtime._manage_open_corridor_positions = AsyncMock(return_value=set())
     runtime._open_position_underlyings = AsyncMock(return_value=set())
     base_time = datetime(2026, 3, 31, 14, 0, tzinfo=UTC)
@@ -3015,24 +3070,49 @@ async def test_runtime_blocks_trade_without_same_day_actionable_uw_flow(
         ],
         config=cfg,
     )
-    runtime._uw_client.get_market_tide = AsyncMock(return_value=[])
+    qqq_positioning = replace(
+        _make_snapshot(),
+        symbol="QQQ",
+        created_at=datetime(2026, 4, 6, 13, 30, tzinfo=UTC),
+        valid_until=datetime(2026, 4, 6, 20, 0, tzinfo=UTC),
+        state="bullish_pressure",
+        confidence=0.72,
+        pressure_score=5.0,
+        bullish_flow_score=6.0,
+        bearish_flow_score=1.0,
+        actionable_flow_count=2,
+        bullish_flow_count=2,
+        bearish_flow_count=0,
+        support_zones=(
+            PriceZone(
+                level=508.0,
+                strength=0.6,
+                score=3.0,
+                hit_count=1,
+                kind="support",
+                dominant_bias="bullish",
+            ),
+        ),
+        resistance_zones=(
+            PriceZone(
+                level=510.0,
+                strength=0.8,
+                score=4.5,
+                hit_count=2,
+                kind="resistance",
+                dominant_bias="bullish",
+            ),
+        ),
+    )
+    runtime.build_and_persist_snapshots = AsyncMock(return_value={"QQQ": qqq_positioning})
     runtime._broker.get_account = AsyncMock(
         return_value=type("Account", (), {"equity": 50_000.0})()
     )
     runtime._broker.get_positions = AsyncMock(return_value=[])
     runtime._broker.get_snapshots = AsyncMock(
-        side_effect=[
-            {
-                "QQQ": BrokerSnapshot(
-                    symbol="QQQ", last=509.5, bid=509.4, ask=509.6, volume=1_200_000
-                )
-            },
-            {
-                "QQQ": BrokerSnapshot(
-                    symbol="QQQ", last=510.6, bid=510.5, ask=510.7, volume=1_500_000
-                )
-            },
-        ]
+        return_value={
+            "QQQ": BrokerSnapshot(symbol="QQQ", last=510.6, bid=510.5, ask=510.7, volume=1_500_000)
+        }
     )
     runtime._broker.get_bars = AsyncMock(
         return_value=[
@@ -3046,54 +3126,6 @@ async def test_runtime_blocks_trade_without_same_day_actionable_uw_flow(
         runtime_module,
         "classify_range_trend_regime",
         lambda **kwargs: _make_range_trend_regime("trend"),
-    )
-
-    snapshot_path = tmp_path / "session_snapshot_20260406.json"
-    snapshot_path.write_text(
-        json.dumps(
-            {
-                "generated_at": "2026-04-06T13:30:00+00:00",
-                "snapshots": {
-                    "QQQ": {
-                        "symbol": "QQQ",
-                        "created_at": "2026-04-06T13:30:00+00:00",
-                        "valid_until": "2026-04-06T20:00:00+00:00",
-                        "state": "bullish_pressure",
-                        "confidence": 0.72,
-                        "pressure_score": 5.0,
-                        "bullish_flow_score": 6.0,
-                        "bearish_flow_score": 1.0,
-                        "support_zones": [
-                            {
-                                "level": 508.0,
-                                "strength": 0.6,
-                                "score": 3.0,
-                                "hit_count": 1,
-                                "kind": "support",
-                                "dominant_bias": "bullish",
-                            }
-                        ],
-                        "resistance_zones": [
-                            {
-                                "level": 510.0,
-                                "strength": 0.8,
-                                "score": 4.5,
-                                "hit_count": 2,
-                                "kind": "resistance",
-                                "dominant_bias": "bullish",
-                            }
-                        ],
-                        "actionable_flow_count": 2,
-                        "bullish_flow_count": 2,
-                        "bearish_flow_count": 0,
-                    }
-                },
-            },
-            indent=2,
-            sort_keys=True,
-        )
-        + "\n",
-        encoding="utf-8",
     )
     with caplog.at_level("INFO"):
         decisions = await runtime.run_cycle(
@@ -3177,7 +3209,6 @@ async def test_runtime_blocks_expired_gamma_snapshot(tmp_path: Path, caplog):
     )
 
     with caplog.at_level("INFO"):
-        await runtime.build_and_persist_snapshots(now=datetime(2026, 4, 1, 17, 30, tzinfo=UTC))
         decisions = await runtime.run_cycle(
             now=datetime(2026, 4, 1, 18, 0, tzinfo=UTC), dry_run=True
         )
@@ -3559,7 +3590,6 @@ async def test_runtime_rebuilds_snapshot_in_intraday_window(tmp_path: Path):
     await runtime.run_cycle(now=datetime(2026, 3, 31, 16, 5, tzinfo=UTC), dry_run=True)
 
     runtime.build_and_persist_snapshots.assert_awaited_once()
-    assert "2026-03-31:11:00" in runtime._completed_intraday_snapshot_slots
 
 
 def test_runtime_resets_daily_trade_state_on_new_trading_day(tmp_path: Path):
