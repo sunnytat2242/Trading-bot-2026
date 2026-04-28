@@ -138,9 +138,13 @@ Override via `protect_mode.override_ml_threshold: 0.75`.
 
 ### Index ETF higher conviction requirement (SPY/QQQ/IWM/DIA/VTI/VOO)
 A directional bet on SPY/QQQ is a macro call, not a stock pick — needs more evidence.
-`_INDEX_ETF_SETUP_SCORE_MULTIPLIER = 1.20` in `engines/options/scanning.py`.
-Effective min_setup_score = 0.55 × 1.20 = **0.66** for index ETFs.
-Tape confirmation threshold also tighter: **0.3%** (vs 0.5% for stocks).
+The live setup-score path is in `engine/scan_cycle.py` (the main options scan loop);
+index ETFs require a 20% higher setup score than single stocks. Effective
+`min_setup_score = 0.55 × 1.20 = 0.66` for index ETFs. Tape confirmation threshold
+is also tighter: **0.3%** (vs 0.5% for stocks). Index ETF tickers are the constant
+`INDEX_ETF_TICKERS` in `engines/options/models.py` (consumed by both the scan
+cycle and the freshness gate).
+
 Lesson from 2026-03-25 SPY PUT: index passed 0.55 threshold with marginal signals.
 
 ### Donchian channel breakout/breakdown replaces proximity check
@@ -150,9 +154,20 @@ Setup score check for "pressing highs/lows" was upgraded to require an actual ch
 - **Approaching** (within 3% but not crossed): +0.03
 - **No break**: +0.00
 
-Prior 20 days excludes today (`closes[-21:-1]`) so crossing is a genuine new event.
-Volume is compared against the same prior-20-day average — not inflated by the breakout bar itself.
-Both `scanning.py._score_underlying_setup` and `features/technical.py` (ML features) implement this.
+Prior 20 days excludes today (`highs[-21:-1]` / `lows[-21:-1]`) so crossing is a genuine
+new event. Volume is compared against the same prior-20-day average — not inflated by
+the breakout bar itself.
+
+The live Donchian implementations live in:
+1. `engine/scan_cycle.py` (`_passes_freshness_gate`) — entry gating.
+2. `features/technical.py` — ML features.
+
+Both use highs/lows. Strategy-audit C3+H1 (2026-04-28) deleted the parallel
+`engines/options/scanning.py:ScanFilterEngine._score_underlying_setup` Donchian
+implementation, which was unreachable in production AND used closes instead of
+highs/lows (an off-by-definition bug that never affected live trades because the
+method was never called). If you find any new code referencing
+`_score_underlying_setup`, treat it as a regression.
 
 `volume_surge_ratio` in `features/technical.py` is also aliased as `volume_surge` — the key
 `scan_cycle.py` confirming-indicators lookup uses. Previously a silent mismatch meant volume

@@ -1,3 +1,19 @@
+"""Options orchestrator — thin sub-engine container.
+
+Strategy-audit C3 (2026-04-28): the orchestrator's `build_scan` and
+`build_entry_plan` methods + the `self.scanner = ScanFilterEngine(...)`
+attribute were the only consumers of `ScanFilterEngine.scan` / its
+`_score_underlying_setup` Donchian-on-closes scoring, and neither method
+had any production caller. They were removed alongside the dead engine
+methods. The orchestrator now exposes only the four sub-engines that
+production code actually uses (`direction`, `trading`, `monitoring`,
+`exits`); `run_paper.py` only ever reaches in for `.monitoring.build_snapshot`.
+
+If a future change wants a "build a scan + entry plan" API, the
+appropriate place is `engine/scan_cycle.py` (the live scan loop), not
+this thin container.
+"""
+
 from __future__ import annotations
 
 from data.execution import execution_broker
@@ -5,36 +21,16 @@ from execution.service import execution_service
 
 from .direction import DirectionEngine
 from .exits import ExitStrategy
-from .models import EntryPlan, ScanResult, build_option_quote_from_candidate, build_signal_from_candidate
 from .monitoring import MonitoringEngine
-from .scanning import ScanFilterEngine
 from .trading import TradingEngine
 
 
 class OptionsOrchestrator:
     def __init__(self) -> None:
         self.direction = DirectionEngine(execution_broker)
-        self.scanner = ScanFilterEngine(execution_broker)
         self.trading = TradingEngine(execution_service)
         self.monitoring = MonitoringEngine()
         self.exits = ExitStrategy()
-
-    async def build_scan(self, tickers: list[str]) -> ScanResult:
-        direction = await self.direction.assess()
-        return await self.scanner.scan(tickers, direction)
-
-    def build_entry_plan(self, scan: ScanResult, *, contracts: int = 1) -> EntryPlan | None:
-        if not scan.candidates:
-            return None
-        candidate = scan.candidates[0]
-        signal = build_signal_from_candidate(candidate=candidate, decision=scan.decision)
-        option_quote = build_option_quote_from_candidate(candidate)
-        return EntryPlan(
-            signal=signal,
-            option_quote=option_quote,
-            quantity=contracts,
-            reason="top ranked options candidate from clean-slate engine",
-        )
 
 
 options_orchestrator = OptionsOrchestrator()
