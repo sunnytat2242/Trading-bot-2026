@@ -102,12 +102,13 @@ Requires `len(bars) >= 21` — signals for a symbol with insufficient history ar
 
 ### Intraday tape scoring (per symbol: SPY and QQQ)
 
-Three checks using live snapshot, contributing ±1 or ±2. Max 4 bullish + 4 bearish per symbol.
+Three checks using live snapshot, each contributing ±1 (post-H2 fix, 2026-04-28).
+Max 3 bullish + 3 bearish per symbol.
 
-```
-Signal 1: vs prior close (±0.5% threshold)  [±2 weight]
-  intraday_chg >= +0.5% → bullish +2
-  intraday_chg <= -0.5% → bearish +2
+```text
+Signal 1: vs prior close (±0.5% threshold)  [±1 weight]
+  intraday_chg >= +0.5% → bullish +1
+  intraday_chg <= -0.5% → bearish +1
   |intraday_chg| < 0.5% → neither
 
 Signal 2: vs today's open (±0.3% threshold)  [±1 weight]
@@ -119,6 +120,13 @@ Signal 3: Range location (day_high / day_low)  [±1 weight]
   (last - low) / (high - low) <= 0.25 → bearish +1  "pressing intraday lows"
 ```
 
+Pre-H2 (before 2026-04-28), Signal 1 used a `±2` weight, giving an asymmetric
++4 max per side per symbol vs the +3 daily max. That asymmetry produced a
+systematic CALL bias on green-tape days, papered over by `bearish_threshold=3`
+in low-VIX bull regimes. The +1 weight here keeps the intraday side at the
+same per-branch granularity as the daily side; the asymmetric threshold guard
+is gone.
+
 If snapshot is None: all three checks score 0 (no error, just missing contribution).
 
 ### Aggregate scoring: structural bias determination
@@ -126,7 +134,7 @@ If snapshot is None: all three checks score 0 (no error, just missing contributi
 Scores across both symbols are summed. `max_score = 12.0` (6 per symbol after the
 2026-04-28 H2 symmetry fix; previously 14.0 due to the asymmetric +2 intraday weight).
 
-```
+```text
 BULLISH:   bullish_score >= bearish_score + 2
 BEARISH:   bearish_score >= bullish_score + 2
 NEUTRAL:   neither condition met

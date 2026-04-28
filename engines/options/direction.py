@@ -45,7 +45,12 @@ class DirectionEngine:
             intraday_bearish_total += intraday_bearish
             reasons.extend(daily_reasons)
             reasons.extend(intraday_reasons)
-            max_score += 7.0
+            # Per-side max per symbol = 3 daily (3x +1) + 3 intraday (3x +1 after H2) = 6.
+            # Pre-H2 this was 7.0 because the intraday-vs-prev-close branch added +2.
+            # Keeping max_score in sync with the actual per-symbol max is necessary so
+            # structural_confidence = score / max_score stays well-calibrated; an
+            # over-counted denominator silently tightens downstream confidence gates.
+            max_score += 6.0
 
         # Symmetric conviction threshold: BULLISH and BEARISH each require the
         # same +2 margin over the opposing side. The prior asymmetric
@@ -53,8 +58,8 @@ class DirectionEngine:
         # systematic CALL bias produced by the +2 intraday weight (vs the +1
         # daily weight). With Phase 5 of the 2026-04-28 strategy-audit, the
         # intraday-vs-prev-close weight was reduced to +1, making both sides
-        # weight-symmetric (max +3 daily + +2 intraday = +5 per ticker per
-        # side, vs the prior bullish-only +6 on green-tape days). The
+        # weight-symmetric (max +3 daily + +3 intraday = +6 per ticker per
+        # side, vs the prior +7 with the old +2 prev-close branch). The
         # threshold no longer needs the asymmetry. See audit finding H2.
         bearish_threshold = 2
 
