@@ -9,8 +9,10 @@ from data.brokers.base import OptionContract, OptionSnapshot
 
 # Broad index ETFs that require higher entry conviction.
 # A directional bet on these is a macro call, not a stock pick.
-# Used by ScanFilterEngine (stricter setup score) and the scan-cycle
-# freshness gate (stricter bars_since_event threshold).
+# Used by `engine/scan_cycle.py` (stricter setup score, 20% multiplier) and
+# the live freshness gate (stricter bars_since_event threshold). Pre-2026-04-28
+# also used by `engines/options/scanning.py:ScanFilterEngine._score_underlying_setup`,
+# which has since been deleted as dead code (see audit C3+H1).
 INDEX_ETF_TICKERS: frozenset[str] = frozenset({"SPY", "QQQ", "IWM", "DIA", "VTI", "VOO"})
 
 # Mega-cap tickers: require bars_since_event >= 1 before entry by default.
