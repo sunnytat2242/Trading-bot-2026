@@ -122,37 +122,53 @@ def _load_underlying(path: Path, *, start_date: str, end_date: str | None) -> pd
     df["sma50"] = df["close"].rolling(50).mean()
     df["sma200"] = df["close"].rolling(200).mean()
     df["volume_sma20"] = df["volume"].rolling(20).mean()
-    df["high20"] = df["close"].rolling(20).max()
-    df["low20"] = df["close"].rolling(20).min()
-    df["high252"] = df["close"].rolling(252).max()
-    df["low252"] = df["close"].rolling(252).min()
     df["prev_high"] = df["high"].shift(1)
     df["prev_low"] = df["low"].shift(1)
+    # Strategy-audit C4 (2026-04-28): every 20-day / 252-day high or low used in
+    # an entry rule MUST be high/low-based AND shifted by one bar so today's
+    # bar is excluded. Previously the file also defined `high20`, `low20`,
+    # `high252`, `low252` from `df["close"].rolling(...).max/min` (close-based,
+    # un-shifted) and used them in entry rules — that's look-ahead: today's
+    # close was inside today's "20-day max of closes" boundary. Those four
+    # columns were removed; entry rules now read `prior_*` exclusively.
     df["prior_high20"] = df["high"].rolling(20).max().shift(1)
     df["prior_low20"] = df["low"].rolling(20).min().shift(1)
-    df["breakout_event"] = (
-        df["prior_high20"].notna()
-        & (df["close"] >= df["prior_high20"])
-    )
-    df["breakdown_event"] = (
-        df["prior_low20"].notna()
-        & (df["close"] <= df["prior_low20"])
-    )
+    df["prior_high252"] = df["high"].rolling(252).max().shift(1)
+    df["prior_low252"] = df["low"].rolling(252).min().shift(1)
+    df["breakout_event"] = df["prior_high20"].notna() & (df["close"] >= df["prior_high20"])
+    df["breakdown_event"] = df["prior_low20"].notna() & (df["close"] <= df["prior_low20"])
     df["bars_since_breakout"] = _bars_since_event(df["breakout_event"])
     df["bars_since_breakdown"] = _bars_since_event(df["breakdown_event"])
     return df
 
 
-def _load_options(path: Path, *, start_date: str, end_date: str | None, hold_days: int) -> pd.DataFrame:
+def _load_options(
+    path: Path, *, start_date: str, end_date: str | None, hold_days: int
+) -> pd.DataFrame:
     cols = [
-        "contract_id", "symbol", "expiration", "strike", "type", "bid", "ask",
-        "mark", "last", "volume", "open_interest", "date", "implied_volatility",
-        "delta", "gamma", "theta",
+        "contract_id",
+        "symbol",
+        "expiration",
+        "strike",
+        "type",
+        "bid",
+        "ask",
+        "mark",
+        "last",
+        "volume",
+        "open_interest",
+        "date",
+        "implied_volatility",
+        "delta",
+        "gamma",
+        "theta",
     ]
     dataset = ds.dataset(str(path), format="parquet")
     filt = ds.field("date") >= pd.Timestamp(start_date)
     if end_date:
-        filt = filt & (ds.field("date") <= (pd.Timestamp(end_date) + pd.Timedelta(days=hold_days + 7)))
+        filt = filt & (
+            ds.field("date") <= (pd.Timestamp(end_date) + pd.Timedelta(days=hold_days + 7))
+        )
     table = dataset.to_table(columns=cols, filter=filt)
     df = table.to_pandas()
     if df.empty:
@@ -170,9 +186,8 @@ def _load_options(path: Path, *, start_date: str, end_date: str | None, hold_day
         .sort_values(["symbol", "type", "date"])
     )
     if not chain_iv.empty:
-        chain_iv["iv_percentile"] = (
-            chain_iv.groupby(["symbol", "type"])["chain_iv"]
-            .transform(lambda s: s.expanding().apply(lambda x: pd.Series(x).rank(pct=True).iloc[-1], raw=False))
+        chain_iv["iv_percentile"] = chain_iv.groupby(["symbol", "type"])["chain_iv"].transform(
+            lambda s: s.expanding().apply(lambda x: pd.Series(x).rank(pct=True).iloc[-1], raw=False)
         )
         df = df.merge(
             chain_iv[["symbol", "type", "date", "chain_iv", "iv_percentile"]],
@@ -203,12 +218,15 @@ def _setup_direction(row: pd.Series) -> str | None:
     sma20 = float(row["sma20"])
     sma50 = float(row["sma50"])
     ret5 = float(row["ret5"])
-    high20 = float(row["high20"]) if pd.notna(row["high20"]) else close
-    low20 = float(row["low20"]) if pd.notna(row["low20"]) else close
+    # Use the shifted, low-based "prior 20-day low" / "prior 20-day high" so
+    # the entry decision does not see today's bar. See _load_underlying for
+    # the audit-C4 history.
+    prior_high20 = float(row["prior_high20"]) if pd.notna(row.get("prior_high20")) else close
+    prior_low20 = float(row["prior_low20"]) if pd.notna(row.get("prior_low20")) else close
 
-    if close < sma20 and sma20 < sma50 and ret5 < -0.01 and close <= low20 * 1.03:
+    if close < sma20 and sma20 < sma50 and ret5 < -0.01 and close <= prior_low20 * 1.03:
         return "put"
-    if close > sma20 and sma20 > sma50 and ret5 > 0.01 and close >= high20 * 0.97:
+    if close > sma20 and sma20 > sma50 and ret5 > 0.01 and close >= prior_high20 * 0.97:
         return "call"
     return None
 
@@ -293,29 +311,19 @@ def _candidate_score(row: pd.Series, direction: str) -> float:
 
     if direction == "put":
         trend_score = (
-            int(close < sma50)
-            + int(sma20 < sma50)
-            + int(ret21 < 0)
-            + int(ret63 < 0)
+            int(close < sma50) + int(sma20 < sma50) + int(ret21 < 0) + int(ret63 < 0)
         ) / 4.0
         confirmation_score = (
-            int(ret1 < 0)
-            + int(close < prev_low)
-            + int(close <= prior_low20 * 1.005)
+            int(ret1 < 0) + int(close < prev_low) + int(close <= prior_low20 * 1.005)
         ) / 3.0
         freshness = freshness_score(row.get("bars_since_breakdown"))
         extension_penalty = min(max(abs(min(ret5, 0.0)) - 0.08, 0.0) / 0.08, 1.0)
     else:
         trend_score = (
-            int(close > sma50)
-            + int(sma20 > sma50)
-            + int(ret21 > 0)
-            + int(ret63 > 0)
+            int(close > sma50) + int(sma20 > sma50) + int(ret21 > 0) + int(ret63 > 0)
         ) / 4.0
         confirmation_score = (
-            int(ret1 > 0)
-            + int(close > prev_high * 0.995)
-            + int(close >= prior_high20 * 0.99)
+            int(ret1 > 0) + int(close > prev_high * 0.995) + int(close >= prior_high20 * 0.99)
         ) / 3.0
         freshness = freshness_score(row.get("bars_since_breakout"))
         extension_penalty = min(max(max(ret5, 0.0) - 0.10, 0.0) / 0.10, 1.0)
@@ -332,11 +340,17 @@ def _candidate_score(row: pd.Series, direction: str) -> float:
 def _allowed_direction(symbol: str, direction: str | None, config: BacktestConfig) -> str | None:
     if direction is None:
         return None
-    allowed = config.etf_allowed_directions if symbol.lower() in config.etf_symbols else config.stock_allowed_directions
+    allowed = (
+        config.etf_allowed_directions
+        if symbol.lower() in config.etf_symbols
+        else config.stock_allowed_directions
+    )
     return direction if direction in allowed else None
 
 
-def _setup_direction_for_symbol(symbol: str, row: pd.Series, config: BacktestConfig, rs_context: dict[str, float] | None = None) -> str | None:
+def _setup_direction_for_symbol(
+    symbol: str, row: pd.Series, config: BacktestConfig, rs_context: dict[str, float] | None = None
+) -> str | None:
     if symbol.lower() in config.etf_symbols:
         required = [
             "sma20",
@@ -382,7 +396,12 @@ def _setup_direction_for_symbol(symbol: str, row: pd.Series, config: BacktestCon
             + int(bars_since_breakdown <= 4)
             + int(ret5 > -0.08)
         )
-        if bearish_regime_score >= 4 and bearish_confirmation_score >= 4 and ret1 < -0.001 and bars_since_breakdown <= 4:
+        if (
+            bearish_regime_score >= 4
+            and bearish_confirmation_score >= 4
+            and ret1 < -0.001
+            and bars_since_breakdown <= 4
+        ):
             return "put"
 
         bullish_regime_score = (
@@ -399,7 +418,12 @@ def _setup_direction_for_symbol(symbol: str, row: pd.Series, config: BacktestCon
             + int(bars_since_breakout <= 4)
             + int(ret5 < 0.08)
         )
-        if bullish_regime_score >= 4 and bullish_confirmation_score >= 4 and ret1 > 0.001 and bars_since_breakout <= 4:
+        if (
+            bullish_regime_score >= 4
+            and bullish_confirmation_score >= 4
+            and ret1 > 0.001
+            and bars_since_breakout <= 4
+        ):
             return "call"
         return None
     required = [
@@ -411,8 +435,8 @@ def _setup_direction_for_symbol(symbol: str, row: pd.Series, config: BacktestCon
         "ret21",
         "ret63",
         "ret126",
-        "high252",
-        "low252",
+        "prior_high252",
+        "prior_low252",
         "prior_high20",
         "prior_low20",
         "prev_high",
@@ -433,8 +457,12 @@ def _setup_direction_for_symbol(symbol: str, row: pd.Series, config: BacktestCon
     ret21 = float(row["ret21"])
     ret63 = float(row["ret63"])
     ret126 = float(row["ret126"])
-    high252 = float(row["high252"])
-    low252 = float(row["low252"])
+    # Audit C4: use the shifted, high/low-based "prior 252-day" extremes so the
+    # entry rule does not see today's bar.  Pre-fix this file used `high252` /
+    # `low252` (close-based, un-shifted) which trivially included today's close
+    # in the rolling-window boundary.
+    prior_high252 = float(row["prior_high252"])
+    prior_low252 = float(row["prior_low252"])
     prev_high = float(row["prev_high"])
     prev_low = float(row["prev_low"])
     prior_high20 = float(row["prior_high20"])
@@ -448,7 +476,7 @@ def _setup_direction_for_symbol(symbol: str, row: pd.Series, config: BacktestCon
     close_vs_sma20 = (close / sma20) - 1.0 if sma20 > 0 else 0.0
     close_vs_sma50 = (close / sma50) - 1.0 if sma50 > 0 else 0.0
     close_vs_sma200 = (close / sma200) - 1.0 if sma200 > 0 else 0.0
-    dist_high252 = (close / high252) if high252 > 0 else 0.0
+    dist_prior_high252 = (close / prior_high252) if prior_high252 > 0 else 0.0
     breakout_gap_prev_high = (close / prev_high) - 1.0 if prev_high > 0 else 0.0
     breakout_gap_high20 = (close / prior_high20) - 1.0 if prior_high20 > 0 else 0.0
     rs63 = 0.5 if rs_context is None else float(rs_context.get("rs63", 0.5))
@@ -462,7 +490,7 @@ def _setup_direction_for_symbol(symbol: str, row: pd.Series, config: BacktestCon
         + int(ret126 > 0)
         + int(rs63 >= 0.50)
         + int(rs21 >= 0.50)
-        + int(close >= high252 * 0.88)
+        + int(close >= prior_high252 * 0.88)
     )
     bullish_confirmation_score = (
         int(ret1 > 0)
@@ -474,7 +502,12 @@ def _setup_direction_for_symbol(symbol: str, row: pd.Series, config: BacktestCon
         + int(volume_ratio >= 0.80)
         + int(bars_since_breakout <= 4)
     )
-    if bullish_score >= 5 and bullish_confirmation_score >= 6 and ret1 > 0 and bars_since_breakout <= 4:
+    if (
+        bullish_score >= 5
+        and bullish_confirmation_score >= 6
+        and ret1 > 0
+        and bars_since_breakout <= 4
+    ):
         low_price_grind_call = close < 75 and avg_abs_ret20 < 0.015
         if low_price_grind_call:
             if not (
@@ -483,21 +516,27 @@ def _setup_direction_for_symbol(symbol: str, row: pd.Series, config: BacktestCon
                 and close_vs_sma20 <= 0.05
                 and close_vs_sma50 <= 0.08
                 and 0.70 <= volume_ratio <= 1.40
-                and dist_high252 <= 0.995
+                and dist_prior_high252 <= 0.995
             ):
                 return None
         else:
-            overheated_high_price_call = close_vs_sma20 > 0.08 and ret1 > 0.02 and dist_high252 >= 0.998
-            stale_weak_high_price_call = bars_since_breakout >= 3 and (ret5 < 0.01 or volume_ratio < 0.85)
-            low_conviction_high_price_call = avg_abs_ret20 < 0.010 and ret5 < 0.025 and close_vs_sma20 < 0.04
+            overheated_high_price_call = (
+                close_vs_sma20 > 0.08 and ret1 > 0.02 and dist_prior_high252 >= 0.998
+            )
+            stale_weak_high_price_call = bars_since_breakout >= 3 and (
+                ret5 < 0.01 or volume_ratio < 0.85
+            )
+            low_conviction_high_price_call = (
+                avg_abs_ret20 < 0.010 and ret5 < 0.025 and close_vs_sma20 < 0.04
+            )
             immature_high_price_call = (
                 close >= 100
-                and dist_high252 < 0.90
+                and dist_prior_high252 < 0.90
                 and ret126 < 0.08
                 and close_vs_sma200 < 0.10
             )
             failed_high_hold_call = (
-                dist_high252 >= 0.95
+                dist_prior_high252 >= 0.95
                 and bars_since_breakout <= 2
                 and breakout_gap_prev_high <= 0
                 and breakout_gap_high20 <= 0
@@ -534,7 +573,7 @@ def _setup_direction_for_symbol(symbol: str, row: pd.Series, config: BacktestCon
         + int(ret126 < 0)
         + int(rs63 <= 0.50)
         + int(rs21 <= 0.50)
-        + int(close <= low252 * 1.12)
+        + int(close <= prior_low252 * 1.12)
     )
     bearish_confirmation_score = (
         int(ret1 < 0)
@@ -546,13 +585,18 @@ def _setup_direction_for_symbol(symbol: str, row: pd.Series, config: BacktestCon
         + int(volume_ratio >= 0.80)
         + int(bars_since_breakdown <= 4)
     )
-    if bearish_score >= 5 and bearish_confirmation_score >= 6 and ret1 < 0 and bars_since_breakdown <= 4:
+    if (
+        bearish_score >= 5
+        and bearish_confirmation_score >= 6
+        and ret1 < 0
+        and bars_since_breakdown <= 4
+    ):
         oversold_breakdown_put = (
             bars_since_breakdown <= 1
             and ret1 <= -0.03
             and ret5 <= -0.05
             and close_vs_sma20 <= -0.08
-            and (close / low252) <= 1.03
+            and (close / prior_low252) <= 1.03
         )
         if oversold_breakdown_put:
             return None
@@ -579,10 +623,7 @@ def _resolve_effective_lane_capital_pct(
     if total_present <= 0:
         equal_weight = round(1.0 / len(present_lanes), 6)
         return {lane: equal_weight for lane in present_lanes}
-    return {
-        lane: round(configured[lane] / total_present, 6)
-        for lane in present_lanes
-    }
+    return {lane: round(configured[lane] / total_present, 6) for lane in present_lanes}
 
 
 def _active_positions(open_positions: list[dict], as_of: pd.Timestamp) -> list[dict]:
@@ -639,14 +680,10 @@ def _stock_movement_sufficiency(
     abs_delta = max(abs(float(contract["delta"])), 0.2)
     option_price = max(float(contract["option_price"]), 0.01)
     signal_avg_abs_ret20 = (
-        float(signal_row.get("avg_abs_ret20"))
-        if pd.notna(signal_row.get("avg_abs_ret20"))
-        else 0.0
+        float(signal_row.get("avg_abs_ret20")) if pd.notna(signal_row.get("avg_abs_ret20")) else 0.0
     )
     entry_avg_abs_ret20 = (
-        float(entry_row.get("avg_abs_ret20"))
-        if pd.notna(entry_row.get("avg_abs_ret20"))
-        else 0.0
+        float(entry_row.get("avg_abs_ret20")) if pd.notna(entry_row.get("avg_abs_ret20")) else 0.0
     )
     realized_move_pct = max(signal_avg_abs_ret20, entry_avg_abs_ret20)
     premium_load_pct = option_price / underlying_close
@@ -662,7 +699,9 @@ def _stock_movement_sufficiency(
         "movement_sufficiency_ratio": round(
             realized_move_pct / required_move_pct,
             6,
-        ) if required_move_pct > 0 else 0.0,
+        )
+        if required_move_pct > 0
+        else 0.0,
     }
     return realized_move_pct >= required_move_pct, metrics
 
@@ -705,7 +744,9 @@ def _empty_peak_book_state() -> dict:
 
 def _update_peak_book_state(peak_state: dict, current_state: dict) -> dict:
     updated = {
-        "open_positions": max(int(peak_state["open_positions"]), int(current_state["open_positions"])),
+        "open_positions": max(
+            int(peak_state["open_positions"]), int(current_state["open_positions"])
+        ),
         "open_gross_premium_dollars": round(
             max(
                 float(peak_state["open_gross_premium_dollars"]),
@@ -765,11 +806,11 @@ def _simulate_trade(
 
     target = entry_price * (1.0 + tp_pct)
     stop = entry_price * (1.0 - sl_pct)
-    invalidation_underlying_close = _underlying_invalidation_close(lane, direction, entry_underlying_row)
+    invalidation_underlying_close = _underlying_invalidation_close(
+        lane, direction, entry_underlying_row
+    )
     future_underlying = (
-        underlying_df[underlying_df["date"] > entry_date]
-        .head(hold_days)
-        .set_index("date")
+        underlying_df[underlying_df["date"] > entry_date].head(hold_days).set_index("date")
     )
     exit_row = future.iloc[-1]
     exit_reason = "time_exit"
@@ -777,14 +818,22 @@ def _simulate_trade(
     for _, row in future.iterrows():
         price = float(row["option_price"])
         trade_date = pd.Timestamp(row["date"])
-        underlying_row = future_underlying.loc[trade_date] if trade_date in future_underlying.index else None
+        underlying_row = (
+            future_underlying.loc[trade_date] if trade_date in future_underlying.index else None
+        )
         if underlying_row is not None:
             exit_underlying_close = float(underlying_row["close"])
         hit_invalidation = False
         if invalidation_underlying_close is not None and underlying_row is not None:
-            if direction == "call" and float(underlying_row["close"]) <= invalidation_underlying_close:
+            if (
+                direction == "call"
+                and float(underlying_row["close"]) <= invalidation_underlying_close
+            ):
                 hit_invalidation = True
-            if direction == "put" and float(underlying_row["close"]) >= invalidation_underlying_close:
+            if (
+                direction == "put"
+                and float(underlying_row["close"]) >= invalidation_underlying_close
+            ):
                 hit_invalidation = True
         hit_stop = price <= stop
         hit_take_profit = price >= target
@@ -822,7 +871,9 @@ def _simulate_trade(
         "intended_take_profit_price": round(target, 4),
         "intended_stop_price": round(stop, 4),
         "intended_underlying_invalidation_close": invalidation_underlying_close,
-        "exit_underlying_close": round(exit_underlying_close, 4) if exit_underlying_close is not None else None,
+        "exit_underlying_close": round(exit_underlying_close, 4)
+        if exit_underlying_close is not None
+        else None,
         "take_profit_overshoot_pct": round(take_profit_overshoot_pct, 4),
         "stop_overshoot_pct": round(stop_overshoot_pct, 4),
         "pnl_dollars": round((exit_price - entry_price) * 100, 2),
@@ -830,7 +881,9 @@ def _simulate_trade(
     }
 
 
-def _load_symbol_data(symbol: str, config: BacktestConfig) -> tuple[pd.DataFrame, pd.DataFrame] | None:
+def _load_symbol_data(
+    symbol: str, config: BacktestConfig
+) -> tuple[pd.DataFrame, pd.DataFrame] | None:
     base = Path("data") / symbol.lower()
     underlying_path = base / "underlying.parquet"
     options_path = base / "options.parquet"
@@ -840,10 +893,19 @@ def _load_symbol_data(symbol: str, config: BacktestConfig) -> tuple[pd.DataFrame
 
     underlying = pd.DataFrame()
     if underlying_path.exists():
-        underlying = _load_underlying(underlying_path, start_date=config.start_date, end_date=config.end_date)
+        underlying = _load_underlying(
+            underlying_path, start_date=config.start_date, end_date=config.end_date
+        )
     if underlying.empty and fallback_underlying_path.exists():
-        underlying = _load_underlying(fallback_underlying_path, start_date=config.start_date, end_date=config.end_date)
-    options = _load_options(options_path, start_date=config.start_date, end_date=config.end_date, hold_days=config.hold_days)
+        underlying = _load_underlying(
+            fallback_underlying_path, start_date=config.start_date, end_date=config.end_date
+        )
+    options = _load_options(
+        options_path,
+        start_date=config.start_date,
+        end_date=config.end_date,
+        hold_days=config.hold_days,
+    )
     if underlying.empty or options.empty:
         return None
 
@@ -891,7 +953,9 @@ def _run_portfolio(
         )
         for lane in lane_account_values
     }
-    overall_open_premium_cap = round(config.account_value * settings.risk.max_premium_at_risk_pct, 2)
+    overall_open_premium_cap = round(
+        config.account_value * settings.risk.max_premium_at_risk_pct, 2
+    )
     overall_open_risk_cap = round(sum(lane_open_risk_caps.values()), 2)
     peak_book_state = _empty_peak_book_state()
 
@@ -918,13 +982,15 @@ def _run_portfolio(
             rs63 = pd.Series({symbol: float(row["ret63"]) for symbol, row in stock_rows.items()})
             rs21_rank = rs21.rank(pct=True, method="average").to_dict()
             rs63_rank = rs63.rank(pct=True, method="average").to_dict()
-            for symbol, row in stock_rows.items():
+            for symbol in stock_rows:
                 rs_context_by_symbol[symbol] = {
                     "rs21": float(rs21_rank.get(symbol, 0.5)),
                     "rs63": float(rs63_rank.get(symbol, 0.5)),
                 }
         for symbol, row in daily_rows.items():
-            raw_direction = _setup_direction_for_symbol(symbol, row, config, rs_context_by_symbol.get(symbol))
+            raw_direction = _setup_direction_for_symbol(
+                symbol, row, config, rs_context_by_symbol.get(symbol)
+            )
             raw_directions[symbol] = raw_direction
             if symbol.lower() not in config.etf_symbols:
                 if raw_direction == "call":
@@ -938,12 +1004,15 @@ def _run_portfolio(
             stock_bearish_signals / stock_candidates_total if stock_candidates_total > 0 else 0.0
         )
         watchlist_above_50 = (
-            sum(1 for row in stock_rows.values() if float(row["close"]) > float(row["sma50"])) / stock_candidates_total
-            if stock_candidates_total > 0 else 0.0
+            sum(1 for row in stock_rows.values() if float(row["close"]) > float(row["sma50"]))
+            / stock_candidates_total
+            if stock_candidates_total > 0
+            else 0.0
         )
         median_ret63 = (
             pd.Series([float(row["ret63"]) for row in stock_rows.values()]).median()
-            if stock_rows else 0.0
+            if stock_rows
+            else 0.0
         )
         market_bias: str | None = None
         if (
@@ -963,7 +1032,8 @@ def _run_portfolio(
         ):
             market_bias = "bearish"
         etf_bearish_count = sum(
-            1 for sym, rd in raw_directions.items()
+            1
+            for sym, rd in raw_directions.items()
             if sym.lower() in config.etf_symbols and rd == "put"
         )
         daily_candidates: list[dict] = []
@@ -998,13 +1068,10 @@ def _run_portfolio(
                 if raw_direction is not None:
                     diagnostics[lane]["direction_not_allowed"] += 1
                 continue
-            if (
-                lane == "stock"
-                and (
-                    market_bias is None
-                    or (direction == "call" and market_bias != "bullish")
-                    or (direction == "put" and market_bias != "bearish")
-                )
+            if lane == "stock" and (
+                market_bias is None
+                or (direction == "call" and market_bias != "bullish")
+                or (direction == "put" and market_bias != "bearish")
             ):
                 diagnostics[lane]["blocked_market_bias"] += 1
                 continue
@@ -1015,7 +1082,9 @@ def _run_portfolio(
             ):
                 diagnostics[lane]["blocked_etf_breadth"] += 1
                 continue
-            if options[(options["symbol"] == symbol.upper()) & (options["date"] == entry_date)].empty:
+            if options[
+                (options["symbol"] == symbol.upper()) & (options["date"] == entry_date)
+            ].empty:
                 diagnostics[lane]["missing_next_session_option_data"] += 1
                 continue
             candidates = _candidate_contracts(
@@ -1034,7 +1103,9 @@ def _run_portfolio(
                 if entry_date <= eligible_date
             ]
             if blocked_contracts:
-                candidates = candidates[~candidates["contract_id"].astype(str).isin(blocked_contracts)].copy()
+                candidates = candidates[
+                    ~candidates["contract_id"].astype(str).isin(blocked_contracts)
+                ].copy()
             if candidates.empty:
                 diagnostics[lane]["all_candidates_blocked_by_contract_cooldown"] += 1
                 continue
@@ -1121,19 +1192,20 @@ def _run_portfolio(
                     "open_risk_dollars": 0.0,
                 },
             )
-            if (
-                float(pre_entry_lane_state["open_gross_premium_dollars"]) + total_premium
-                > lane_open_premium_caps.get(lane, overall_open_premium_cap)
-            ):
+            if float(
+                pre_entry_lane_state["open_gross_premium_dollars"]
+            ) + total_premium > lane_open_premium_caps.get(lane, overall_open_premium_cap):
                 diagnostics[lane]["blocked_open_premium_cap"] += 1
                 continue
-            if pre_entry_book_state["open_gross_premium_dollars"] + total_premium > overall_open_premium_cap:
+            if (
+                pre_entry_book_state["open_gross_premium_dollars"] + total_premium
+                > overall_open_premium_cap
+            ):
                 diagnostics[lane]["blocked_overall_open_premium_cap"] += 1
                 continue
-            if (
-                float(pre_entry_lane_state["open_risk_dollars"]) + total_risk
-                > lane_open_risk_caps.get(lane, overall_open_risk_cap)
-            ):
+            if float(
+                pre_entry_lane_state["open_risk_dollars"]
+            ) + total_risk > lane_open_risk_caps.get(lane, overall_open_risk_cap):
                 diagnostics[lane]["blocked_open_risk_cap"] += 1
                 continue
             if pre_entry_book_state["open_risk_dollars"] + total_risk > overall_open_risk_cap:
@@ -1159,7 +1231,9 @@ def _run_portfolio(
                 diagnostics[lane]["underlying_invalidation_exits"] += 1
             exit_price = max(0.01, float(simulated["exit_price"]) - config.slippage_per_contract)
             total_commission = config.commission_per_contract * size.contracts * 2
-            total_pnl = round(((exit_price - entry_price) * 100 * size.contracts) - total_commission, 2)
+            total_pnl = round(
+                ((exit_price - entry_price) * 100 * size.contracts) - total_commission, 2
+            )
             exit_date = pd.Timestamp(simulated["exit_date"])
             movement_metrics = candidate.get("movement_metrics") or {}
             open_positions.append(
@@ -1183,64 +1257,104 @@ def _run_portfolio(
             )
             peak_book_state = _update_peak_book_state(peak_book_state, post_entry_book_state)
             symbol_blocked_until[symbol] = exit_date
-            contract_blocked_until[str(contract["contract_id"])] = exit_date + pd.Timedelta(days=config.contract_cooldown_days)
+            contract_blocked_until[str(contract["contract_id"])] = exit_date + pd.Timedelta(
+                days=config.contract_cooldown_days
+            )
             if simulated["exit_reason"] in {"stop_loss", "underlying_invalidation"}:
-                symbol_blocked_until[symbol] = exit_date + pd.Timedelta(days=config.stop_loss_symbol_cooldown_days)
+                symbol_blocked_until[symbol] = exit_date + pd.Timedelta(
+                    days=config.stop_loss_symbol_cooldown_days
+                )
             signal_row = candidate["signal_row"]
             entry_row = candidate["entry_row"]
-            trades.append({
-                "symbol": symbol.upper(),
-                "lane": lane,
-                "signal_date": str(pd.Timestamp(candidate["signal_date"]).date()),
-                "date": str(entry_date.date()),
-                "decision_timing_model": DECISION_TIMING_MODEL,
-                "direction": candidate["direction"],
-                "signal_underlying_close": round(float(signal_row["close"]), 4),
-                "underlying_close": round(float(entry_row["close"]), 4),
-                "signal_score": round(float(candidate["score"]), 6),
-                "contract_id": str(contract["contract_id"]),
-                "dte": int(contract["dte"]),
-                "delta": round(float(contract["delta"]), 4),
-                "option_price": round(entry_price, 4),
-                "iv_percentile": round(float(contract.get("iv_percentile", 0.5) or 0.5), 4),
-                "volume": int(contract["volume"]),
-                "open_interest": int(contract["open_interest"]),
-                "signal_avg_abs_ret20": round(float(movement_metrics.get("signal_avg_abs_ret20", 0.0)), 6),
-                "entry_avg_abs_ret20": round(float(movement_metrics.get("entry_avg_abs_ret20", 0.0)), 6),
-                "realized_move_pct": round(float(movement_metrics.get("realized_move_pct", 0.0)), 6),
-                "required_move_pct": round(float(movement_metrics.get("required_move_pct", 0.0)), 6),
-                "movement_sufficiency_ratio": round(float(movement_metrics.get("movement_sufficiency_ratio", 0.0)), 6),
-                "contracts": int(size.contracts),
-                "lane_capital_pct": round(float(effective_lane_capital_pct.get(lane, 1.0)), 6),
-                "lane_account_value": round(lane_account_value, 2),
-                "lane_open_premium_cap": round(float(lane_open_premium_caps.get(lane, overall_open_premium_cap)), 2),
-                "lane_open_risk_cap": round(float(lane_open_risk_caps.get(lane, overall_open_risk_cap)), 2),
-                "risk_budget": round(float(size.risk_budget), 2),
-                "risk_per_contract": round(float(size.risk_per_contract), 2),
-                "total_risk_dollars": total_risk,
-                "pre_entry_open_positions": int(pre_entry_book_state["open_positions"]),
-                "pre_entry_open_gross_premium_dollars": round(float(pre_entry_book_state["open_gross_premium_dollars"]), 2),
-                "pre_entry_open_risk_dollars": round(float(pre_entry_book_state["open_risk_dollars"]), 2),
-                "pre_entry_lane_open_gross_premium_dollars": round(float(pre_entry_lane_state["open_gross_premium_dollars"]), 2),
-                "pre_entry_lane_open_risk_dollars": round(float(pre_entry_lane_state["open_risk_dollars"]), 2),
-                "post_entry_open_positions": int(post_entry_book_state["open_positions"]),
-                "post_entry_open_gross_premium_dollars": round(float(post_entry_book_state["open_gross_premium_dollars"]), 2),
-                "post_entry_open_risk_dollars": round(float(post_entry_book_state["open_risk_dollars"]), 2),
-                "post_entry_lane_open_gross_premium_dollars": round(float(post_entry_lane_state["open_gross_premium_dollars"]), 2),
-                "post_entry_lane_open_risk_dollars": round(float(post_entry_lane_state["open_risk_dollars"]), 2),
-                "gross_premium_dollars": total_premium,
-                "exit_date": simulated["exit_date"],
-                "exit_price": round(exit_price, 4),
-                "exit_underlying_close": simulated["exit_underlying_close"],
-                "exit_reason": simulated["exit_reason"],
-                "intended_take_profit_price": simulated["intended_take_profit_price"],
-                "intended_stop_price": simulated["intended_stop_price"],
-                "intended_underlying_invalidation_close": simulated["intended_underlying_invalidation_close"],
-                "take_profit_overshoot_pct": simulated["take_profit_overshoot_pct"],
-                "stop_overshoot_pct": simulated["stop_overshoot_pct"],
-                "pnl_dollars": total_pnl,
-                "pnl_pct": round((total_pnl / total_premium) * 100, 2) if total_premium > 0 else 0.0,
-            })
+            trades.append(
+                {
+                    "symbol": symbol.upper(),
+                    "lane": lane,
+                    "signal_date": str(pd.Timestamp(candidate["signal_date"]).date()),
+                    "date": str(entry_date.date()),
+                    "decision_timing_model": DECISION_TIMING_MODEL,
+                    "direction": candidate["direction"],
+                    "signal_underlying_close": round(float(signal_row["close"]), 4),
+                    "underlying_close": round(float(entry_row["close"]), 4),
+                    "signal_score": round(float(candidate["score"]), 6),
+                    "contract_id": str(contract["contract_id"]),
+                    "dte": int(contract["dte"]),
+                    "delta": round(float(contract["delta"]), 4),
+                    "option_price": round(entry_price, 4),
+                    "iv_percentile": round(float(contract.get("iv_percentile", 0.5) or 0.5), 4),
+                    "volume": int(contract["volume"]),
+                    "open_interest": int(contract["open_interest"]),
+                    "signal_avg_abs_ret20": round(
+                        float(movement_metrics.get("signal_avg_abs_ret20", 0.0)), 6
+                    ),
+                    "entry_avg_abs_ret20": round(
+                        float(movement_metrics.get("entry_avg_abs_ret20", 0.0)), 6
+                    ),
+                    "realized_move_pct": round(
+                        float(movement_metrics.get("realized_move_pct", 0.0)), 6
+                    ),
+                    "required_move_pct": round(
+                        float(movement_metrics.get("required_move_pct", 0.0)), 6
+                    ),
+                    "movement_sufficiency_ratio": round(
+                        float(movement_metrics.get("movement_sufficiency_ratio", 0.0)), 6
+                    ),
+                    "contracts": int(size.contracts),
+                    "lane_capital_pct": round(float(effective_lane_capital_pct.get(lane, 1.0)), 6),
+                    "lane_account_value": round(lane_account_value, 2),
+                    "lane_open_premium_cap": round(
+                        float(lane_open_premium_caps.get(lane, overall_open_premium_cap)), 2
+                    ),
+                    "lane_open_risk_cap": round(
+                        float(lane_open_risk_caps.get(lane, overall_open_risk_cap)), 2
+                    ),
+                    "risk_budget": round(float(size.risk_budget), 2),
+                    "risk_per_contract": round(float(size.risk_per_contract), 2),
+                    "total_risk_dollars": total_risk,
+                    "pre_entry_open_positions": int(pre_entry_book_state["open_positions"]),
+                    "pre_entry_open_gross_premium_dollars": round(
+                        float(pre_entry_book_state["open_gross_premium_dollars"]), 2
+                    ),
+                    "pre_entry_open_risk_dollars": round(
+                        float(pre_entry_book_state["open_risk_dollars"]), 2
+                    ),
+                    "pre_entry_lane_open_gross_premium_dollars": round(
+                        float(pre_entry_lane_state["open_gross_premium_dollars"]), 2
+                    ),
+                    "pre_entry_lane_open_risk_dollars": round(
+                        float(pre_entry_lane_state["open_risk_dollars"]), 2
+                    ),
+                    "post_entry_open_positions": int(post_entry_book_state["open_positions"]),
+                    "post_entry_open_gross_premium_dollars": round(
+                        float(post_entry_book_state["open_gross_premium_dollars"]), 2
+                    ),
+                    "post_entry_open_risk_dollars": round(
+                        float(post_entry_book_state["open_risk_dollars"]), 2
+                    ),
+                    "post_entry_lane_open_gross_premium_dollars": round(
+                        float(post_entry_lane_state["open_gross_premium_dollars"]), 2
+                    ),
+                    "post_entry_lane_open_risk_dollars": round(
+                        float(post_entry_lane_state["open_risk_dollars"]), 2
+                    ),
+                    "gross_premium_dollars": total_premium,
+                    "exit_date": simulated["exit_date"],
+                    "exit_price": round(exit_price, 4),
+                    "exit_underlying_close": simulated["exit_underlying_close"],
+                    "exit_reason": simulated["exit_reason"],
+                    "intended_take_profit_price": simulated["intended_take_profit_price"],
+                    "intended_stop_price": simulated["intended_stop_price"],
+                    "intended_underlying_invalidation_close": simulated[
+                        "intended_underlying_invalidation_close"
+                    ],
+                    "take_profit_overshoot_pct": simulated["take_profit_overshoot_pct"],
+                    "stop_overshoot_pct": simulated["stop_overshoot_pct"],
+                    "pnl_dollars": total_pnl,
+                    "pnl_pct": round((total_pnl / total_premium) * 100, 2)
+                    if total_premium > 0
+                    else 0.0,
+                }
+            )
             trades_taken += 1
             lane_trades_taken[lane] += 1
             diagnostics[lane]["trades_taken"] += 1
@@ -1251,8 +1365,7 @@ def _run_portfolio(
     )
     book_state = {
         "effective_lane_capital_pct": {
-            lane: round(float(lane_pct), 6)
-            for lane, lane_pct in effective_lane_capital_pct.items()
+            lane: round(float(lane_pct), 6) for lane, lane_pct in effective_lane_capital_pct.items()
         },
         "lane_trade_caps": {lane: int(cap) for lane, cap in lane_trade_caps.items()},
         "lane_account_values": {
@@ -1260,17 +1373,17 @@ def _run_portfolio(
             for lane, account_value in lane_account_values.items()
         },
         "lane_open_premium_caps": {
-            lane: round(float(cap), 2)
-            for lane, cap in lane_open_premium_caps.items()
+            lane: round(float(cap), 2) for lane, cap in lane_open_premium_caps.items()
         },
         "lane_open_risk_caps": {
-            lane: round(float(cap), 2)
-            for lane, cap in lane_open_risk_caps.items()
+            lane: round(float(cap), 2) for lane, cap in lane_open_risk_caps.items()
         },
         "overall_open_premium_cap": overall_open_premium_cap,
         "overall_open_risk_cap": overall_open_risk_cap,
         "max_open_positions_setting": int(settings.risk.max_open_positions),
-        "ending_as_of": str(pd.Timestamp(all_signal_dates[-1]).date()) if all_signal_dates else None,
+        "ending_as_of": str(pd.Timestamp(all_signal_dates[-1]).date())
+        if all_signal_dates
+        else None,
         "ending": ending_book_state,
         "peak": peak_book_state,
     }
@@ -1329,20 +1442,29 @@ def _summarize(
             "avg_stop_overshoot_pct": round(
                 sum(float(t["stop_overshoot_pct"]) for t in stopped) / len(stopped),
                 4,
-            ) if stopped else 0.0,
+            )
+            if stopped
+            else 0.0,
             "max_stop_overshoot_pct": round(
                 max(float(t["stop_overshoot_pct"]) for t in stopped),
                 4,
-            ) if stopped else 0.0,
+            )
+            if stopped
+            else 0.0,
             "take_profit_trades": len(take_profits),
             "avg_take_profit_overshoot_pct": round(
-                sum(float(t["take_profit_overshoot_pct"]) for t in take_profits) / len(take_profits),
+                sum(float(t["take_profit_overshoot_pct"]) for t in take_profits)
+                / len(take_profits),
                 4,
-            ) if take_profits else 0.0,
+            )
+            if take_profits
+            else 0.0,
             "max_take_profit_overshoot_pct": round(
                 max(float(t["take_profit_overshoot_pct"]) for t in take_profits),
                 4,
-            ) if take_profits else 0.0,
+            )
+            if take_profits
+            else 0.0,
         },
         "available_symbols": available_symbols,
         "missing_symbols": missing_symbols,
@@ -1350,8 +1472,12 @@ def _summarize(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Run local daily options backtest on downloaded parquet data")
-    parser.add_argument("--symbols", default="spy,aapl,amzn,msft,nvda,tsla,bac,xle,cmcsa,csco,abt,adbe,amd,avgo")
+    parser = argparse.ArgumentParser(
+        description="Run local daily options backtest on downloaded parquet data"
+    )
+    parser.add_argument(
+        "--symbols", default="spy,aapl,amzn,msft,nvda,tsla,bac,xle,cmcsa,csco,abt,adbe,amd,avgo"
+    )
     parser.add_argument("--start-date", default="2022-01-01")
     parser.add_argument("--end-date", default=None)
     parser.add_argument("--min-underlying-price", type=float, default=20.0)
@@ -1410,8 +1536,12 @@ def main() -> None:
         stop_loss_symbol_cooldown_days=args.stop_loss_symbol_cooldown_days,
         max_trades_per_day=args.max_trades_per_day,
         etf_symbols=[s.strip().lower() for s in args.etf_symbols.split(",") if s.strip()],
-        stock_allowed_directions=[s.strip().lower() for s in args.stock_allowed_directions.split(",") if s.strip()],
-        etf_allowed_directions=[s.strip().lower() for s in args.etf_allowed_directions.split(",") if s.strip()],
+        stock_allowed_directions=[
+            s.strip().lower() for s in args.stock_allowed_directions.split(",") if s.strip()
+        ],
+        etf_allowed_directions=[
+            s.strip().lower() for s in args.etf_allowed_directions.split(",") if s.strip()
+        ],
         account_value=args.account_value,
         max_risk_pct=args.max_risk_pct,
         etf_capital_pct=args.etf_capital_pct,
@@ -1441,7 +1571,9 @@ def main() -> None:
 
     trades, diagnostics, book_state = _run_portfolio(symbol_data, config)
 
-    summary = _summarize(trades, diagnostics, book_state, sorted(symbol_data.keys()), missing_symbols)
+    summary = _summarize(
+        trades, diagnostics, book_state, sorted(symbol_data.keys()), missing_symbols
+    )
     research_metadata = {
         "decision_timing_model": DECISION_TIMING_MODEL,
         "signal_timestamp": "daily_close_signal_date",
@@ -1461,7 +1593,10 @@ def main() -> None:
         },
         "trades": trades[:5000],
     }
-    out = Path(args.output_dir) / f"local_options_daily_backtest_{started.strftime('%Y%m%d_%H%M%S_%f')}.json"
+    out = (
+        Path(args.output_dir)
+        / f"local_options_daily_backtest_{started.strftime('%Y%m%d_%H%M%S_%f')}.json"
+    )
     out.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     print(f"Local options daily backtest saved to {out}")
     print(json.dumps(payload["summary"], indent=2))
