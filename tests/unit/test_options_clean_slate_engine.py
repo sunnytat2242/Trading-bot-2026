@@ -62,7 +62,19 @@ async def test_direction_engine_returns_bullish_when_spy_and_qqq_trend_up():
     assert result.option_type == OptionType.CALL
 
 
-async def test_direction_engine_intraday_rally_overrides_daily_downtrend():
+async def test_direction_engine_moderate_intraday_rally_does_not_override_daily_downtrend():
+    """Strategy-audit H2 (2026-04-28): direction scoring is now weight-symmetric.
+    A moderate intraday rally (3 bullish branches firing per ticker) over a
+    moderate daily downtrend (3 bearish branches firing per ticker) ties
+    bullish=bearish=6 and produces NEUTRAL — not BULLISH. Pre-fix, the +2
+    weight on intraday-vs-prev-close inflated bullish to +8 and tipped the
+    decision to BULLISH on weight asymmetry alone.
+
+    For intraday to legitimately override a same-strength daily trend, the
+    rally must be strong enough on additional branches (or come with reversal
+    confluence in the dedicated reversal path). See the strong-rally test
+    below.
+    """
     broker = AsyncMock()
     broker.get_bars = AsyncMock(
         side_effect=[
@@ -100,8 +112,63 @@ async def test_direction_engine_intraday_rally_overrides_daily_downtrend():
 
     result = await engine.assess()
 
-    assert result.bias == MarketBias.BULLISH
+    # Tied 6-6 score: symmetric +2 threshold not cleared either side -> NEUTRAL.
+    assert result.bias == MarketBias.NEUTRAL
+    # Intraday-vs-prev-close branch should still log its bullish observation
+    # for both SPY and QQQ even though the aggregate decision is NEUTRAL.
     assert any("intraday versus prior close" in reason for reason in result.reasons)
+
+
+async def test_direction_engine_scoring_is_weight_symmetric():
+    """Strategy-audit H2: a perfectly mirrored bullish/bearish setup must produce
+    NEUTRAL (no winner). Pre-fix the asymmetric +2 intraday weight made one
+    side score higher than the other for the same magnitude of signal.
+
+    Setup: identical bar series for SPY (rising) and QQQ (falling) of equal
+    magnitude, with intraday tape mirrored (SPY rallying / QQQ selling off).
+    The daily and intraday contributions cancel; result must be NEUTRAL.
+    """
+    broker = AsyncMock()
+    broker.get_bars = AsyncMock(
+        side_effect=[
+            [_make_bar("SPY", 100 + i, 25 - i) for i in range(25)],  # rising
+            [_make_bar("QQQ", 225 - i, 25 - i) for i in range(25)],  # falling
+        ]
+    )
+    broker.get_snapshots = AsyncMock(
+        return_value={
+            "SPY": BrokerSnapshot(
+                symbol="SPY",
+                last=128.0,
+                bid=127.9,
+                ask=128.1,
+                volume=1_000_000,
+                day_open=125.0,
+                day_high=128.5,
+                day_low=124.5,
+                prev_close=124.0,
+            ),
+            "QQQ": BrokerSnapshot(
+                symbol="QQQ",
+                last=197.0,
+                bid=196.9,
+                ask=197.1,
+                volume=1_000_000,
+                day_open=200.0,
+                day_high=200.5,
+                day_low=196.5,
+                prev_close=201.0,
+            ),
+        }
+    )
+    engine = DirectionEngine(broker)
+
+    result = await engine.assess()
+
+    assert result.bias == MarketBias.NEUTRAL, (
+        "Mirrored bullish/bearish setup must produce NEUTRAL with symmetric "
+        "weights. Asymmetry indicates the pre-2026-04-28 H2 bug has resurfaced."
+    )
 
 
 async def test_scan_filter_engine_keeps_only_liquid_put_contracts():

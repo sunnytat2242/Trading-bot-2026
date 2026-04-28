@@ -123,24 +123,27 @@ If snapshot is None: all three checks score 0 (no error, just missing contributi
 
 ### Aggregate scoring: structural bias determination
 
-Scores across both symbols are summed. `max_score = 14.0` (7 per symbol).
+Scores across both symbols are summed. `max_score = 12.0` (6 per symbol after the
+2026-04-28 H2 symmetry fix; previously 14.0 due to the asymmetric +2 intraday weight).
 
 ```
-bull market PUT-bias guard:
-  IF len(spy_bars) >= 20 AND 0 < vix_level < 20 AND spy_closes[-1] > spy_sma20:
-    bearish_threshold = 3  (requires bullish_score + 3 to flip bearish)
-  ELSE:
-    bearish_threshold = 2  (default)
-
 BULLISH:   bullish_score >= bearish_score + 2
-BEARISH:   bearish_score >= bullish_score + bearish_threshold
+BEARISH:   bearish_score >= bullish_score + 2
 NEUTRAL:   neither condition met
 ```
 
-Rationale for PUT-bias guard: in a low-volatility bull market, a single SMA crossover
-(SMA-5 below SMA-20) on both SPY and QQQ scores bearish +2 total, which would tip the
-engine to BEARISH on its own with the default threshold=2. Raising to threshold=3
-prevents this during confirmed uptrends (SPY above SMA-20, VIX < 20).
+Per-side max contribution per symbol:
+  - Daily trend:    up to +3 (above-SMA-20, SMA-5>SMA-20, 5-day return)
+  - Intraday tape:  up to +3 (vs prior close, vs day open, range location)
+  - Total:          up to +6 per side per symbol, +12 across SPY+QQQ.
+
+History (audit finding H2, fixed 2026-04-28): the intraday-vs-prev-close
+weight used to be +2 instead of +1, making the intraday max-per-side +4 vs
+the daily max of +3. Combined with the symmetric +2 threshold this produced
+a systematic CALL bias on green-tape days, which prior versions papered
+over with `bearish_threshold = 3` in low-VIX bull regimes. With the +2
+intraday weight reduced to +1, both sides are weight-symmetric and the
+asymmetric threshold is no longer needed.
 
 ### Intraday conflict detection
 
@@ -308,12 +311,14 @@ intraday tape scores are 0 for both SPY and QQQ. If daily bars also trend toward
 simply finds no directional edge. A broker snapshot outage during active market conditions
 can suppress all trading for that cycle without any explicit error log.
 
-### Bull market PUT-bias guard uses VIX=0 as pass-through
+### Bull market PUT-bias guard removed (2026-04-28, audit H2)
 
-If VIX snapshot is unavailable, `vix_level = 0.0`. The condition `vix_level > 0 AND
-vix_level < 20` evaluates False when `vix_level = 0.0`. This means the PUT-bias guard
-does NOT activate on VIX snapshot failures — reverting to `bearish_threshold = 2` and
-potentially allowing over-eager PUT entries during bull markets when VIX data is stale.
+The previous `bearish_threshold = 3` low-VIX bull-regime guard was removed
+when the underlying CALL bias was fixed at the source (intraday-vs-prev-close
+weight reduced from +2 to +1). The threshold is now symmetric at +2 in all
+regimes. Stale-VIX behaviour is no longer a concern for direction scoring;
+it remains relevant for `regime_classifier` and reversal VIX-confirmation
+signals, which are documented separately.
 
 ### Gap guard treats unknown day_open as a hard skip
 
