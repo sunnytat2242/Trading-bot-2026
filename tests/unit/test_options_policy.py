@@ -123,6 +123,88 @@ def test_unknown_policy_mode_fails_clearly():
         raise AssertionError("resolve_options_policy should reject unknown mode")
 
 
+def test_standard_entry_dte_policy_is_swing_not_zero_dte():
+    """Strategy-audit C1 invariant: standard (non-reversal) options entries use
+    a 14+ DTE swing window, not a 0-DTE window. CLAUDE.md previously claimed
+    0-DTE focus; this test guards against any future regression that would
+    lower the standard-entry `min_dte` floor below 14 days.
+
+    Note: aggressive-mode reversal trades carry a separate, shorter-dated DTE
+    override (`reversal_min_dte` / `reversal_max_dte`) — those are validated
+    by `test_aggressive_reversal_overrides_use_short_dte_window` below. This
+    test deliberately does NOT assert anything about the reversal window.
+
+    If a 0-DTE strategy is ever genuinely intended for standard entries,
+    update this test in the same commit that lowers `min_dte` and update
+    CLAUDE.md / README to match.
+    """
+    aggressive = resolve_options_policy("aggressive")
+    stable = resolve_options_policy("stable")
+
+    # Both modes must enter at least 14 DTE on the standard (non-reversal) path.
+    assert aggressive.min_dte >= 14, (
+        f"aggressive.min_dte={aggressive.min_dte} below 14-day swing floor; "
+        "CLAUDE.md describes a 14-45 DTE swing bot, not 0-DTE"
+    )
+    assert stable.min_dte >= 14, f"stable.min_dte={stable.min_dte} below 14-day swing floor"
+
+    # max_dte must be a real positive horizon (i.e. NOT same-day expiry).
+    assert aggressive.max_dte >= aggressive.min_dte
+    assert stable.max_dte >= stable.min_dte
+    assert aggressive.max_dte >= 14
+    assert stable.max_dte >= 14
+
+    # Preferred window must sit inside [min_dte, max_dte].
+    assert (
+        aggressive.min_dte
+        <= aggressive.preferred_dte_min
+        <= aggressive.preferred_dte_max
+        <= aggressive.max_dte
+    )
+    assert stable.min_dte <= stable.preferred_dte_min <= stable.preferred_dte_max <= stable.max_dte
+
+    # Time stop must be a multi-day window — incompatible with 0-DTE same-day expiry.
+    assert aggressive.time_stop_days >= 1
+    assert stable.time_stop_days >= 1
+
+
+def test_aggressive_reversal_overrides_use_short_dte_window():
+    """Strategy-audit C1 corollary: aggressive-mode reversal trades may use a
+    shorter-dated DTE window than the 14+ DTE standard entry policy. Reversal
+    trades are intentionally short-horizon (counter-trend confluence with
+    tight time-to-decision), and the policy already documents this with
+    `reversal_min_dte` / `reversal_max_dte` distinct from `min_dte` / `max_dte`.
+
+    This test exists so the "C1 swing floor" narrative is not over-applied to
+    the reversal path. It locks the existing reversal DTE window so a future
+    config change cannot silently widen reversal trades into the standard
+    swing horizon (or shrink them to 0-DTE) without updating this assertion.
+    """
+    aggressive = resolve_options_policy("aggressive")
+
+    # Reversal mode must actually be on; otherwise the window values are moot
+    # and the test below would silently pass against a disabled feature.
+    assert aggressive.reversal_enabled is True
+
+    # Lock the exact aggressive reversal override window. If a future config
+    # change widens or shrinks these bounds, this test must be updated in the
+    # same commit and the docstring above re-justified.
+    assert aggressive.reversal_min_dte == 5
+    assert aggressive.reversal_max_dte == 14
+
+    # Structural invariants: reversal window must sit at or below the standard
+    # min_dte=14 floor (i.e. it is a short-horizon override, not a widening of
+    # the standard 14-45 swing window). Equality at min_dte=14 is allowed and
+    # matches the current policy: a 14-DTE option is the boundary case where
+    # `is_reversal_trade` decides which path applies.
+    assert aggressive.reversal_max_dte >= aggressive.reversal_min_dte
+    assert aggressive.reversal_max_dte <= aggressive.min_dte, (
+        f"reversal_max_dte={aggressive.reversal_max_dte} should sit at or below the "
+        f"standard min_dte={aggressive.min_dte}; reversal is intentionally a "
+        "short-horizon override, not a widening of the swing window."
+    )
+
+
 def test_policy_can_resolve_from_injected_settings(tmp_path):
     (tmp_path / "settings.yaml").write_text(
         """

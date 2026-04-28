@@ -2,8 +2,32 @@
 Position sizing — formula-driven only (Rule 6, Fix #1).
 
 contracts = floor(risk_budget / effective_stop_per_contract)
-risk_budget = account_value × 0.01 (hard cap: 1% per trade)
-effective_stop = (entry_ask - exit_bid_at_stop_level)
+risk_budget = account_value * max_risk_pct
+effective_stop = (entry_ask - exit_bid_at_stop_level) + spread_cost
+
+Risk-per-trade comes from one of three sources, in this priority order:
+  1. `max_risk_pct` argument passed by the caller (explicit override).
+     `engine/scan_cycle.py` and `scripts/run_paper.py` resolve this from the
+     active `OptionsModePolicy`, which sets the value per mode:
+       - aggressive: cfg.options.aggressive_max_risk_per_trade_pct (0.02 default)
+       - stable:     cfg.risk.max_risk_per_trade_pct (0.05 default)
+  2. `risk_budget_override` argument (a fully-resolved USD budget, used by
+     the portfolio constructor after sector and exposure caps have been
+     applied). When set, max_risk_pct is bypassed entirely.
+  3. Fallback: `settings.risk.max_risk_per_trade_pct` (0.05 default in
+     `config/settings.base.yaml`). This is the caller-of-last-resort path
+     for stocks and any non-options call sites.
+
+Live values (2026-04-28):
+  - settings.risk.max_risk_per_trade_pct      = 0.05  (5% — the YAML default)
+  - aggressive_max_risk_per_trade_pct          = 0.02  (2% — paper aggressive)
+  - stable mode reads settings.risk.max_risk_per_trade_pct directly = 0.05
+
+The 5% YAML default is the system-wide ceiling; mode policies may tighten it
+but never widen it above 0.05 without an explicit caller override.
+
+The pre-2026-04-28 docstring claimed "1% per trade hard cap" — that was never
+true in the live config. Updated as part of strategy-audit C2.
 
 Spread cost is NEVER ignored.
 
@@ -98,7 +122,9 @@ def calculate_position_size(
     Returns:
         PositionSizeResult with contract count and breakdown.
     """
-    # Risk budget: 1% of account (configurable)
+    # Risk budget: max_risk_pct of account.
+    # Caller-supplied max_risk_pct wins; otherwise fall back to settings (5% default).
+    # See module docstring for the resolution order and live values.
     resolved_max_risk_pct = (
         settings.risk.max_risk_per_trade_pct if max_risk_pct is None else max_risk_pct
     )

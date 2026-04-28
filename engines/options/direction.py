@@ -45,23 +45,23 @@ class DirectionEngine:
             intraday_bearish_total += intraday_bearish
             reasons.extend(daily_reasons)
             reasons.extend(intraday_reasons)
-            max_score += 7.0
+            # Per-side max per symbol = 3 daily (3x +1) + 3 intraday (3x +1 after H2) = 6.
+            # Pre-H2 this was 7.0 because the intraday-vs-prev-close branch added +2.
+            # Keeping max_score in sync with the actual per-symbol max is necessary so
+            # structural_confidence = score / max_score stays well-calibrated; an
+            # over-counted denominator silently tightens downstream confidence gates.
+            max_score += 6.0
 
-        # ---- Bull market PUT-bias guard ----
-        # SMA crossover (5>20) is structurally bearish during range-bound markets,
-        # producing a systematic PUT bias even when the broader trend is up.
-        # When SPY is above its 20-day SMA AND VIX < 20 (low-fear bull regime),
-        # raise the bearish threshold: require +3 over bullish (not just +2) so
-        # a single SMA crossover can't tip us into PUT-only mode on its own.
+        # Symmetric conviction threshold: BULLISH and BEARISH each require the
+        # same +2 margin over the opposing side. The prior asymmetric
+        # bearish_threshold=3 in low-VIX bull regimes was a band-aid for a
+        # systematic CALL bias produced by the +2 intraday weight (vs the +1
+        # daily weight). With Phase 5 of the 2026-04-28 strategy-audit, the
+        # intraday-vs-prev-close weight was reduced to +1, making both sides
+        # weight-symmetric (max +3 daily + +3 intraday = +6 per ticker per
+        # side, vs the prior +7 with the old +2 prev-close branch). The
+        # threshold no longer needs the asymmetry. See audit finding H2.
         bearish_threshold = 2
-        if len(spy_bars) >= 20 and vix_level > 0 and vix_level < 20:
-            spy_closes = [float(b.close) for b in spy_bars]
-            spy_sma20 = sum(spy_closes[-20:]) / 20
-            if spy_closes[-1] > spy_sma20:
-                bearish_threshold = 3
-                reasons.append(
-                    "bull market mode (SPY > SMA-20, VIX < 20): PUT requires +3 conviction margin"
-                )
 
         if bullish_score >= bearish_score + 2:
             structural = MarketBias.BULLISH
@@ -222,10 +222,16 @@ class DirectionEngine:
         if prev_close > 0:
             intraday_change = (last / prev_close) - 1.0
             if intraday_change >= 0.005:
-                bullish_score += 2
+                # Strategy-audit H2 (2026-04-28): was +2, now +1 to match the
+                # daily-trend per-branch weight. The prior +2 made the intraday
+                # max-per-side total +4 vs the daily max of +3, producing a
+                # systematic CALL bias on green-tape days, which prior versions
+                # papered over with bearish_threshold=3. Symmetric weights make
+                # the asymmetric threshold unnecessary.
+                bullish_score += 1
                 reasons.append(f"{symbol} is up {intraday_change:.1%} intraday versus prior close")
             elif intraday_change <= -0.005:
-                bearish_score += 2
+                bearish_score += 1
                 reasons.append(
                     f"{symbol} is down {abs(intraday_change):.1%} intraday versus prior close"
                 )

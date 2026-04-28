@@ -8,11 +8,19 @@ design decisions, add modules, or change thresholds.
 
 ## Project Overview
 
-AI-driven options trading bot targeting 0-DTE and weekly options on high-volume
-S&P 500 stocks + ETFs. Paper trading in Phase 1; live trading gated behind
+AI-driven swing options trading bot on high-volume S&P 500 stocks + ETFs.
+Entry DTE window is **14–45 days** (aggressive policy) / **14–30 days** (stable policy).
+Holds are managed by a profit ladder + time stop, typically closed within ~10 business
+days regardless of expiry. Paper trading in Phase 1; live trading gated behind
 performance metrics (150 trades, 3 months, ≥50% win rate, ≥0.8 Sharpe).
 
 **Current phase**: Phase 1 — paper trading. ML (Phase 2) is stubbed.
+
+**Identity note (2026-04-28)**: prior versions of this doc described the bot as
+"0-DTE / weekly". That was never the live behaviour — `OptionsModePolicy.min_dte`
+has been 14 since the policy was introduced. The 0-DTE wording was removed in the
+strategy-audit pass; if you find lingering "0-DTE" claims anywhere, treat them as
+documentation drift and update.
 
 ---
 
@@ -79,9 +87,19 @@ Up-gap >1% blocks CALL bounces (chasing momentum).
 Down-gap >1% blocks PUT fades.
 Opposite-direction gaps PASS THROUGH — they support the reversal thesis.
 
-### Options max_hold_days = 0
-Options expire same day (0-DTE focus). `max_hold_days_options: 0` in YAML.
-Stocks use `max_hold_days_stocks: 20`.
+### Options entry/exit horizon (NOT 0-DTE)
+The bot enters **14–45 DTE** options (aggressive policy: `min_dte=14, max_dte=45`,
+`preferred_dte=14–30`). Stable policy: `min_dte=14, max_dte=30`, `preferred_dte=18–28`.
+See `strategy/options_policy.py`.
+
+`risk.max_hold_days_options: 0` in `settings.base.yaml` is currently a **dead config
+value** — no production code path consumes it. The functional time stop is
+`OptionsModePolicy.time_stop_days` (10 business days for aggressive, 14 for stable),
+enforced by `ExitStrategy.decide()` via `time_stop_days` / `time_stop_min_gain_pct`
+on `ExitRules`. Stock-mode hold limit is `max_hold_days_stocks: 20`.
+
+If you wire up `max_hold_days_options` later, treat it as an upper bound complementary
+to the policy time stop — not a same-day expiry constraint.
 
 ### 200 MA slope tolerance: ±0.5%/month for Minervini Stage 2/4
 The strict "200 MA must be trending up/down" check is relaxed by `_MA200_SLOPE_TOLERANCE = 0.005`
@@ -189,12 +207,13 @@ Exit if `holding_days >= time_stop_days AND unrealized_pnl_pct < time_stop_min_g
 Defined in `OptionsModePolicy`: aggressive=10d/10%, stable=14d/10%.
 `ExitRules` carries the values; `ExitStrategy.decide()` enforces them. `run_paper.py` builds
 a policy-aware `ExitStrategy` before the monitoring loop from the active policy.
-`holding_days` is computed in `MonitoringEngine.build_snapshot()` from `trades.entry_time`.
-**Calendar vs trading-day gap**: live counts calendar days; `quick_optimize.py` iterates
-trading bars. 10 calendar days ≈ 7 trading days — live stops fire ~30% earlier than the
-tuned values imply. For 0-DTE focus this rarely matters (DTE exit fires first); matters
-only for longer-dated weekly holds. Do not adjust the policy values without a trading-day-
-aware `holding_days` counter.
+`holding_days` is computed in `MonitoringEngine.build_snapshot()` from `trades.entry_time`
+via `_business_days_held`, which delegates to `core.clock.market_clock.trading_days_between`.
+The count uses the NYSE trading calendar (`exchange_calendars` via `core/clock.py`),
+excluding both weekends and US market holidays (Thanksgiving, Christmas, July 4
+observed, MLK Day, etc.). The 10d / 14d policy values are calibrated against the
+same trading-day cadence as `quick_optimize.py`, so a Thanksgiving-week hold no
+longer trips the time stop earlier than tuned.
 
 ### IV expensiveness filter: reject contracts priced above 1.5x HV20
 Buying overpriced IV is a structural edge killer — paying 1.5x HV20 means the market
