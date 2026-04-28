@@ -208,11 +208,12 @@ Defined in `OptionsModePolicy`: aggressive=10d/10%, stable=14d/10%.
 `ExitRules` carries the values; `ExitStrategy.decide()` enforces them. `run_paper.py` builds
 a policy-aware `ExitStrategy` before the monitoring loop from the active policy.
 `holding_days` is computed in `MonitoringEngine.build_snapshot()` from `trades.entry_time`
-via `_business_days_held` (weekday-only counting; excludes Sat/Sun). NYSE-calendar
-holiday awareness is wired up in Phase 6 of the 2026-04-28 strategy-audit pass — until
-that lands, half-day holidays count as full trading days. The 10d / 14d policy values
-are calibrated against trading-day cadence, not calendar days; a Friday→Monday gap
-adds 1, not 3.
+via `_business_days_held`, which delegates to `core.clock.market_clock.trading_days_between`.
+The count uses the NYSE trading calendar (`exchange_calendars` via `core/clock.py`),
+excluding both weekends and US market holidays (Thanksgiving, Christmas, July 4
+observed, MLK Day, etc.). The 10d / 14d policy values are calibrated against the
+same trading-day cadence as `quick_optimize.py`, so a Thanksgiving-week hold no
+longer trips the time stop earlier than tuned.
 
 ### IV expensiveness filter: reject contracts priced above 1.5x HV20
 Buying overpriced IV is a structural edge killer — paying 1.5x HV20 means the market
