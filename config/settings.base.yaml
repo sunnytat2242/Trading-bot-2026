@@ -395,7 +395,7 @@ index_reaction:
   range_premium_stop_loss_multiple: 1.50
   range_premium_force_exit_time: "15:45"
   entry_start_time: "09:45"
-  entry_end_time: "15:30"
+  entry_end_time: "14:30"           # aligned to zero_dte_timing.force_flat boundary; entries past this trigger immediate force-flat round-trip
   allow_neutral_dual_direction_in_trend: true
   allow_price_action_fallback: true  # trade prior-day/OR level breaks when UW flow is absent
   max_trades_per_day: 2

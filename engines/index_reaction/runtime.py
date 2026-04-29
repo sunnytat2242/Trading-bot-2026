@@ -935,6 +935,15 @@ class IndexReactionRuntime:
             source_symbol=source_symbol,
             execution_symbol=candidate.symbol,
         )
+        # Defense-in-depth: even if the candidate-evaluation pass started before
+        # the force-flat window, refuse to place the entry once we cross it.
+        # See comment in _is_entry_window for context.
+        if zero_dte_timing_engine.should_force_flat(now_utc):
+            logger.info(
+                "[index_reaction] Corridor blocked %s force_flat_window_active",
+                source_symbol,
+            )
+            return True
         if self._entered_trade_count >= self.config.max_trades_per_day:
             logger.info(
                 "[index_reaction] Corridor blocked %s max_trades_per_day_reached",
@@ -1831,6 +1840,85 @@ class IndexReactionRuntime:
             ordered_groups.append((right, [short_leg, long_leg]))
         return ordered_groups
 
+    async def _refresh_close_order_fills(
+        self,
+        records: list[dict[str, Any]],
+    ) -> tuple[float, int]:
+        """Re-fetch close orders by id and recompute the actual exit debit.
+
+        Returns (exit_debit_total_in_dollars, fill_count). For 'spread' records
+        (multi-leg mleg orders) each fully-filled order accounts for 2 legs.
+        For 'leg' records (single-leg fallback path) buy fills add to the
+        debit, sell fills subtract. The function is best-effort: any per-order
+        fetch error is swallowed so a transient broker hiccup can't block the
+        close-bookkeeping path. Callers must check fill_count vs expected leg
+        count before trusting the returned debit.
+        """
+        connector = getattr(self._broker, "_alpaca", None)
+        get_order = getattr(connector, "get_order", None) if connector is not None else None
+        if get_order is None or not callable(get_order):
+            return 0.0, 0
+        total_debit = 0.0
+        fill_count = 0
+        for record in records:
+            order_id = str(record.get("order_id") or "")
+            if not order_id:
+                continue
+            try:
+                refreshed = await get_order(order_id)
+            except Exception as exc:
+                logger.warning(
+                    "[index_reaction] Close order refresh failed order=%s: %s",
+                    order_id[:8],
+                    exc,
+                )
+                continue
+            if not isinstance(refreshed, dict):
+                continue
+            status = str(refreshed.get("status") or "").lower()
+            if status != "filled":
+                continue
+            kind = record.get("kind")
+            qty = int(record.get("qty") or 0)
+            if kind == "spread":
+                # mleg parent: filled_avg_price is the net debit per spread.
+                # Walk the legs array if present so we get authoritative per-leg fills.
+                fill_price = abs(float(refreshed.get("filled_avg_price") or 0.0))
+                if fill_price > 0.0:
+                    total_debit += fill_price * qty
+                    fill_count += 2
+                    continue
+                legs_data = refreshed.get("legs") or []
+                if isinstance(legs_data, list) and len(legs_data) >= 2:
+                    leg_net = 0.0
+                    legs_filled = 0
+                    for leg in legs_data:
+                        leg_status = str(leg.get("status") or "").lower()
+                        if leg_status != "filled":
+                            continue
+                        leg_price = float(leg.get("filled_avg_price") or 0.0)
+                        leg_qty = int(leg.get("filled_qty") or qty)
+                        leg_side = str(leg.get("side") or "").lower()
+                        if leg_side == "buy":
+                            leg_net += leg_price * leg_qty
+                        else:
+                            leg_net -= leg_price * leg_qty
+                        legs_filled += 1
+                    if legs_filled >= 2:
+                        total_debit += max(leg_net, 0.0)
+                        fill_count += legs_filled
+            elif kind == "leg":
+                fill_price = float(refreshed.get("filled_avg_price") or 0.0)
+                if fill_price <= 0.0:
+                    continue
+                side = str(record.get("side") or "").lower()
+                if side == "buy":
+                    total_debit += fill_price * qty
+                else:
+                    total_debit -= fill_price * qty
+                fill_count += 1
+        return total_debit, fill_count
+
     async def _close_open_corridor_position(
         self,
         *,
@@ -1883,6 +1971,11 @@ class IndexReactionRuntime:
         actual_exit_debit = 0.0
         actual_fill_count = 0
         total_close_legs = len(legs)
+        # Track close order IDs so we can re-fetch their actual fill prices
+        # after the broker settles them. The response at submission often has
+        # filled_avg_price=0 for market orders; the post-settlement re-fetch
+        # is what makes realized_pnl logging accurate.
+        close_order_records: list[dict[str, Any]] = []
         spread_groups = self._corridor_close_spread_groups(legs)
         if spread_groups is not None:
             for right, spread_legs in spread_groups:
@@ -1924,6 +2017,11 @@ class IndexReactionRuntime:
                     if fill_price > 0.0:
                         actual_fill_count += 2
                         actual_exit_debit += fill_price * short_qty
+                    order_id = str(getattr(order, "order_id", "") or "")
+                    if order_id:
+                        close_order_records.append(
+                            {"kind": "spread", "order_id": order_id, "qty": short_qty}
+                        )
                     logger.info(
                         "[index_reaction] Corridor close spread trade=%s right=%s short=%.2f long=%.2f qty=%s status=%s order=%s",
                         str(position_row.get("trade_id") or "")[:8],
@@ -1995,6 +2093,16 @@ class IndexReactionRuntime:
                             actual_exit_debit += fill_price * quantity
                         else:
                             actual_exit_debit -= fill_price * quantity
+                    order_id = str(getattr(order, "order_id", "") or "")
+                    if order_id:
+                        close_order_records.append(
+                            {
+                                "kind": "leg",
+                                "order_id": order_id,
+                                "qty": quantity,
+                                "side": close_side,
+                            }
+                        )
                     logger.info(
                         "[index_reaction] Corridor close leg trade=%s leg=%s side=%s strike=%.2f qty=%s status=%s order=%s",
                         str(position_row.get("trade_id") or "")[:8],
@@ -2066,6 +2174,19 @@ class IndexReactionRuntime:
                         int(getattr(broker_position, "qty", 0) or 0),
                     )
                     return False
+
+        # Re-fetch close orders that didn't report a fill price at submission
+        # time (common for market orders). The post-sleep verification above
+        # already confirmed all close orders have settled, so the broker now
+        # has authoritative filled_avg_price values for each.
+        if close_order_records and actual_fill_count < total_close_legs:
+            (
+                refreshed_exit_debit,
+                refreshed_fill_count,
+            ) = await self._refresh_close_order_fills(close_order_records)
+            if refreshed_fill_count >= total_close_legs:
+                actual_exit_debit = refreshed_exit_debit
+                actual_fill_count = refreshed_fill_count
 
         entry_credit = float(position_row.get("entry_credit") or 0.0)
         use_actual_exit_debit = actual_fill_count == total_close_legs and total_close_legs > 0
@@ -2595,6 +2716,15 @@ class IndexReactionRuntime:
         if not market_clock.is_market_open(now_et):
             return False
         if market_clock.is_last_n_minutes(now_et):
+            return False
+        # Defense-in-depth: refuse to admit any new corridor once the 0DTE
+        # timing engine has entered its force-flat window. Without this check a
+        # candidate decided in the previous polling cycle (entry_end_time can
+        # be configured later than force_flat_end) could be submitted seconds
+        # after force-flat starts, triggering an immediate market-close round-trip.
+        # Convert to UTC for the timing engine, which expects timezone-aware UTC.
+        now_utc = now_et.astimezone(UTC) if now_et.tzinfo is not None else now_et
+        if zero_dte_timing_engine.should_force_flat(now_utc):
             return False
         start_hour, start_minute = _parse_time_string(self.config.entry_start_time)
         end_hour, end_minute = _parse_time_string(self.config.entry_end_time)
