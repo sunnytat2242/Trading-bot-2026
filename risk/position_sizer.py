@@ -124,6 +124,11 @@ def calculate_position_size(
     Returns:
         PositionSizeResult with contract count and breakdown.
     """
+    # lane_multiplier is reduction-only (HMC = 0.5x by config). Clamp defensively
+    # so an inverted/misconfigured value cannot increase position size. See HMC
+    # rules doc I7.
+    lane_multiplier = max(0.0, min(float(lane_multiplier), 1.0))
+
     # Risk budget: max_risk_pct of account.
     # Caller-supplied max_risk_pct wins; otherwise fall back to settings (5% default).
     # See module docstring for the resolution order and live values.

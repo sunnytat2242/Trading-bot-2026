@@ -64,8 +64,15 @@ def write_hmc_decision_row(
         for key in COLUMNS:
             if key in tel:
                 row[key] = tel[key]
-        # decision/tier/reason are authoritative on HMCDecision itself.
-        row["decision"] = tel.get("decision", "admit" if decision.admit else "reject")
+        # decision/tier/reason are authoritative on HMCDecision itself —
+        # derive from HMCDecision fields (not the telemetry dict, which is
+        # mutable) so the CSV row cannot disagree with the actual decision.
+        if decision.admit:
+            row["decision"] = "admit"
+        elif decision.tier is not None:
+            row["decision"] = "shadow_admit"
+        else:
+            row["decision"] = "reject"
         row["tier"] = decision.tier or ""
         row["reason"] = decision.reason
 

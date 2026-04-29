@@ -16,6 +16,7 @@ named test in tests/unit/test_hmc_evaluator.py.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -125,8 +126,23 @@ class HMCEvaluator:
                 telemetry=_build_telemetry(ctx, decision="reject", tier=None, reason=reason),
             )
 
-        # I12: fail-closed on invalid context.
-        if ctx.volume_ratio < 0 or ctx.avg_vol_20 < 0 or ctx.bars_since_event < 0:
+        # I12: fail-closed on invalid context. Reject when:
+        #   - any required numeric is negative (sentinel for missing/invalid data)
+        #   - any float used in subsequent comparisons is non-finite (NaN/inf)
+        #     would otherwise silently break >= / <= ordering checks
+        #   - capacity counters are negative (ought to be impossible via Pydantic
+        #     ge=0 in settings, but defense-in-depth at the boundary)
+        if (
+            ctx.volume_ratio < 0
+            or ctx.avg_vol_20 < 0
+            or ctx.bars_since_event < 0
+            or ctx.open_hmc_count < 0
+            or ctx.session_hmc_count < 0
+            or not math.isfinite(ctx.volume_ratio)
+            or not math.isfinite(ctx.avg_vol_20)
+            or not math.isfinite(ctx.intraday_chg)
+            or not math.isfinite(ctx.live_break_distance)
+        ):
             reason = "hmc_rejected_insufficient_context"
             return HMCDecision(
                 admit=False,
@@ -176,6 +192,20 @@ class HMCEvaluator:
         # I3 (a): tier qualification by RV.
         tier1_threshold = cfg.high_momentum_continuation_volume_ratio_min
         tier2_threshold = cfg.high_momentum_continuation_extreme_volume_ratio_min
+
+        # Defense: inverted YAML (tier2 <= tier1) would silently misclassify.
+        # Fail closed with a distinct reason so the misconfiguration is visible.
+        if tier2_threshold <= tier1_threshold:
+            reason = (
+                f"hmc_rejected_misconfigured_tiers "
+                f"(tier2={tier2_threshold:.2f}x must be > tier1={tier1_threshold:.2f}x)"
+            )
+            return HMCDecision(
+                admit=False,
+                tier=None,
+                reason=reason,
+                telemetry=_build_telemetry(ctx, decision="reject", tier=None, reason=reason),
+            )
 
         if ctx.volume_ratio >= tier2_threshold:
             tier: HMCTier | None = "tier2"

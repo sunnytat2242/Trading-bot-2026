@@ -23,16 +23,16 @@ If anything in this document conflicts with the parents, the parents win.
 
 Each invariant is a test name. Numbering is stable; tests will reference these IDs.
 
-- **I1 — Default-off.** Lane is disabled by default. `hmc.enabled=false` is the shipped default; live admission requires explicit YAML override **and** `hmc.shadow_mode=false`.
-- **I2 — Reversibility.** Setting `hmc.enabled=false` (no other change) disables the entire lane. No code path emits an HMC admission when the flag is false.
+- **I1 — Default-off.** Lane is disabled by default. `high_momentum_continuation_enabled=false` is the shipped default; live admission requires explicit YAML override **and** `high_momentum_continuation_shadow_mode=false`.
+- **I2 — Reversibility.** Setting `high_momentum_continuation_enabled=false` (no other change) disables the entire lane. No code path emits an HMC admission when the flag is false.
 - **I3 — Tier qualification mandatory.** No admission without (a) volume ratio meeting Tier-1 or Tier-2 threshold, (b) intraday move directionally aligned at the configured minimum, (c) live break distance within the configured envelope, (d) ADV20 ≥ `high_momentum_continuation_min_adv20` (liquidity gate).
 - **I4 — Index ETFs require Tier-2.** Tickers in `INDEX_ETF_TICKERS` only qualify at Tier-2 (stricter volume threshold). Single-stock candidates may qualify at Tier-1 or Tier-2.
 - **I5 — Reversal exclusion.** Reversal-tagged candidates are never evaluated by HMC. Reversals already bypass freshness; HMC is for continuations only.
 - **I6 — No downstream-gate bypass.** HMC admits past the freshness gate only. `signal_gate`, `kill_switch`, PDT, drawdown, sector concentration, IV expensiveness (`max_iv_over_hv`), and OI/spread checks all still apply.
-- **I7 — Sizing reduction mandatory.** Every HMC admission carries a `size_multiplier` ≤ `hmc.size_multiplier` (default 0.5). The multiplier is applied in addition to existing multipliers (VIX, confirmation, regime, drawdown), never replacing them.
-- **I8 — Concurrency cap.** No new admission when `count(open HMC positions) >= hmc.max_concurrent` or `count(today's HMC admissions) >= hmc.max_per_session`.
-- **I9 — Stale-event ceiling.** `bars_since_event > hmc.max_bars_since_event` rejects with `hmc_rejected_too_stale`. The lane is for "late but not abandoned" — not for resurrecting week-old breakouts.
-- **I10 — Shadow mode default ON.** When `hmc.enabled` first flips to `true`, `hmc.shadow_mode` must be `true`. Live admission is a deliberate second flip.
+- **I7 — Sizing reduction mandatory.** Every HMC admission carries a `size_multiplier` ≤ `high_momentum_continuation_size_multiplier` (default 0.5). The multiplier is applied in addition to existing multipliers (VIX, confirmation, regime, drawdown), never replacing them.
+- **I8 — Concurrency cap.** No new admission when `count(open HMC positions) >= high_momentum_continuation_max_concurrent` or `count(today's HMC admissions) >= high_momentum_continuation_max_per_session`.
+- **I9 — Stale-event ceiling.** `bars_since_event > high_momentum_continuation_max_bars_since_event` rejects with `hmc_rejected_too_stale`. The lane is for "late but not abandoned" — not for resurrecting week-old breakouts.
+- **I10 — Shadow mode default ON.** When `high_momentum_continuation_enabled` first flips to `true`, `high_momentum_continuation_shadow_mode` must be `true`. Live admission is a deliberate second flip.
 - **I11 — Telemetry mandatory.** Every HMC decision (admit, shadow-admit, reject) writes one row to `logs/hmc_shadow.csv` with: timestamp, ticker, side, tier, decision, reason, RV, intraday_chg, live_break_distance, bars_since_event, regime, flow_qualified, account_value snapshot. Schema is stable; column additions are append-only.
 - **I12 — Fail-closed on missing inputs.** If `near_miss_context`, `bars`, or `snap` is missing required fields, the evaluator returns reject with reason `hmc_rejected_insufficient_context`. Never admit on partial data.
 
@@ -91,14 +91,14 @@ A change is complete when **all** are true:
 - [ ] `CLAUDE.md` has an HMC-lane section under "Key Design Decisions".
 - [ ] PR opened with body listing: invariants, files changed, test results, residual risk.
 - [ ] Self-review pass: at least one inline comment per non-trivial decision point in the diff.
-- [ ] Merge only after `hmc.enabled=false` is confirmed in the merged YAML (lane ships dormant).
+- [ ] Merge only after `high_momentum_continuation_enabled=false` is confirmed in the merged YAML (lane ships dormant).
 
 ## Rollback
 
 Two levels:
 
-1. **Soft rollback (no code change):** Set `hmc.enabled=false` in `config/settings.base.yaml`. Lane is dormant; no telemetry, no admissions. Existing freshness behavior is bit-identical to pre-change.
-2. **Hard rollback (revert merge):** `git revert <merge-commit>`. The lane is additive (no existing code paths are modified except the freshness-gate insertion point, which short-circuits on `hmc.enabled=false`).
+1. **Soft rollback (no code change):** Set `high_momentum_continuation_enabled=false` in `config/settings.base.yaml`. Lane is dormant; no telemetry, no admissions. Existing freshness behavior is bit-identical to pre-change.
+2. **Hard rollback (revert merge):** `git revert <merge-commit>`. The lane is additive (no existing code paths are modified except the freshness-gate insertion point, which short-circuits on `high_momentum_continuation_enabled=false`).
 
 ## Out-of-Scope (deliberate)
 

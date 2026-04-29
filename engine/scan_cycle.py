@@ -3536,8 +3536,10 @@ def _try_hmc_admission(
         from engine.hmc_telemetry import write_hmc_decision_row
 
         write_hmc_decision_row(decision, path=cfg.high_momentum_continuation_telemetry_path)
-    except Exception:  # noqa: BLE001 — telemetry must never break the trade path
-        pass
+    except Exception as exc:  # noqa: BLE001 — telemetry must never break the trade path
+        # Telemetry failure must not propagate — the trade path is more important.
+        # Log so silent telemetry loss is at least observable.
+        logger.warning("HMC telemetry write failed: %s", exc, exc_info=True)
     return decision
 
 
@@ -7023,6 +7025,15 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                 "intraday_session_regime_score": session_regime.score,
                 "setup_type": _setup_type,
                 "entry_lane": _entry_lane or "fresh_breakout",
+                # HMC admission telemetry — propagated for sizing (I7) and attribution.
+                # When the freshness gate admits via HMC, hmc_size_multiplier (default 0.5)
+                # is read here and passed to calculate_position_size as lane_multiplier so
+                # the sizing reduction actually applies. hmc_tier is informational.
+                "hmc_size_multiplier": float(
+                    _freshness_meta.get("hmc_size_multiplier", 1.0) or 1.0
+                ),
+                "hmc_tier": _freshness_meta.get("hmc_tier"),
+                "hmc_shadow_admit": _freshness_meta.get("hmc_shadow_admit"),
                 # 20-day historical volatility (annualised) at signal time.
                 # Used at contract selection to reject IV-expensive options.
                 "hv_20": _sig_hv20,
@@ -8364,6 +8375,11 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                 )
                 sig.fingerprint["intraday_session_regime_size_multiplier"] = _session_regime_mult
 
+                # HMC lane sizing reduction (I7). When the freshness gate admitted
+                # via HMC, hmc_size_multiplier is set to cfg.high_momentum_continuation_size_multiplier
+                # (default 0.5). For all other entry lanes it is 1.0 (no-op).
+                _lane_mult = float(sig.fingerprint.get("hmc_size_multiplier", 1.0) or 1.0)
+
                 size_result = calculate_position_size(
                     account_value=account_value,
                     entry_price=option_quote.ask,
@@ -8379,6 +8395,7 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                     vix_multiplier=_vix_mult,
                     confirmation_multiplier=_confirm_mult,
                     session_regime_multiplier=_session_regime_mult,
+                    lane_multiplier=_lane_mult,
                     allow_minimum_one_contract=is_aggressive_paper_options_mode(
                         settings_obj=settings
                     ),

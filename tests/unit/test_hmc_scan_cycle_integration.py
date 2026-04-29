@@ -71,6 +71,20 @@ def _snap(last: float | None = 99.2, volume: int = 600_000_000) -> dict:
     return {"last": last, "ticker": "AMD", "volume": volume}
 
 
+@pytest.fixture(autouse=True)
+def _hermetic_hmc_telemetry(monkeypatch, tmp_path):
+    """Redirect HMC telemetry to a per-test tmp file so the unit suite stays hermetic.
+
+    Without this, every HMC-enabled test would append to the shared
+    `logs/hmc_shadow.csv` (CodeRabbit finding).
+    """
+    monkeypatch.setattr(
+        settings.freshness_gate,
+        "high_momentum_continuation_telemetry_path",
+        str(tmp_path / "hmc_shadow.csv"),
+    )
+
+
 # ---------------------------------------------------------------------------
 # Wiring contract
 # ---------------------------------------------------------------------------
@@ -127,8 +141,11 @@ def test_hmc_enabled_live_qualifying_call_admits(monkeypatch):
     )
     assert passed is True, reason
     assert meta.get("entry_lane", "").startswith("hmc_")
-    # Sizing multiplier propagated for downstream consumption
+    # Sizing multiplier propagated for downstream consumption (I7).
+    # Both keys must be set so the signal-fingerprint copy at scan_cycle:6953
+    # picks them up and forwards into calculate_position_size(lane_multiplier=).
     assert meta.get("hmc_size_multiplier") == pytest.approx(0.5)
+    assert meta.get("hmc_tier") in {"tier1", "tier2"}
 
 
 def test_hmc_enabled_but_below_tier_falls_through_to_existing_reject(monkeypatch):

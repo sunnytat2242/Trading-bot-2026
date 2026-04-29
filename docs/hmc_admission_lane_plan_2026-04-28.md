@@ -97,12 +97,12 @@ In `engine/scan_cycle.py::_passes_freshness_gate`, insert HMC evaluation:
 Pseudocode:
 
 ```python
-if cfg.hmc.enabled and not is_reversal_trade:
+if cfg.high_momentum_continuation_enabled and not is_reversal_trade:
     decision = hmc_evaluator.evaluate(...)
-    write_hmc_telemetry(decision, cfg.hmc.telemetry_path)
+    write_hmc_telemetry(decision, cfg.high_momentum_continuation_telemetry_path)
     if decision.admit:
         meta["entry_lane"] = f"hmc_{decision.tier}"
-        meta["hmc_size_multiplier"] = cfg.hmc.size_multiplier
+        meta["hmc_size_multiplier"] = cfg.high_momentum_continuation_size_multiplier
         return True, decision.reason, meta
     if decision.tier is not None:  # qualified but suppressed by shadow_mode
         meta["hmc_shadow_admit"] = decision.tier
@@ -115,7 +115,7 @@ The fall-through ensures rejected HMC candidates still hit the existing `late_af
 
 `logs/hmc_shadow.csv` schema (column order frozen):
 
-```
+```text
 ts_iso, ticker, side, decision, tier, reason, rv, intraday_chg, live_break_distance, bars_since_event, regime, session_regime, flow_qualified, account_value, scan_cycle_id
 ```
 
@@ -200,14 +200,14 @@ PR body must include:
 
 1. Open the PR diff; add inline `gh pr review --comment` annotations on each non-trivial decision point (tier thresholds, shadow-mode default, fall-through behavior). Aim ≥1 comment per file changed.
 2. Address any concrete findings. Rerun tests.
-3. Confirm `hmc.enabled=false` in the merged YAML — lane ships dormant.
+3. Confirm `high_momentum_continuation_enabled: false` in the merged YAML — lane ships dormant.
 4. Merge via `gh pr merge --squash` (or repo convention; check recent merges).
 5. Post-merge: confirm `main` builds and tests are green.
 
 ## Risks (called out, not deferred)
 
 - **Sample size for HMC research is small** (5 events in prior validation report). Default thresholds may need tuning. Mitigation: ship in shadow mode; tune from telemetry over 5–10 sessions before live.
-- **Sizing interaction.** The 0.5× multiplier compounds with existing VIX/regime/drawdown multipliers; on a high-VIX day with confirmation=0.5 already applied, total size could be 0.125× — possibly too small to be meaningful. Mitigation: telemetry includes the final composed multiplier; if it's degenerate, raise `hmc.size_multiplier` rather than skip the existing multipliers.
+- **Sizing interaction.** The 0.5× multiplier compounds with existing VIX/regime/drawdown multipliers; on a high-VIX day with confirmation=0.5 already applied, total size could be 0.125× — possibly too small to be meaningful. Mitigation: telemetry includes the final composed multiplier; if it's degenerate, raise `high_momentum_continuation_size_multiplier` rather than skip the existing multipliers.
 - **Telemetry CSV growth.** One row per decision per scan; on a 365-reject day, this is ~50–100 HMC rows. Acceptable for a single CSV file for ≥6 months; reassess later.
 - **Concurrency state.** `open_hmc_count` and `session_hmc_count` need a source of truth. Plan: query existing positions table for `entry_lane LIKE 'hmc_%'` for open count; track session count in a per-process counter (resets at scan_cycle init each morning). If multi-process, this could under-count — accept this as a known limitation in shadow mode and revisit before live.
 

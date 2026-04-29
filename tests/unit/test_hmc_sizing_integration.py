@@ -118,3 +118,49 @@ class TestHMCLaneMultiplier:
         )
         assert hasattr(result, "lane_multiplier")
         assert result.lane_multiplier == pytest.approx(0.5)
+
+    def test_lane_multiplier_clamped_to_at_most_one(self):
+        """I7: lane_multiplier is reduction-only. Values >1.0 must be clamped.
+
+        A misconfigured/inverted setting that sets size_multiplier > 1.0 should
+        not be able to *increase* position size — that would violate I7.
+        """
+        clamped = calculate_position_size(
+            account_value=100_000,
+            entry_price=5.00,
+            stop_price=3.00,
+            spread_cost=0.10,
+            regime_multiplier=1.0,
+            max_risk_pct=0.10,
+            leg="options_entry",
+            lane_multiplier=2.0,  # misconfigured value
+        )
+        baseline = calculate_position_size(
+            account_value=100_000,
+            entry_price=5.00,
+            stop_price=3.00,
+            spread_cost=0.10,
+            regime_multiplier=1.0,
+            max_risk_pct=0.10,
+            leg="options_entry",
+            lane_multiplier=1.0,
+        )
+        # Clamped to 1.0 → identical contracts to no-op multiplier
+        assert clamped.contracts == baseline.contracts
+        assert clamped.lane_multiplier == pytest.approx(1.0)
+
+    def test_lane_multiplier_clamped_to_at_least_zero(self):
+        """Negative lane_multiplier must clamp to 0 (degenerate but defined)."""
+        result = calculate_position_size(
+            account_value=100_000,
+            entry_price=5.00,
+            stop_price=3.00,
+            spread_cost=0.10,
+            regime_multiplier=1.0,
+            max_risk_pct=0.10,
+            leg="options_entry",
+            lane_multiplier=-0.5,
+        )
+        # Clamped to 0 → zero contracts (combined multiplier becomes 0)
+        assert result.contracts == 0
+        assert result.lane_multiplier == pytest.approx(0.0)
