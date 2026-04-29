@@ -711,6 +711,16 @@ class IndexReactionConfig(BaseModel):
     entry_end_time: str = "15:30"
     max_trades_per_day: int = Field(default=2, ge=1, le=10)
     after_2pm_size_mult: float = Field(default=0.5, gt=0.0, le=1.0)
+    # Per-engine override for the index_reaction sizing path. When set,
+    # _execute_iron_corridor_candidate uses this instead of the global
+    # risk.max_risk_per_trade_pct so the corridor strategy can run hotter
+    # without scaling the equity options scan in lock-step. Capped at 10%
+    # to keep within the parent risk envelope.
+    max_risk_per_trade_pct: float = Field(default=0.10, gt=0.0, le=0.10)
+    # Hard cap on contracts per corridor entry. Combined with the risk
+    # budget formula, this is the absolute upper bound on a single corridor
+    # position even on accounts with very large equity.
+    max_contracts_per_corridor: int = Field(default=40, ge=1, le=200)
     allow_neutral_dual_direction_in_trend: bool = True
     dry_run: bool = True
 

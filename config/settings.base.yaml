@@ -400,6 +400,8 @@ index_reaction:
   allow_price_action_fallback: true  # trade prior-day/OR level breaks when UW flow is absent
   max_trades_per_day: 2
   after_2pm_size_mult: 0.50
+  max_risk_per_trade_pct: 0.10           # per-corridor risk budget — hot at 10% of index account equity (overrides global risk.max_risk_per_trade_pct for index engine only)
+  max_contracts_per_corridor: 40         # raised from former hardcoded 20 to let the new risk budget actually deploy
   dry_run: true
 
 # ---- Earnings ----

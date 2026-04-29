@@ -1024,15 +1024,25 @@ class IndexReactionRuntime:
                         exc,
                     )
                     return True
+        # Use the per-engine index_reaction override when set, otherwise fall
+        # back to the global per-trade risk budget. Lets the corridor strategy
+        # run hotter than the equity options scan without scaling both together.
+        engine_max_risk_pct = float(getattr(self.config, "max_risk_per_trade_pct", 0.0) or 0.0)
+        risk_per_trade_pct = (
+            engine_max_risk_pct
+            if engine_max_risk_pct > 0.0
+            else float(policy.max_risk_per_trade_pct)
+        )
         risk_budget = max(
             account_equity
-            * float(policy.max_risk_per_trade_pct)
+            * risk_per_trade_pct
             * float(policy.position_size_multiplier)
             * float(mode_multiplier),
             0.0,
         )
         contracts = int(risk_budget // per_contract_risk) if risk_budget > 0.0 else 0
-        contracts = min(contracts, 20) if contracts > 0 else contracts
+        max_contracts = int(getattr(self.config, "max_contracts_per_corridor", 20) or 20)
+        contracts = min(contracts, max_contracts) if contracts > 0 else contracts
         budget_used_pct = round(
             ((contracts * per_contract_risk) / max(account_equity, 1.0)) * 100.0,
             4,
