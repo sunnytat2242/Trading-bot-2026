@@ -1041,7 +1041,7 @@ class FreshnessGateConfig(BaseModel):
     rv_bypass_tier1_rv_threshold: float = Field(default=10.0, gt=0.0, le=100.0)
     rv_bypass_tier1_intraday_min: float = Field(default=0.001, ge=0.0, le=0.10)
     rv_bypass_tier2_rv_threshold: float = Field(default=30.0, gt=0.0, le=250.0)
-    late_continuation_min_live_break_distance_pct: float = Field(default=-0.06, ge=-1.0, le=0.0)
+    late_continuation_min_live_break_distance_pct: float = Field(default=-0.10, ge=-1.0, le=0.0)
     core_intraday_structure_override_enabled: bool = True
     core_intraday_structure_volume_ratio_min: float = Field(default=1.1, gt=0.0, le=10.0)
     core_intraday_structure_volume_lookback_bars: int = Field(default=3, ge=2, le=10)
