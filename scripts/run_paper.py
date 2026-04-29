@@ -1968,6 +1968,12 @@ async def _fetch_live_option_quote(signal: Signal, current_price: float) -> Opti
             return 0.0
         return abs(float(snapshot.contract.strike) - reference_price) / reference_price
 
+    # When the broker doesn't return OI for any contract, require 5× the normal
+    # volume minimum as a liquidity proxy. Mirrors engines/options/scanning.py.
+    effective_min_daily_volume = (
+        policy.min_daily_volume if has_open_interest_data else policy.min_daily_volume * 5
+    )
+
     strict_candidates = []
     for snapshot in base_candidates:
         strike_distance_pct = _strike_distance_pct(snapshot)
@@ -1975,7 +1981,7 @@ async def _fetch_live_option_quote(signal: Signal, current_price: float) -> Opti
             continue
         if has_open_interest_data and int(snapshot.open_interest or 0) < policy.min_open_interest:
             continue
-        if int(snapshot.volume or 0) < policy.min_daily_volume:
+        if int(snapshot.volume or 0) < effective_min_daily_volume:
             continue
         delta = abs(float(snapshot.delta or 0.0)) if snapshot.delta is not None else None
         if delta is not None and not (policy.delta_min <= delta <= policy.delta_max):
@@ -1987,13 +1993,19 @@ async def _fetch_live_option_quote(signal: Signal, current_price: float) -> Opti
             continue
         strict_candidates.append(snapshot)
 
-    candidate_pool = strict_candidates or base_candidates
-    if strict_candidates:
-        logger.debug(
-            "[options] %s strict option candidates=%s", signal.ticker, len(strict_candidates)
+    if not strict_candidates:
+        logger.warning(
+            "[options] No contracts pass strict OI/volume/spread/delta filters for %s "
+            "(base=%d, has_oi_data=%s, min_vol=%d) — rejecting signal",
+            signal.ticker,
+            len(base_candidates),
+            has_open_interest_data,
+            effective_min_daily_volume,
         )
-    else:
-        logger.warning("[options] Falling back to relaxed contract selection for %s", signal.ticker)
+        return None
+
+    candidate_pool = strict_candidates
+    logger.debug("[options] %s strict option candidates=%s", signal.ticker, len(strict_candidates))
 
     def _candidate_rank(snapshot) -> tuple[float, ...]:
         dte = (snapshot.contract.expiry - date_type.today()).days

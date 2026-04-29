@@ -8,7 +8,28 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from config.settings import settings
 from data.execution import execution_broker
+
+
+@pytest.fixture(autouse=True)
+def _hermetic_shadow_telemetry(monkeypatch, tmp_path):
+    """Redirect shadow-CSV telemetry to per-test tmp paths.
+
+    Without this, every unit test that exercises `_passes_freshness_gate` or
+    `_try_hmc_admission` appends rows to the shared `logs/hmc_shadow.csv` and
+    `logs/rv_bypass_shadow.csv` files, polluting the production shadow dataset.
+    """
+    monkeypatch.setattr(
+        settings.freshness_gate,
+        "high_momentum_continuation_telemetry_path",
+        str(tmp_path / "hmc_shadow.csv"),
+    )
+    monkeypatch.setattr(
+        settings.freshness_gate,
+        "rv_bypass_telemetry_path",
+        str(tmp_path / "rv_bypass_shadow.csv"),
+    )
 
 
 @pytest.fixture(autouse=True)
