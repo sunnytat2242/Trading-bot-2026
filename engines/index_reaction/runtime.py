@@ -3478,6 +3478,23 @@ class IndexReactionRuntime:
             neutral_diag,
         )
 
+    def _load_artifact_rows(self) -> list[dict[str, Any]]:
+        """Resilience-fallback loader: pull all rows for configured symbols.
+
+        Used by build_and_persist_snapshots when live UW flow returns nothing.
+        Returns the same dict shape live_rows uses (extract_ticker works on
+        both), so callers can pass the result through _build_grouped_flow_rows
+        without translation.
+        """
+        try:
+            return load_index_flow_records(
+                config=self.config,
+                symbols=index_flow_artifact_symbols(self.config),
+            )
+        except Exception as exc:
+            logger.debug("[index_reaction] Artifact load failed: %s", exc)
+            return []
+
     def _build_grouped_flow_rows(
         self,
         *,
@@ -3641,6 +3658,22 @@ class IndexReactionRuntime:
 
         flow_rows = live_rows
         flow_source = "live"
+        # Resilience fallback: if live flow returned nothing (API gap, empty
+        # response, or fetch error above), read the shared artifact. If the
+        # artifact is also empty, invoke the configured hydrator exactly once
+        # to backfill from the upstream source, then re-read.
+        if not flow_rows:
+            artifact_rows = self._load_artifact_rows()
+            if not artifact_rows:
+                try:
+                    await self._shared_flow_hydrator()
+                except Exception as exc:
+                    logger.debug("[index_reaction] Shared flow hydrator failed: %s", exc)
+                else:
+                    artifact_rows = self._load_artifact_rows()
+            if artifact_rows:
+                flow_rows = artifact_rows
+                flow_source = "artifact"
         grouped, grouped_summary = self._build_grouped_flow_rows(flow_rows=flow_rows)
         market_tide_raw = await self._uw_client.get_market_tide(interval_5m=True)
         market_tide_rows = market_tide_raw if isinstance(market_tide_raw, list) else []
