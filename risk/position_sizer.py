@@ -76,6 +76,7 @@ class PositionSizeResult:
     vix_multiplier: float = 1.0  # 0.7 when VIX elevated, else 1.0
     confirmation_multiplier: float = 1.0  # 0.5/0.75 based on bars_since_event
     session_regime_multiplier: float = 1.0  # intraday session regime overlay
+    lane_multiplier: float = 1.0  # entry-lane sizing reduction (e.g. HMC = 0.5)
     reason: str | None = None  # set when contracts=0
     minimum_contract_floor_used: bool = (
         False  # True when a 1-contract floor prevents a zero-size skip
@@ -100,6 +101,7 @@ def calculate_position_size(
     vix_multiplier: float = 1.0,
     confirmation_multiplier: float = 1.0,
     session_regime_multiplier: float = 1.0,
+    lane_multiplier: float = 1.0,
     allow_minimum_one_contract: bool = False,
 ) -> PositionSizeResult:
     """
@@ -122,6 +124,11 @@ def calculate_position_size(
     Returns:
         PositionSizeResult with contract count and breakdown.
     """
+    # lane_multiplier is reduction-only (HMC = 0.5x by config). Clamp defensively
+    # so an inverted/misconfigured value cannot increase position size. See HMC
+    # rules doc I7.
+    lane_multiplier = max(0.0, min(float(lane_multiplier), 1.0))
+
     # Risk budget: max_risk_pct of account.
     # Caller-supplied max_risk_pct wins; otherwise fall back to settings (5% default).
     # See module docstring for the resolution order and live values.
@@ -192,6 +199,7 @@ def calculate_position_size(
     combined *= vix_multiplier
     combined *= confirmation_multiplier
     combined *= session_regime_multiplier
+    combined *= lane_multiplier
 
     # Apply multiplier and floor
     floor_used = False
@@ -220,6 +228,7 @@ def calculate_position_size(
         vix_multiplier=vix_multiplier,
         confirmation_multiplier=confirmation_multiplier,
         session_regime_multiplier=session_regime_multiplier,
+        lane_multiplier=lane_multiplier,
         minimum_contract_floor_used=floor_used,
         streak_was_applied=streak_applied,
     )

@@ -1057,6 +1057,23 @@ class FreshnessGateConfig(BaseModel):
     high_momentum_continuation_cumulative_move_min: float = Field(default=0.010, gt=0.0, le=0.20)
     high_momentum_continuation_last_bar_move_min: float = Field(default=0.003, gt=0.0, le=0.10)
     high_momentum_continuation_min_adv20: float = Field(default=50_000_000.0, ge=0.0)
+    # ---- HMC admission-lane behavior (added 2026-04-28) ----
+    # See docs/hmc_admission_lane_implementation_rules_2026-04-28.md for invariants.
+    # The lane reuses the volume-ratio / extreme-volume / max-bars-since-event /
+    # min-adv20 thresholds defined above; these new keys govern admission behavior.
+    high_momentum_continuation_shadow_mode: bool = True  # I10: ship shadow first
+    high_momentum_continuation_size_multiplier: float = Field(
+        default=0.5, gt=0.0, le=1.0
+    )  # I7: applied on top of existing multipliers
+    high_momentum_continuation_max_concurrent: int = Field(default=2, ge=0, le=10)  # I8
+    high_momentum_continuation_max_per_session: int = Field(default=3, ge=0, le=20)  # I8
+    high_momentum_continuation_intraday_alignment_min: float = Field(
+        default=0.001, ge=0.0, le=0.10
+    )  # I3: directional alignment magnitude
+    high_momentum_continuation_live_break_distance_floor: float = Field(
+        default=-0.05, ge=-1.0, le=0.0
+    )  # I3: not-too-deep envelope
+    high_momentum_continuation_telemetry_path: str = "logs/hmc_shadow.csv"  # I11
     # Intraday crash flip: when a Stage 2 (CALL) stock is freshness-blocked but has
     # crashed >= this threshold intraday, flip to PUT momentum evaluation before skipping.
     # A large earnings-day drop overrides the structural bull thesis.
