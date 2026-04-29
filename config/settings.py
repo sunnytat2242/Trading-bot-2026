@@ -614,6 +614,13 @@ class IndexReactionConfig(BaseModel):
     intraday_snapshot_times: tuple[str, ...] = ("10:00", "11:00", "13:30")
     snapshot_actionable_sessions: tuple[str, ...] = ("premarket", "regular")
     snapshot_aggregate_window_minutes: int = Field(default=5, ge=0, le=60)
+    # Maximum age of artifact rows considered for the live-flow-empty
+    # resilience fallback in build_and_persist_snapshots. Anything older is
+    # treated as stale and ignored so prior-session rows can't override
+    # current intraday state. 24h covers an overnight gap; tighten for
+    # tighter freshness, loosen up to a week if needed for low-traffic
+    # symbols.
+    artifact_fallback_max_age_hours: float = Field(default=24.0, gt=0.0, le=168.0)
     snapshot_allow_context_inference: bool = False
     snapshot_context_min_premium: float = Field(default=1_500_000.0, gt=0.0)
     snapshot_context_score_multiplier: float = Field(default=0.60, gt=0.0, le=1.0)
