@@ -533,7 +533,8 @@ def test_stale_call_tier1_rv_shadow_requires_positive_intraday():
 def test_stale_call_deep_negative_break_distance_is_recovery_reroute():
     # Threshold is late_continuation_min_live_break_distance_pct=-0.10, so
     # use a spot well below -10% from prior_high20=101 to trigger the reroute.
-    # last=88 → live_break ≈ -12.9% < -10% cap.
+    # bars[].close=88.0, snap last=87.5; live_break uses max(snap_last,
+    # closes[-1]) = max(87.5, 88.0) = 88.0 → (88-101)/101 ≈ -12.87% < -10% cap.
     bars = [_make_bar(88.0, low=87.0, high=101.0) for _ in range(60)]
     passed, reason, meta = _passes_freshness_gate(
         "ROKU",
