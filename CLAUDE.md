@@ -270,6 +270,38 @@ filter is bypassed entirely. Fix: require `min_volume * 5` (500) instead of `min
 (100) when OI data is unavailable from the feed.
 Lesson from 2026-03-25 SPY PUT: OI=0 contract passed because `has_open_interest_data=False`.
 
+### HMC admission lane (added 2026-04-28; default OFF)
+Controlled bypass inside `_passes_freshness_gate` for late-but-extreme-RV continuations.
+When a candidate fails the standard 4-bar freshness check AND the existing RV-bypass paths,
+the HMC evaluator may still admit it if RV ≥ Tier-1 (8x) or Tier-2 (25x), with directional
+intraday alignment, live break distance ≥ -5%, ADV20 ≥ 50M, and `bars_since_event ≤ 10`.
+
+- **Module**: [engine/hmc_evaluator.py](engine/hmc_evaluator.py) — `HMCEvaluator.evaluate(HMCContext) -> HMCDecision`.
+- **Wire-up**: [engine/scan_cycle.py](engine/scan_cycle.py) — `_try_hmc_admission()` is called
+  inside both PUT and CALL `else:` branches of `_passes_freshness_gate`, immediately before
+  the existing terminal rejects. Insertion is additive: when the lane is disabled or rejects,
+  existing reject reasons are preserved bit-identically.
+- **Index ETFs require Tier-2** (25x RV minimum) — single stocks may pass at Tier-1.
+- **Reversal trades never enter HMC** — call site enforces (reversals already bypass freshness),
+  evaluator enforces again as defense-in-depth.
+- **Sizing**: `risk/position_sizer.calculate_position_size(lane_multiplier=...)` composes 0.5x
+  (default) on top of existing multipliers — does not replace VIX/regime/drawdown/streak.
+- **Telemetry**: every HMC decision (admit / shadow_admit / reject) writes one row to
+  `logs/hmc_shadow.csv`. Schema is frozen; new columns are appended.
+- **Feature flag**: `freshness_gate.high_momentum_continuation_enabled` (default `False`).
+  When `True`, `freshness_gate.high_momentum_continuation_shadow_mode` (default `True`) gates
+  live admission — first activation is shadow-only by design.
+- **Concurrency caps** (`max_concurrent=2`, `max_per_session=3`) are enforced by the evaluator
+  when callers pass real counts. The current wire-up passes 0/0 because the lane ships in
+  shadow mode (no live admissions to count). **Before flipping `shadow_mode=False`**, hook
+  `open_hmc_count` to a positions query (`entry_lane LIKE 'hmc_%'`) and `session_hmc_count`
+  to a per-cycle counter that resets at scan_cycle init.
+- **Rules + plan + invariants**: [docs/hmc_admission_lane_implementation_rules_2026-04-28.md](docs/hmc_admission_lane_implementation_rules_2026-04-28.md)
+  and [docs/hmc_admission_lane_plan_2026-04-28.md](docs/hmc_admission_lane_plan_2026-04-28.md). 12 numbered
+  invariants (I1–I12), each with a named test.
+- **Rollback**: set `high_momentum_continuation_enabled: false` (single key). Bit-identical
+  to pre-change behavior. Lane is fully additive.
+
 ---
 
 ## Position Sizing: leg parameter
