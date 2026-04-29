@@ -44,17 +44,30 @@ def _make_bar(
 
 
 def _stale_call_setup_bars(*, n: int = 60) -> list[Bar]:
-    """60 bars where prior_high20 ≈ 100 and last 4 closes are all 99 (no fresh break).
+    """60 bars with a breakout 6 bars back (bse=6) and last 4 closes below the level.
 
-    With snap_last around 99.2 and volume 30x avg, this hits the late_after_breakout
-    path through the existing freshness gate. HMC then has a chance to admit.
+    Layout (positions in bars list):
+      [0..n-8]      flat at close=99, high=100, vol=60M
+      [n-7]         the breakout bar: close=100.5, high=100.5, vol=60M
+      [n-6..n-1]    flat at close=99, high=100, vol=60M
+
+    Yields:
+      prior_high20 = max(highs[-21:-1]) = 100.5 (covers the breakout)
+      recent_closes = closes[-4:] = [99,99,99,99] — none reach 100.5 (late path)
+      bse = 6 (the breakout close at index n-7, 6 bars before bars[-1])
+      avg_vol_20 = 60M ≥ HMC ADV20 floor (50M)
+
+    This is enough state for the HMC evaluator to see a real late-continuation
+    candidate.
     """
-    bars = [_make_bar(99.0, low=98.0, high=100.0, volume=1_000_000) for _ in range(n)]
-    # Ensure prior_high20 (highs[-21:-1]) has at least one bar at 100.0
+    bars = [_make_bar(99.0, low=98.0, high=100.0, volume=60_000_000) for _ in range(n)]
+    # Breakout bar 6 bars before the most recent bar
+    bars[-7] = _make_bar(100.5, low=99.5, high=100.5, volume=60_000_000)
     return bars
 
 
-def _snap(last: float | None = 99.2, volume: int = 30_000_000) -> dict:
+def _snap(last: float | None = 99.2, volume: int = 600_000_000) -> dict:
+    """snap_volume default of 600M with avg_vol_20=60M produces RV ≈ 10x (Tier-1)."""
     return {"last": last, "ticker": "AMD", "volume": volume}
 
 
@@ -138,18 +151,22 @@ def test_hmc_enabled_but_below_tier_falls_through_to_existing_reject(monkeypatch
 
 
 def test_hmc_does_not_change_fresh_breakout_path(monkeypatch):
-    """Regression: a candidate that already passes via fresh-breakout must NOT be re-routed."""
+    """Regression: a candidate that already passes via fresh-breakout must NOT be re-routed.
+
+    Use ROKU (non-mega-cap, non-index-ETF) so the fresh-breakout path is the
+    standard same-bar route, not the mega-cap follow-through route.
+    """
     monkeypatch.setattr(settings.freshness_gate, "high_momentum_continuation_enabled", True)
     monkeypatch.setattr(settings.freshness_gate, "high_momentum_continuation_shadow_mode", False)
-    # Bars where the LAST close clears prior_high20 → fresh breakout
+    # Bars where the LAST close clears prior_high20 with a strong same-bar break
     bars = [_make_bar(99.0, low=98.0, high=100.0) for _ in range(59)]
-    bars.append(_make_bar(101.5, low=99.5, high=102.0))  # fresh break
+    bars.append(_make_bar(102.5, low=99.5, high=103.0, volume=10_000_000))  # +2.5% break
     passed, reason, meta = _passes_freshness_gate(
-        "AMD",
+        "ROKU",
         OptionType.CALL,
         bars,
-        _snap(last=101.6, volume=2_000_000),
+        {"last": 102.6, "ticker": "ROKU", "volume": 10_000_000},
     )
-    assert passed is True
+    assert passed is True, reason
     # Should NOT label as HMC — fresh-breakout path took it
     assert not str(meta.get("entry_lane", "")).startswith("hmc_")

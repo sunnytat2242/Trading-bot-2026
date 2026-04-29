@@ -37,6 +37,7 @@ from engine.early_momentum import (
     evaluate_early_momentum_candidate,
     merge_orb_result,
 )
+from engine.hmc_evaluator import HMCContext, HMCDecision, HMCEvaluator
 from engine.intraday_session_regime import (
     classify_intraday_session_regime,
     resolve_intraday_session_regime_size_multiplier,
@@ -3487,6 +3488,59 @@ def _record_mega_cap_same_bar_override_pass_if_needed(
     )
 
 
+def _try_hmc_admission(
+    *,
+    ticker: str,
+    option_type: OptionType,
+    cfg,
+    volume_ratio: float,
+    intraday_chg: float,
+    live_break_distance: float,
+    bars_since_event: int,
+    avg_vol_20: float,
+    is_index_etf: bool,
+    flow_qualified: bool,
+    session_regime_label: str | None,
+    market_regime: Regime | None,
+) -> HMCDecision:
+    """Build an HMCContext from local freshness-gate state and evaluate.
+
+    Reversal trades never reach the freshness gate (call site enforces I5),
+    so `is_reversal_trade=False` here. `open_hmc_count` and `session_hmc_count`
+    are passed as 0 in the initial wire-up; they must be sourced from real
+    positions/per-cycle counters before flipping `shadow_mode=False`. See
+    Residual Risk in docs/hmc_admission_lane_plan_2026-04-28.md.
+
+    Telemetry: every decision (admit/shadow/reject) writes one row to the
+    configured shadow CSV (I11). Failures to write telemetry are swallowed
+    so they cannot break the trading path.
+    """
+    ctx = HMCContext(
+        ticker=ticker,
+        option_type=option_type,
+        volume_ratio=volume_ratio,
+        intraday_chg=intraday_chg,
+        live_break_distance=live_break_distance,
+        bars_since_event=bars_since_event,
+        avg_vol_20=avg_vol_20,
+        is_index_etf=is_index_etf,
+        is_reversal_trade=False,
+        flow_qualified=flow_qualified,
+        session_regime_label=session_regime_label,
+        open_hmc_count=0,
+        session_hmc_count=0,
+        market_regime=market_regime,
+    )
+    decision = HMCEvaluator(cfg).evaluate(ctx)
+    try:
+        from engine.hmc_telemetry import write_hmc_decision_row
+
+        write_hmc_decision_row(decision, path=cfg.high_momentum_continuation_telemetry_path)
+    except Exception:  # noqa: BLE001 — telemetry must never break the trade path
+        pass
+    return decision
+
+
 def _passes_freshness_gate(
     ticker: str,
     option_type: OptionType,
@@ -3687,6 +3741,30 @@ def _passes_freshness_gate(
                     meta["put_grinding_continuation_exception_used"] = True
                     meta["entry_lane"] = "grinding_put_continuation"
                 else:
+                    # HMC admission lane — see
+                    # docs/hmc_admission_lane_implementation_rules_2026-04-28.md (I1-I12).
+                    hmc_decision = _try_hmc_admission(
+                        ticker=ticker,
+                        option_type=option_type,
+                        cfg=cfg,
+                        volume_ratio=volume_ratio,
+                        intraday_chg=intraday_chg,
+                        live_break_distance=live_break_distance,
+                        bars_since_event=bse,
+                        avg_vol_20=avg_vol_20,
+                        is_index_etf=is_index_etf,
+                        flow_qualified=bool(near_miss_context.get("flow_qualified") or False),
+                        session_regime_label=session_regime_label,
+                        market_regime=market_regime,
+                    )
+                    if hmc_decision.admit:
+                        meta["entry_lane"] = f"hmc_{hmc_decision.tier}"
+                        meta["hmc_tier"] = hmc_decision.tier
+                        meta["hmc_size_multiplier"] = cfg.high_momentum_continuation_size_multiplier
+                        return True, hmc_decision.reason, meta
+                    if hmc_decision.tier is not None:
+                        # Shadow-mode: tier qualified but admit suppressed.
+                        meta["hmc_shadow_admit"] = hmc_decision.tier
                     missing_checks: list[str] = []
                     if not has_live_continuation_break:
                         missing_checks.append(
@@ -3994,6 +4072,30 @@ def _passes_freshness_gate(
                 meta["call_continuation_rv_bypass_used"] = True
                 meta["entry_lane"] = "call_continuation_rv_bypass"
             else:
+                # HMC admission lane — see
+                # docs/hmc_admission_lane_implementation_rules_2026-04-28.md (I1-I12).
+                hmc_decision = _try_hmc_admission(
+                    ticker=ticker,
+                    option_type=option_type,
+                    cfg=cfg,
+                    volume_ratio=volume_ratio,
+                    intraday_chg=intraday_chg,
+                    live_break_distance=live_break_distance,
+                    bars_since_event=bse,
+                    avg_vol_20=avg_vol_20,
+                    is_index_etf=is_index_etf,
+                    flow_qualified=bool(near_miss_context.get("flow_qualified") or False),
+                    session_regime_label=session_regime_label,
+                    market_regime=market_regime,
+                )
+                if hmc_decision.admit:
+                    meta["entry_lane"] = f"hmc_{hmc_decision.tier}"
+                    meta["hmc_tier"] = hmc_decision.tier
+                    meta["hmc_size_multiplier"] = cfg.high_momentum_continuation_size_multiplier
+                    return True, hmc_decision.reason, meta
+                if hmc_decision.tier is not None:
+                    # Shadow-mode: tier qualified but admit suppressed.
+                    meta["hmc_shadow_admit"] = hmc_decision.tier
                 missing_checks: list[str] = []
                 if not has_live_continuation_break:
                     missing_checks.append(
