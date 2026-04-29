@@ -3236,7 +3236,7 @@ async def _refresh_hmc_open_position_count() -> int:
             """
             SELECT COUNT(*)::int
             FROM trades
-            WHERE status = 'OPEN'
+            WHERE status = 'open'
               AND fingerprint->>'entry_lane' LIKE 'hmc\\_%' ESCAPE '\\'
             """
         )
@@ -4234,19 +4234,17 @@ def _passes_freshness_gate(
             open_gap_extension >= cfg.call_gap_up_open_extension_min
             or live_break_distance >= cfg.call_fresh_breakout_max_extension_pct
         ):
-            # Hard cap: parabolic chase territory — even gap_extension lane refuses
-            # entry beyond these thresholds. Past this much extension the trade
-            # has very poor R:R and is structurally chasing.
-            if (
-                live_break_distance >= cfg.call_extension_block_pct
-                or open_gap_extension >= cfg.call_open_gap_block_pct
-            ):
+            # Hard cap: parabolic chase territory. Past this much extension above
+            # the 20-day high the trade has poor R:R and is structurally chasing.
+            # Uses live_break_distance only because it correctly references the
+            # live snapshot price (max(snap_last, closes[-1])); open_gap_extension
+            # is computed from bars[-1].open which is yesterday's open during a
+            # live mid-day scan, so it isn't a safe input for a hard reject.
+            if live_break_distance >= cfg.call_extension_block_pct:
                 meta["entry_lane"] = "extension_blocked"
                 reason = (
                     f"CALL extension chase blocked "
-                    f"({etf_label}, open_gap={open_gap_extension:.2%} "
-                    f"vs cap {cfg.call_open_gap_block_pct:.2%}, "
-                    f"live_break={live_break_distance:.2%} "
+                    f"({etf_label}, live_break={live_break_distance:.2%} "
                     f"vs cap {cfg.call_extension_block_pct:.2%})"
                 )
                 return False, reason, meta
@@ -4956,10 +4954,6 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
     uw_usage_before = unusual_whales.get_usage_snapshot(now_et=market_clock.now_et())
     freshness_live_data_cache: dict[str, dict[str, object] | None] = {}
 
-    global _hmc_open_position_count
-    _reset_hmc_session_counters()
-    _hmc_open_position_count = await _refresh_hmc_open_position_count()
-
     scan_summary: dict[str, object] = {
         "scanner_count": 0,
         "merged_count": 0,
@@ -5054,6 +5048,12 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
 
     if not await deps.ensure_db_ready("scan cycle"):
         return
+
+    # HMC concurrency counters: must run after the DB pool is ready so the
+    # open-position query returns real counts instead of 0 on cold start.
+    global _hmc_open_position_count
+    _reset_hmc_session_counters()
+    _hmc_open_position_count = await _refresh_hmc_open_position_count()
 
     cycle_id = await monitoring_state.start_scan_cycle(
         market_state=(

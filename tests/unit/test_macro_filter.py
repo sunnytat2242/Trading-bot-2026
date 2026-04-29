@@ -258,6 +258,16 @@ class TestFomcStalenessGuard:
 
 
 class TestFomcDayBlock:
+    @pytest.fixture(autouse=True)
+    def _disable_paper_fomc_override(self, monkeypatch):
+        """Ensure these tests exercise the FOMC block path, not the paper override.
+
+        settings.paper.yaml flips paper_test_ignore_fomc=true so paper trading
+        keeps generating signals on FOMC days; the macro_filter unit tests must
+        still validate the underlying block logic regardless of that profile flag.
+        """
+        monkeypatch.setattr(settings, "paper_test_ignore_fomc", False)
+
     @pytest.mark.asyncio
     async def test_known_fomc_date_blocks(self):
         """A date that is in _FOMC_DATES must block trading."""

@@ -12,8 +12,11 @@ in a broad except.
 from __future__ import annotations
 
 import csv
+import logging
 from datetime import UTC, datetime
 from pathlib import Path
+
+logger = logging.getLogger(__name__)
 
 COLUMNS: tuple[str, ...] = (
     "ts_iso",
@@ -82,5 +85,7 @@ def write_rv_bypass_decision_row(
             if write_header:
                 writer.writeheader()
             writer.writerow(row)
-    except Exception:  # noqa: BLE001 — never break the trading path
+    except Exception as exc:  # noqa: BLE001 — never break the trading path
+        # Log so silent telemetry loss is at least observable.
+        logger.warning("RV bypass telemetry write failed: %s", exc, exc_info=True)
         return
