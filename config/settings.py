@@ -998,6 +998,24 @@ class FreshnessGateConfig(BaseModel):
     mega_cap_min_bars_since_event: int = Field(default=1, ge=1, le=5)
     call_gap_up_open_extension_min: float = Field(default=0.03, gt=0.0, le=0.20)
     call_fresh_breakout_max_extension_pct: float = Field(default=0.05, gt=0.0, le=0.30)
+    # Hard cap for parabolic-chase rejection: beyond this threshold the entry
+    # is refused outright (not just reclassified as gap_extension). R:R on
+    # already-extended breakouts is structurally poor — better to wait for pullback.
+    # Must be strictly greater than call_fresh_breakout_max_extension_pct so
+    # "reclassify first, hard-reject later" semantics cannot collapse.
+    call_extension_block_pct: float = Field(default=0.10, gt=0.0, le=0.50)
+
+    @model_validator(mode="after")
+    def _validate_extension_thresholds(self) -> FreshnessGateConfig:
+        if self.call_extension_block_pct <= self.call_fresh_breakout_max_extension_pct:
+            raise ValueError(
+                f"call_extension_block_pct ({self.call_extension_block_pct:.3f}) must be "
+                f"strictly greater than call_fresh_breakout_max_extension_pct "
+                f"({self.call_fresh_breakout_max_extension_pct:.3f}) so the gap_extension "
+                f"reclassification range remains non-empty."
+            )
+        return self
+
     call_first_bar_strong_break_distance_min: float = Field(default=0.019, gt=0.0, le=0.20)
     call_first_bar_relaxed_volume_ratio_min: float = Field(default=0.4, gt=0.0, le=10.0)
     # CALL continuation exception standard lane.
@@ -1019,6 +1037,7 @@ class FreshnessGateConfig(BaseModel):
     call_continuation_rv_bypass_require_flow_or_near_trigger: bool = True
     call_continuation_rv_bypass_block_chop_without_flow: bool = True
     rv_bypass_shadow_mode: bool = True
+    rv_bypass_telemetry_path: str = "logs/rv_bypass_shadow.csv"
     rv_bypass_tier1_rv_threshold: float = Field(default=10.0, gt=0.0, le=100.0)
     rv_bypass_tier1_intraday_min: float = Field(default=0.001, ge=0.0, le=0.10)
     rv_bypass_tier2_rv_threshold: float = Field(default=30.0, gt=0.0, le=250.0)

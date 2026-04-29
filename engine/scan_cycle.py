@@ -2498,6 +2498,12 @@ def _annotate_rv_bypass_candidate(
     option_type: OptionType,
     volume_ratio: float,
     intraday_chg: float,
+    ticker: str | None = None,
+    is_index_etf: bool = False,
+    session_regime_label: str | None = None,
+    flow_qualified: bool = False,
+    live_break_distance: float | None = None,
+    bars_since_event: int | None = None,
 ) -> str | None:
     cfg = settings.freshness_gate
     direction_confirmed = (
@@ -2518,6 +2524,28 @@ def _annotate_rv_bypass_candidate(
     meta["rv_bypass_shadow_mode"] = cfg.rv_bypass_shadow_mode
     if tier:
         meta["rv_bypass_reason"] = f"{tier}_rv_bypass"
+
+    if ticker is not None:
+        try:
+            from engine.rv_bypass_telemetry import write_rv_bypass_decision_row
+
+            write_rv_bypass_decision_row(
+                path=cfg.rv_bypass_telemetry_path,
+                ticker=ticker,
+                side=option_type.name,
+                tier=tier,
+                volume_ratio=volume_ratio,
+                intraday_chg=intraday_chg,
+                direction_confirmed=direction_confirmed,
+                shadow_mode=cfg.rv_bypass_shadow_mode,
+                is_index_etf=is_index_etf,
+                session_regime=session_regime_label,
+                flow_qualified=flow_qualified,
+                live_break_distance=live_break_distance,
+                bars_since_event=bars_since_event,
+            )
+        except Exception as exc:  # noqa: BLE001 — telemetry must never break the trade path
+            logger.warning("RV bypass telemetry write failed: %s", exc, exc_info=True)
     return tier
 
 
@@ -3184,6 +3212,45 @@ async def _prepare_priced_tickers_for_scan(
 # by this multiple.  Single source of truth: FilterThresholds.max_iv_over_hv.
 _MAX_IV_OVER_HV: float = FilterThresholds().max_iv_over_hv
 
+# HMC concurrency counters. `_hmc_open_position_count` is refreshed once per
+# scan cycle from the trades table; `_hmc_session_admit_count` is reset to 0 at
+# cycle start and incremented after each successful HMC admission. Both are
+# read by `_try_hmc_admission` so the evaluator can enforce
+# `max_concurrent` / `max_per_session` caps. See I8/I9 in
+# docs/hmc_admission_lane_implementation_rules_2026-04-28.md.
+_hmc_open_position_count: int = 0
+_hmc_session_admit_count: int = 0
+
+
+async def _refresh_hmc_open_position_count() -> int:
+    """Fetch the count of open positions whose entry_lane is an HMC lane.
+
+    `entry_lane` is stored inside the `fingerprint` JSON column on `trades`.
+    Returns 0 on any DB error so the lane fails open (caps not enforced) rather
+    than blocking the scan cycle.
+    """
+    try:
+        if not db.is_initialized:
+            return 0
+        row = await db.fetchval(
+            """
+            SELECT COUNT(*)::int
+            FROM trades
+            WHERE status = 'open'
+              AND fingerprint->>'entry_lane' LIKE 'hmc\\_%' ESCAPE '\\'
+            """
+        )
+        return int(row or 0)
+    except Exception as exc:  # noqa: BLE001 — counter is best-effort
+        logger.warning("HMC open-position count refresh failed: %s", exc, exc_info=True)
+        return 0
+
+
+def _reset_hmc_session_counters() -> None:
+    """Reset per-cycle HMC counters. Called at scan cycle init."""
+    global _hmc_session_admit_count
+    _hmc_session_admit_count = 0
+
 
 def _iv_is_too_expensive(quote_iv: float, hv_20: float) -> bool:
     """Return True when the option's IV exceeds HV20 × _MAX_IV_OVER_HV.
@@ -3506,15 +3573,19 @@ def _try_hmc_admission(
     """Build an HMCContext from local freshness-gate state and evaluate.
 
     Reversal trades never reach the freshness gate (call site enforces I5),
-    so `is_reversal_trade=False` here. `open_hmc_count` and `session_hmc_count`
-    are passed as 0 in the initial wire-up; they must be sourced from real
-    positions/per-cycle counters before flipping `shadow_mode=False`. See
-    Residual Risk in docs/hmc_admission_lane_plan_2026-04-28.md.
+    so `is_reversal_trade=False` here.
+
+    `open_hmc_count` is read from `_hmc_open_position_count`, which is
+    refreshed once per scan cycle from the `trades` table (entries with
+    `fingerprint->>'entry_lane' LIKE 'hmc_%'`). `session_hmc_count` is read
+    from `_hmc_session_admit_count`, which resets to 0 at scan-cycle init and
+    is incremented here after each successful live admission.
 
     Telemetry: every decision (admit/shadow/reject) writes one row to the
     configured shadow CSV (I11). Failures to write telemetry are swallowed
     so they cannot break the trading path.
     """
+    global _hmc_session_admit_count
     ctx = HMCContext(
         ticker=ticker,
         option_type=option_type,
@@ -3527,11 +3598,13 @@ def _try_hmc_admission(
         is_reversal_trade=False,
         flow_qualified=flow_qualified,
         session_regime_label=session_regime_label,
-        open_hmc_count=0,
-        session_hmc_count=0,
+        open_hmc_count=_hmc_open_position_count,
+        session_hmc_count=_hmc_session_admit_count,
         market_regime=market_regime,
     )
     decision = HMCEvaluator(cfg).evaluate(ctx)
+    if decision.admit:
+        _hmc_session_admit_count += 1
     try:
         from engine.hmc_telemetry import write_hmc_decision_row
 
@@ -3678,6 +3751,12 @@ def _passes_freshness_gate(
                 option_type=option_type,
                 volume_ratio=volume_ratio,
                 intraday_chg=intraday_chg,
+                ticker=ticker,
+                is_index_etf=is_index_etf,
+                session_regime_label=session_regime_label,
+                flow_qualified=bool(near_miss_context.get("flow_qualified") or False),
+                live_break_distance=live_break_distance,
+                bars_since_event=bse,
             )
             if live_break_distance < cfg.late_continuation_min_live_break_distance_pct:
                 meta["rv_bypass_shadow_admit"] = False
@@ -4003,6 +4082,12 @@ def _passes_freshness_gate(
                 option_type=option_type,
                 volume_ratio=volume_ratio,
                 intraday_chg=intraday_chg,
+                ticker=ticker,
+                is_index_etf=is_index_etf,
+                session_regime_label=session_regime_label,
+                flow_qualified=bool(near_miss_context.get("flow_qualified") or False),
+                live_break_distance=live_break_distance,
+                bars_since_event=bse,
             )
             call_rv_bypass_block_reason = _call_rv_bypass_block_reason(
                 bars_since_event=bse,
@@ -4149,6 +4234,20 @@ def _passes_freshness_gate(
             open_gap_extension >= cfg.call_gap_up_open_extension_min
             or live_break_distance >= cfg.call_fresh_breakout_max_extension_pct
         ):
+            # Hard cap: parabolic chase territory. Past this much extension above
+            # the 20-day high the trade has poor R:R and is structurally chasing.
+            # Uses live_break_distance only because it correctly references the
+            # live snapshot price (max(snap_last, closes[-1])); open_gap_extension
+            # is computed from bars[-1].open which is yesterday's open during a
+            # live mid-day scan, so it isn't a safe input for a hard reject.
+            if live_break_distance >= cfg.call_extension_block_pct:
+                meta["entry_lane"] = "extension_blocked"
+                reason = (
+                    f"CALL extension chase blocked "
+                    f"({etf_label}, live_break={live_break_distance:.2%} "
+                    f"vs cap {cfg.call_extension_block_pct:.2%})"
+                )
+                return False, reason, meta
             meta["entry_lane"] = "gap_extension"
             meta["gap_extension_classified"] = True
             return (
@@ -4949,6 +5048,12 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
 
     if not await deps.ensure_db_ready("scan cycle"):
         return
+
+    # HMC concurrency counters: must run after the DB pool is ready so the
+    # open-position query returns real counts instead of 0 on cold start.
+    global _hmc_open_position_count
+    _reset_hmc_session_counters()
+    _hmc_open_position_count = await _refresh_hmc_open_position_count()
 
     cycle_id = await monitoring_state.start_scan_cycle(
         market_state=(

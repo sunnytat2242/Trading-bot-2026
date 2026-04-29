@@ -132,7 +132,7 @@ st.sidebar.caption(f"Last updated: {now_et.strftime('%H:%M:%S ET')}")
 
 def page_system_status():
     st.title("🏠 System Status")
-    resolved_positions_view = load_dashboard_resolved_positions()
+    resolved_positions_view = load_dashboard_resolved_positions(query)
 
     # Top row: key metrics
     col1, col2, col3, col4 = st.columns(4)
@@ -362,7 +362,7 @@ def page_data_quality():
 
 def page_trades_pnl():
     st.title("💰 Trades & P&L")
-    resolved_positions_view = load_dashboard_resolved_positions()
+    resolved_positions_view = load_dashboard_resolved_positions(query)
 
     # Date selector
     selected_date = st.date_input("Select date", value=date.today())
