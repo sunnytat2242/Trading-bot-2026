@@ -531,12 +531,16 @@ def test_stale_call_tier1_rv_shadow_requires_positive_intraday():
 
 
 def test_stale_call_deep_negative_break_distance_is_recovery_reroute():
-    bars = [_make_bar(94.0, low=93.0, high=101.0) for _ in range(60)]
+    # Threshold is late_continuation_min_live_break_distance_pct=-0.10, so
+    # use a spot well below -10% from prior_high20=101 to trigger the reroute.
+    # bars[].close=88.0, snap last=87.5; live_break uses max(snap_last,
+    # closes[-1]) = max(87.5, 88.0) = 88.0 → (88-101)/101 ≈ -12.87% < -10% cap.
+    bars = [_make_bar(88.0, low=87.0, high=101.0) for _ in range(60)]
     passed, reason, meta = _passes_freshness_gate(
         "ROKU",
         OptionType.CALL,
         bars,
-        _snap(last=93.5, volume=30_000_000),
+        _snap(last=87.5, volume=30_000_000),
     )
     assert not passed, reason
     assert "late_breakout_recovery_reroute" in reason
@@ -719,7 +723,7 @@ def test_call_blocked_when_stock_down_intraday():
 
 
 def test_stale_call_rv_bypass_passes_with_extreme_flow():
-    """chg-012: rv>=5x, intraday>=0, break_distance>=-5% → admitted via rv bypass."""
+    """High RV still passes when price is very close to reclaiming the trigger."""
     # bars[-21:-1] highs = 101.0 → prior_high20 = 101.0
     # No close in last 4 bars reached 101.0 — stale breakout
     # snap last=99.0: live_break_distance=(99.0-101.0)/101.0 ≈ -1.98% (within -5% bound)
@@ -739,6 +743,49 @@ def test_stale_call_rv_bypass_passes_with_extreme_flow():
     assert meta["call_continuation_rv_bypass_used"] is True
     assert meta["call_continuation_exception_used"] is True
     assert meta["entry_lane"] == "call_continuation_rv_bypass"
+
+
+def test_stale_call_rv_bypass_blocks_wmt_like_no_flow_chop_below_trigger():
+    """High RV alone must not admit a stale no-flow continuation in chop."""
+    bars = _flat_bars(60, close=100.0)
+    bars[-50] = _make_bar(102.0, high=103.0)  # stale event: 49 bars back
+
+    passed, reason, meta = _passes_freshness_gate(
+        "WMT",
+        OptionType.CALL,
+        bars,
+        _snap(last=100.0, volume=50_000_000),
+        now_et=datetime(2026, 4, 27, 13, 49, tzinfo=ET),
+        session_regime_label="chop",
+        near_miss_context={"flow_primary_detected": False},
+    )
+
+    assert not passed
+    assert "late_after_breakout" in reason
+    assert "rv_bypass_blocked_chop_no_flow_below_trigger" in reason
+    assert meta["call_continuation_rv_bypass_used"] is False
+    assert meta["call_continuation_rv_bypass_blocked"] is True
+    assert meta["bars_since_event"] == 49
+
+
+def test_stale_call_rv_bypass_allows_real_flow_confirmation_below_trigger():
+    """Real flow can still rescue a below-trigger high-RV continuation candidate."""
+    bars = _flat_bars(60, close=100.0)
+    bars[-50] = _make_bar(102.0, high=103.0)
+
+    passed, reason, meta = _passes_freshness_gate(
+        "MRVL",
+        OptionType.CALL,
+        bars,
+        _snap(last=100.0, volume=50_000_000),
+        now_et=datetime(2026, 4, 27, 13, 49, tzinfo=ET),
+        session_regime_label="chop",
+        near_miss_context={"flow_primary_detected": True},
+    )
+
+    assert passed, reason
+    assert meta["call_continuation_rv_bypass_used"] is True
+    assert meta.get("call_continuation_rv_bypass_blocked") is not True
 
 
 def test_stale_call_rv_bypass_blocked_when_stock_too_far_below_high():

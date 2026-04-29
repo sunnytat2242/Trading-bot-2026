@@ -519,7 +519,7 @@ freshness_gate:
   rv_bypass_tier1_rv_threshold: 10.0           # tier 1 requires directional intraday confirmation
   rv_bypass_tier1_intraday_min: 0.001          # CALL >= +0.10%; PUT <= -0.10%
   rv_bypass_tier2_rv_threshold: 30.0           # tier 2 extreme flow, shadow only by default
-  late_continuation_min_live_break_distance_pct: -0.06 # re-route deep recovery moves instead of treating as late breakout/down
+  late_continuation_min_live_break_distance_pct: -0.10 # admit shallower pullbacks (-6 to -10%) where multi-day data shows +0.04 to +0.09R/trade edge; deeper than -10% remains rerouted
   core_intraday_structure_override_enabled: true # let strong intraday continuation structure rescue otherwise-late setups
   recovery_breakout_volume_ratio_min: 1.05    # stacked recovery override needs the latest 5m bar to beat recent volume
   recovery_breakout_volume_lookback_bars: 3   # compare the breakout bar against the prior 3 regular-session bars
