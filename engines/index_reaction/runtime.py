@@ -1041,7 +1041,7 @@ class IndexReactionRuntime:
             0.0,
         )
         contracts = int(risk_budget // per_contract_risk) if risk_budget > 0.0 else 0
-        max_contracts = int(getattr(self.config, "max_contracts_per_corridor", 20) or 20)
+        max_contracts = int(self.config.max_contracts_per_corridor)
         contracts = min(contracts, max_contracts) if contracts > 0 else contracts
         budget_used_pct = round(
             ((contracts * per_contract_risk) / max(account_equity, 1.0)) * 100.0,

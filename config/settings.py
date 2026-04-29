@@ -715,8 +715,9 @@ class IndexReactionConfig(BaseModel):
     # _execute_iron_corridor_candidate uses this instead of the global
     # risk.max_risk_per_trade_pct so the corridor strategy can run hotter
     # without scaling the equity options scan in lock-step. Capped at 10%
-    # to keep within the parent risk envelope.
-    max_risk_per_trade_pct: float = Field(default=0.10, gt=0.0, le=0.10)
+    # to keep within the parent risk envelope. Set to 0.0 to disable the
+    # override and fall back to policy.max_risk_per_trade_pct at runtime.
+    max_risk_per_trade_pct: float = Field(default=0.10, ge=0.0, le=0.10)
     # Hard cap on contracts per corridor entry. Combined with the risk
     # budget formula, this is the absolute upper bound on a single corridor
     # position even on accounts with very large equity.
