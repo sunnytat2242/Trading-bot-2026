@@ -152,6 +152,10 @@ class AlpacaBroker(BrokerBase):
         resp.raise_for_status()
         return [_order_from_alpaca(o) for o in resp.json()]
 
+    async def get_order(self, order_id: str) -> dict:
+        """GET /v2/orders/{order_id} → raw Alpaca order dict (incl. legs)."""
+        return await self._alpaca.get_order(order_id)
+
     async def cancel_order(self, order_id: str) -> bool:
         """DELETE /v2/orders/{order_id} → bool."""
         return await self._alpaca.cancel_order(order_id)
