@@ -25,7 +25,7 @@ Each invariant is a test name. Numbering is stable; tests will reference these I
 
 - **I1 — Default-off.** Lane is disabled by default. `hmc.enabled=false` is the shipped default; live admission requires explicit YAML override **and** `hmc.shadow_mode=false`.
 - **I2 — Reversibility.** Setting `hmc.enabled=false` (no other change) disables the entire lane. No code path emits an HMC admission when the flag is false.
-- **I3 — Tier qualification mandatory.** No admission without (a) volume ratio meeting Tier-1 or Tier-2 threshold, (b) intraday move directionally aligned at the configured minimum, (c) live break distance within the configured envelope, (d) HV20 available (no admission on `hv20=0`).
+- **I3 — Tier qualification mandatory.** No admission without (a) volume ratio meeting Tier-1 or Tier-2 threshold, (b) intraday move directionally aligned at the configured minimum, (c) live break distance within the configured envelope, (d) ADV20 ≥ `high_momentum_continuation_min_adv20` (liquidity gate).
 - **I4 — Index ETFs require Tier-2.** Tickers in `INDEX_ETF_TICKERS` only qualify at Tier-2 (stricter volume threshold). Single-stock candidates may qualify at Tier-1 or Tier-2.
 - **I5 — Reversal exclusion.** Reversal-tagged candidates are never evaluated by HMC. Reversals already bypass freshness; HMC is for continuations only.
 - **I6 — No downstream-gate bypass.** HMC admits past the freshness gate only. `signal_gate`, `kill_switch`, PDT, drawdown, sector concentration, IV expensiveness (`max_iv_over_hv`), and OI/spread checks all still apply.
@@ -55,7 +55,7 @@ Minimum coverage. Each test name encodes the invariant it proves.
 - `test_hmc_disabled_flag_blocks_all_admissions` (I1, I2)
 - `test_hmc_below_tier1_volume_rejects` (I3)
 - `test_hmc_no_intraday_alignment_rejects` (I3)
-- `test_hmc_zero_hv20_rejects` (I3)
+- `test_hmc_below_min_adv20_rejects` (I3)
 - `test_hmc_index_etf_tier1_volume_rejects_tier2_admits` (I4)
 - `test_hmc_reversal_trade_skips_evaluator` (I5)
 - `test_hmc_admission_does_not_bypass_kill_switch` (I6)

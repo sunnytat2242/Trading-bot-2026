@@ -539,6 +539,14 @@ freshness_gate:
   high_momentum_continuation_cumulative_move_min: 0.010 # recent window must still move at least 1% in the thesis direction
   high_momentum_continuation_last_bar_move_min: 0.003 # latest completed bar must still be directional
   high_momentum_continuation_min_adv20: 50000000.0 # liquid names only for the first paper-trading rollout
+  # HMC admission-lane behavior (added 2026-04-28). See docs/hmc_admission_lane_implementation_rules_2026-04-28.md.
+  high_momentum_continuation_shadow_mode: true       # ship shadow first; flip to false to enable live admission
+  high_momentum_continuation_size_multiplier: 0.5    # composes with existing VIX/regime/drawdown multipliers
+  high_momentum_continuation_max_concurrent: 2       # cap on simultaneously-open HMC positions
+  high_momentum_continuation_max_per_session: 3      # cap on HMC admissions per scan session
+  high_momentum_continuation_intraday_alignment_min: 0.001   # directional intraday-move magnitude required
+  high_momentum_continuation_live_break_distance_floor: -0.05 # candidate must be within 5% of the 20-day extreme
+  high_momentum_continuation_telemetry_path: "logs/hmc_shadow.csv"
   intraday_crash_flip_enabled: true
   intraday_crash_flip_min_pct: 0.02  # 2% intraday drop flips Stage 2 CALL → PUT evaluation
 
