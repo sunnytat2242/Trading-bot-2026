@@ -1854,10 +1854,17 @@ class IndexReactionRuntime:
         close-bookkeeping path. Callers must check fill_count vs expected leg
         count before trusting the returned debit.
         """
-        connector = getattr(self._broker, "_alpaca", None)
-        get_order = getattr(connector, "get_order", None) if connector is not None else None
-        if get_order is None or not callable(get_order):
-            return 0.0, 0
+        # Prefer the broker's public get_order; fall back to the connector's
+        # private one only if the broker doesn't expose it. Avoids reaching into
+        # broker internals when a clean abstraction is available.
+        broker_get_order = getattr(self._broker, "get_order", None)
+        if callable(broker_get_order):
+            get_order = broker_get_order
+        else:
+            connector = getattr(self._broker, "_alpaca", None)
+            get_order = getattr(connector, "get_order", None) if connector is not None else None
+            if not callable(get_order):
+                return 0.0, 0
         total_debit = 0.0
         fill_count = 0
         for record in records:
