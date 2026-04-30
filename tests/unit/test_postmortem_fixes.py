@@ -371,7 +371,7 @@ async def test_scan_cycle_skips_when_stop_loss_hit_today():
 
 @pytest.mark.asyncio
 async def test_scan_cycle_allows_entry_when_no_open_position_and_no_stop_loss_today():
-    """Ticker with no open position and no stop-loss today passes the gate."""
+    """Ticker with no open position, no stop-loss today, no same-day fill passes the gate."""
     import scripts.run_paper as rp
 
     original_trade_mode = rp.settings.trade_mode
@@ -384,7 +384,103 @@ async def test_scan_cycle_allows_entry_when_no_open_position_and_no_stop_loss_to
             expiry=date.today(),
             fingerprint={},
         )
-        # Both fetchval calls return 0 — no open position, no stop-loss today
+        # All fetchval calls return 0: no open position, no stop-loss today,
+        # no prior fill on this ticker today
+        with (
+            patch.object(rp.db, "fetchval", AsyncMock(return_value=0)),
+            patch.object(
+                rp, "_check_entry_momentum", AsyncMock(return_value=(True, "momentum ok"))
+            ),
+        ):
+            allowed, reason = await rp._pre_execute_signal(signal, None)
+    finally:
+        rp.settings.trade_mode = original_trade_mode
+
+    assert allowed is True
+    assert reason == "momentum ok"
+
+
+@pytest.mark.asyncio
+async def test_scan_cycle_skips_when_already_traded_today_after_winner():
+    """Block re-entry on same ticker after a winning closed trade today.
+
+    Motivating case: GOOG 2026-04-30 trade #50 closed +$2,120 at 10:24 CST,
+    bot re-entered GOOG via trade #52 at 11:18 CST and was promptly down
+    -$810. Compounding same-name trades adds variance without proportional
+    edge — first trade's edge is already captured, second is fresh exposure.
+    """
+    import scripts.run_paper as rp
+
+    original_trade_mode = rp.settings.trade_mode
+    rp.settings.trade_mode = "options"
+    try:
+        signal = SimpleNamespace(
+            ticker="GOOG",
+            option_type=OptionType.CALL,
+            strike=375.0,
+            expiry=date.today(),
+            fingerprint={},
+        )
+        # Order of fetchval calls: open=0, stop_loss_today=0, same_day_entries=1
+        with (
+            patch.object(rp.db, "fetchval", AsyncMock(side_effect=[0, 0, 1])),
+            patch.object(rp, "_check_entry_momentum", new_callable=AsyncMock) as mock_momentum,
+        ):
+            allowed, reason = await rp._pre_execute_signal(signal, None)
+    finally:
+        rp.settings.trade_mode = original_trade_mode
+
+    assert allowed is False
+    assert "already traded" in reason
+    mock_momentum.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_same_day_check_blocks_even_after_profitable_close():
+    """The block fires regardless of how the prior trade closed (winner OR loser)."""
+    import scripts.run_paper as rp
+
+    original_trade_mode = rp.settings.trade_mode
+    rp.settings.trade_mode = "options"
+    try:
+        signal = SimpleNamespace(
+            ticker="GOOG",
+            option_type=OptionType.CALL,
+            strike=375.0,
+            expiry=date.today(),
+            fingerprint={},
+        )
+        # open=0 (no open positions), stop_loss=0 (winner closed not stop-loss),
+        # same_day=2 (already two prior trades today — both winners or losers)
+        with (
+            patch.object(rp.db, "fetchval", AsyncMock(side_effect=[0, 0, 2])),
+            patch.object(rp, "_check_entry_momentum", new_callable=AsyncMock),
+        ):
+            allowed, reason = await rp._pre_execute_signal(signal, None)
+    finally:
+        rp.settings.trade_mode = original_trade_mode
+
+    # Block fires — counted entries today regardless of P&L
+    assert allowed is False
+    assert "already traded" in reason
+
+
+@pytest.mark.asyncio
+async def test_same_day_check_does_not_block_first_entry_of_day():
+    """First entry on a given ticker today must pass the same-day check."""
+    import scripts.run_paper as rp
+
+    original_trade_mode = rp.settings.trade_mode
+    rp.settings.trade_mode = "options"
+    try:
+        signal = SimpleNamespace(
+            ticker="GOOG",
+            option_type=OptionType.CALL,
+            strike=375.0,
+            expiry=date.today(),
+            fingerprint={},
+        )
+        # All zeros — fresh ticker, no prior activity today
         with (
             patch.object(rp.db, "fetchval", AsyncMock(return_value=0)),
             patch.object(

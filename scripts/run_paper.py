@@ -2082,6 +2082,29 @@ async def _pre_execute_signal(signal: Signal, option_quote: OptionQuote | None) 
             f"{signal.ticker} hit a stop-loss earlier today — no re-entry allowed same day",
         )
 
+    # Block re-entry after ANY filled trade on the same ticker today, even
+    # winners. Compounding GOOG-style trades (close at +X%, re-enter, second
+    # leg often gives back) adds variance without proportional edge:
+    #   GOOG 2026-04-30 trade #50 +$2,120 → trade #52 −$810 mark within 30 min
+    # The first trade's edge is already captured; the second is fresh
+    # exposure on a name we just closed. Skip and let scan_cycle find a
+    # different setup.
+    same_day_entries = await db.fetchval(
+        """
+        SELECT COUNT(*) FROM trades t
+        JOIN instruments i ON t.instrument_id = i.instrument_id
+        WHERE i.ticker = $1
+          AND DATE(t.entry_time AT TIME ZONE 'America/New_York')
+              = (CURRENT_TIMESTAMP AT TIME ZONE 'America/New_York')::date
+        """,
+        signal.ticker,
+    )
+    if int(same_day_entries or 0) > 0:
+        return (
+            False,
+            f"{signal.ticker} already traded once today — no same-day re-entry",
+        )
+
     momentum_ok, momentum_reason = await _check_entry_momentum(signal.ticker, signal.option_type)
     if not momentum_ok:
         await monitoring_state.record_event(
