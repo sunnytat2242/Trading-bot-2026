@@ -3616,6 +3616,36 @@ def _try_hmc_admission(
     return decision
 
 
+def _bypass_time_window_ok(
+    max_minutes_before_close: int,
+    now_et: datetime | None,
+) -> bool:
+    """Late-session guard for the call_continuation_high_rv_bypass lane.
+
+    Returns True (admit allowed) when the bypass time guard is disabled
+    (max_minutes_before_close == 0), when the eval time isn't available,
+    OR when minutes_until_close > max_minutes_before_close.
+
+    Returns False (block) when the market is closed or when we're inside the
+    last `max_minutes_before_close` minutes of the session — RV ratios get
+    unreliable EOD because the denominator is a full-day average and any
+    small late-session volume spike inflates the multiple.
+    """
+    if max_minutes_before_close <= 0:
+        return True
+    eval_time = now_et if now_et is not None else market_clock.now_et()
+    try:
+        minutes = market_clock.minutes_until_close(eval_time)
+    except Exception:
+        # Clock unavailable (weekend / holiday) — fail open, the freshness
+        # gate's other checks still apply.
+        return True
+    if minutes < 0:
+        # Market closed
+        return False
+    return minutes > max_minutes_before_close
+
+
 def _passes_freshness_gate(
     ticker: str,
     option_type: OptionType,
@@ -4154,6 +4184,10 @@ def _passes_freshness_gate(
                 and intraday_chg >= cfg.call_continuation_high_rv_bypass_intraday_min
                 and live_break_distance >= cfg.call_continuation_high_rv_bypass_min_break_distance
                 and not call_rv_bypass_block_reason
+                and _bypass_time_window_ok(
+                    cfg.call_continuation_high_rv_bypass_max_minutes_before_close,
+                    now_et,
+                )
             ):
                 meta["call_continuation_exception_used"] = True
                 meta["call_continuation_rv_bypass_used"] = True

@@ -995,6 +995,14 @@ class StopsConfig(BaseModel):
     atr_trail_trigger: float = Field(default=4.0, gt=0)
     atr_trail_multiplier: float = Field(default=1.0, gt=0)
     gamma_adjusted_atr_threshold: float = Field(default=0.05, ge=0)
+    # thesis_failed_breakout calibration. The OLD values (0.003 buffer with
+    # single-bar trigger when first_bar_exception_used) was a hair-trigger:
+    # 30bp is inside routine intraday noise, and one bar below was enough to
+    # cut healthy trades. Bumped to 0.006 (60bp) and 2-bar confirmation
+    # required for ALL trades, regardless of entry lane.
+    breakout_failure_buffer_pct: float = Field(default=0.006, gt=0.0, le=0.10)
+    # ge=2: single-bar confirmation is the hair-trigger we explicitly removed.
+    breakout_failure_confirm_bars: int = Field(default=2, ge=2, le=10)
 
     model_config = {"frozen": False}
 
@@ -1097,10 +1105,20 @@ class FreshnessGateConfig(BaseModel):
     # Safety bound: stock must not be more than 5% below the 20-day high (excludes deep-pullback misclassifications).
     # Production guard rails keep this from treating high relative volume as standalone flow.
     call_continuation_high_rv_bypass_min: float = Field(default=5.0, gt=0.0, le=50.0)
-    call_continuation_high_rv_bypass_intraday_min: float = Field(default=0.0, ge=-0.10, le=0.10)
-    call_continuation_high_rv_bypass_min_break_distance: float = Field(
-        default=-0.05, ge=-1.0, le=0.0
-    )
+    # Tightened 2026-04-30 after MU trade #56 entered at -2.83% below 20-day high
+    # with +0.03% intraday change via this bypass and lost in 3 minutes. Bypass
+    # is for genuine breakouts with extreme flow, not stale faded setups
+    # admitted on volume alone.
+    # ge floors enforce the chg-2026-04-30 invariants at config load time:
+    #   intraday_min must be ≥ +0.3% (no permissive 0% revert via YAML)
+    #   min_break_distance must be ≥ 0% (no admitting below 20-day high)
+    call_continuation_high_rv_bypass_intraday_min: float = Field(default=0.003, ge=0.003, le=0.10)
+    call_continuation_high_rv_bypass_min_break_distance: float = Field(default=0.0, ge=0.0, le=0.10)
+    # Late-session RV ratios are unreliable (full-day-average denominator means
+    # a small late-session spike inflates the multiple without representing
+    # genuine institutional flow). Block bypass admission within N minutes of
+    # close. Set to 0 to disable the time guard.
+    call_continuation_high_rv_bypass_max_minutes_before_close: int = Field(default=60, ge=0, le=180)
     call_continuation_rv_bypass_near_trigger_min: float = Field(default=-0.005, ge=-1.0, le=0.0)
     call_continuation_rv_bypass_max_bars_since_event: int = Field(default=10, ge=1, le=100)
     call_continuation_rv_bypass_require_flow_or_near_trigger: bool = True

@@ -83,7 +83,9 @@ logger = logging.getLogger(__name__)
 
 ET = ZoneInfo("US/Eastern")
 
-_BREAKOUT_FAILURE_BUFFER_PCT = 0.003
+# Legacy fallbacks. Live config reads from settings.stops.breakout_failure_*.
+# Kept for backward compatibility with any external import.
+_BREAKOUT_FAILURE_BUFFER_PCT = 0.006
 _BREAKOUT_FAILURE_CONFIRM_BARS = 2
 
 # Track shutdown state to prevent double-shutdown
@@ -349,13 +351,29 @@ def _detect_thesis_failure(
 
     entry_lane = str(fingerprint.get("entry_lane") or "").strip().lower()
     setup_type = str(fingerprint.get("setup_type") or "").strip().lower()
-    first_bar_exception_used = bool(fingerprint.get("first_bar_exception_used"))
+    # chg-2026-04-30: first_bar_exception_used no longer special-cases the trigger;
+    # all thesis-failure exits use confirm_bars below.
 
+    # Exclude the current in-progress 15-minute bar so a partial bar can't
+    # count toward confirm_bars (CodeRabbit feedback chg-2026-04-30).
+    now_utc = datetime.now(UTC)
+    current_bucket_start = now_utc.replace(
+        minute=(now_utc.minute // 15) * 15,
+        second=0,
+        microsecond=0,
+    )
     closes = [
         float(getattr(bar, "close", 0.0) or 0.0)
         for bar in recent_bars
         if getattr(bar, "close", None) is not None
+        and (getattr(bar, "timestamp", None) is None or bar.timestamp < current_bucket_start)
     ]
+    # Read calibration from config (chg-2026-04-30). Use explicit None checks
+    # so a configured 0/0.0 isn't silently replaced by the module fallback.
+    buffer_raw = getattr(settings.stops, "breakout_failure_buffer_pct", None)
+    buffer_pct = float(buffer_raw if buffer_raw is not None else _BREAKOUT_FAILURE_BUFFER_PCT)
+    confirm_raw = getattr(settings.stops, "breakout_failure_confirm_bars", None)
+    confirm_bars = int(confirm_raw if confirm_raw is not None else _BREAKOUT_FAILURE_CONFIRM_BARS)
     if option_type == OptionType.CALL:
         is_breakout_setup = entry_lane in {
             "fresh_breakout",
@@ -364,14 +382,14 @@ def _detect_thesis_failure(
         if not is_breakout_setup:
             return None
 
-        failure_level = prior_level * (1.0 - _BREAKOUT_FAILURE_BUFFER_PCT)
-        confirmed_failure = len(closes) >= _BREAKOUT_FAILURE_CONFIRM_BARS and all(
-            close < failure_level for close in closes[-_BREAKOUT_FAILURE_CONFIRM_BARS:]
+        failure_level = prior_level * (1.0 - buffer_pct)
+        # 2-bar confirmation now required for ALL trades, regardless of entry
+        # lane. The previous first_bar_exception_used branch fired on a single
+        # bar below failure_level — a hair-trigger that cut healthy entries
+        # on routine intraday noise. (chg-2026-04-30)
+        confirmed_failure = len(closes) >= confirm_bars and all(
+            close < failure_level for close in closes[-confirm_bars:]
         )
-        if first_bar_exception_used:
-            if current_underlying < failure_level or confirmed_failure:
-                return "thesis_failed_breakout"
-            return None
         if confirmed_failure:
             return "thesis_failed_breakout"
         return None
@@ -384,14 +402,10 @@ def _detect_thesis_failure(
     if not is_breakdown_setup:
         return None
 
-    failure_level = prior_level * (1.0 + _BREAKOUT_FAILURE_BUFFER_PCT)
-    confirmed_failure = len(closes) >= _BREAKOUT_FAILURE_CONFIRM_BARS and all(
-        close > failure_level for close in closes[-_BREAKOUT_FAILURE_CONFIRM_BARS:]
+    failure_level = prior_level * (1.0 + buffer_pct)
+    confirmed_failure = len(closes) >= confirm_bars and all(
+        close > failure_level for close in closes[-confirm_bars:]
     )
-    if first_bar_exception_used:
-        if current_underlying > failure_level or confirmed_failure:
-            return "thesis_failed_breakdown"
-        return None
     if confirmed_failure:
         return "thesis_failed_breakdown"
     return None

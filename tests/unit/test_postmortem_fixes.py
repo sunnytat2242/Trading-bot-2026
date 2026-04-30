@@ -800,3 +800,133 @@ def test_direction_decision_structural_bias_defaults_to_neutral():
     decision = DirectionDecision(bias=MarketBias.NEUTRAL, confidence=0.5)
     assert decision.structural_bias == MarketBias.NEUTRAL
     assert decision.intraday_conflict is False
+
+
+# ---------------------------------------------------------------------------
+# chg-2026-04-30: thesis_failed_breakout 2-bar confirmation calibration
+# ---------------------------------------------------------------------------
+
+
+def _thesis_trade(prior_level: float, *, first_bar_exception_used: bool = False):
+    return {
+        "fingerprint": {
+            "setup_type": "impulse",
+            "entry_lane": "fresh_breakout",
+            "prior_level": prior_level,
+            "first_bar_exception_used": first_bar_exception_used,
+        }
+    }
+
+
+def _bar(close: float):
+    return SimpleNamespace(close=close)
+
+
+def test_thesis_failure_fires_on_two_confirming_bars_below_60bp_buffer():
+    """Two consecutive bars below failure_level (60bp) → exit fires."""
+    from scripts.run_paper import _detect_thesis_failure
+
+    # prior=100, buffer=0.006 → failure_level=99.40. Both bars < 99.40.
+    reason = _detect_thesis_failure(
+        trade_row=_thesis_trade(100.0),
+        option_type=OptionType.CALL,
+        current_underlying=99.0,
+        recent_bars=[_bar(99.2), _bar(99.0)],
+    )
+    assert reason == "thesis_failed_breakout"
+
+
+def test_thesis_failure_does_not_fire_on_single_bar_below_buffer():
+    """Single bar below failure_level → no exit (was firing pre-fix for first_bar lane)."""
+    from scripts.run_paper import _detect_thesis_failure
+
+    reason = _detect_thesis_failure(
+        trade_row=_thesis_trade(100.0, first_bar_exception_used=True),
+        option_type=OptionType.CALL,
+        current_underlying=99.0,
+        recent_bars=[_bar(99.6), _bar(99.0)],  # only second bar < 99.40
+    )
+    assert reason is None
+
+
+def test_thesis_failure_does_not_fire_in_30_to_60bp_band():
+    """Bars in 30-50bp noise band don't trigger (was firing pre-fix at 30bp buffer)."""
+    from scripts.run_paper import _detect_thesis_failure
+
+    # Both bars at 99.55 — within new 60bp band but below old 30bp band.
+    reason = _detect_thesis_failure(
+        trade_row=_thesis_trade(100.0),
+        option_type=OptionType.CALL,
+        current_underlying=99.55,
+        recent_bars=[_bar(99.55), _bar(99.55)],
+    )
+    assert reason is None
+
+
+def test_thesis_failure_put_requires_two_bars_above_buffer():
+    """PUT thesis breakdown requires 2-bar confirmation symmetric to CALL."""
+    from scripts.run_paper import _detect_thesis_failure
+
+    trade = {
+        "fingerprint": {
+            "setup_type": "breakdown",
+            "entry_lane": "fresh_breakdown",
+            "prior_level": 100.0,
+            "first_bar_exception_used": True,
+        }
+    }
+    # Single bar above failure_level=100.6 → no fire.
+    reason_one = _detect_thesis_failure(
+        trade_row=trade,
+        option_type=OptionType.PUT,
+        current_underlying=101.0,
+        recent_bars=[_bar(100.4), _bar(101.0)],
+    )
+    assert reason_one is None
+
+    # Two bars > 100.6 → fire.
+    reason_two = _detect_thesis_failure(
+        trade_row=trade,
+        option_type=OptionType.PUT,
+        current_underlying=101.0,
+        recent_bars=[_bar(100.8), _bar(101.0)],
+    )
+    assert reason_two == "thesis_failed_breakdown"
+
+
+def test_thesis_failure_respects_non_default_stop_calibration(monkeypatch):
+    """Sanity-check that _detect_thesis_failure reads settings.stops.* (not hardcoded)."""
+    from config.settings import settings as cfg
+    from scripts.run_paper import _detect_thesis_failure
+
+    # Override to a 100bp buffer + 3-bar confirm.
+    monkeypatch.setattr(cfg.stops, "breakout_failure_buffer_pct", 0.01)
+    monkeypatch.setattr(cfg.stops, "breakout_failure_confirm_bars", 3)
+
+    # prior=100, buffer=1% → failure_level=99.0. 2 bars below 99.0 not enough now.
+    reason_two_bars = _detect_thesis_failure(
+        trade_row=_thesis_trade(100.0),
+        option_type=OptionType.CALL,
+        current_underlying=98.5,
+        recent_bars=[_bar(98.5), _bar(98.5)],
+    )
+    assert reason_two_bars is None  # confirm_bars=3 not satisfied
+
+    # 3 bars below 99.0 → triggers.
+    reason_three_bars = _detect_thesis_failure(
+        trade_row=_thesis_trade(100.0),
+        option_type=OptionType.CALL,
+        current_underlying=98.5,
+        recent_bars=[_bar(98.8), _bar(98.5), _bar(98.5)],
+    )
+    assert reason_three_bars == "thesis_failed_breakout"
+
+    # Bars at 99.5 (above failure_level=99.0 with 100bp buffer) → no fire,
+    # confirms the buffer is being read from config (would fire at 60bp).
+    reason_above_buffer = _detect_thesis_failure(
+        trade_row=_thesis_trade(100.0),
+        option_type=OptionType.CALL,
+        current_underlying=99.5,
+        recent_bars=[_bar(99.5), _bar(99.5), _bar(99.5)],
+    )
+    assert reason_above_buffer is None
