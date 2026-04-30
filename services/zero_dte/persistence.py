@@ -500,6 +500,31 @@ class ZeroDTEPersistence:
         )
         return int(result or 0)
 
+    async def get_todays_traded_symbols(
+        self,
+        *,
+        trading_day: date,
+        symbols: list[str],
+    ) -> set[str]:
+        """Return the SET of symbols that had a position opened on trading_day (ET).
+
+        Used to populate the in-memory _entered_symbols across runtime restarts
+        so the same-day re-entry block in _execute_iron_corridor_candidate
+        survives a process bounce.
+        """
+        await self.ensure_schema()
+        rows = await db.fetch(
+            """
+            SELECT DISTINCT symbol
+            FROM zero_dte_positions
+            WHERE (opened_at AT TIME ZONE 'US/Eastern')::date = $1
+              AND symbol = ANY($2)
+            """,
+            trading_day,
+            symbols,
+        )
+        return {str(r["symbol"]).upper() for r in rows if r.get("symbol")}
+
 
 zero_dte_persistence = ZeroDTEPersistence()
 
