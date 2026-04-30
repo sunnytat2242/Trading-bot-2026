@@ -3687,6 +3687,11 @@ async def test_entered_trade_count_hydrated_from_db_on_day_start(
         "get_todays_trade_count",
         get_count,
     )
+    monkeypatch.setattr(
+        runtime_module.zero_dte_persistence,
+        "get_todays_traded_symbols",
+        AsyncMock(return_value=set()),
+    )
 
     await runtime._hydrate_entered_trade_count_if_needed(date(2026, 4, 27))
 
@@ -3720,6 +3725,11 @@ async def test_count_hydration_skipped_on_subsequent_calls(tmp_path: Path, monke
         runtime_module.zero_dte_persistence,
         "get_todays_trade_count",
         get_count,
+    )
+    monkeypatch.setattr(
+        runtime_module.zero_dte_persistence,
+        "get_todays_traded_symbols",
+        AsyncMock(return_value=set()),
     )
 
     await runtime._hydrate_entered_trade_count_if_needed(date(2026, 4, 27))
@@ -3761,6 +3771,11 @@ async def test_max_trades_per_day_enforced_after_count_hydration(
         "get_todays_trade_count",
         AsyncMock(return_value=2),
     )
+    monkeypatch.setattr(
+        runtime_module.zero_dte_persistence,
+        "get_todays_traded_symbols",
+        AsyncMock(return_value=set()),
+    )
     save_candidate = AsyncMock()
     monkeypatch.setattr(runtime_module.zero_dte_persistence, "save_candidate", save_candidate)
     monkeypatch.setattr(runtime_module.zero_dte_persistence, "save_risk_decision", AsyncMock())
@@ -3782,6 +3797,172 @@ async def test_max_trades_per_day_enforced_after_count_hydration(
     )
 
     # Entry is blocked because count == max_trades_per_day
+    assert handled is True
+    save_candidate.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_same_day_reentry_blocked_for_already_traded_symbol(
+    tmp_path: Path,
+    monkeypatch,
+):
+    """Block a corridor entry on a symbol that was already traded today.
+
+    Mirrors the equity-scan PR #30 same-day re-entry block. Today's SPY
+    sequence (2026-04-30 corridor #1 +$1,876 → corridor #2 -$1,200)
+    motivated this. _entered_symbols comes from in-memory tracking AND
+    DB hydration — both routes feed the block.
+    """
+    cfg = IndexReactionConfig(
+        symbols=("SPY", "QQQ"),
+        snapshot_directory=str(tmp_path),
+        gamma_provider="none",
+        dry_run=True,
+        max_trades_per_day=2,  # would otherwise allow a 2nd entry
+        intraday_snapshot_times=(),
+    )
+    runtime = IndexReactionRuntime(
+        config=cfg,
+        broker=AsyncMock(),
+        uw_client=AsyncMock(),
+        gamma_provider=_StaticGammaProvider(None),
+        candidate_selector=AsyncMock(),
+        shared_flow_hydrator=AsyncMock(return_value=0),
+    )
+    # Simulate a successful prior SPY entry today (in-memory state)
+    runtime._entered_symbols.add("SPY")
+    # Trade count below max (1 of 2) — only the same-symbol check should fire
+    runtime._entered_trade_count = 1
+
+    save_candidate = AsyncMock()
+    monkeypatch.setattr(runtime_module.zero_dte_persistence, "save_candidate", save_candidate)
+    monkeypatch.setattr(runtime_module.zero_dte_persistence, "save_risk_decision", AsyncMock())
+    runtime._broker.get_positions = AsyncMock(return_value=[])
+
+    handled = await runtime._execute_iron_corridor_candidate(
+        source_symbol="SPY",
+        candidate=_make_corridor_candidate(),
+        plan=_make_corridor_plan(),
+        gamma=None,
+        price=712.5,
+        now_utc=datetime(2026, 4, 30, 14, 0, tzinfo=UTC),
+        dry_run=True,
+    )
+
+    assert handled is True  # block returns True (handled, but no entry)
+    save_candidate.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_same_day_reentry_block_does_not_affect_different_symbol(
+    tmp_path: Path,
+    monkeypatch,
+):
+    """SPY traded today must not block a QQQ entry — cross-symbol days remain allowed."""
+    cfg = IndexReactionConfig(
+        symbols=("SPY", "QQQ"),
+        snapshot_directory=str(tmp_path),
+        gamma_provider="none",
+        dry_run=True,
+        max_trades_per_day=2,
+        intraday_snapshot_times=(),
+    )
+    runtime = IndexReactionRuntime(
+        config=cfg,
+        broker=AsyncMock(),
+        uw_client=AsyncMock(),
+        gamma_provider=_StaticGammaProvider(None),
+        candidate_selector=AsyncMock(),
+        shared_flow_hydrator=AsyncMock(return_value=0),
+    )
+    runtime._entered_symbols.add("SPY")  # SPY traded earlier
+    runtime._entered_trade_count = 1
+
+    # Mock the persistence call that fires immediately AFTER the same-day block
+    # — observing this lets us assert "block did not fire" without coupling to
+    # the rest of the entry pipeline.
+    persist_candidate = AsyncMock()
+    monkeypatch.setattr(runtime, "_persist_corridor_candidate", persist_candidate)
+    monkeypatch.setattr(runtime_module.zero_dte_persistence, "save_risk_decision", AsyncMock())
+    runtime._broker.get_positions = AsyncMock(return_value=[])
+
+    await runtime._execute_iron_corridor_candidate(
+        source_symbol="QQQ",  # different symbol
+        candidate=_make_corridor_candidate(symbol="QQQ"),  # execution_symbol also QQQ
+        plan=_make_corridor_plan(),
+        gamma=None,
+        price=440.0,
+        now_utc=datetime(2026, 4, 30, 14, 0, tzinfo=UTC),
+        dry_run=True,
+    )
+
+    # Block should NOT fire — QQQ wasn't traded today. Execution continued
+    # past the same-day check into _persist_corridor_candidate.
+    persist_candidate.assert_awaited()
+
+
+@pytest.mark.asyncio
+async def test_same_day_reentry_block_survives_restart_via_db_hydration(
+    tmp_path: Path,
+    monkeypatch,
+):
+    """After a runtime restart, _entered_symbols is rebuilt from DB.
+
+    Simulates: yesterday's process opened SPY then crashed; today's process
+    starts up, calls _hydrate_entered_trade_count_if_needed, which now also
+    pulls the set of traded symbols. A subsequent SPY corridor attempt is
+    blocked.
+    """
+    cfg = IndexReactionConfig(
+        symbols=("SPY",),
+        snapshot_directory=str(tmp_path),
+        gamma_provider="none",
+        dry_run=True,
+        max_trades_per_day=2,
+        intraday_snapshot_times=(),
+    )
+    runtime = IndexReactionRuntime(
+        config=cfg,
+        broker=AsyncMock(),
+        uw_client=AsyncMock(),
+        gamma_provider=_StaticGammaProvider(None),
+        candidate_selector=AsyncMock(),
+        shared_flow_hydrator=AsyncMock(return_value=0),
+    )
+    # Fresh runtime (post-restart) — in-memory set is empty
+    assert runtime._entered_symbols == set()
+
+    monkeypatch.setattr(
+        runtime_module.zero_dte_persistence,
+        "get_todays_trade_count",
+        AsyncMock(return_value=1),
+    )
+    monkeypatch.setattr(
+        runtime_module.zero_dte_persistence,
+        "get_todays_traded_symbols",
+        AsyncMock(return_value={"SPY"}),
+    )
+    save_candidate = AsyncMock()
+    monkeypatch.setattr(runtime_module.zero_dte_persistence, "save_candidate", save_candidate)
+    monkeypatch.setattr(runtime_module.zero_dte_persistence, "save_risk_decision", AsyncMock())
+    runtime._broker.get_positions = AsyncMock(return_value=[])
+
+    # Hydration runs at start of day / restart
+    await runtime._hydrate_entered_trade_count_if_needed(date(2026, 4, 30))
+    assert runtime._entered_trade_count == 1
+    assert "SPY" in runtime._entered_symbols  # ← key assertion
+
+    # New SPY corridor attempt — should be blocked by same-day re-entry check
+    handled = await runtime._execute_iron_corridor_candidate(
+        source_symbol="SPY",
+        candidate=_make_corridor_candidate(),
+        plan=_make_corridor_plan(),
+        gamma=None,
+        price=712.5,
+        now_utc=datetime(2026, 4, 30, 14, 0, tzinfo=UTC),
+        dry_run=True,
+    )
+
     assert handled is True
     save_candidate.assert_not_awaited()
 

@@ -1003,6 +1003,21 @@ class IndexReactionRuntime:
                 source_symbol,
             )
             return True
+        # Same-day re-entry block on the SAME source symbol. Mirrors PR #30
+        # for the equity scan. Today (2026-04-30) the bot took a SPY corridor
+        # at 08:45 → +$1,876, then immediately fired a second SPY corridor at
+        # 11:53 (4 min after first close) at half the credit → -$1,200. The
+        # second entry was structurally worse (less premium per unit risk)
+        # and confidence didn't reflect that. _entered_symbols is hydrated
+        # from DB at start of day so this survives runtime restarts.
+        already_entered = owner_symbols & self._entered_symbols
+        if already_entered:
+            logger.info(
+                "[index_reaction] Corridor blocked %s already_traded_today owners=%s",
+                source_symbol,
+                sorted(already_entered),
+            )
+            return True
         min_credit = self.config.corridor_min_entry_net_credit
         if min_credit > 0.0 and candidate.entry_net_credit < min_credit:
             logger.info(
@@ -2749,11 +2764,21 @@ class IndexReactionRuntime:
                 trading_day=trading_day,
                 symbols=list(self.symbols),
             )
+            traded_symbols = await zero_dte_persistence.get_todays_traded_symbols(
+                trading_day=trading_day,
+                symbols=list(self.symbols),
+            )
             self._entered_trade_count = count
+            # Merge with in-memory set so a restart mid-day doesn't lose track
+            # of "already traded" — the same-day re-entry block in
+            # _execute_iron_corridor_candidate depends on this set being
+            # accurate. Equity-side equivalent landed in PR #30.
+            self._entered_symbols.update(traded_symbols)
             self._count_hydrated_for_day = True
             logger.info(
-                "[index_reaction] Hydrated entered_trade_count=%d for %s from DB",
+                "[index_reaction] Hydrated entered_trade_count=%d traded_symbols=%s for %s from DB",
                 self._entered_trade_count,
+                sorted(traded_symbols),
                 trading_day,
             )
         except Exception as exc:
