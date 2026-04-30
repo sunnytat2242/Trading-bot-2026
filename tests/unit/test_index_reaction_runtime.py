@@ -2768,8 +2768,12 @@ async def test_runtime_force_flats_open_corridor_in_force_flat_window(
     )
     runtime._broker.get_positions = AsyncMock(return_value=[])
 
+    # 19:35 UTC = 15:35 ET — inside the new per-engine force_flat window
+    # [15:30, 15:45). Was 18:45 UTC / 14:45 ET when the runtime used the
+    # shared singleton's [14:30, 15:00) window; the per-engine override moved
+    # the boundary later for index_reaction.
     decisions = await runtime.run_cycle(
-        now=datetime(2026, 4, 13, 18, 45, tzinfo=UTC),
+        now=datetime(2026, 4, 13, 19, 35, tzinfo=UTC),
         dry_run=False,
     )
 

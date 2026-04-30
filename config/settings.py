@@ -690,6 +690,21 @@ class IndexReactionConfig(BaseModel):
     corridor_profit_runner_trailing_floor_pct: float = Field(default=0.40, gt=0.0, le=1.0)
     corridor_profit_runner_min_short_distance_pct: float = Field(default=0.0025, ge=0.0, le=0.05)
     corridor_profit_runner_latest_hold_time: str = "14:15"
+    # Configurable stop-loss multiple of entry credit. Replaces the previous
+    # hardcoded CORRIDOR_STOP_LOSS_MULTIPLE = 1.5 in runtime.py. Bounded
+    # 1.0×–5.0× to keep the corridor's defined-risk character — a 5× multiple
+    # would be near max_loss anyway, anything beyond is meaningless.
+    corridor_stop_loss_multiple: float = Field(default=1.5, ge=1.0, le=5.0)
+    # Per-engine timing-policy override. The shared zero_dte_timing_engine
+    # singleton is used by the standalone 0DTE service; index_reaction runs a
+    # different strategy profile (defined-risk corridors with mid-day theta)
+    # so it gets its own ZeroDTETimingPolicy constructed from these fields.
+    # The reduction_end / force_flat_end pair pushes the close-out window 1
+    # hour later than the singleton defaults so theta has more time to work.
+    timing_reduction_end: str = "15:30"
+    timing_force_flat_end: str = "15:45"
+    timing_management_end: str = "13:30"
+    timing_secondary_entry_end: str = "10:30"
     range_premium_enabled: bool = False
     range_premium_paper_only: bool = True
     range_premium_allowed_symbols: tuple[str, ...] = ("SPY", "QQQ")
