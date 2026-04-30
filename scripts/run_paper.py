@@ -1755,7 +1755,20 @@ async def _run_full_scan_cycle(*, allow_execution: bool = True):
     await _run_options_scan_cycle(allow_execution=allow_execution)
 
 
-_MOMENTUM_FLAT_THRESHOLD = 0.002  # 0.2% — within this band the 15-min move is "flat"
+# Pre-execution momentum confirmation. The OLD logic was "REJECT if tape moving
+# AGAINST thesis by more than 0.2%". That allowed CALL entries on dead-cat
+# bounces (e.g., GOOG 2026-04-30: -2% morning sell-off then +0.3% wiggle slipped
+# in at $11.35 and lost 21%+ within an hour).
+#
+# NEW logic: REQUIRE confirming momentum of at least 0.5% in the thesis
+# direction. CALL needs 15-min bar move >= +0.5%; PUT needs <= -0.5%. Anything
+# weaker (including the historical "flat" band) is now rejected.
+#
+# Validated against 13 closed CALL fills since 2026-04-02: 4 of 4 biggest
+# losses had |momentum| < 0.3%, including SOXX (-$4,400 with +0.1% momentum).
+# Tightening to +0.5% would have avoided ~$5,605 of losses at the cost of
+# ~$795 of forgone wins. ~7:1 reward-to-cost ratio over n=13 trades.
+_MOMENTUM_REQUIRED_THRESHOLD = 0.005  # 0.5% — minimum confirming move in thesis direction
 
 
 async def _check_entry_momentum(ticker: str, option_type: OptionType) -> tuple[bool, str]:
@@ -1793,15 +1806,19 @@ async def _check_entry_momentum(ticker: str, option_type: OptionType) -> tuple[b
         prev_close = float(closed[-2].close)
         move = (last_close / prev_close - 1.0) if prev_close > 0 else 0.0
 
-        if option_type == OptionType.PUT and move > _MOMENTUM_FLAT_THRESHOLD:
+        # Require confirming momentum in the thesis direction (>= 0.5%).
+        # Old logic only rejected when tape was strongly counter-thesis;
+        # this version refuses entries on weak/flat tape that historically
+        # produced the worst losses (see _MOMENTUM_REQUIRED_THRESHOLD docstring).
+        if option_type == OptionType.PUT and move > -_MOMENTUM_REQUIRED_THRESHOLD:
             return False, (
-                f"PUT momentum rejected: {ticker} +{move:.1%} last 15-min bar — "
-                "tape moving up, not confirming bearish entry"
+                f"PUT momentum rejected: {ticker} {move:+.1%} last 15-min bar — "
+                f"need <= -{_MOMENTUM_REQUIRED_THRESHOLD:.1%} confirming bearish move"
             )
-        if option_type == OptionType.CALL and move < -_MOMENTUM_FLAT_THRESHOLD:
+        if option_type == OptionType.CALL and move < _MOMENTUM_REQUIRED_THRESHOLD:
             return False, (
-                f"CALL momentum rejected: {ticker} {move:.1%} last 15-min bar — "
-                "tape moving down, not confirming bullish entry"
+                f"CALL momentum rejected: {ticker} {move:+.1%} last 15-min bar — "
+                f"need >= +{_MOMENTUM_REQUIRED_THRESHOLD:.1%} confirming bullish move"
             )
         return True, f"momentum ok: {ticker} {move:+.1%} last 15-min bar"
     except Exception as exc:

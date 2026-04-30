@@ -239,15 +239,20 @@ async def test_momentum_check_rejects_call_when_stock_trending_down():
 
 
 @pytest.mark.asyncio
-async def test_momentum_check_allows_put_when_stock_flat():
-    """PUT allowed when last bar moved less than 0.2% (flat)."""
+async def test_momentum_check_rejects_put_when_stock_flat():
+    """PUT rejected when 15-min bar is flat — need confirming bearish move <= -0.5%.
+
+    (Was: PUT-allowed-on-flat under the old +/- 0.2% reject-only logic. The new
+    threshold requires confirming momentum in the thesis direction; flat tape
+    no longer qualifies.)
+    """
     import scripts.run_paper as rp
 
     now = datetime.now(UTC)
     bucket = (now.minute // 15) * 15
     bucket_start = now.replace(minute=bucket, second=0, microsecond=0)
 
-    # +0.1% — below 0.2% threshold
+    # +0.1% — below the new -0.5% confirming-bearish requirement
     bars = [
         BrokerBar(
             "MSFT", bucket_start - timedelta(minutes=30), 379.0, 381.0, 378.5, 380.0, 500_000
@@ -259,6 +264,89 @@ async def test_momentum_check_allows_put_when_stock_flat():
 
     with patch.object(rp.execution_broker, "get_bars", AsyncMock(return_value=bars)):
         allowed, reason = await rp._check_entry_momentum("MSFT", OptionType.PUT)
+
+    assert not allowed
+    assert "PUT momentum rejected" in reason
+
+
+@pytest.mark.asyncio
+async def test_momentum_check_allows_put_when_confirming_bearish():
+    """PUT allowed when the 15-min bar shows a confirming move <= -0.5%."""
+    import scripts.run_paper as rp
+
+    now = datetime.now(UTC)
+    bucket = (now.minute // 15) * 15
+    bucket_start = now.replace(minute=bucket, second=0, microsecond=0)
+
+    # -0.7% confirming bearish move on the closed bar
+    bars = [
+        BrokerBar(
+            "MSFT", bucket_start - timedelta(minutes=30), 379.0, 381.0, 378.5, 380.0, 500_000
+        ),
+        BrokerBar(
+            "MSFT", bucket_start - timedelta(minutes=15), 379.5, 380.0, 376.5, 377.34, 500_000
+        ),
+    ]
+
+    with patch.object(rp.execution_broker, "get_bars", AsyncMock(return_value=bars)):
+        allowed, reason = await rp._check_entry_momentum("MSFT", OptionType.PUT)
+
+    assert allowed
+    assert "momentum ok" in reason
+
+
+@pytest.mark.asyncio
+async def test_momentum_check_rejects_call_on_weak_bounce():
+    """CALL rejected when 15-min bar shows only +0.3% — the GOOG-2026-04-30 case.
+
+    Pre-tightening this would have passed (anything > -0.2% was 'ok'). Post-
+    tightening, a CALL needs at least +0.5% confirming bullish move.
+    """
+    import scripts.run_paper as rp
+
+    now = datetime.now(UTC)
+    bucket = (now.minute // 15) * 15
+    bucket_start = now.replace(minute=bucket, second=0, microsecond=0)
+
+    # +0.3% bounce — what GOOG showed at the bad entry
+    bars = [
+        BrokerBar(
+            "GOOG", bucket_start - timedelta(minutes=30), 367.0, 369.0, 366.0, 367.0, 500_000
+        ),
+        BrokerBar(
+            "GOOG", bucket_start - timedelta(minutes=15), 367.0, 368.5, 366.5, 368.10, 500_000
+        ),
+    ]
+
+    with patch.object(rp.execution_broker, "get_bars", AsyncMock(return_value=bars)):
+        allowed, reason = await rp._check_entry_momentum("GOOG", OptionType.CALL)
+
+    assert not allowed
+    assert "CALL momentum rejected" in reason
+    assert "+0.3%" in reason
+
+
+@pytest.mark.asyncio
+async def test_momentum_check_allows_call_when_confirming_bullish():
+    """CALL allowed when the 15-min bar shows a confirming move >= +0.5%."""
+    import scripts.run_paper as rp
+
+    now = datetime.now(UTC)
+    bucket = (now.minute // 15) * 15
+    bucket_start = now.replace(minute=bucket, second=0, microsecond=0)
+
+    # +0.7% confirming bullish move
+    bars = [
+        BrokerBar(
+            "AAPL", bucket_start - timedelta(minutes=30), 180.0, 181.0, 179.5, 180.0, 500_000
+        ),
+        BrokerBar(
+            "AAPL", bucket_start - timedelta(minutes=15), 180.0, 181.5, 179.5, 181.26, 500_000
+        ),
+    ]
+
+    with patch.object(rp.execution_broker, "get_bars", AsyncMock(return_value=bars)):
+        allowed, reason = await rp._check_entry_momentum("AAPL", OptionType.CALL)
 
     assert allowed
     assert "momentum ok" in reason
