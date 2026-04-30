@@ -394,10 +394,10 @@ def _write_morning_bias(
     )
 
 
-def _make_corridor_plan() -> IndexIronCorridorPlan:
+def _make_corridor_plan(*, symbol: str = "SPY") -> IndexIronCorridorPlan:
     return IndexIronCorridorPlan(
-        underlying_symbol="SPY",
-        execution_symbol="SPY",
+        underlying_symbol=symbol,
+        execution_symbol=symbol,
         as_of=datetime(2026, 4, 24, 13, 46, tzinfo=UTC),
         expiry=date(2026, 4, 24),
         price=713.2,
@@ -3682,6 +3682,7 @@ async def test_entered_trade_count_hydrated_from_db_on_day_start(
         uw_client=AsyncMock(),
     )
     get_count = AsyncMock(return_value=2)
+    get_traded_symbols = AsyncMock(return_value=set())
     monkeypatch.setattr(
         runtime_module.zero_dte_persistence,
         "get_todays_trade_count",
@@ -3690,7 +3691,7 @@ async def test_entered_trade_count_hydrated_from_db_on_day_start(
     monkeypatch.setattr(
         runtime_module.zero_dte_persistence,
         "get_todays_traded_symbols",
-        AsyncMock(return_value=set()),
+        get_traded_symbols,
     )
 
     await runtime._hydrate_entered_trade_count_if_needed(date(2026, 4, 27))
@@ -3698,6 +3699,10 @@ async def test_entered_trade_count_hydrated_from_db_on_day_start(
     assert runtime._entered_trade_count == 2
     assert runtime._count_hydrated_for_day is True
     get_count.assert_awaited_once_with(
+        trading_day=date(2026, 4, 27),
+        symbols=["SPY"],
+    )
+    get_traded_symbols.assert_awaited_once_with(
         trading_day=date(2026, 4, 27),
         symbols=["SPY"],
     )
@@ -3721,6 +3726,7 @@ async def test_count_hydration_skipped_on_subsequent_calls(tmp_path: Path, monke
     runtime._entered_trade_count = 1
 
     get_count = AsyncMock(return_value=99)
+    get_traded_symbols = AsyncMock(return_value=set())
     monkeypatch.setattr(
         runtime_module.zero_dte_persistence,
         "get_todays_trade_count",
@@ -3729,12 +3735,14 @@ async def test_count_hydration_skipped_on_subsequent_calls(tmp_path: Path, monke
     monkeypatch.setattr(
         runtime_module.zero_dte_persistence,
         "get_todays_traded_symbols",
-        AsyncMock(return_value=set()),
+        get_traded_symbols,
     )
 
     await runtime._hydrate_entered_trade_count_if_needed(date(2026, 4, 27))
 
+    # Both DB calls skipped because the day-flag was already set.
     get_count.assert_not_awaited()
+    get_traded_symbols.assert_not_awaited()
     assert runtime._entered_trade_count == 1
 
 
@@ -3889,7 +3897,7 @@ async def test_same_day_reentry_block_does_not_affect_different_symbol(
     await runtime._execute_iron_corridor_candidate(
         source_symbol="QQQ",  # different symbol
         candidate=_make_corridor_candidate(symbol="QQQ"),  # execution_symbol also QQQ
-        plan=_make_corridor_plan(),
+        plan=_make_corridor_plan(symbol="QQQ"),  # plan symbol consistent with candidate
         gamma=None,
         price=440.0,
         now_utc=datetime(2026, 4, 30, 14, 0, tzinfo=UTC),
