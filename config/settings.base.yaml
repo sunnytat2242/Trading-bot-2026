@@ -209,6 +209,8 @@ stops:
   atr_trail_trigger: 4.0
   atr_trail_multiplier: 1.0
   gamma_adjusted_atr_threshold: 0.05
+  breakout_failure_buffer_pct: 0.006   # chg-2026-04-30: was hardcoded 0.003 (30bp). Routine noise sits in 30-50bp band; 60bp requires real failure.
+  breakout_failure_confirm_bars: 2     # chg-2026-04-30: 2-bar confirmation now required for ALL trades (was single-bar for first_bar_exception_used)
 
 # ---- Profit Taking ----
 profit_taking:
@@ -517,8 +519,9 @@ freshness_gate:
   call_continuation_volume_ratio_min: 1.2     # CALL continuation still requires elevated time-adjusted RV
   call_continuation_intraday_follow_through_min: 0.002 # chg-011: lowered from 0.005; mirrors put_continuation_intraday accept in chg-008
   call_continuation_high_rv_bypass_min: 5.0   # chg-012: extreme-flow bypass handles below-level/near-level CALL continuations
-  call_continuation_high_rv_bypass_intraday_min: 0.0  # chg-012: stock must not be down intraday at bypass entry
-  call_continuation_high_rv_bypass_min_break_distance: -0.05 # chg-012: stock must not be >5% below 20-day high
+  call_continuation_high_rv_bypass_intraday_min: 0.003  # chg-2026-04-30: require +0.3% confirming intraday move (was 0.0). MU #56 lost on +0.03% noise.
+  call_continuation_high_rv_bypass_min_break_distance: 0.0 # chg-2026-04-30: require live price at/above 20-day high (was -0.05). Bypass is for breakouts, not stale stocks.
+  call_continuation_high_rv_bypass_max_minutes_before_close: 60 # chg-2026-04-30: block bypass in last 60 min of session (RV ratios unreliable EOD)
   call_continuation_rv_bypass_near_trigger_min: -0.005 # require near-trigger price unless real flow confirms
   call_continuation_rv_bypass_max_bars_since_event: 10 # stale high-RV continuation needs flow or near-trigger confirmation
   call_continuation_rv_bypass_require_flow_or_near_trigger: true # high RV alone is not institutional-flow proof

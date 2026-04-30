@@ -217,6 +217,30 @@ Test overlap subtlety: bars[-2:] through bars[-4:] appear in BOTH `recent_closes
 `lows[-21:-1]`. A breakdown bar in that window drags `prior_low20` down to its low — so
 `close <= prior_low20` only holds when `close == low` at that bar. Tests use `_make_bar(X, low=X)`.
 
+### High-RV bypass thresholds (chg-2026-04-30)
+The `call_continuation_high_rv_bypass` lane in `engine/scan_cycle.py` was tightened
+after the MU 2026-04-30 trade #56 — entered at -2.83% below 20-day high with only
++0.03% intraday change and lost. The bypass now requires:
+- `intraday_chg >= +0.3%` (was 0.0%) — confirming move, not just "not falling"
+- `live_break_distance >= 0%` (was -5%) — at/above 20-day high; bypass is for
+  breakouts, not stale stocks
+- `minutes_until_close > 60` — disable in last hour (RV ratios are unreliable
+  late session because the denominator is full-day average)
+
+Settings: `freshness_gate.call_continuation_high_rv_bypass_intraday_min` (0.003),
+`call_continuation_high_rv_bypass_min_break_distance` (0.0),
+`call_continuation_high_rv_bypass_max_minutes_before_close` (60).
+
+### thesis_failed_breakout calibration (chg-2026-04-30)
+`scripts/run_paper.py::_detect_thesis_failure` requires multi-bar confirmation for
+ALL entries, regardless of `first_bar_exception_used`. Previously the first-bar
+lane fired on a single bar below failure_level — a hair-trigger that cut healthy
+entries on routine intraday noise. Buffer raised from 30bp → 60bp
+(`stops.breakout_failure_buffer_pct`, default 0.006) to put the trigger outside
+the routine 30-50bp wiggle band. Confirm-bar count configurable via
+`stops.breakout_failure_confirm_bars` (default 2). Both apply symmetrically to
+PUT thesis-breakdown.
+
 ### Time stop: kill theta bleeders
 Exit if `holding_days >= time_stop_days AND unrealized_pnl_pct < time_stop_min_gain_pct`.
 Defined in `OptionsModePolicy`: aggressive=10d/10%, stable=14d/10%.

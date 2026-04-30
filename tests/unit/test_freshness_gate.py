@@ -723,20 +723,16 @@ def test_call_blocked_when_stock_down_intraday():
 
 
 def test_stale_call_rv_bypass_passes_with_extreme_flow():
-    """High RV still passes when price is very close to reclaiming the trigger."""
-    # bars[-21:-1] highs = 101.0 → prior_high20 = 101.0
-    # No close in last 4 bars reached 101.0 — stale breakout
-    # snap last=99.0: live_break_distance=(99.0-101.0)/101.0 ≈ -1.98% (within -5% bound)
-    # intraday=99.0/100.0-1=-1%  — wait, we need intraday >= 0
-    # Use last=100.5: intraday=(100.5-100.0)/100.0=+0.5%, live_break=(100.5-101.0)/101.0≈-0.5%
+    """High RV passes when price is at/above the 20-day high (chg-2026-04-30)."""
+    # bars[-21:-1] highs = 101.0 → prior_high20 = 101.0.
+    # New thresholds (chg-2026-04-30): require live_break >= 0% AND intraday >= +0.3%.
+    # Use last=101.5: intraday=(101.5-100.0)/100.0=+1.5%, live_break=(101.5-101.0)/101.0≈+0.5%.
     bars = _flat_bars(60, close=100.0)
-    # volume=6_000_000 → avg_vol_20 ~ 1_000_000 ; volume_ratio depends on time-of-day curve
-    # Use a very large snap volume so ratio >= 5.0 regardless of session fraction
     passed, reason, meta = _passes_freshness_gate(
         "MRVL",
         OptionType.CALL,
         bars,
-        _snap(last=100.5, volume=50_000_000),
+        _snap(last=101.5, volume=50_000_000),
         now_et=datetime(2026, 4, 24, 10, 30, tzinfo=ET),
     )
     assert passed, f"Expected rv bypass to pass but got: {reason}"
@@ -768,8 +764,8 @@ def test_stale_call_rv_bypass_blocks_wmt_like_no_flow_chop_below_trigger():
     assert meta["bars_since_event"] == 49
 
 
-def test_stale_call_rv_bypass_allows_real_flow_confirmation_below_trigger():
-    """Real flow can still rescue a below-trigger high-RV continuation candidate."""
+def test_stale_call_rv_bypass_blocks_below_trigger_even_with_flow():
+    """chg-2026-04-30: even with flow, below-trigger is blocked (break_distance >= 0% required)."""
     bars = _flat_bars(60, close=100.0)
     bars[-50] = _make_bar(102.0, high=103.0)
 
@@ -783,9 +779,10 @@ def test_stale_call_rv_bypass_allows_real_flow_confirmation_below_trigger():
         near_miss_context={"flow_primary_detected": True},
     )
 
-    assert passed, reason
-    assert meta["call_continuation_rv_bypass_used"] is True
-    assert meta.get("call_continuation_rv_bypass_blocked") is not True
+    # New thresholds: break_distance must be >= 0%. Flow no longer rescues below trigger.
+    assert not passed, reason
+    assert "late_after_breakout" in reason
+    assert meta["call_continuation_rv_bypass_used"] is False
 
 
 def test_stale_call_rv_bypass_blocked_when_stock_too_far_below_high():
@@ -1427,3 +1424,82 @@ async def test_core_intraday_structure_override_rejects_weak_bearish_5m_bar(monk
         assert meta["core_intraday_structure_confirmed"] is False
     finally:
         settings.freshness_gate.core_intraday_structure_override_enabled = original_enabled
+
+
+# ---------------------------------------------------------------------------
+# chg-2026-04-30: Tightened high-RV bypass thresholds (post-MU postmortem)
+# ---------------------------------------------------------------------------
+
+
+def test_high_rv_bypass_blocks_mu_like_below_high_with_zero_intraday():
+    """MU 2026-04-30: -2.83% below high, +0.03% intraday, 44x RV → must be blocked."""
+    bars = _flat_bars(60, close=100.0)
+    # prior_high20 = 101.0; last=98.15 → live_break ≈ -2.82%, intraday ≈ -1.85%
+    passed, reason, meta = _passes_freshness_gate(
+        "MU",
+        OptionType.CALL,
+        bars,
+        _snap(last=98.15, volume=50_000_000),
+        now_et=datetime(2026, 4, 30, 14, 19, tzinfo=ET),
+    )
+    assert not passed, reason
+    assert meta.get("call_continuation_rv_bypass_used") is not True
+
+
+def test_high_rv_bypass_blocks_when_intraday_below_threshold():
+    """Intraday +0.1% (below new +0.3% min) → bypass rejected."""
+    bars = _flat_bars(60, close=100.0)
+    # last=100.1: intraday=+0.1% < 0.3% threshold; live_break=-0.89%
+    passed, reason, meta = _passes_freshness_gate(
+        "MRVL",
+        OptionType.CALL,
+        bars,
+        _snap(last=100.1, volume=50_000_000),
+        now_et=datetime(2026, 4, 30, 11, 0, tzinfo=ET),
+    )
+    assert not passed, reason
+    assert meta.get("call_continuation_rv_bypass_used") is not True
+
+
+def test_high_rv_bypass_blocks_when_below_20day_high():
+    """Live break_distance = -0.5% (below 20-day high) → bypass rejected."""
+    bars = _flat_bars(60, close=100.0)
+    # last=100.5: intraday=+0.5% (passes), live_break=(100.5-101)/101=-0.5% (fails new 0%).
+    passed, reason, meta = _passes_freshness_gate(
+        "MRVL",
+        OptionType.CALL,
+        bars,
+        _snap(last=100.5, volume=50_000_000),
+        now_et=datetime(2026, 4, 30, 11, 0, tzinfo=ET),
+    )
+    assert not passed, reason
+    assert meta.get("call_continuation_rv_bypass_used") is not True
+
+
+def test_high_rv_bypass_blocks_in_last_60_minutes_of_session():
+    """Time-of-day cutoff: bypass disabled after 3:00 PM ET (within 60 min of close)."""
+    bars = _flat_bars(60, close=100.0)
+    # last=101.5 satisfies intraday + break_distance, but 15:30 ET is within 60 min cutoff.
+    passed, reason, meta = _passes_freshness_gate(
+        "MRVL",
+        OptionType.CALL,
+        bars,
+        _snap(last=101.5, volume=50_000_000),
+        now_et=datetime(2026, 4, 30, 15, 30, tzinfo=ET),
+    )
+    assert not passed, reason
+    assert meta.get("call_continuation_rv_bypass_used") is not True
+
+
+def test_high_rv_bypass_admits_well_before_close():
+    """13:30 ET → >60 min to close → bypass allowed if other thresholds pass."""
+    bars = _flat_bars(60, close=100.0)
+    passed, reason, meta = _passes_freshness_gate(
+        "MRVL",
+        OptionType.CALL,
+        bars,
+        _snap(last=101.5, volume=50_000_000),
+        now_et=datetime(2026, 4, 30, 13, 30, tzinfo=ET),
+    )
+    assert passed, reason
+    assert meta.get("call_continuation_rv_bypass_used") is True
