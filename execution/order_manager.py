@@ -2676,6 +2676,33 @@ class OrderManager:
             while index < len(attempt_plans):
                 plan = attempt_plans[index]
 
+                # Defense-in-depth: re-check the EOD gate at execution time.
+                # The fallback was appended at builder time based on minutes-to-
+                # close, but by the time we reach this attempt (after limit
+                # timeouts, ~40-90s later) the market may have closed or moved
+                # outside the configured window. Skipping a stale fallback is
+                # safer than firing a post-close market order.
+                if plan.path_label == "market_eod_fallback":
+                    eod_window = int(
+                        settings.option_exit_execution.profit_harvest_eod_market_fallback_minutes_to_close
+                    )
+                    try:
+                        minutes_to_close = market_clock.minutes_until_close(market_clock.now_et())
+                    except Exception as exc:
+                        logger.debug(
+                            "EOD fallback skipped at exec time — clock unavailable: %s",
+                            exc,
+                        )
+                        minutes_to_close = None
+                    if minutes_to_close is None or not (0 <= minutes_to_close <= eod_window):
+                        logger.debug(
+                            "EOD fallback skipped at exec time — minutes_to_close=%s outside window=%s",
+                            minutes_to_close,
+                            eod_window,
+                        )
+                        index += 1
+                        continue
+
                 if plan.order_type == "limit" and current_quote is None:
                     market_fallback_idx = next(
                         (
