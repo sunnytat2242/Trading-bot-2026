@@ -359,16 +359,12 @@ def _detect_thesis_failure(
         for bar in recent_bars
         if getattr(bar, "close", None) is not None
     ]
-    # Read calibration from config (chg-2026-04-30). Falls back to the
-    # module-level constants if settings can't be resolved at runtime.
-    buffer_pct = float(
-        getattr(settings.stops, "breakout_failure_buffer_pct", _BREAKOUT_FAILURE_BUFFER_PCT)
-        or _BREAKOUT_FAILURE_BUFFER_PCT
-    )
-    confirm_bars = int(
-        getattr(settings.stops, "breakout_failure_confirm_bars", _BREAKOUT_FAILURE_CONFIRM_BARS)
-        or _BREAKOUT_FAILURE_CONFIRM_BARS
-    )
+    # Read calibration from config (chg-2026-04-30). Use explicit None checks
+    # so a configured 0/0.0 isn't silently replaced by the module fallback.
+    buffer_raw = getattr(settings.stops, "breakout_failure_buffer_pct", None)
+    buffer_pct = float(buffer_raw if buffer_raw is not None else _BREAKOUT_FAILURE_BUFFER_PCT)
+    confirm_raw = getattr(settings.stops, "breakout_failure_confirm_bars", None)
+    confirm_bars = int(confirm_raw if confirm_raw is not None else _BREAKOUT_FAILURE_CONFIRM_BARS)
     if option_type == OptionType.CALL:
         is_breakout_setup = entry_lane in {
             "fresh_breakout",

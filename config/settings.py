@@ -1001,7 +1001,8 @@ class StopsConfig(BaseModel):
     # cut healthy trades. Bumped to 0.006 (60bp) and 2-bar confirmation
     # required for ALL trades, regardless of entry lane.
     breakout_failure_buffer_pct: float = Field(default=0.006, gt=0.0, le=0.10)
-    breakout_failure_confirm_bars: int = Field(default=2, ge=1, le=10)
+    # ge=2: single-bar confirmation is the hair-trigger we explicitly removed.
+    breakout_failure_confirm_bars: int = Field(default=2, ge=2, le=10)
 
     model_config = {"frozen": False}
 
@@ -1108,8 +1109,11 @@ class FreshnessGateConfig(BaseModel):
     # with +0.03% intraday change via this bypass and lost in 3 minutes. Bypass
     # is for genuine breakouts with extreme flow, not stale faded setups
     # admitted on volume alone.
-    call_continuation_high_rv_bypass_intraday_min: float = Field(default=0.003, ge=-0.10, le=0.10)
-    call_continuation_high_rv_bypass_min_break_distance: float = Field(default=0.0, ge=-1.0, le=0.0)
+    # ge floors enforce the chg-2026-04-30 invariants at config load time:
+    #   intraday_min must be ≥ +0.3% (no permissive 0% revert via YAML)
+    #   min_break_distance must be ≥ 0% (no admitting below 20-day high)
+    call_continuation_high_rv_bypass_intraday_min: float = Field(default=0.003, ge=0.003, le=0.10)
+    call_continuation_high_rv_bypass_min_break_distance: float = Field(default=0.0, ge=0.0, le=0.10)
     # Late-session RV ratios are unreliable (full-day-average denominator means
     # a small late-session spike inflates the multiple without representing
     # genuine institutional flow). Block bypass admission within N minutes of

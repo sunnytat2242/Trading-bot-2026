@@ -892,3 +892,41 @@ def test_thesis_failure_put_requires_two_bars_above_buffer():
         recent_bars=[_bar(100.8), _bar(101.0)],
     )
     assert reason_two == "thesis_failed_breakdown"
+
+
+def test_thesis_failure_respects_non_default_stop_calibration(monkeypatch):
+    """Sanity-check that _detect_thesis_failure reads settings.stops.* (not hardcoded)."""
+    from config.settings import settings as cfg
+    from scripts.run_paper import _detect_thesis_failure
+
+    # Override to a 100bp buffer + 3-bar confirm.
+    monkeypatch.setattr(cfg.stops, "breakout_failure_buffer_pct", 0.01)
+    monkeypatch.setattr(cfg.stops, "breakout_failure_confirm_bars", 3)
+
+    # prior=100, buffer=1% → failure_level=99.0. 2 bars below 99.0 not enough now.
+    reason_two_bars = _detect_thesis_failure(
+        trade_row=_thesis_trade(100.0),
+        option_type=OptionType.CALL,
+        current_underlying=98.5,
+        recent_bars=[_bar(98.5), _bar(98.5)],
+    )
+    assert reason_two_bars is None  # confirm_bars=3 not satisfied
+
+    # 3 bars below 99.0 → triggers.
+    reason_three_bars = _detect_thesis_failure(
+        trade_row=_thesis_trade(100.0),
+        option_type=OptionType.CALL,
+        current_underlying=98.5,
+        recent_bars=[_bar(98.8), _bar(98.5), _bar(98.5)],
+    )
+    assert reason_three_bars == "thesis_failed_breakout"
+
+    # Bars at 99.5 (above failure_level=99.0 with 100bp buffer) → no fire,
+    # confirms the buffer is being read from config (would fire at 60bp).
+    reason_above_buffer = _detect_thesis_failure(
+        trade_row=_thesis_trade(100.0),
+        option_type=OptionType.CALL,
+        current_underlying=99.5,
+        recent_bars=[_bar(99.5), _bar(99.5), _bar(99.5)],
+    )
+    assert reason_above_buffer is None

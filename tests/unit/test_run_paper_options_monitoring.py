@@ -371,13 +371,13 @@ async def test_options_monitor_exits_fragile_breakout_when_prior_level_fails():
 
         base = datetime.now(UTC) - timedelta(hours=12)
         # chg-2026-04-30: 2-bar confirm + 60bp buffer (failure_level = 99.40 for prior=100).
-        # Both confirming bars must close strictly below 99.40.
+        # Use near-threshold closes (99.39 / 99.38) to catch any `<` vs `<=` regression.
         weak_breakout_bars = [
             SimpleNamespace(close=100.4, timestamp=base + timedelta(minutes=15 * i))
             for i in range(22)
         ] + [
-            SimpleNamespace(close=99.0, timestamp=base + timedelta(minutes=15 * 22)),
-            SimpleNamespace(close=98.8, timestamp=base + timedelta(minutes=15 * 23)),
+            SimpleNamespace(close=99.39, timestamp=base + timedelta(minutes=15 * 22)),
+            SimpleNamespace(close=99.38, timestamp=base + timedelta(minutes=15 * 23)),
         ]
 
         with (

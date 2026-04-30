@@ -1447,14 +1447,18 @@ def test_high_rv_bypass_blocks_mu_like_below_high_with_zero_intraday():
 
 
 def test_high_rv_bypass_blocks_when_intraday_below_threshold():
-    """Intraday +0.1% (below new +0.3% min) → bypass rejected."""
-    bars = _flat_bars(60, close=100.0)
-    # last=100.1: intraday=+0.1% < 0.3% threshold; live_break=-0.89%
+    """Isolates the +0.3% intraday gate: break_distance and time-window pass."""
+    # Use bars where prior_high=100.0 (default high=close+1=101 → drop +1 bump
+    # by setting high=close). Then live price slightly above prior_high but
+    # only just barely above prior_close so intraday < +0.3% in isolation.
+    bars = [_make_bar(100.0, high=100.0, low=99.5) for _ in range(60)]
+    # last=100.15: live_break=(100.15-100.0)/100.0=+0.15% (≥0% ✓);
+    # intraday=(100.15-100.0)/100.0=+0.15% (< +0.3% threshold).
     passed, reason, meta = _passes_freshness_gate(
         "MRVL",
         OptionType.CALL,
         bars,
-        _snap(last=100.1, volume=50_000_000),
+        _snap(last=100.15, volume=50_000_000),
         now_et=datetime(2026, 4, 30, 11, 0, tzinfo=ET),
     )
     assert not passed, reason
