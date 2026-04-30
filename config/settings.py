@@ -749,6 +749,42 @@ class IndexReactionConfig(BaseModel):
 
     model_config = {"frozen": False}
 
+    @model_validator(mode="after")
+    def _validate_timing_overrides(self) -> IndexReactionConfig:
+        """Parse the timing-override strings at config-load time and enforce
+        the chronological ordering the per-instance ZeroDTETimingPolicy needs.
+
+        Fail-fast at startup with a clear error rather than waiting for the
+        runtime fallback in IndexReactionRuntime._build_timing_engine to mask
+        a typo and silently revert to the shared singleton.
+        """
+        from datetime import time as _time
+
+        fields = (
+            ("timing_secondary_entry_end", self.timing_secondary_entry_end),
+            ("timing_management_end", self.timing_management_end),
+            ("timing_reduction_end", self.timing_reduction_end),
+            ("timing_force_flat_end", self.timing_force_flat_end),
+        )
+        parsed: list[tuple[str, _time]] = []
+        for name, value in fields:
+            try:
+                parsed.append((name, _time.fromisoformat(str(value))))
+            except (ValueError, TypeError) as exc:
+                raise ValueError(
+                    f"index_reaction.{name}={value!r} is not a valid HH:MM time: {exc}"
+                ) from exc
+        # Enforce strict chronological ordering. The per-instance timing
+        # policy is meaningless if the windows overlap or invert.
+        for (a_name, a), (b_name, b) in zip(parsed, parsed[1:], strict=False):
+            if a >= b:
+                raise ValueError(
+                    f"index_reaction timing overrides out of order: "
+                    f"{a_name}={a.strftime('%H:%M')} must be strictly before "
+                    f"{b_name}={b.strftime('%H:%M')}"
+                )
+        return self
+
     @field_validator("symbols", mode="before")
     @classmethod
     def _normalize_symbols(cls, value: Any) -> tuple[str, ...]:

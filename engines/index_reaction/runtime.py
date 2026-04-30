@@ -390,28 +390,42 @@ class IndexReactionRuntime:
     def _build_timing_engine(self) -> ZeroDTETimingEngine:
         """Build a per-instance timing engine from config-driven boundaries.
 
-        Falls back to the shared singleton's defaults for any boundary the
-        config doesn't override, so a misconfigured value never breaks the
-        whole policy. Strings parse as HH:MM via time.fromisoformat.
+        Per-field fallback: if a single timing override fails to parse, that
+        field reverts to the shared singleton's default and we log which one.
+        Keeps any other valid overrides intact instead of losing the entire
+        per-engine policy on a single typo.
+
+        Note: IndexReactionConfig has a model_validator that catches parse
+        errors at config-load time, so under normal operation the per-field
+        try/except never fires. It exists as defense-in-depth for attribute
+        overrides that bypass the validator (frozen=False on the model).
         """
         defaults = zero_dte_timing_engine.policy
-        try:
-            policy = ZeroDTETimingPolicy(
-                opening_observation_start=defaults.opening_observation_start,
-                primary_entry_start=defaults.primary_entry_start,
-                primary_entry_end=defaults.primary_entry_end,
-                secondary_entry_end=time.fromisoformat(str(self.config.timing_secondary_entry_end)),
-                management_end=time.fromisoformat(str(self.config.timing_management_end)),
-                reduction_end=time.fromisoformat(str(self.config.timing_reduction_end)),
-                force_flat_end=time.fromisoformat(str(self.config.timing_force_flat_end)),
-                allow_secondary_entries=defaults.allow_secondary_entries,
-            )
-        except (ValueError, TypeError) as exc:
-            logger.warning(
-                "[index_reaction] Invalid timing override (%s) — falling back to shared defaults",
-                exc,
-            )
-            return zero_dte_timing_engine
+
+        def _parse(field_name: str, fallback: time) -> time:
+            raw = getattr(self.config, field_name, None)
+            try:
+                return time.fromisoformat(str(raw))
+            except (ValueError, TypeError) as exc:
+                logger.warning(
+                    "[index_reaction] Invalid timing override %s=%r (%s) — using shared default %s",
+                    field_name,
+                    raw,
+                    exc,
+                    fallback.strftime("%H:%M"),
+                )
+                return fallback
+
+        policy = ZeroDTETimingPolicy(
+            opening_observation_start=defaults.opening_observation_start,
+            primary_entry_start=defaults.primary_entry_start,
+            primary_entry_end=defaults.primary_entry_end,
+            secondary_entry_end=_parse("timing_secondary_entry_end", defaults.secondary_entry_end),
+            management_end=_parse("timing_management_end", defaults.management_end),
+            reduction_end=_parse("timing_reduction_end", defaults.reduction_end),
+            force_flat_end=_parse("timing_force_flat_end", defaults.force_flat_end),
+            allow_secondary_entries=defaults.allow_secondary_entries,
+        )
         return ZeroDTETimingEngine(policy=policy)
 
     async def close(self) -> None:
@@ -2541,6 +2555,10 @@ class IndexReactionRuntime:
             getattr(self.config, "corridor_stop_loss_multiple", CORRIDOR_STOP_LOSS_MULTIPLE)
             or CORRIDOR_STOP_LOSS_MULTIPLE
         )
+        # Defensive clamp — Pydantic already bounds the field 1.0×–5.0× at
+        # config load, but model_config has frozen=False so attribute writes
+        # post-load could bypass that. Clamp here as the last line of defense.
+        stop_multiple = max(1.0, min(5.0, stop_multiple))
         if debit_to_close * 100.0 >= entry_credit * stop_multiple:
             return await self._close_open_corridor_position(
                 position_row=position_row,
