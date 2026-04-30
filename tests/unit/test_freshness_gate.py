@@ -769,11 +769,13 @@ def test_stale_call_rv_bypass_blocks_below_trigger_even_with_flow():
     bars = _flat_bars(60, close=100.0)
     bars[-50] = _make_bar(102.0, high=103.0)
 
+    # last=100.5: intraday=+0.5% (passes new 0.3% gate); live_break=(100.5-101)/101≈-0.5%
+    # (fails new 0% gate). Isolates that flow alone cannot rescue below-trigger.
     passed, reason, meta = _passes_freshness_gate(
         "MRVL",
         OptionType.CALL,
         bars,
-        _snap(last=100.0, volume=50_000_000),
+        _snap(last=100.5, volume=50_000_000),
         now_et=datetime(2026, 4, 27, 13, 49, tzinfo=ET),
         session_regime_label="chop",
         near_miss_context={"flow_primary_detected": True},
@@ -1503,6 +1505,20 @@ def test_high_rv_bypass_admits_well_before_close():
         OptionType.CALL,
         bars,
         _snap(last=101.5, volume=50_000_000),
+        now_et=datetime(2026, 4, 30, 13, 30, tzinfo=ET),
+    )
+    assert passed, reason
+    assert meta.get("call_continuation_rv_bypass_used") is True
+
+
+def test_high_rv_bypass_admits_at_exact_break_distance_zero():
+    """Equality boundary: live_break_distance == 0.0 (last == prior_high20) → admitted."""
+    bars = _flat_bars(60, close=100.0)  # prior_high20 = 101.0
+    passed, reason, meta = _passes_freshness_gate(
+        "MRVL",
+        OptionType.CALL,
+        bars,
+        _snap(last=101.0, volume=50_000_000),  # live_break = 0.0, intraday = +1%
         now_et=datetime(2026, 4, 30, 13, 30, tzinfo=ET),
     )
     assert passed, reason
