@@ -1445,7 +1445,7 @@ def test_high_rv_bypass_blocks_mu_like_below_high_with_zero_intraday():
         now_et=datetime(2026, 4, 30, 14, 19, tzinfo=ET),
     )
     assert not passed, reason
-    assert meta.get("call_continuation_rv_bypass_used") is not True
+    assert meta.get("call_continuation_rv_bypass_used", False) is False
 
 
 def test_high_rv_bypass_blocks_when_intraday_below_threshold():
@@ -1464,7 +1464,7 @@ def test_high_rv_bypass_blocks_when_intraday_below_threshold():
         now_et=datetime(2026, 4, 30, 11, 0, tzinfo=ET),
     )
     assert not passed, reason
-    assert meta.get("call_continuation_rv_bypass_used") is not True
+    assert meta.get("call_continuation_rv_bypass_used", False) is False
 
 
 def test_high_rv_bypass_blocks_when_below_20day_high():
@@ -1479,7 +1479,7 @@ def test_high_rv_bypass_blocks_when_below_20day_high():
         now_et=datetime(2026, 4, 30, 11, 0, tzinfo=ET),
     )
     assert not passed, reason
-    assert meta.get("call_continuation_rv_bypass_used") is not True
+    assert meta.get("call_continuation_rv_bypass_used", False) is False
 
 
 def test_high_rv_bypass_blocks_in_last_60_minutes_of_session():
@@ -1494,7 +1494,7 @@ def test_high_rv_bypass_blocks_in_last_60_minutes_of_session():
         now_et=datetime(2026, 4, 30, 15, 30, tzinfo=ET),
     )
     assert not passed, reason
-    assert meta.get("call_continuation_rv_bypass_used") is not True
+    assert meta.get("call_continuation_rv_bypass_used", False) is False
 
 
 def test_high_rv_bypass_admits_well_before_close():
