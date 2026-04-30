@@ -690,6 +690,21 @@ class IndexReactionConfig(BaseModel):
     corridor_profit_runner_trailing_floor_pct: float = Field(default=0.40, gt=0.0, le=1.0)
     corridor_profit_runner_min_short_distance_pct: float = Field(default=0.0025, ge=0.0, le=0.05)
     corridor_profit_runner_latest_hold_time: str = "14:15"
+    # Configurable stop-loss multiple of entry credit. Replaces the previous
+    # hardcoded CORRIDOR_STOP_LOSS_MULTIPLE = 1.5 in runtime.py. Bounded
+    # 1.0×–5.0× to keep the corridor's defined-risk character — a 5× multiple
+    # would be near max_loss anyway, anything beyond is meaningless.
+    corridor_stop_loss_multiple: float = Field(default=1.5, ge=1.0, le=5.0)
+    # Per-engine timing-policy override. The shared zero_dte_timing_engine
+    # singleton is used by the standalone 0DTE service; index_reaction runs a
+    # different strategy profile (defined-risk corridors with mid-day theta)
+    # so it gets its own ZeroDTETimingPolicy constructed from these fields.
+    # The reduction_end / force_flat_end pair pushes the close-out window 1
+    # hour later than the singleton defaults so theta has more time to work.
+    timing_reduction_end: str = "15:30"
+    timing_force_flat_end: str = "15:45"
+    timing_management_end: str = "13:30"
+    timing_secondary_entry_end: str = "10:30"
     range_premium_enabled: bool = False
     range_premium_paper_only: bool = True
     range_premium_allowed_symbols: tuple[str, ...] = ("SPY", "QQQ")
@@ -733,6 +748,42 @@ class IndexReactionConfig(BaseModel):
     dry_run: bool = True
 
     model_config = {"frozen": False}
+
+    @model_validator(mode="after")
+    def _validate_timing_overrides(self) -> IndexReactionConfig:
+        """Parse the timing-override strings at config-load time and enforce
+        the chronological ordering the per-instance ZeroDTETimingPolicy needs.
+
+        Fail-fast at startup with a clear error rather than waiting for the
+        runtime fallback in IndexReactionRuntime._build_timing_engine to mask
+        a typo and silently revert to the shared singleton.
+        """
+        from datetime import time as _time
+
+        fields = (
+            ("timing_secondary_entry_end", self.timing_secondary_entry_end),
+            ("timing_management_end", self.timing_management_end),
+            ("timing_reduction_end", self.timing_reduction_end),
+            ("timing_force_flat_end", self.timing_force_flat_end),
+        )
+        parsed: list[tuple[str, _time]] = []
+        for name, value in fields:
+            try:
+                parsed.append((name, _time.fromisoformat(str(value))))
+            except (ValueError, TypeError) as exc:
+                raise ValueError(
+                    f"index_reaction.{name}={value!r} is not a valid HH:MM time: {exc}"
+                ) from exc
+        # Enforce strict chronological ordering. The per-instance timing
+        # policy is meaningless if the windows overlap or invert.
+        for (a_name, a), (b_name, b) in zip(parsed, parsed[1:], strict=False):
+            if a >= b:
+                raise ValueError(
+                    f"index_reaction timing overrides out of order: "
+                    f"{a_name}={a.strftime('%H:%M')} must be strictly before "
+                    f"{b_name}={b.strftime('%H:%M')}"
+                )
+        return self
 
     @field_validator("symbols", mode="before")
     @classmethod

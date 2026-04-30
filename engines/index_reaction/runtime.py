@@ -65,7 +65,11 @@ from engines.zero_dte.models import (
     RiskSeverity,
     StrategyCandidate,
 )
-from engines.zero_dte.timing import zero_dte_timing_engine
+from engines.zero_dte.timing import (
+    ZeroDTETimingEngine,
+    ZeroDTETimingPolicy,
+    zero_dte_timing_engine,
+)
 from execution.models import ExecutionIntent
 from execution.reconciliation import broker_identity
 from execution.service import execution_service
@@ -96,7 +100,9 @@ async def _tg(text: str) -> None:
 
 ET = ZoneInfo("America/New_York")
 CORRIDOR_PROFIT_TARGET_PCT = 0.50
-CORRIDOR_STOP_LOSS_MULTIPLE = 1.5  # 1:1 risk:reward at 50% profit target
+CORRIDOR_STOP_LOSS_MULTIPLE = 1.5  # legacy fallback only — runtime now reads
+# self.config.corridor_stop_loss_multiple. Kept here for any external imports
+# and as the default when config can't be resolved.
 CORRIDOR_ROLLBACK_RETRY_POLLS = 4
 CORRIDOR_ROLLBACK_RETRY_DELAY_SECONDS = 0.5
 
@@ -357,6 +363,12 @@ class IndexReactionRuntime:
         self._shared_flow_hydrator = (
             shared_flow_hydrator or whale_engine.hydrate_index_flow_artifact
         )
+        # Per-engine timing engine: index_reaction holds corridors deeper into
+        # the afternoon than the standalone 0DTE service does, so it gets its
+        # own ZeroDTETimingEngine constructed from config-driven boundaries.
+        # The shared zero_dte_timing_engine singleton is intentionally not
+        # touched — services/zero_dte/* continues to use it unchanged.
+        self._timing_engine = self._build_timing_engine()
         self._entered_symbols: set[str] = set()
         self._entered_trade_count = 0
         self._count_hydrated_for_day: bool = False
@@ -374,6 +386,47 @@ class IndexReactionRuntime:
         self._corridor_stop_handoff_by_symbol: dict[str, dict[str, Any]] = {}
         self._corridor_stopped_out_symbols: set[str] = set()
         self._corridor_stop_lockout_file = _PROJECT_ROOT / "logs" / "corridor_stop_lockout.json"
+
+    def _build_timing_engine(self) -> ZeroDTETimingEngine:
+        """Build a per-instance timing engine from config-driven boundaries.
+
+        Per-field fallback: if a single timing override fails to parse, that
+        field reverts to the shared singleton's default and we log which one.
+        Keeps any other valid overrides intact instead of losing the entire
+        per-engine policy on a single typo.
+
+        Note: IndexReactionConfig has a model_validator that catches parse
+        errors at config-load time, so under normal operation the per-field
+        try/except never fires. It exists as defense-in-depth for attribute
+        overrides that bypass the validator (frozen=False on the model).
+        """
+        defaults = zero_dte_timing_engine.policy
+
+        def _parse(field_name: str, fallback: time) -> time:
+            raw = getattr(self.config, field_name, None)
+            try:
+                return time.fromisoformat(str(raw))
+            except (ValueError, TypeError) as exc:
+                logger.warning(
+                    "[index_reaction] Invalid timing override %s=%r (%s) — using shared default %s",
+                    field_name,
+                    raw,
+                    exc,
+                    fallback.strftime("%H:%M"),
+                )
+                return fallback
+
+        policy = ZeroDTETimingPolicy(
+            opening_observation_start=defaults.opening_observation_start,
+            primary_entry_start=defaults.primary_entry_start,
+            primary_entry_end=defaults.primary_entry_end,
+            secondary_entry_end=_parse("timing_secondary_entry_end", defaults.secondary_entry_end),
+            management_end=_parse("timing_management_end", defaults.management_end),
+            reduction_end=_parse("timing_reduction_end", defaults.reduction_end),
+            force_flat_end=_parse("timing_force_flat_end", defaults.force_flat_end),
+            allow_secondary_entries=defaults.allow_secondary_entries,
+        )
+        return ZeroDTETimingEngine(policy=policy)
 
     async def close(self) -> None:
         gamma_close = getattr(self._gamma_provider, "close", None)
@@ -938,7 +991,7 @@ class IndexReactionRuntime:
         # Defense-in-depth: even if the candidate-evaluation pass started before
         # the force-flat window, refuse to place the entry once we cross it.
         # See comment in _is_entry_window for context.
-        if zero_dte_timing_engine.should_force_flat(now_utc):
+        if self._timing_engine.should_force_flat(now_utc):
             logger.info(
                 "[index_reaction] Corridor blocked %s force_flat_window_active",
                 source_symbol,
@@ -2351,8 +2404,8 @@ class IndexReactionRuntime:
                 )
             return closed
 
-        phase = zero_dte_timing_engine.get_phase(now_utc)
-        if zero_dte_timing_engine.should_force_flat(now_utc):
+        phase = self._timing_engine.get_phase(now_utc)
+        if self._timing_engine.should_force_flat(now_utc):
             exit_decision = ExitDecision(
                 action=ExitAction.FORCE_FLAT,
                 reason_codes=["force_flat_time"],
@@ -2498,13 +2551,21 @@ class IndexReactionRuntime:
                 now_utc=now_utc,
                 estimated_debit_to_close=debit_to_close,
             )
-        if debit_to_close * 100.0 >= entry_credit * CORRIDOR_STOP_LOSS_MULTIPLE:
+        stop_multiple = float(
+            getattr(self.config, "corridor_stop_loss_multiple", CORRIDOR_STOP_LOSS_MULTIPLE)
+            or CORRIDOR_STOP_LOSS_MULTIPLE
+        )
+        # Defensive clamp — Pydantic already bounds the field 1.0×–5.0× at
+        # config load, but model_config has frozen=False so attribute writes
+        # post-load could bypass that. Clamp here as the last line of defense.
+        stop_multiple = max(1.0, min(5.0, stop_multiple))
+        if debit_to_close * 100.0 >= entry_credit * stop_multiple:
             return await self._close_open_corridor_position(
                 position_row=position_row,
                 candidate_data=candidate_data,
                 exit_decision=ExitDecision(
                     action=ExitAction.STOP_OUT,
-                    reason_codes=["stop_loss_2x_credit"],
+                    reason_codes=[f"stop_loss_{stop_multiple:g}x_credit"],
                     severity=RiskSeverity.WARNING,
                 ),
                 now_utc=now_utc,
@@ -2741,7 +2802,7 @@ class IndexReactionRuntime:
         # after force-flat starts, triggering an immediate market-close round-trip.
         # Convert to UTC for the timing engine, which expects timezone-aware UTC.
         now_utc = now_et.astimezone(UTC) if now_et.tzinfo is not None else now_et
-        if zero_dte_timing_engine.should_force_flat(now_utc):
+        if self._timing_engine.should_force_flat(now_utc):
             return False
         start_hour, start_minute = _parse_time_string(self.config.entry_start_time)
         end_hour, end_minute = _parse_time_string(self.config.entry_end_time)

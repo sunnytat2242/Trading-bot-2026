@@ -334,7 +334,7 @@ index_reaction:
   gamma_near_wall_pct: 0.003
   artifact_max_total_records: 200
   artifact_min_records_per_symbol: 25
-  poll_interval_sec: 120
+  poll_interval_sec: 30                  # 30s polling so stop-loss / trailing-floor exits aren't lagged inside the high-gamma final hour
   bar_timeframe: "1Min"
   bar_lookback_minutes: 20
   confirmation_bars: 2
@@ -367,9 +367,10 @@ index_reaction:
   corridor_profit_target_pct: 0.75
   corridor_profit_runner_enabled: true
   corridor_profit_runner_activation_pct: 0.50
-  corridor_profit_runner_trailing_floor_pct: 0.40
+  corridor_profit_runner_trailing_floor_pct: 0.40   # unchanged from prior; PR #27 8-day replay showed 0.30 over-fired on 04-23 (peaked 55% → drifted to 25% on routine noise, exited +$420 instead of +$920 actual)
   corridor_profit_runner_min_short_distance_pct: 0.0025
-  corridor_profit_runner_latest_hold_time: "14:15"
+  corridor_profit_runner_latest_hold_time: "15:15"  # aligned with new 15:30 ET reduction_end so runner stays armed until force-flat
+  corridor_stop_loss_multiple: 1.5         # exit when debit_to_close >= 1.5x entry credit (configurable via IndexReactionConfig)
   range_premium_enabled: false
   range_premium_paper_only: true
   range_premium_allowed_symbols: ["SPY", "QQQ"]
@@ -395,13 +396,20 @@ index_reaction:
   range_premium_stop_loss_multiple: 1.50
   range_premium_force_exit_time: "15:45"
   entry_start_time: "09:45"
-  entry_end_time: "14:30"           # aligned to zero_dte_timing.force_flat boundary; entries past this trigger immediate force-flat round-trip
+  entry_end_time: "15:30"           # aligned to per-engine timing_reduction_end; entries past this trigger immediate force-flat round-trip
   allow_neutral_dual_direction_in_trend: true
   allow_price_action_fallback: true  # trade prior-day/OR level breaks when UW flow is absent
   max_trades_per_day: 2
   after_2pm_size_mult: 0.50
   max_risk_per_trade_pct: 0.10           # per-corridor risk budget — hot at 10% of index account equity (overrides global risk.max_risk_per_trade_pct for index engine only)
   max_contracts_per_corridor: 40         # raised from former hardcoded 20 to let the new risk budget actually deploy
+  # Per-engine timing-policy override (vs shared zero_dte_timing_engine singleton).
+  # Pushes force-flat from 14:30 → 15:30 ET so theta has the full afternoon to work
+  # on defined-risk corridors. The standalone 0DTE service is unaffected.
+  timing_reduction_end: "15:30"          # force-flat WINDOW starts (was 14:30 in shared default)
+  timing_force_flat_end: "15:45"         # force-flat WINDOW ends (was 15:00 in shared default)
+  timing_management_end: "13:30"         # unchanged from shared default; exposed for future tuning
+  timing_secondary_entry_end: "10:30"    # unchanged from shared default; exposed for future tuning
   dry_run: true
 
 # ---- Earnings ----
