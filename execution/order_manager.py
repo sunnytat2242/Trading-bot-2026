@@ -22,6 +22,7 @@ import httpx
 from ib_insync import LimitOrder, MarketOrder, Option, Trade
 
 from config.settings import settings
+from core.clock import market_clock
 from core.events import EventType, event_bus
 from core.models import (
     Direction,
@@ -501,6 +502,7 @@ class OrderManager:
         *,
         exit_mode: str,
         spread_bucket: str,
+        now: datetime | None = None,
     ) -> list[OptionExitAttemptPlan]:
         cfg = settings.option_exit_execution
         max_retries = cfg.max_exit_retries
@@ -544,6 +546,39 @@ class OrderManager:
                         path_label="marketable_limit",
                     )
                 )
+            # End-of-session market-order fallback. When the trim is fired
+            # within N minutes of close AND every limit attempt above times
+            # out, append a market order so the locked-in profit doesn't
+            # round-trip overnight (INTC trade_id=49 on 2026-04-29).
+            #
+            # Set profit_harvest_eod_market_fallback_minutes_to_close = 0 in
+            # config to disable. Otherwise we read the live ET clock here so
+            # the same builder works in both production and unit tests
+            # (tests inject `now` explicitly).
+            eod_window = int(cfg.profit_harvest_eod_market_fallback_minutes_to_close)
+            if eod_window > 0:
+                # Use injected now (testing) or the live ET clock (production).
+                eval_time = now or market_clock.now_et()
+                try:
+                    minutes_to_close = market_clock.minutes_until_close(eval_time)
+                except Exception as exc:
+                    # If the clock can't compute (e.g., weekend, holiday),
+                    # don't append the fallback — fall back to the existing
+                    # ladder. Logging is best-effort.
+                    logger.debug(
+                        "Profit-harvest EOD fallback skipped — clock unavailable: %s",
+                        exc,
+                    )
+                    minutes_to_close = None
+                if minutes_to_close is not None and 0 <= minutes_to_close <= eod_window:
+                    attempts.append(
+                        OptionExitAttemptPlan(
+                            order_type="market",
+                            price_style=None,
+                            timeout_sec=cfg.marketable_timeout_sec,
+                            path_label="market_eod_fallback",
+                        )
+                    )
             return attempts
 
         # normal_exit: preserve some price discipline, but guarantee eventual
@@ -2640,6 +2675,33 @@ class OrderManager:
             index = 0
             while index < len(attempt_plans):
                 plan = attempt_plans[index]
+
+                # Defense-in-depth: re-check the EOD gate at execution time.
+                # The fallback was appended at builder time based on minutes-to-
+                # close, but by the time we reach this attempt (after limit
+                # timeouts, ~40-90s later) the market may have closed or moved
+                # outside the configured window. Skipping a stale fallback is
+                # safer than firing a post-close market order.
+                if plan.path_label == "market_eod_fallback":
+                    eod_window = int(
+                        settings.option_exit_execution.profit_harvest_eod_market_fallback_minutes_to_close
+                    )
+                    try:
+                        minutes_to_close = market_clock.minutes_until_close(market_clock.now_et())
+                    except Exception as exc:
+                        logger.debug(
+                            "EOD fallback skipped at exec time — clock unavailable: %s",
+                            exc,
+                        )
+                        minutes_to_close = None
+                    if minutes_to_close is None or not (0 <= minutes_to_close <= eod_window):
+                        logger.debug(
+                            "EOD fallback skipped at exec time — minutes_to_close=%s outside window=%s",
+                            minutes_to_close,
+                            eod_window,
+                        )
+                        index += 1
+                        continue
 
                 if plan.order_type == "limit" and current_quote is None:
                     market_fallback_idx = next(

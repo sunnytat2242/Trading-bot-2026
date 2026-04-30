@@ -1459,6 +1459,16 @@ class OptionExitExecutionConfig(BaseModel):
     max_exit_retries: int = Field(default=2, ge=0, le=5)
     allow_profit_harvest_passive: bool = True
     stale_quote_max_age_sec: float = Field(default=5.0, ge=0.0, le=60.0)
+    # If a profit-harvest exit is in flight when there are <= N minutes until
+    # market close AND every limit attempt in the ladder has timed out,
+    # escalate to a market order so the locked-in profit doesn't evaporate
+    # overnight. Set to 0 to disable the fallback entirely.
+    #
+    # Trigger originated from INTC trade_id=49 on 2026-04-29: profit_trim_1
+    # fired at 14:55 ET for +15.4% capture, two passive limit attempts timed
+    # out within 90s, no fallback fired, position held overnight, gapped
+    # down, eventually exited at -$260 instead of capturing the partial.
+    profit_harvest_eod_market_fallback_minutes_to_close: int = Field(default=30, ge=0, le=60)
 
     model_config = {"frozen": False}
 

@@ -1580,3 +1580,248 @@ def test_market_retry_blocked_for_marketable_limit_action():
             spread_pct=0.03,
         )
     assert result is False
+
+
+# =====================================================================
+# EOD market-order fallback for failed profit-harvest exits
+# (PR motivated by INTC trade_id=49 on 2026-04-29)
+# =====================================================================
+
+
+def _build_attempts_at(
+    om,
+    *,
+    exit_mode,
+    spread_bucket,
+    et_hour,
+    et_minute,
+    eod_window=30,
+    allow_passive=True,
+    max_retries=2,
+):
+    """Helper: invoke _build_option_exit_attempts with a frozen ET 'now'.
+
+    Uses a 2026-04-30 (Thursday) date so trading-day logic is normal —
+    avoids weekend / holiday quirks in the clock module.
+    """
+    from zoneinfo import ZoneInfo
+
+    et = ZoneInfo("America/New_York")
+    now_et = datetime(2026, 4, 30, et_hour, et_minute, 0, tzinfo=et)
+    cfg = settings.option_exit_execution
+    orig_window = cfg.profit_harvest_eod_market_fallback_minutes_to_close
+    orig_passive = cfg.allow_profit_harvest_passive
+    orig_retries = cfg.max_exit_retries
+    cfg.profit_harvest_eod_market_fallback_minutes_to_close = eod_window
+    cfg.allow_profit_harvest_passive = allow_passive
+    cfg.max_exit_retries = max_retries
+    try:
+        return om._build_option_exit_attempts(
+            exit_mode=exit_mode,
+            spread_bucket=spread_bucket,
+            now=now_et,
+        )
+    finally:
+        cfg.profit_harvest_eod_market_fallback_minutes_to_close = orig_window
+        cfg.allow_profit_harvest_passive = orig_passive
+        cfg.max_exit_retries = orig_retries
+
+
+def test_eod_market_fallback_appended_in_window():
+    """profit_harvest_exit at 15:35 ET (25 min to 16:00 close) → market_eod_fallback last."""
+    om = OrderManager()
+    attempts = _build_attempts_at(
+        om,
+        exit_mode="profit_harvest_exit",
+        spread_bucket="tight",
+        et_hour=15,
+        et_minute=35,
+    )
+    assert attempts[-1].order_type == "market"
+    assert attempts[-1].path_label == "market_eod_fallback"
+    # The two limit attempts (passive_limit + marketable_limit retry) come first.
+    assert len(attempts) == 3
+    assert attempts[0].path_label == "passive_limit"
+    assert attempts[1].path_label == "marketable_limit"
+
+
+def test_eod_market_fallback_not_appended_mid_day():
+    """profit_harvest_exit at 12:00 ET (240 min to close) → no market fallback."""
+    om = OrderManager()
+    attempts = _build_attempts_at(
+        om,
+        exit_mode="profit_harvest_exit",
+        spread_bucket="tight",
+        et_hour=12,
+        et_minute=0,
+    )
+    # No market-order attempt — existing behavior preserved.
+    assert all(a.order_type == "limit" for a in attempts)
+    assert all("eod" not in (a.path_label or "") for a in attempts)
+
+
+def test_eod_fallback_just_outside_window():
+    """At 15:00 ET (60 min to close) with default eod_window=30 → no fallback."""
+    om = OrderManager()
+    attempts = _build_attempts_at(
+        om,
+        exit_mode="profit_harvest_exit",
+        spread_bucket="tight",
+        et_hour=15,
+        et_minute=0,
+        eod_window=30,
+    )
+    assert all(a.order_type == "limit" for a in attempts)
+
+
+def test_eod_fallback_at_boundary_inclusive():
+    """At 15:30 ET (exactly 30 min to close) with eod_window=30 → fallback fires (inclusive)."""
+    om = OrderManager()
+    attempts = _build_attempts_at(
+        om,
+        exit_mode="profit_harvest_exit",
+        spread_bucket="tight",
+        et_hour=15,
+        et_minute=30,
+        eod_window=30,
+    )
+    assert attempts[-1].path_label == "market_eod_fallback"
+
+
+def test_eod_fallback_after_market_close_does_not_fire():
+    """At 16:30 ET (market closed) → minutes_until_close returns -1 → no fallback."""
+    om = OrderManager()
+    attempts = _build_attempts_at(
+        om,
+        exit_mode="profit_harvest_exit",
+        spread_bucket="tight",
+        et_hour=16,
+        et_minute=30,
+    )
+    # No market-order attempt because clock signals market is closed.
+    assert all(a.order_type == "limit" for a in attempts)
+
+
+def test_eod_fallback_disabled_when_window_is_zero():
+    """eod_window=0 disables the fallback even at 15:35 ET (would otherwise fire)."""
+    om = OrderManager()
+    attempts = _build_attempts_at(
+        om,
+        exit_mode="profit_harvest_exit",
+        spread_bucket="tight",
+        et_hour=15,
+        et_minute=35,
+        eod_window=0,
+    )
+    assert all(a.order_type == "limit" for a in attempts)
+
+
+def test_eod_fallback_does_not_affect_urgent_risk_exit():
+    """urgent_risk_exit always returns one market attempt — EOD branching MUST NOT touch it."""
+    om = OrderManager()
+    attempts = _build_attempts_at(
+        om,
+        exit_mode="urgent_risk_exit",
+        spread_bucket="tight",
+        et_hour=15,
+        et_minute=35,
+    )
+    assert len(attempts) == 1
+    assert attempts[0].order_type == "market"
+    assert attempts[0].path_label == "market"  # plain "market", not "market_eod_fallback"
+
+
+def test_eod_fallback_does_not_affect_normal_exit_at_eod():
+    """normal_exit ladder already has its own market fallback. EOD branching MUST NOT add a second."""
+    om = OrderManager()
+    attempts = _build_attempts_at(
+        om,
+        exit_mode="normal_exit",
+        spread_bucket="medium",
+        et_hour=15,
+        et_minute=35,
+    )
+    market_paths = [a.path_label for a in attempts if a.order_type == "market"]
+    # Exactly one market — the existing normal_exit market, NOT a duplicate "market_eod_fallback".
+    assert market_paths == ["market"], f"Expected one 'market' path, got {market_paths}"
+
+
+def test_eod_fallback_works_when_passive_disabled():
+    """allow_profit_harvest_passive=False + EOD → fallback still appended after marketable_touch."""
+    om = OrderManager()
+    attempts = _build_attempts_at(
+        om,
+        exit_mode="profit_harvest_exit",
+        spread_bucket="tight",
+        et_hour=15,
+        et_minute=35,
+        allow_passive=False,
+    )
+    assert attempts[0].price_style == "marketable_touch"
+    assert attempts[-1].path_label == "market_eod_fallback"
+    assert attempts[-1].order_type == "market"
+
+
+def test_eod_fallback_works_when_no_retries():
+    """max_exit_retries=0 + EOD → only one limit attempt, then fallback (no marketable_limit retry)."""
+    om = OrderManager()
+    attempts = _build_attempts_at(
+        om,
+        exit_mode="profit_harvest_exit",
+        spread_bucket="tight",
+        et_hour=15,
+        et_minute=35,
+        max_retries=0,
+    )
+    assert len(attempts) == 2
+    assert attempts[0].order_type == "limit"
+    assert attempts[1].path_label == "market_eod_fallback"
+
+
+def test_eod_fallback_skipped_on_weekend_clock_returns_negative():
+    """Weekend (no minutes_until_close) → fallback skipped gracefully."""
+    from zoneinfo import ZoneInfo
+
+    et = ZoneInfo("America/New_York")
+    saturday_15_35 = datetime(2026, 4, 25, 15, 35, 0, tzinfo=et)  # Saturday
+    om = OrderManager()
+    cfg = settings.option_exit_execution
+    orig = cfg.profit_harvest_eod_market_fallback_minutes_to_close
+    cfg.profit_harvest_eod_market_fallback_minutes_to_close = 30
+    try:
+        attempts = om._build_option_exit_attempts(
+            exit_mode="profit_harvest_exit",
+            spread_bucket="tight",
+            now=saturday_15_35,
+        )
+    finally:
+        cfg.profit_harvest_eod_market_fallback_minutes_to_close = orig
+    # Weekend → minutes_until_close returns -1 → no fallback.
+    assert all(a.order_type == "limit" for a in attempts)
+
+
+def test_eod_fallback_uses_marketable_timeout():
+    """Market fallback uses cfg.marketable_timeout_sec (not passive_retry which can be longer)."""
+    om = OrderManager()
+    attempts = _build_attempts_at(
+        om,
+        exit_mode="profit_harvest_exit",
+        spread_bucket="tight",
+        et_hour=15,
+        et_minute=35,
+    )
+    market = next(a for a in attempts if a.path_label == "market_eod_fallback")
+    assert market.timeout_sec == settings.option_exit_execution.marketable_timeout_sec
+
+
+def test_production_call_without_now_uses_live_clock_no_error():
+    """Calling builder without `now` (production path) must not raise even if clock is in unusual state."""
+    om = OrderManager()
+    # No `now` argument — exercises the live-clock branch.
+    attempts = om._build_option_exit_attempts(
+        exit_mode="profit_harvest_exit",
+        spread_bucket="tight",
+    )
+    # Should always produce a non-empty list of limit attempts at minimum.
+    assert len(attempts) >= 1
+    assert all(isinstance(a.timeout_sec, int) for a in attempts)
