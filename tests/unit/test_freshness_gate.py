@@ -1507,3 +1507,15 @@ def test_high_rv_bypass_admits_well_before_close():
     )
     assert passed, reason
     assert meta.get("call_continuation_rv_bypass_used") is True
+
+
+def test_bypass_time_window_helper_boundary_at_60_minutes():
+    """Equality boundary: helper uses strict `>` — exactly 60 min rejects, 61 min admits."""
+    from engine.scan_cycle import _bypass_time_window_ok
+
+    # 3:00 PM ET = exactly 60 min to 4:00 PM close. Strict `>` → reject.
+    assert _bypass_time_window_ok(60, datetime(2026, 4, 30, 15, 0, tzinfo=ET)) is False
+    # 2:59 PM ET = 61 min remaining → admit.
+    assert _bypass_time_window_ok(60, datetime(2026, 4, 30, 14, 59, tzinfo=ET)) is True
+    # max_minutes_before_close=0 disables the guard entirely.
+    assert _bypass_time_window_ok(0, datetime(2026, 4, 30, 15, 30, tzinfo=ET)) is True

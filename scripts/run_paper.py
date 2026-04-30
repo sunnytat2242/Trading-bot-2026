@@ -354,10 +354,19 @@ def _detect_thesis_failure(
     # chg-2026-04-30: first_bar_exception_used no longer special-cases the trigger;
     # all thesis-failure exits use confirm_bars below.
 
+    # Exclude the current in-progress 15-minute bar so a partial bar can't
+    # count toward confirm_bars (CodeRabbit feedback chg-2026-04-30).
+    now_utc = datetime.now(UTC)
+    current_bucket_start = now_utc.replace(
+        minute=(now_utc.minute // 15) * 15,
+        second=0,
+        microsecond=0,
+    )
     closes = [
         float(getattr(bar, "close", 0.0) or 0.0)
         for bar in recent_bars
         if getattr(bar, "close", None) is not None
+        and (getattr(bar, "timestamp", None) is None or bar.timestamp < current_bucket_start)
     ]
     # Read calibration from config (chg-2026-04-30). Use explicit None checks
     # so a configured 0/0.0 isn't silently replaced by the module fallback.
