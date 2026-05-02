@@ -31,9 +31,7 @@ note here.
 
 from __future__ import annotations
 
-import importlib
-
-import pytest
+import importlib.util
 
 from config import settings as settings_module
 from config.settings import settings
@@ -49,9 +47,14 @@ from strategy.options_policy import resolve_options_policy
 
 
 def test_entry_dte_floor_module_is_gone():
-    """The duplicate filter module was deleted. Ensure no one re-adds it."""
-    with pytest.raises(ModuleNotFoundError):
-        importlib.import_module("strategy.entry_dte_floor")
+    """The duplicate filter module was deleted. Ensure no one re-adds it.
+
+    Uses `importlib.util.find_spec` rather than catching `ModuleNotFoundError`
+    on import — a present module with a broken internal import would raise
+    the same exception and falsely satisfy the assertion (CodeRabbit
+    feedback on PR #33).
+    """
+    assert importlib.util.find_spec("strategy.entry_dte_floor") is None
 
 
 def test_entry_dte_floor_config_class_is_gone():
