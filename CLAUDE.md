@@ -147,6 +147,13 @@ cycle and the freshness gate).
 
 Lesson from 2026-03-25 SPY PUT: index passed 0.55 threshold with marginal signals.
 
+`settings.options.exclude_index_etfs` (default `False`) is the **options-mode**
+escape hatch for accounts that delegate index-ETF directional plays to the
+dedicated `index_reaction` engine. It is enforced via
+`_apply_index_etf_exclusion(merged, trade_mode=..., exclude_index_etfs=...)` in
+`engine/scan_cycle.py`, which short-circuits in stock mode — SPY/QQQ/IWM are
+valid stock candidates and there is no separate handoff.
+
 ### Donchian channel breakout/breakdown replaces proximity check
 Setup score check for "pressing highs/lows" was upgraded to require an actual channel break.
 - **Confirmed** (price crossed 20-day high/low + volume ≥ 1.3x avg): +0.15 (full weight)
