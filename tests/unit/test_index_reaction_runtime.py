@@ -1381,6 +1381,103 @@ async def test_runtime_skips_duplicate_symbol_when_open_position_exists(tmp_path
 
 
 @pytest.mark.asyncio
+async def test_runtime_early_skips_after_position_closed_same_day(tmp_path: Path, caplog):
+    """Once a SPY corridor closes, the next cycle must short-circuit on
+    `already_traded_today` BEFORE building a new candidate.
+
+    Without this early skip, the cycle would refresh gamma, fetch the chain,
+    construct the corridor, and run the bias guard, only to be rejected at
+    the deep `_execute_iron_corridor_candidate` block. Repro: 2026-05-01
+    SPY corridor closed at 10:40:05; the engine then built and rejected 6
+    candidates between 10:40 and 10:43 — wasted gamma/chain pulls.
+    """
+    cfg = IndexReactionConfig(
+        symbols=("SPY",),
+        snapshot_directory=str(tmp_path),
+        allow_trading_without_gamma=False,
+        gamma_provider="none",
+        dry_run=True,
+        entry_start_time="09:30",
+        entry_end_time="15:30",
+        intraday_snapshot_times=(),
+    )
+    runtime = IndexReactionRuntime(
+        config=cfg,
+        broker=AsyncMock(),
+        uw_client=AsyncMock(),
+        gamma_provider=_StaticGammaProvider(
+            classify_gamma_regime(
+                symbol="SPY",
+                price=510.6,
+                flip_level=509.0,
+                gex_sign="negative",
+                gex_magnitude=4.0,
+                nearest_wall=520.0,
+                as_of=datetime(2026, 3, 31, 14, 0, tzinfo=UTC),
+                config=cfg,
+            )
+        ),
+        candidate_selector=AsyncMock(return_value=_make_candidate()),
+        shared_flow_hydrator=AsyncMock(return_value=0),
+    )
+    persist_index_flow_records(
+        [
+            {
+                "ticker": "SPY",
+                "type": "call",
+                "strike": 510.0,
+                "total_premium": 12_000_000.0,
+                "side": "ask",
+                "volume": 3000,
+                "open_interest": 1000,
+                "expiration": "2026-04-04",
+                "created_at": "2026-03-31T08:15:00Z",
+            }
+        ],
+        config=cfg,
+    )
+    runtime._uw_client.get_market_tide = AsyncMock(return_value=[])
+    runtime._broker.get_account = AsyncMock(
+        return_value=type("Account", (), {"equity": 50_000.0})()
+    )
+    # No open broker position — the morning corridor already closed.
+    runtime._broker.get_positions = AsyncMock(return_value=[])
+    # Seed the trading day so _reset_daily_state_if_needed is a no-op
+    # (simulates "earlier today, same session", not a fresh process).
+    runtime._state_trading_day = date(2026, 3, 31)
+    # SPY was recorded as traded today (added at successful entry, or
+    # hydrated from DB at start-of-day). Mark hydration done so the
+    # DB-backed sync is skipped (it would clobber _entered_symbols on the
+    # first call when the test DB is unavailable).
+    runtime._entered_symbols.add("SPY")
+    runtime._entered_trade_count = 1
+    runtime._count_hydrated_for_day = True
+    runtime._broker.get_snapshots = AsyncMock(
+        return_value={
+            "SPY": BrokerSnapshot(symbol="SPY", last=510.6, bid=510.5, ask=510.7, volume=1_500_000)
+        }
+    )
+    runtime._broker.get_bars = AsyncMock(
+        return_value=[
+            _make_bar_at(datetime(2026, 3, 31, 14, 0, tzinfo=UTC), 509.7, 1000, 3),
+            _make_bar_at(datetime(2026, 3, 31, 14, 0, tzinfo=UTC), 509.8, 1200, 2),
+            _make_bar_at(datetime(2026, 3, 31, 14, 0, tzinfo=UTC), 510.2, 2200, 1),
+            _make_bar_at(datetime(2026, 3, 31, 14, 0, tzinfo=UTC), 510.5, 2600, 0),
+        ]
+    )
+
+    with caplog.at_level("INFO"):
+        decisions = await runtime.run_cycle(
+            now=datetime(2026, 3, 31, 14, 0, tzinfo=UTC), dry_run=True
+        )
+
+    assert decisions == []
+    assert "already_traded_today" in caplog.text
+    # Key invariant: short-circuit happens BEFORE candidate construction.
+    runtime._candidate_selector.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_runtime_logs_spx_iron_corridor_candidate_preview(
     tmp_path: Path, caplog, monkeypatch
 ):
