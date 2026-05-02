@@ -4115,6 +4115,19 @@ class IndexReactionRuntime:
                     symbol=symbol, price=float(snapshot.last), now_utc=now_utc
                 )
                 continue
+            # Skip before gamma/chain/candidate work — the deep
+            # `_execute_iron_corridor_candidate` block would reject this
+            # anyway via the same-day re-entry rule. Deep block stays as
+            # defense-in-depth.
+            if symbol in self._entered_symbols:
+                self._log_no_trade_reasons(
+                    symbol=symbol,
+                    reasons=["already_traded_today"],
+                    price=float(snapshot.last),
+                    positioning=positioning,
+                    gamma=None,
+                )
+                continue
             cooldown_reason = self._directional_reentry_cooldown_reason(
                 symbol=symbol,
                 now_utc=now_utc,
