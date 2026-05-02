@@ -3070,6 +3070,23 @@ def _filter_live_scan_candidate_tickers(tickers: list[str]) -> tuple[list[str], 
     return accepted, rejected
 
 
+def _apply_index_etf_exclusion(
+    merged: list[str],
+    *,
+    trade_mode: str,
+    exclude_index_etfs: bool,
+) -> tuple[list[str], list[str]]:
+    # Owned by run_index_reaction in options mode; in stock mode SPY/QQQ/IWM
+    # are valid candidates and the flag must not strip them.
+    if trade_mode != "options" or not exclude_index_etfs:
+        return merged, []
+    excluded = [t for t in merged if t in INDEX_ETF_TICKERS]
+    if not excluded:
+        return merged, []
+    remaining = [t for t in merged if t not in INDEX_ETF_TICKERS]
+    return remaining, excluded
+
+
 def _resolve_live_scan_warmup_budget_sec() -> int:
     try:
         return max(0, int(settings.scheduler.live_scan_prep_budget_sec))
@@ -5248,11 +5265,11 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
     filtered_symbols: list[str] = []
     if settings.trade_mode == "options":
         merged, filtered_symbols = _filter_live_scan_candidate_tickers(merged)
-    index_etf_excluded: list[str] = []
-    if getattr(settings.options, "exclude_index_etfs", False):
-        index_etf_excluded = [t for t in merged if t in INDEX_ETF_TICKERS]
-        if index_etf_excluded:
-            merged = [t for t in merged if t not in INDEX_ETF_TICKERS]
+    merged, index_etf_excluded = _apply_index_etf_exclusion(
+        merged,
+        trade_mode=settings.trade_mode,
+        exclude_index_etfs=getattr(settings.options, "exclude_index_etfs", False),
+    )
     logger.info(
         f"Merged candidates: {len(db_tickers)} DB watchlist + "
         f"{len(scanner_tickers)} scanner + "
