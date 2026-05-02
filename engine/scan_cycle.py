@@ -92,7 +92,6 @@ from risk.position_sizer import (
 from services.unusual_whales_client import unusual_whales
 from services.uw_parsers import coerce_float as _coerce_optional_float
 from strategy.ai_verdict import AIVerdictResult, ai_verdict, is_ai_trade_approved
-from strategy.entry_dte_floor import check_dte_floor
 from strategy.macro_filter import macro_filter
 from strategy.minervini_filter import check_stage2, check_stage4
 from strategy.options_policy import (
@@ -3935,7 +3934,13 @@ def _passes_freshness_gate(
             has_intraday_follow_through = (
                 intraday_chg <= -cfg.first_bar_put_intraday_follow_through_min
             )
-            has_strong_break = live_break_distance >= cfg.first_bar_put_strong_break_distance_min
+            # chg-2026-05-01: strong-break shortcut now requires intraday flat-or-down.
+            # Without this, large breaks could enter even with stock UP intraday — the
+            # exact pattern of the 5 historical losing PUT first_bar_exception trades.
+            has_strong_break = (
+                live_break_distance >= cfg.first_bar_put_strong_break_distance_min
+                and intraday_chg <= cfg.first_bar_put_strong_break_intraday_max
+            )
 
             if is_mega_cap:
                 has_mega_cap_rel_vol = (
@@ -5243,6 +5248,11 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
     filtered_symbols: list[str] = []
     if settings.trade_mode == "options":
         merged, filtered_symbols = _filter_live_scan_candidate_tickers(merged)
+    index_etf_excluded: list[str] = []
+    if getattr(settings.options, "exclude_index_etfs", False):
+        index_etf_excluded = [t for t in merged if t in INDEX_ETF_TICKERS]
+        if index_etf_excluded:
+            merged = [t for t in merged if t not in INDEX_ETF_TICKERS]
     logger.info(
         f"Merged candidates: {len(db_tickers)} DB watchlist + "
         f"{len(scanner_tickers)} scanner + "
@@ -5257,6 +5267,12 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
             len(filtered_symbols),
             sample,
             suffix,
+        )
+    if index_etf_excluded:
+        logger.info(
+            "Index ETF exclusion: dropped %d tickers (%s) — owned by run_index_reaction engine",
+            len(index_etf_excluded),
+            ", ".join(sorted(index_etf_excluded)),
         )
     scanner_tickers = merged
     scan_summary["merged_count"] = len(merged)
@@ -8363,63 +8379,10 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                     )
                     continue
 
-                # DTE floor — entry filter only; holding positions are exempt.
-                # Disabled by default (settings.entry_dte_floor.enabled=False).
-                # ORB bypass requires all three: is_orb + flow confirmation + allow_short_dte_on_orb.
-                _is_orb_entry = sig.fingerprint.get("entry_lane") == "orb_trigger"
-                _orb_has_flow = bool(sig.fingerprint.get("orb_flow_aligned", False))
-                _dte_result = check_dte_floor(
-                    contract_dte=int(option_quote.dte),
-                    floor=settings.entry_dte_floor.min_dte_for_new_entries,
-                    filter_enabled=settings.entry_dte_floor.enabled,
-                    is_orb_entry=_is_orb_entry,
-                    orb_has_flow_confirmation=_orb_has_flow,
-                    allow_short_dte_on_orb=settings.entry_dte_floor.allow_short_dte_on_orb,
-                )
-                if not _dte_result.allowed:
-                    logger.info(
-                        "  SKIP %s: DTE floor — DTE %d < floor %d (entry_lane=%s)",
-                        sig.ticker,
-                        _dte_result.contract_dte,
-                        _dte_result.floor,
-                        sig.fingerprint.get("entry_lane", ""),
-                    )
-                    logger.info(
-                        "dte_floor_decision ticker=%s contract_dte=%d floor=%d "
-                        "reason=%s is_orb=%s orb_flow=%s",
-                        sig.ticker,
-                        _dte_result.contract_dte,
-                        _dte_result.floor,
-                        _dte_result.reason,
-                        _is_orb_entry,
-                        _orb_has_flow,
-                    )
-                    contract_blocked_items = scan_summary["contract_blocked"]
-                    assert isinstance(contract_blocked_items, list)
-                    contract_blocked_items.append(
-                        _build_learning_signal_item(
-                            sig,
-                            stage="dte_floor",
-                            reason=f"DTE {_dte_result.contract_dte} < floor {_dte_result.floor}",
-                            option_quote=option_quote,
-                            reason_code="dte_floor",
-                        )
-                    )
-                    _record_hard_block(
-                        scan_summary,
-                        stage="dte_floor",
-                        reason=f"DTE {_dte_result.contract_dte} < floor {_dte_result.floor}",
-                    )
-                    continue
-                elif settings.entry_dte_floor.enabled and _dte_result.reason == "orb_bypass":
-                    logger.info(
-                        "dte_floor_decision ticker=%s contract_dte=%d floor=%d "
-                        "reason=orb_bypass is_orb=True orb_flow=%s",
-                        sig.ticker,
-                        _dte_result.contract_dte,
-                        _dte_result.floor,
-                        _orb_has_flow,
-                    )
+                # DTE bounds are enforced by OptionsModePolicy at contract
+                # selection time (policy.min_dte / policy.max_dte). The previous
+                # entry_dte_floor filter was a duplicate setting and was removed
+                # in favor of the single policy source of truth.
 
                 if deps.pre_execute_signal is not None:
                     allowed, reason = await deps.pre_execute_signal(sig, option_quote)

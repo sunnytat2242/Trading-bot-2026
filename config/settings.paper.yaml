@@ -11,9 +11,6 @@ uw:
   next_session_prep_enabled: true
   next_session_snapshot_enabled: true
 
-entry_dte_floor:
-  enabled: true
-
 trade_expression:
   enabled: true
   shadow_mode: true
