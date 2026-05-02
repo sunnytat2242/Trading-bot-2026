@@ -1264,7 +1264,8 @@ class TelegramAlerter:
 
         msg += f"\n<b>Next trading day:</b> {tomorrow_str}"
         if latest_cycle:
-            cycle_meta = latest_cycle.get("metadata") or {}
+            metadata = latest_cycle.get("metadata")
+            cycle_meta = metadata if isinstance(metadata, dict) else {}
             approval_mode = str(cycle_meta.get("approval_mode", "ai") or "ai")
             approval_label = (
                 "Mechanical preflight" if approval_mode == "mechanical_options" else "AI"
