@@ -290,6 +290,11 @@ class OptionsConfig(BaseModel):
     premium_check_interval_min: int = Field(default=30, gt=0)
     delta_min: float = Field(default=0.30, gt=0, le=1.0)
     delta_max: float = Field(default=0.50, gt=0, le=1.0)
+    # Exclude broad-market index ETFs (SPY/QQQ/IWM/DIA/VTI/VOO) from the
+    # main options scanner. The dedicated index_reaction engine owns those
+    # underlyings on its own paper account; excluding them here prevents
+    # cross-engine SPY/QQQ overlap on the same account family.
+    exclude_index_etfs: bool = False
 
     model_config = {"frozen": False}
 
@@ -1061,10 +1066,24 @@ class FreshnessGateConfig(BaseModel):
     high_vol_chop_extra_bars_index_etf: int = Field(default=1, ge=0, le=5)
     live_volume_source: Literal["alpaca", "unusual_whales"] = "alpaca"
     first_bar_exception_volume_ratio_min: float = Field(default=3.0, gt=0.0, le=10.0)
-    first_bar_exception_break_distance_min: float = Field(default=0.005, gt=0.0, le=0.05)
+    # Raised 2026-05-01 from 0.005 → 0.007 after evidence review of 25 historical
+    # CALL first_bar_exception trades: the <0.7%-break bucket was net -$3,653 across
+    # 4 trades (3 losers, 1 small winner). SPY 724C 2026-05-01 (-$2,366) entered at
+    # 0.63%, GE -$1,500 at 0.58%, GS -$25 at 0.61%. Tightening to 0.7% removes that
+    # marginal-break bucket while preserving DELL +$3,360 (1.19%) and similar.
+    first_bar_exception_break_distance_min: float = Field(default=0.007, gt=0.0, le=0.05)
     first_bar_put_relative_volume_ratio_min: float = Field(default=1.5, gt=0.0, le=10.0)
     first_bar_put_intraday_follow_through_min: float = Field(default=0.0075, gt=0.0, le=0.10)
     first_bar_put_strong_break_distance_min: float = Field(default=0.015, gt=0.0, le=0.20)
+    # Added 2026-05-01: PUT first_bar_exception's "strong break" bypass route
+    # (line 3938 in scan_cycle.py) lets large-break PUTs skip the intraday
+    # follow-through requirement. All 5 historical PUT first_bar_exception trades
+    # took this route with positive intraday_chg (+0.02% to +0.24%) and lost
+    # ($5,377 cumulative). Default 0.0 requires intraday_chg ≤ 0 (flat-or-down)
+    # before the strong-break shortcut applies. Set to a positive value to
+    # restore the prior permissive behavior; set to a negative value (e.g. -0.001)
+    # to require slight downward momentum.
+    first_bar_put_strong_break_intraday_max: float = Field(default=0.0, ge=-0.05, le=0.05)
     put_continuation_break_distance_min: float = Field(default=0.0075, gt=0.0, le=0.20)
     put_continuation_volume_ratio_min: float = Field(default=1.2, gt=0.0, le=10.0)
     put_continuation_intraday_follow_through_min: float = Field(default=0.005, gt=0.0, le=0.10)
@@ -1226,30 +1245,6 @@ class IntradayTriggerConfig(BaseModel):
     require_flow_confirmation: bool = True
 
     model_config = {"frozen": False}
-
-
-class EntryDteFloorConfig(BaseModel):
-    """DTE floor for new options entries.
-
-    Rationale: exit_quality_20260418.csv analysis showed 0 wins across 7
-    short-DTE (≤14) trades (-$8,042). Disabled by default; flip `enabled`
-    in paper config after offline replay confirms blocked set is dominated
-    by the losing cohort.
-
-    See strategy/entry_dte_floor.py for filter logic.
-    """
-
-    enabled: bool = False
-    min_dte_for_new_entries: int = Field(default=15, ge=0, le=60)
-    allow_short_dte_on_orb: bool = False
-
-    model_config = {"frozen": False}
-
-    @model_validator(mode="after")
-    def check_floor_range(self):
-        if self.min_dte_for_new_entries > 60:
-            raise ValueError("min_dte_for_new_entries > 60 is probably a mistake")
-        return self
 
 
 class MacroMomentumConfig(BaseModel):
@@ -1585,7 +1580,6 @@ class Settings:
             **raw.get("early_sector_momentum", {})
         )
         self.intraday_trigger = IntradayTriggerConfig(**raw.get("intraday_trigger", {}))
-        self.entry_dte_floor = EntryDteFloorConfig(**raw.get("entry_dte_floor", {}))
         self.macro_momentum = MacroMomentumConfig(**raw.get("macro_momentum", {}))
         self.dealer_tape_flow = DealerTapeFlowConfig(**raw.get("dealer_tape_flow", {}))
         self.whale_filter = WhaleFilterConfig(**raw.get("whale_filter", {}))
