@@ -91,6 +91,85 @@ def _parse_occ_option_symbol(contract_id: str) -> OptionContract | None:
     )
 
 
+def _enrich_missing_greeks(
+    snapshots: list[OptionSnapshot],
+    underlying_price: float,
+    today: date | None = None,
+) -> int:
+    """
+    Fill in None Greek fields on Alpaca option snapshots using a local BSM model.
+
+    Alpaca's options snapshot endpoint omits delta/gamma/theta/vega for a
+    significant fraction of contracts. Downstream code that defaults missing
+    Greeks to 0.0 silently bypasses delta-range filters and reports zero
+    portfolio Greek exposure. This helper backfills the gaps via py_vollib.
+
+    Only fields that are currently None are written; existing values from the
+    broker are preserved. Snapshots without IV are left untouched (downstream
+    code must distinguish None from 0.0). Returns the number of snapshots that
+    received at least one filled field — useful for telemetry.
+    """
+    if underlying_price <= 0 or not snapshots:
+        return 0
+
+    try:
+        from core.models import OptionType
+        from data.options_chain import get_greeks
+    except ImportError:
+        logger.warning("Greeks fallback unavailable — skipping Alpaca enrichment")
+        return 0
+
+    if today is None:
+        today = date.today()
+
+    filled_count = 0
+    for snap in snapshots:
+        iv = snap.iv
+        if iv is None or iv <= 0:
+            continue
+        if (
+            snap.delta is not None
+            and snap.gamma is not None
+            and snap.theta is not None
+            and snap.vega is not None
+        ):
+            continue
+
+        dte = (snap.contract.expiry - today).days
+        if dte <= 0:
+            continue
+
+        opt_type = OptionType.CALL if snap.contract.right.upper() == "C" else OptionType.PUT
+        greeks = get_greeks(
+            strike=float(snap.contract.strike),
+            underlying_price=underlying_price,
+            iv=float(iv),
+            dte=dte,
+            option_type=opt_type,
+        )
+        # get_greeks returns all-zero on internal failure; treat that as no-op.
+        if greeks.delta == 0.0 and greeks.gamma == 0.0:
+            continue
+
+        wrote_any = False
+        if snap.delta is None:
+            snap.delta = greeks.delta
+            wrote_any = True
+        if snap.gamma is None:
+            snap.gamma = greeks.gamma
+            wrote_any = True
+        if snap.theta is None:
+            snap.theta = greeks.theta
+            wrote_any = True
+        if snap.vega is None:
+            snap.vega = greeks.vega
+            wrote_any = True
+        if wrote_any:
+            filled_count += 1
+
+    return filled_count
+
+
 class AlpacaBroker(BrokerBase):
     """
     BrokerBase adapter backed by AlpacaConnector (httpx REST).
@@ -591,10 +670,51 @@ class AlpacaBroker(BrokerBase):
                 if not page_token:
                     break
 
+            await self._enrich_chain_greeks(symbol, snapshots)
             return snapshots
         except Exception as e:
             logger.error(f"get_option_chain Alpaca error for {symbol}: {e}")
             return []
+
+    async def _enrich_chain_greeks(
+        self,
+        symbol: str,
+        snapshots: list[OptionSnapshot],
+    ) -> None:
+        """
+        Fill missing Greeks on the chain via local BSM. Best-effort — failures
+        log and return without disturbing the snapshots.
+        """
+        if not snapshots:
+            return
+        needs_fill = any(
+            (s.delta is None or s.gamma is None or s.theta is None or s.vega is None)
+            and s.iv is not None
+            and s.iv > 0
+            for s in snapshots
+        )
+        if not needs_fill:
+            return
+        try:
+            underlying = await self.get_snapshots([symbol])
+        except Exception as exc:
+            logger.warning(
+                "Greeks fallback skipped for %s — underlying snapshot fetch failed: %s",
+                symbol,
+                exc,
+            )
+            return
+        snap = underlying.get(symbol)
+        if snap is None or snap.last is None or snap.last <= 0:
+            return
+        filled = _enrich_missing_greeks(snapshots, float(snap.last))
+        if filled:
+            logger.info(
+                "Filled BSM Greeks for %d/%d %s contracts (Alpaca returned partial)",
+                filled,
+                len(snapshots),
+                symbol,
+            )
 
     async def place_option_order(
         self,
