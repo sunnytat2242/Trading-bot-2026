@@ -138,12 +138,21 @@ async def backfill_daily_bars():
                     continue
 
             if bars:
+                # Skip dates already covered by any source (e.g. alpaca live cache).
+                # The unique constraint is on bar_time (timestamp), but yfinance writes
+                # 00:00 UTC and alpaca writes 04:00 UTC for the same trading day —
+                # different timestamps would otherwise both pass.
                 await db.executemany(
                     """
                     INSERT INTO bars (instrument_id, timeframe, bar_time,
                         open, high, low, close, volume, source, adj_factor)
-                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-                    ON CONFLICT (instrument_id, timeframe, bar_time) DO NOTHING
+                    SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10
+                    WHERE NOT EXISTS (
+                        SELECT 1 FROM bars b
+                        WHERE b.instrument_id = $1 AND b.timeframe = $2
+                          AND b.bar_time >= date_trunc('day', $3::timestamptz)
+                          AND b.bar_time <  date_trunc('day', $3::timestamptz) + INTERVAL '1 day'
+                    )
                     """,
                     bars,
                 )

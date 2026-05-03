@@ -16,8 +16,7 @@ Usage:
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timezone
-from typing import Optional
+from datetime import datetime
 
 from core.models import Bar, Timeframe
 from db.connection import db
@@ -42,7 +41,7 @@ class DataNormalizer:
         timeframe: Timeframe,
         start: datetime,
         end: datetime,
-        limit: Optional[int] = None,
+        limit: int | None = None,
     ) -> list[Bar]:
         """
         Fetch normalized, adjusted bars for a ticker and timeframe.
@@ -127,28 +126,67 @@ class DataNormalizer:
         """
         Store bars to database with deduplication.
 
-        If a bar already exists for the same instrument/timeframe/time,
-        it is updated only if the new source has higher priority.
+        For daily bars (1d), dedup is at *date* granularity — different sources
+        emit different intra-day timestamps for the same session (yfinance: 00:00
+        UTC, alpaca: 04:00 UTC), so a literal bar_time conflict misses them.
+        First-writer-wins per (instrument_id, timeframe, date).
         """
         if not bars:
             return 0
 
         stored = 0
         for bar in bars:
-            # Upsert with source priority
-            result = await db.execute(
-                """
-                INSERT INTO bars (
-                    instrument_id, timeframe, bar_time,
-                    open, high, low, close, volume, vwap,
-                    adj_factor, source
-                ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
-                ON CONFLICT DO NOTHING
-                """,
-                bar.instrument_id, bar.timeframe.value, bar.bar_time,
-                bar.open, bar.high, bar.low, bar.close, bar.volume,
-                bar.vwap, bar.adj_factor, bar.source,
-            )
+            if bar.timeframe.value == "1d":
+                # Date-level dedup for daily bars
+                await db.execute(
+                    """
+                    INSERT INTO bars (
+                        instrument_id, timeframe, bar_time,
+                        open, high, low, close, volume, vwap,
+                        adj_factor, source
+                    )
+                    SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11
+                    WHERE NOT EXISTS (
+                        SELECT 1 FROM bars b
+                        WHERE b.instrument_id = $1 AND b.timeframe = $2
+                          AND b.bar_time >= date_trunc('day', $3::timestamptz)
+                          AND b.bar_time <  date_trunc('day', $3::timestamptz) + INTERVAL '1 day'
+                    )
+                    """,
+                    bar.instrument_id,
+                    bar.timeframe.value,
+                    bar.bar_time,
+                    bar.open,
+                    bar.high,
+                    bar.low,
+                    bar.close,
+                    bar.volume,
+                    bar.vwap,
+                    bar.adj_factor,
+                    bar.source,
+                )
+            else:
+                await db.execute(
+                    """
+                    INSERT INTO bars (
+                        instrument_id, timeframe, bar_time,
+                        open, high, low, close, volume, vwap,
+                        adj_factor, source
+                    ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+                    ON CONFLICT DO NOTHING
+                    """,
+                    bar.instrument_id,
+                    bar.timeframe.value,
+                    bar.bar_time,
+                    bar.open,
+                    bar.high,
+                    bar.low,
+                    bar.close,
+                    bar.volume,
+                    bar.vwap,
+                    bar.adj_factor,
+                    bar.source,
+                )
             stored += 1
 
         return stored
