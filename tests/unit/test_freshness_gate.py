@@ -1535,3 +1535,102 @@ def test_bypass_time_window_helper_boundary_at_60_minutes():
     assert _bypass_time_window_ok(60, datetime(2026, 4, 30, 14, 59, tzinfo=ET)) is True
     # max_minutes_before_close=0 disables the guard entirely.
     assert _bypass_time_window_ok(0, datetime(2026, 4, 30, 15, 30, tzinfo=ET)) is True
+
+
+# ---------------------------------------------------------------------------
+# chg-2026-05-01 regression tests
+# After SPY 724C #58 -$2,366 trade, two tightenings were applied:
+#   Fix B: first_bar_exception_break_distance_min  0.005 → 0.007
+#   Fix A: first_bar_put_strong_break path now also requires intraday_chg <= 0
+# ---------------------------------------------------------------------------
+
+
+def test_call_first_bar_exception_blocks_marginal_break_below_0_7pct():
+    """
+    Regression for Fix B: a CALL fresh-breakout entry with break_distance ~0.6%
+    must be blocked under the new 0.7% threshold even when volume is otherwise
+    exceptional. This is the exact pattern of SPY 724C 2026-05-01 (-$2,366):
+    break_distance=0.63%, volume_ratio=17.4x — the trade passed under the old
+    0.5% threshold and lost.
+    """
+    bars = _flat_bars(60, close=100.0)  # prior_high20 = 101.0, avg_vol_20 = 1.0M
+    # close=101.61 → break_distance = (101.61 - 101) / 101 = 0.604% (between old 0.5% and new 0.7%)
+    bars[-1] = _make_bar(101.61, high=101.7)
+    passed, reason, meta = _passes_freshness_gate(
+        "ROKU",
+        OptionType.CALL,
+        bars,
+        _snap(last=101.7, volume=4_000_000),  # vol_ratio=4.0 (>3.0 min)
+    )
+    assert not passed, f"Expected blocked under new 0.7% threshold; got: {reason}"
+    assert "first-bar block" in reason
+    assert meta["bars_since_event"] == 0
+    assert meta["first_bar_exception_used"] is False
+    # Sanity: confirm break is in the targeted band (0.5%–0.7%)
+    assert 0.005 < meta["live_break_distance_pct"] < 0.007
+
+
+def test_call_first_bar_exception_passes_when_break_above_0_7pct():
+    """
+    Positive control for Fix B: a CALL with break ≥ 0.7% AND exceptional volume
+    must still pass the classic first_bar_exception path. Ensures the new
+    threshold is a tightening, not an outright kill of the lane.
+    """
+    bars = _flat_bars(60, close=100.0)
+    # close=101.81 → break_distance = (101.81 - 101) / 101 = 0.802% (above new 0.7% threshold)
+    bars[-1] = _make_bar(101.81, high=102.0)
+    passed, reason, meta = _passes_freshness_gate(
+        "ROKU",
+        OptionType.CALL,
+        bars,
+        _snap(last=101.85, volume=4_000_000),
+    )
+    assert passed, f"0.8% break with 4x vol should still pass; got: {reason}"
+    assert meta["first_bar_exception_used"] is True
+
+
+def test_put_first_bar_strong_break_blocked_when_intraday_positive():
+    """
+    Regression for Fix A: a PUT first_bar_exception that would have passed via
+    the 'strong break' shortcut (break ≥ 1.5%) must now ALSO require
+    intraday_chg ≤ 0. Pattern of all 5 historical PUT first_bar_exception
+    losses (NKTR -$3,360, MXL -$880, CRM x2, IGV) — every one had positive
+    intraday_chg between +0.02% and +0.24% (below the existing +0.5% PUT
+    blocker on line 4026, so they slipped through).
+    """
+    bars = _flat_bars(60, close=100.0)  # prior_low20 = 99.0
+    # close=97.4 → break_distance = (99 - 97.4) / 99 = 1.616% (≥ 1.5% strong-break threshold)
+    bars[-1] = _make_bar(97.4, low=97.0)
+    # snap.last=97.65 → intraday_chg = (97.65 - 97.4)/97.4 = +0.257%
+    # Positive but < 0.5% so the existing line 4026 PUT-blocker does NOT fire
+    passed, reason, meta = _passes_freshness_gate(
+        "ROKU",
+        OptionType.PUT,
+        bars,
+        _snap(last=97.65, volume=2_000_000),  # vol_ratio=2.0 (>1.5 min)
+    )
+    assert not passed, f"Strong-break PUT with positive intraday must be blocked; got: {reason}"
+    # Pre-fix this would have passed via has_strong_break=True; post-fix the
+    # confirmation path fails and the gate emits the same first_bar reason
+    # template as other first_bar_exception rejects.
+    assert "first_bar_breakdown_lacks_confirmation" in reason or "first-bar block" in reason
+    assert meta["first_bar_exception_used"] is False
+
+
+def test_put_first_bar_strong_break_passes_when_intraday_negative():
+    """
+    Positive control for Fix A: same strong-break setup but intraday_chg slightly
+    negative — must still pass via the strong-break shortcut. Confirms the fix
+    is a narrow tightening, not a kill of the strong-break lane.
+    """
+    bars = _flat_bars(60, close=100.0)
+    bars[-1] = _make_bar(97.4, low=97.0)
+    # snap.last=97.25 → intraday_chg = (97.25 - 97.4)/97.4 = -0.154% (slightly down)
+    passed, reason, meta = _passes_freshness_gate(
+        "ROKU",
+        OptionType.PUT,
+        bars,
+        _snap(last=97.25, volume=2_000_000),
+    )
+    assert passed, f"Strong-break PUT with negative intraday must still pass; got: {reason}"
+    assert meta["first_bar_exception_used"] is True

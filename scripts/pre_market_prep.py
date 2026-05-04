@@ -50,7 +50,7 @@ from features.technical import compute_technical_features
 from monitoring.telegram_text import sanitize_telegram_text
 from scripts.uw_next_session_prep import generate_uw_next_session_prep
 from services.unusual_whales_client import unusual_whales
-from strategy.macro_filter import macro_filter
+from strategy.macro_filter import _FOMC_DATES, macro_filter
 from strategy.minervini_filter import check_stage2, check_stage4
 
 logger = logging.getLogger(__name__)
@@ -59,6 +59,8 @@ ET = ZoneInfo("US/Eastern")
 PROJECT_ROOT = Path(__file__).parent.parent
 _READINESS_MAX_BAR_AGE_DAYS = 10
 _CBOE_VIX_HISTORY_URL = "https://cdn.cboe.com/api/global/us_indices/daily_prices/VIX_History.csv"
+_INDEX_MACRO_TICKERS = frozenset({"SPY", "QQQ", "IWM"})
+_NEAR_FOMC_CAUTION_DAYS = 2
 
 # ── Ticker → company name fragments for headline relevance filtering ──────────
 # Polygon's news API sometimes returns tangentially-related articles that are
@@ -534,6 +536,18 @@ async def _phase_macro_context() -> dict:
     today = market_clock.today_et()
 
     fomc_today = macro_filter._is_fomc_day(today)
+    future_fomc_dates = sorted(d for d in _FOMC_DATES if d >= today)
+    next_fomc_date = future_fomc_dates[0] if future_fomc_dates else None
+    fomc_days_until = (next_fomc_date - today).days if next_fomc_date is not None else None
+    event_risk: list[str] = []
+    if fomc_days_until is not None and 0 <= fomc_days_until <= _NEAR_FOMC_CAUTION_DAYS:
+        if fomc_days_until == 0:
+            event_risk.append(f"FOMC statement today ({next_fomc_date.isoformat()})")
+        else:
+            event_risk.append(
+                f"FOMC statement in {fomc_days_until} calendar day(s) "
+                f"({next_fomc_date.isoformat()})"
+            )
     early_close = market_clock.is_early_close(today)
 
     vix_path = PROJECT_ROOT / "data" / "vix_history.csv"
@@ -602,6 +616,9 @@ async def _phase_macro_context() -> dict:
 
     return {
         "fomc_today": fomc_today,
+        "fomc_next_date": next_fomc_date.isoformat() if next_fomc_date else "",
+        "fomc_days_until": fomc_days_until,
+        "event_risk": event_risk,
         "early_close": early_close,
         "vix": vix,
         "vix_stale": vix_stale,
@@ -1194,6 +1211,7 @@ def _summarize_news_signal(news: list[dict[str, object]]) -> dict[str, object]:
     weighted_sum = 0.0
     total_weight = 0.0
     highlights: list[str] = []
+    headline_tickers: set[str] = set()
     for item in news:
         headline = str(item.get("top_headline") or "").strip()
         sentiment = float(item.get("sentiment", 0.0) or 0.0)
@@ -1203,6 +1221,7 @@ def _summarize_news_signal(news: list[dict[str, object]]) -> dict[str, object]:
         if ticker in {"SPY", "QQQ", "IWM"}:
             weight *= 2.0
         if headline:
+            headline_tickers.add(ticker)
             weighted_sum += sentiment * weight
             total_weight += weight
             if len(highlights) < 2:
@@ -1213,6 +1232,12 @@ def _summarize_news_signal(news: list[dict[str, object]]) -> dict[str, object]:
 
     avg_sentiment = weighted_sum / total_weight
     score = max(min(avg_sentiment * 2.5, 1.5), -1.5)
+    has_index_news = bool(headline_tickers & _INDEX_MACRO_TICKERS)
+    if headline_tickers and not has_index_news:
+        if len(headline_tickers) <= 2:
+            score = max(min(score, 0.75), -0.75)
+        elif len(headline_tickers) <= 4:
+            score = max(min(score, 1.1), -1.1)
     direction = _direction_from_score(score)
     if direction == "bullish":
         summary = f"news tone supportive ({avg_sentiment:+.2f})"
@@ -1222,6 +1247,8 @@ def _summarize_news_signal(news: list[dict[str, object]]) -> dict[str, object]:
         summary = f"news tone mixed ({avg_sentiment:+.2f})"
     if highlights:
         summary += f" | {'; '.join(highlights)}"
+    if headline_tickers and not has_index_news and len(headline_tickers) <= 2:
+        summary += " | narrow single-name news"
 
     return {
         "direction": direction,
@@ -1303,6 +1330,11 @@ def _build_stale_data_report(briefing: dict[str, object]) -> dict[str, object]:
     macro = briefing.get("macro", {})
     if isinstance(macro, dict) and macro.get("vix_stale"):
         items.append("VIX CSV stale")
+    if isinstance(macro, dict):
+        for item in macro.get("event_risk", []):
+            message = str(item).strip()
+            if message:
+                items.append(f"macro event risk: {message}")
 
     macro_signal = briefing.get("macro_signal", {})
     if isinstance(macro_signal, dict) and macro_signal.get("source") == "none":
@@ -2230,6 +2262,9 @@ async def format_briefing(briefing: dict) -> str:
         events.append("EARLY CLOSE")
     if events:
         lines.append(f"  Events: {', '.join(events)}")
+    for event in m.get("event_risk", []):
+        if event:
+            lines.append(f"  Caution: {event}")
     lines.append("")
 
     # ── Market Outlook ──

@@ -919,7 +919,175 @@ The strategy is not complete if you only understand the entry logic.
 
 ---
 
-## Part B: Index Reaction Strategy
+---
+
+## Part B: Stock Mode (`trade_mode = stocks`)
+
+Stock mode uses the same pipeline skeleton but strips out everything that is options-specific. The result is a shorter, simpler decision chain.
+
+### What stock mode is
+
+Stock mode buys or sells shares (not options contracts). The thesis comes from Minervini structure only. There is no freshness gate, no flow bypass, no IV check, no premium cap. If a stock passes structure, signal quality, AI, macro, and portfolio risk, the bot buys shares.
+
+The stock path is not currently the active trading mode. `trade_mode = options` is the live default. This section exists to document what the stock path actually does so the behavior is auditable.
+
+---
+
+### Stock Gate 1: Candidate Discovery
+
+Same as options Gate 1.
+
+- scanner + DB watchlist → merged list
+
+**Key difference**: symbol hygiene filtering (the options-specific screen) is **skipped** in stock mode. The list is not filtered for option-chain quality.
+
+---
+
+### Stock Gate 2: Historical Context
+
+Same as options Gate 2.
+
+- load bars
+- classify ready / warming / unavailable
+- need ≥252 bars to run Minervini
+
+---
+
+### Stock Gate 3: Thesis Creation — Minervini Only
+
+This is the biggest structural difference from options mode.
+
+In stock mode, the **only** thesis source is Minervini. There is no UW flow bypass, no dealer tape bypass, no macro momentum bypass.
+
+**Stage 2 (bullish / LONG):**
+
+- price above SMA-50, SMA-150, SMA-200
+- MA stack: 50 > 150 > 200
+- SMA-200 trending up (≥0.5%/month)
+- price ≥30% above 52-week low
+- price within 25% of 52-week high
+- → direction: LONG, option_type: CALL
+
+**Stage 4 (bearish / SHORT):**
+
+- mirror of Stage 2 in reverse
+- → direction: SHORT, option_type: PUT
+
+**Both stages fail → skip this ticker.**
+
+No reversals. No flow-thesis bypass paths. Simpler and stricter than options.
+
+---
+
+### Stock Gate 4: Feature Computation
+
+Same as options Gate 4.
+
+- RSI, MACD, ADX, volume surge computed for confirming indicators
+- Not a block — feeds Gate 5
+
+---
+
+### Stock Gate 5: Signal Gate
+
+Same 10 checks, different asset class routing.
+
+1. Minervini re-check (Stage 2 or Stage 4)
+2. ML/AI confidence ≥ threshold
+3. ≥2 confirming indicators (RSI, MACD, ADX, volume surge)
+4. R/R ratio ≥ 3:1
+5. Edge threshold (expected return ≥ 2× execution cost)
+6. Portfolio risk — sector, correlation, beta (no Greek checks for stocks)
+7. Kill switch not triggered
+8. Drawdown not exceeded
+9. PDT not exceeded
+10. Reversal constraints — always skipped (no reversals in stock mode)
+
+Asset class is passed as `"stock"`, so the gate skips all option-specific Greek concentration checks.
+
+---
+
+### Stock Gate 6: AI Verdict
+
+Same as options Gate 10 (AI approval path).
+
+- candidate enrichment
+- AI evaluation using technicals, news, earnings context, setup type
+- must pass conviction threshold
+
+---
+
+### Stock Gate 7: Macro Filter
+
+Same as options Gate 11.
+
+- crisis regime → full block
+- FOMC day → full block
+- earnings blackout → full block
+- high-vol regime → size reduction
+
+---
+
+### Stock Gate 8: Portfolio Construction
+
+Same as options Gate 13.
+
+- ranks approved signals
+- allocates dollar risk budget
+- applies: max positions, sector cap, beta cap, account headroom
+
+---
+
+### Stock Gate 9: Execution
+
+This is where stocks diverge most from options execution.
+
+**Spread check:** bid-ask spread must be ≤ `max_stock_entry_spread_pct` (default 0.5%). If wider, the trade is skipped.
+
+**Sizing:**
+```
+stop_distance = current_price × 5%
+shares = risk_budget / stop_distance
+capped at: account_value × 10% / current_price
+```
+
+For example: $1,000 risk budget, $100 stock → stop = $5 → 200 shares. Then capped at 10% of account.
+
+**Leg parameter:** `"stock_entry"` → full 1.0 budget multiplier. No pyramid fractions.
+
+**Order:** `ExecutionIntent(asset_class="stock", quantity=shares, leg="stock_entry")` → broker market/limit order.
+
+**What does NOT happen in stock execution:**
+- No option chain fetch
+- No IV/HV check
+- No contract OI or volume check
+- No DTE check
+- No premium cap
+- No EV veto
+- No exact-size Greek risk check
+- No same-cycle premium headroom check
+
+---
+
+### Stock mode summary
+
+```
+Candidate pool
+    └── Minervini S2/S4 (only thesis source)
+        └── Signal gate (structure, confidence, R/R, portfolio risk)
+            └── AI verdict
+                └── Macro filter (VIX, FOMC, earnings)
+                    └── Portfolio construction (ranking + risk budget)
+                        └── Execution (spread check → share sizing → order)
+```
+
+The whole chain has 9 decision points. Options has 21.
+
+The simplicity comes at a cost: there is no freshness gate forcing a recent price event, and there is no flow signal to strengthen the thesis. A stock can pass Stage 2 on a multi-week-old breakout and still enter. Whether that matters depends on the hold period — with a 20-day `max_hold_days_stocks` the time horizon is longer than 0-DTE options, so stale entries are less punishing than they would be on an option.
+
+---
+
+## Part C: Index Reaction Strategy
 
 The index engine is a different system with a different idea:
 
