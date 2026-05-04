@@ -1690,10 +1690,25 @@ async def _load_bars_for_ticker(ticker: str) -> list[Bar]:
 
 
 async def _cache_bars_to_db(instrument_id: int, bars: list[Bar]) -> None:
-    """Write-through cache: persist Alpaca bars to DB so readiness checks pass."""
+    """Write-through cache: persist Alpaca bars to DB so readiness checks pass.
+
+    Alpaca is canonical for daily bars — its prices match the live broker feed
+    and option strikes. Delete any pre-existing same-date bar from another
+    source (e.g. a stale yfinance backfill that wrote 00:00 UTC vs Alpaca's
+    04:00 UTC) before inserting, otherwise the unique constraint on bar_time
+    misses the dup and HV calculations break.
+    """
     try:
         await db.executemany(
             """
+            WITH purge AS (
+                DELETE FROM bars
+                WHERE instrument_id = $1 AND timeframe = '1d'
+                  AND source <> 'alpaca'
+                  AND bar_time >= date_trunc('day', $2::timestamptz)
+                  AND bar_time <  date_trunc('day', $2::timestamptz) + INTERVAL '1 day'
+                RETURNING 1
+            )
             INSERT INTO bars (instrument_id, timeframe, bar_time,
                 open, high, low, close, volume, source, adj_factor)
             VALUES ($1, '1d', $2, $3, $4, $5, $6, $7, 'alpaca', 1.0)

@@ -387,6 +387,24 @@ on expensive underlyings (confirmed: killed META PUT on 2026-03-26 with $92k acc
    In aggressive mode, delta range shifts to 0.35–0.55 (vs 0.30–0.50 default).
    This is set in YAML, not code.
 
+9. **Daily bars dedup at *date* granularity, not `bar_time`**
+   yfinance backfill writes daily bars at 00:00 UTC; Alpaca live cache writes at
+   04:00 UTC for the same trading session. The unique constraint
+   `uq_bars_instrument_timeframe_bar_time` keys on raw `bar_time`, so different
+   sources for the same date silently both pass. Symptom: `compute_hv()` produces
+   ~200% HV20 because the 20-bar window mixes adjusted vs unadjusted prices.
+   Alpaca is canonical (matches the live broker feed and option strikes).
+   Ingestion paths must dedupe by `bar_time::date`:
+   - **yfinance** (`scripts/full_backfill.py`, `data/normalizer.store_bars` for `1d`)
+     uses `INSERT ... SELECT ... WHERE NOT EXISTS` keyed on the date — first writer
+     wins, so yfinance defers to any pre-existing bar (typically Alpaca).
+   - **Alpaca cache** (`scripts/pre_market_prep._cache_bars_to_db`) purges any
+     non-alpaca same-date bar in a CTE before inserting, so Alpaca always wins.
+   If you add a new bar source, replicate this date-level dedup. A single shared
+   unique index keyed on `(instrument_id, timeframe, bar_time::date)` is not
+   directly supportable on the partitioned table — PG requires the partition
+   key column itself in any unique index, not an expression on it.
+
 ---
 
 ## Module Status
