@@ -69,7 +69,7 @@ jobs:
             Be concrete: cite file:line for every finding. If you have no
             findings, say so plainly — do not invent issues.
           claude_args: |
-            --model claude-opus-4-7
+            --model claude-sonnet-4-6
 
   on-mention:
     name: Claude on-demand (@claude mention)
@@ -88,4 +88,4 @@ jobs:
         with:
           anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
           claude_args: |
-            --model claude-opus-4-7
+            --model claude-sonnet-4-6
