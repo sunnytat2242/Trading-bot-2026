@@ -22,6 +22,7 @@ from engines.index_reaction.gamma_regime import (
 )
 from engines.index_reaction.runtime import IndexReactionRuntime
 from monitoring.service_health import MonitoringStateService
+from monitoring.telegram_alerts import telegram_alerter
 from services.uw_alert_artifact import index_flow_artifact_symbols, summarize_index_flow_artifact
 
 logger = logging.getLogger(__name__)
@@ -267,7 +268,20 @@ async def _run(args: argparse.Namespace) -> int:
     heartbeat_task: asyncio.Task | None = None
     heartbeat_stop = asyncio.Event()
     clear_state_on_exit = False
+    telegram_started = False
     try:
+        # Wire telegram alerts before runtime spins up. Without this the
+        # _tg() helper in engines/index_reaction/runtime.py silently no-ops
+        # because telegram_alerter._enabled stays False until start() runs.
+        # Affects: corridor open/close alerts and strike-proximity warnings.
+        telegram_started = await telegram_alerter.start()
+        if telegram_started:
+            logger.info("[index_reaction] Telegram alerter started")
+        else:
+            logger.warning(
+                "[index_reaction] Telegram alerter did not start; corridor alerts will be suppressed"
+            )
+
         runtime = IndexReactionRuntime(broker=index_broker)
         append_bootstrap_log("startup: runtime initialized", service_name=SERVICE_NAME)
         await _write_service_status("ready", dry_run=dry_run, extra=static_details)
@@ -353,6 +367,11 @@ async def _run(args: argparse.Namespace) -> int:
                 pass
         if runtime is not None:
             await runtime.close()
+        if telegram_started:
+            try:
+                await telegram_alerter.stop()
+            except Exception as exc:
+                logger.debug("[index_reaction] Telegram alerter stop failed: %s", exc)
         await index_broker.disconnect()
         if db.is_initialized:
             if clear_state_on_exit:
