@@ -3,6 +3,17 @@ name: Claude PR Review
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
+    # Skip auto-review on PRs that touch ONLY docs/tests/config-yaml-comments —
+    # the prompt is ~14KB on its own and each run costs $0.05–$0.10. If a PR
+    # mixes any functional code with docs/tests, it still triggers (paths-ignore
+    # only suppresses when *every* changed file matches an ignore pattern).
+    # @claude mentions are unaffected — those use the issue_comment event below.
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'tests/**'
+      - '.gitignore'
+      - 'LICENSE'
   issue_comment:
     types: [created]
   pull_request_review_comment:
