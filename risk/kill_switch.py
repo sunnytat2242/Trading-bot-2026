@@ -62,34 +62,24 @@ class KillSwitch:
     # Event handlers
     # ================================================================
 
-    async def on_fill(self, fill_data: dict) -> None:
+    async def on_fill(self, fill_data: dict) -> None:  # noqa: ARG002 — fill_data unused; kept for event-bus signature compat
         """
-        Update realized P&L from fill data, then check kill switch.
+        Refresh P&L from the active broker, then check kill switch.
 
-        Extracts P&L from IBKR fill/trade objects when available,
-        otherwise falls back to account-level P&L query.
+        Single source of truth: ``_refresh_pnl_from_account`` reads the
+        broker's authoritative day P&L (which already reflects the just-booked
+        fill). The previous implementation mixed an event-driven INCREMENT
+        path with the broker REFRESH path, and on Alpaca that caused the
+        realized loss of a closing fill to be counted twice (once via
+        ``portfolio_history.profit_loss[-1]`` which already books fills,
+        once via ``execution.realizedPNL +=``). The result was a kill-switch
+        trigger at roughly 2× the real loss — see 2026-05-01 SPY 724C
+        incident, ticket-style note in commit history.
         """
         try:
-            fill = fill_data.get("fill")
-            trade = fill_data.get("trade")
-
-            if fill and trade:
-                execution = fill.execution
-                # commissionReport has realizedPNL after a closing fill
-                if hasattr(execution, "realizedPNL") and execution.realizedPNL:
-                    self.daily_realized_pnl += execution.realizedPNL
-                    logger.debug(
-                        f"Kill switch: fill P&L += {execution.realizedPNL:.2f}, "
-                        f"daily total = {self.daily_realized_pnl:.2f}"
-                    )
-            else:
-                # Fallback: query IBKR for account-level daily P&L
-                await self._refresh_pnl_from_account()
-
+            await self._refresh_pnl_from_account()
         except Exception as e:
             logger.error(f"Kill switch on_fill error: {e}", exc_info=True)
-            # Still check even if P&L extraction failed
-            await self._refresh_pnl_from_account()
 
         await self._check_and_fire()
 

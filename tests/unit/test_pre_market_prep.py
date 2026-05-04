@@ -14,6 +14,11 @@ async def test_phase_macro_context_prefers_uw_for_etf_premarket_prices(monkeypat
     monkeypatch.setattr(pmp.settings.unusual_whales, "enabled", True)
     monkeypatch.setattr(pmp.settings.unusual_whales, "api_key", "test-key")
     monkeypatch.setattr(
+        pmp,
+        "_load_or_refresh_vix_value",
+        AsyncMock(return_value=(17.5, False)),
+    )
+    monkeypatch.setattr(
         pmp.alpaca,
         "get_snapshots",
         AsyncMock(
@@ -425,6 +430,49 @@ def test_build_market_outlook_prefers_macro_news_and_uw_bias():
     assert "UW context" in " | ".join(outlook["drivers"])
 
 
+def test_build_market_outlook_dampens_narrow_single_name_news():
+    import scripts.pre_market_prep as pmp
+
+    briefing = {
+        "macro": {
+            "premarket_etf": {
+                "SPY": {"price": 714.28, "prev_close": 713.94, "change_pct": 0.05},
+                "QQQ": {"price": 665.44, "prev_close": 664.1, "change_pct": 0.20},
+                "IWM": {"price": 277.10, "prev_close": 276.55, "change_pct": 0.20},
+            },
+            "vix_stale": False,
+        },
+        "news": [
+            {
+                "ticker": "AMZN",
+                "headline_count": 1,
+                "sentiment": 0.7,
+                "top_headline": "Bullish Amazon opinion piece",
+            },
+            {
+                "ticker": "AVGO",
+                "headline_count": 1,
+                "sentiment": 1.0,
+                "top_headline": "Bullish Broadcom opinion piece",
+            },
+        ],
+        "uw_next_session_prep": {
+            "enabled": True,
+            "message": "No actionable UW context",
+            "board": [],
+        },
+        "stale_data": {"items": []},
+    }
+
+    outlook = pmp._build_market_outlook(briefing)
+
+    assert outlook["direction"] == "bullish"
+    assert outlook["confidence"] == "low"
+    assert outlook["component_scores"]["news"] == 0.75
+    assert outlook["component_scores"]["total"] < 1.25
+    assert any("narrow single-name news" in driver for driver in outlook["drivers"])
+
+
 def test_build_stale_data_report_flags_alpaca_iex_only_macro_source():
     import scripts.pre_market_prep as pmp
 
@@ -439,6 +487,27 @@ def test_build_stale_data_report_flags_alpaca_iex_only_macro_source():
 
     assert stale["has_stale"] is True
     assert any("IEX fallback" in item for item in stale["items"])
+
+
+def test_build_stale_data_report_flags_macro_event_risk():
+    import scripts.pre_market_prep as pmp
+
+    briefing = {
+        "macro": {
+            "vix_stale": False,
+            "event_risk": ["FOMC statement in 2 calendar day(s) (2026-04-29)"],
+        },
+        "macro_signal": {"source": "uw_premarket"},
+        "readiness": {"stale": []},
+        "uw_next_session_prep": {"enabled": False, "board": []},
+    }
+
+    stale = pmp._build_stale_data_report(briefing)
+
+    assert stale["has_stale"] is True
+    assert any(
+        "macro event risk: FOMC statement in 2 calendar day" in item for item in stale["items"]
+    )
 
 
 def test_build_stale_data_report_flags_suppressed_gap_candidates():

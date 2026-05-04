@@ -15,7 +15,7 @@ from core.models import (
     Signal,
     Timeframe,
 )
-from risk.portfolio_risk import OpenPosition
+from risk.portfolio_risk import OpenPosition, build_option_exposure
 from strategy.options_policy import resolve_options_policy
 from strategy.signal_gate import SignalGate
 
@@ -277,6 +277,100 @@ class TestOptionDeferredEconomics:
         assert result.passed, f"Expected option gate pass but got: {result.checks_failed}"
         assert "rr_ratio (deferred until live contract economics)" in result.checks_passed
         assert "edge_threshold (deferred until live contract economics)" in result.checks_passed
+
+
+class TestOptionContractQuality:
+    @pytest.mark.asyncio
+    async def test_option_gate_blocks_gap_extension_wide_spread_negative_ev(self, gate, bars):
+        signal = _make_signal(
+            ticker="QUIK",
+            fingerprint={
+                "gics_sector": "Technology",
+                "beta": 1.0,
+                "entry_lane": "gap_extension",
+                "bars_since_event": 0,
+                "gate_quote_spread_pct": 0.82,
+                "gate_ev_proxy": -116.0,
+                "gate_ev_proxy_ratio": -0.50,
+            },
+        )
+        candidate_exposure = build_option_exposure(
+            ticker="QUIK",
+            expiry=date(2026, 5, 15),
+            contracts=1,
+            entry_price=2.32,
+            underlying_price=15.84,
+            delta=0.55,
+            gamma=0.02,
+            theta=-0.05,
+            vega=0.04,
+        )
+
+        result = await gate.evaluate(
+            signal,
+            bars,
+            _make_risk_state(),
+            [],
+            options_policy=resolve_options_policy("aggressive"),
+            asset_class="option",
+            candidate_option_exposure=candidate_exposure,
+            account_value=100_000.0,
+            fail_closed_on_missing_option_greeks=True,
+            mechanical_approval_mode=True,
+        )
+
+        assert not result.passed
+        assert any(
+            "option_contract_quality: spread 82.0% > 10.0%" in f for f in result.checks_failed
+        )
+        assert any(
+            "option_contract_quality: EV proxy $-116/contract < $5" in f
+            for f in result.checks_failed
+        )
+        assert any(
+            "option_contract_quality: EV proxy ratio -0.50 < 0.02" in f
+            for f in result.checks_failed
+        )
+
+    @pytest.mark.asyncio
+    async def test_option_gate_allows_clean_preflight_quote(self, gate, bars):
+        signal = _make_signal(
+            ticker="SMH",
+            fingerprint={
+                "gics_sector": "ETF",
+                "beta": 1.0,
+                "gate_quote_spread_pct": 0.04,
+                "gate_ev_proxy": 45.0,
+                "gate_ev_proxy_ratio": 0.12,
+            },
+        )
+        candidate_exposure = build_option_exposure(
+            ticker="SMH",
+            expiry=date(2026, 5, 15),
+            contracts=1,
+            entry_price=4.00,
+            underlying_price=510.0,
+            delta=0.45,
+            gamma=0.01,
+            theta=-0.05,
+            vega=0.10,
+        )
+
+        result = await gate.evaluate(
+            signal,
+            bars,
+            _make_risk_state(),
+            [],
+            options_policy=resolve_options_policy("aggressive"),
+            asset_class="option",
+            candidate_option_exposure=candidate_exposure,
+            account_value=100_000.0,
+            fail_closed_on_missing_option_greeks=True,
+            mechanical_approval_mode=True,
+        )
+
+        assert result.passed, f"Expected clean option preflight to pass: {result.checks_failed}"
+        assert "option_contract_quality" in result.checks_passed
 
 
 class TestConfirmingIndicators:

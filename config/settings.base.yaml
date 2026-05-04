@@ -102,6 +102,7 @@ options:
   premium_check_interval_min: 30
   delta_min: 0.30
   delta_max: 0.50
+  exclude_index_etfs: true   # SPY/QQQ/IWM/DIA/VTI/VOO owned by run_index_reaction — skip in main scanner
 
 trade_expression:
   enabled: true
@@ -496,7 +497,12 @@ freshness_gate:
   high_vol_chop_extra_bars_index_etf: 1     # in HIGH_VOL + chop, let index ETFs use 3 bars instead of 2
   live_volume_source: "alpaca"             # use Alpaca by default; override when a broader live volume source is desired
   first_bar_exception_volume_ratio_min: 3.0 # allow same-bar entry only with >3x avg volume
-  first_bar_exception_break_distance_min: 0.005 # and >0.5% break beyond the 20-day level
+  # chg-2026-05-01: raised 0.005 → 0.007 after SPY 724C (#58) -$2,366 + 3 prior
+  # similar marginal-break losers. The <0.7% bucket was net -$3,653 historically.
+  first_bar_exception_break_distance_min: 0.007 # require >=0.7% break beyond the 20-day level
+  # chg-2026-05-01: PUT strong-break bypass now requires intraday flat-or-down.
+  # 5/5 historical PUT first_bar trades had positive intraday_chg and all lost.
+  first_bar_put_strong_break_intraday_max: 0.0  # 0.0 = strong-break PUT path requires intraday_chg <= 0
   # chg-006 (2026-04-20): lowered from 1.5 → 1.2 to match put_continuation_volume_ratio_min already in config
   first_bar_put_relative_volume_ratio_min: 1.2 # time-adjusted RV needed for bearish first-bar setups
   # chg-006 (2026-04-20): lowered from 0.0075 → 0.005 to match put_continuation_intraday_follow_through_min already in config
