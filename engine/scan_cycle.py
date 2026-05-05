@@ -2556,6 +2556,7 @@ def _evaluate_late_call_high_rv_chop_override(
     volume_ratio: float,
     intraday_chg: float,
     live_break_distance: float,
+    bars_since_event: int,
     call_rv_bypass_block_reason: str | None,
     flow_qualified: bool,
     session_regime_label: str | None,
@@ -2583,6 +2584,17 @@ def _evaluate_late_call_high_rv_chop_override(
     after those paths). Index ETFs are excluded because the counter-factual
     bucket for index ETFs at high RV is too small (n<5) to support the
     relaxation.
+
+    **Stale-event guard** (chg-2026-05-05, post-review): the override
+    explicitly enforces ``bars_since_event <= call_continuation_rv_bypass_max_bars_since_event``
+    so candidates that are stale relative to the underlying breakout cannot
+    be admitted via this lane. Without this guard the new lane would have
+    silently bypassed ``_has_stale_rv_bypass_continuation_risk`` in
+    [engine/trade_expression/selector.py](engine/trade_expression/selector.py),
+    which only inspects lanes whose ``entry_lane`` contains ``rv_bypass`` or
+    equals ``call_continuation`` — re-opening the exact stale-chop continuation
+    risk that check was created to close. The selector regex is also
+    extended to cover the override as defense-in-depth.
     """
 
     cfg = settings.freshness_gate
@@ -2616,6 +2628,21 @@ def _evaluate_late_call_high_rv_chop_override(
         fail_reason = (
             f"intraday_below_floor:{intraday_chg:.2%}<"
             f"{cfg.late_call_high_rv_chop_override_min_intraday:.2%}"
+        )
+    elif (
+        bars_since_event < 0
+        or bars_since_event > cfg.call_continuation_rv_bypass_max_bars_since_event
+    ):
+        # Stale-event guard. The downstream selector
+        # `_has_stale_rv_bypass_continuation_risk` would normally reject
+        # `chop_no_flow_below_trigger` candidates with `bars_since_event > 10`,
+        # but only inspects lanes whose `entry_lane` contains `rv_bypass`. The
+        # override uses a distinct lane name, so we enforce the same staleness
+        # cap here. Reuses `call_continuation_rv_bypass_max_bars_since_event`
+        # so a single setting drives both the existing bypass and this override.
+        fail_reason = (
+            f"stale_event:bars_since_event={bars_since_event}>"
+            f"{cfg.call_continuation_rv_bypass_max_bars_since_event}"
         )
     elif not _bypass_time_window_ok(
         cfg.late_call_high_rv_chop_override_max_minutes_before_close,
@@ -4398,6 +4425,7 @@ def _passes_freshness_gate(
                     volume_ratio=volume_ratio,
                     intraday_chg=intraday_chg,
                     live_break_distance=live_break_distance,
+                    bars_since_event=bse,
                     call_rv_bypass_block_reason=call_rv_bypass_block_reason,
                     flow_qualified=bool(near_miss_context.get("flow_qualified") or False),
                     session_regime_label=session_regime_label,

@@ -1650,12 +1650,25 @@ def test_put_first_bar_strong_break_passes_when_intraday_negative():
 
 
 def _late_chop_setup_bars() -> list[Bar]:
-    """Bars producing prior_high20 = 101.0, recent_closes all 100 (stale).
+    """Bars producing a recent (within rv_bypass_max_bars_since_event=10)
+    breakout AND a stale recent_closes window.
 
-    Use snap.last in [-3%, -1%) range to satisfy override break_distance
-    floor while failing the existing high-RV bypass min_break_distance (0%).
+    Layout:
+    * 60 flat bars at close=100 (default highs=101).
+    * bars[-7] crossed prior_high20 with close=102, high=102. Sets
+      prior_high20 = max(highs[-21:-1]) = 102 and bars_since_event = 6
+      (within the 10-bar rv_bypass cap).
+    * recent_closes = closes[-4:] = [100, 100, 100, 100] — none ≥ 102, so
+      the gate enters the stale `else:` branch where the override evaluates.
+
+    With snap.last in [100.0, 102.0) the candidate satisfies the override's
+    live_break_distance >= -3% / intraday_chg >= 0% envelope while still
+    being below the 0% floor of the existing high-RV bypass — the override
+    is the only lane that can admit this trade.
     """
-    return _flat_bars(60, close=100.0)
+    bars = _flat_bars(60, close=100.0)
+    bars[-7] = _make_bar(102.0, high=102.0)
+    return bars
 
 
 def test_late_high_rv_chop_override_default_off_no_admit(monkeypatch):
@@ -1797,6 +1810,44 @@ def test_late_high_rv_chop_override_rejected_when_intraday_negative(monkeypatch)
     )
     assert not passed, reason
     assert "late_after_breakout" in reason
+
+
+def test_late_high_rv_chop_override_rejected_when_event_is_stale(monkeypatch):
+    """bars_since_event > rv_bypass_max_bars_since_event (default 10) → reject.
+
+    Defense against the gap raised in Codex P1: without this cap, a stale
+    chop_no_flow_below_trigger candidate (bars_since_event > 10) could be
+    admitted via the new lane and bypass `_has_stale_rv_bypass_continuation_risk`
+    in trade_expression/selector.py, since that check only inspects lanes
+    whose entry_lane contains `rv_bypass`. Re-using the same staleness cap
+    keeps the lane bounded and lets a single setting drive both checks.
+    """
+    monkeypatch.setattr(settings.freshness_gate, "late_call_high_rv_chop_override_enabled", True)
+    monkeypatch.setattr(
+        settings.freshness_gate, "late_call_high_rv_chop_override_shadow_mode", False
+    )
+    # Custom bars: only a single breakout 15 bars back (bse=14, > 10 cap).
+    # snap.last=100 keeps live_break ≈ -1.96% (within override's -3% floor)
+    # and intraday=0% (passes the override's intraday floor) so the only
+    # failing criterion is the stale-event guard.
+    bars = _flat_bars(60, close=100.0)
+    bars[-15] = _make_bar(102.0, high=102.0)
+    passed, reason, meta = _passes_freshness_gate(
+        "AMD",
+        OptionType.CALL,
+        bars,
+        _snap(last=100.0, volume=25_000_000),
+        now_et=datetime(2026, 5, 5, 10, 30, tzinfo=ET),
+        session_regime_label="chop",
+        near_miss_context={"flow_primary_detected": False},
+    )
+    # Stale event must NOT admit via override even with all other criteria green.
+    assert not passed, reason
+    assert meta.get("late_high_rv_chop_override_used") is None
+    assert (
+        meta["bars_since_event"]
+        > settings.freshness_gate.call_continuation_rv_bypass_max_bars_since_event
+    )
 
 
 def test_late_high_rv_chop_override_excludes_index_etfs(monkeypatch):

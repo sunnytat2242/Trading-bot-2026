@@ -37,7 +37,17 @@ def _has_stale_rv_bypass_continuation_risk(signal: Signal, state: SetupState) ->
 
     fingerprint = signal.fingerprint or {}
     entry_lane = str(fingerprint.get("entry_lane") or "").strip().lower()
-    if "rv_bypass" not in entry_lane and entry_lane != "call_continuation":
+    # `late_high_rv_chop_override` (chg-2026-05-05) admits below-trigger
+    # chop_no_flow CALL candidates that the standard rv_bypass would reject.
+    # The lane name does not contain `rv_bypass` literally, so include it
+    # explicitly here as defense-in-depth — the override's own bars_since_event
+    # cap is the primary defense, but adding it to the regex preserves the
+    # stale-chop continuation safety net for any future drift.
+    if (
+        "rv_bypass" not in entry_lane
+        and entry_lane != "call_continuation"
+        and entry_lane != "late_high_rv_chop_override"
+    ):
         return False
 
     cfg = settings.freshness_gate
