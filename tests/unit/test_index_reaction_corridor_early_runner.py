@@ -29,18 +29,21 @@ from tests.unit.test_index_reaction_runtime import (
 
 
 def _build_runtime(tmp_path: Path, **cfg_overrides) -> IndexReactionRuntime:
+    defaults: dict = {
+        "corridor_profit_target_pct": 0.75,
+        "corridor_profit_runner_enabled": True,
+        "corridor_profit_runner_activation_pct": 0.50,
+        "corridor_profit_runner_trailing_floor_pct": 0.40,
+        "corridor_profit_runner_min_short_distance_pct": 0.0025,
+        "corridor_profit_runner_latest_hold_time": "14:15",
+    }
+    defaults.update(cfg_overrides)
     cfg = IndexReactionConfig(
         symbols=("SPY",),
         snapshot_directory=str(tmp_path),
         gamma_provider="none",
         intraday_snapshot_times=(),
-        corridor_profit_target_pct=0.75,
-        corridor_profit_runner_enabled=True,
-        corridor_profit_runner_activation_pct=0.50,
-        corridor_profit_runner_trailing_floor_pct=0.40,
-        corridor_profit_runner_min_short_distance_pct=0.0025,
-        corridor_profit_runner_latest_hold_time="14:15",
-        **cfg_overrides,
+        **defaults,
     )
     return IndexReactionRuntime(
         config=cfg,
@@ -220,6 +223,38 @@ async def test_early_runner_no_fire_when_disabled(tmp_path: Path, monkeypatch):
     assert closed is False
     save_mark.assert_awaited_once()
     save_close.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_early_runner_owns_trade_when_50pct_runner_disabled(tmp_path: Path, monkeypatch):
+    """When the +50% runner is disabled, the early tier must keep firing for
+    trades whose peak exceeds 50%. Otherwise both tiers abandon the trade and
+    only the stop-loss multiple protects against a reversal.
+    """
+    runtime = _build_runtime(
+        tmp_path,
+        corridor_profit_runner_enabled=False,
+        corridor_early_runner_enabled=True,
+        corridor_early_runner_activation_pct=0.10,
+        corridor_early_runner_giveback_pct=0.05,
+    )
+    # entry_credit=144, debit=0.65 ⇒ pnl=79, capture≈0.55. peak=0.60 (above
+    # the 0.50 boundary that the +50% runner would normally claim). With
+    # runner disabled, the early tier must still fire because giveback ≈ 0.05.
+    save_mark, save_close = _wire_monitor_path(runtime, monkeypatch, debit_to_close=0.65)
+    runtime._corridor_peak_capture_by_trade_id["index_reaction_trade_1"] = 0.60
+    base_time = datetime(2026, 4, 13, 18, 0, tzinfo=UTC)
+
+    closed = await runtime._monitor_open_corridor_position(
+        position_row=_make_open_corridor_position_row(entry_credit=144.0),
+        candidate_data=_make_open_corridor_candidate_data(),
+        now_utc=base_time,
+    )
+
+    assert closed is True
+    save_mark.assert_awaited_once()
+    save_close.assert_awaited_once()
+    assert save_close.await_args.kwargs["exit_reason"] == "take_profit"
 
 
 def test_record_corridor_peak_capture_tracks_running_max(tmp_path: Path):

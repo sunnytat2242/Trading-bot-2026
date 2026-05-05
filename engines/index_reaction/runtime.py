@@ -2584,12 +2584,14 @@ class IndexReactionRuntime:
         if early_runner_enabled:
             early_activation_pct = self._corridor_early_runner_activation_pct()
             early_giveback_pct = self._corridor_early_runner_giveback_pct()
-            # Early tier governs only trades whose peak never reached the +50%
-            # runner activation. Once a trade trips the +50% tier, that tier
-            # owns the exit (with its trailing floor and hold-distance check).
+            # Yield ownership to the +50% runner only when it is actually armed.
+            # If `corridor_profit_runner_enabled=False`, the early tier owns
+            # trades regardless of peak — otherwise a trade that peaks above
+            # 50% would be abandoned by both tiers.
+            yield_to_runner = runner_enabled and peak_capture >= runner_activation_pct
             if (
                 peak_capture >= early_activation_pct
-                and peak_capture < runner_activation_pct
+                and not yield_to_runner
                 and profit_capture <= peak_capture - early_giveback_pct
             ):
                 return await self._close_open_corridor_position(
