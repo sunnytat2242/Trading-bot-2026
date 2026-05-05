@@ -3,28 +3,46 @@ from __future__ import annotations
 import fcntl
 import os
 from pathlib import Path
-from typing import Optional, TextIO
-
+from typing import TextIO
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-INSTANCE_LOCK_PATH = PROJECT_ROOT / "logs" / "run_paper.lock"
+LOG_DIR = PROJECT_ROOT / "logs"
 
-_instance_lock_fd: Optional[TextIO] = None
+# Backward-compatible default: the original run_paper.py lock path.
+INSTANCE_LOCK_PATH = LOG_DIR / "run_paper.lock"
+
+# Per-service lock-file descriptors. Keyed by service name so a single process
+# could (in principle) hold multiple service locks; in practice each long-lived
+# script holds exactly one.
+_lock_fds: dict[str, TextIO] = {}
 
 
-def acquire_instance_lock() -> tuple[bool, str]:
+def lock_path_for(service: str) -> Path:
+    """Return the lock-file path used to enforce one-instance-per-service.
+
+    The default service name is ``"run_paper"`` to preserve the historical
+    ``logs/run_paper.lock`` location.
     """
-    Ensure only one run_paper.py process is active at a time.
+    return LOG_DIR / f"{service}.lock"
+
+
+def acquire_instance_lock(service: str = "run_paper") -> tuple[bool, str]:
+    """Ensure only one process for ``service`` is active at a time.
+
+    Uses a kernel-level advisory exclusive flock on ``logs/<service>.lock``,
+    which is race-free across simultaneous process launches.
 
     Returns:
-        (acquired, existing_pid_or_current_pid)
+        (acquired, holder_pid) — ``acquired`` is True if this process now holds
+        the lock; if False, ``holder_pid`` is the PID currently recorded in
+        the lock file (or ``"unknown"`` if it can't be read).
     """
-    global _instance_lock_fd
-    if _instance_lock_fd is not None:
+    if service in _lock_fds:
         return True, str(os.getpid())
 
-    INSTANCE_LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
-    lock_fd = open(INSTANCE_LOCK_PATH, "a+")
+    lock_file = lock_path_for(service)
+    lock_file.parent.mkdir(parents=True, exist_ok=True)
+    lock_fd = open(lock_file, "a+")
 
     try:
         fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -38,22 +56,22 @@ def acquire_instance_lock() -> tuple[bool, str]:
     lock_fd.truncate()
     lock_fd.write(str(os.getpid()))
     lock_fd.flush()
-    _instance_lock_fd = lock_fd
+    _lock_fds[service] = lock_fd
     return True, str(os.getpid())
 
 
-def release_instance_lock() -> None:
-    """Release the singleton process lock, if held."""
-    global _instance_lock_fd
-    if _instance_lock_fd is None:
+def release_instance_lock(service: str = "run_paper") -> None:
+    """Release the singleton process lock for ``service``, if held."""
+    lock_fd = _lock_fds.pop(service, None)
+    if lock_fd is None:
         return
 
     try:
-        fcntl.flock(_instance_lock_fd.fileno(), fcntl.LOCK_UN)
+        fcntl.flock(lock_fd.fileno(), fcntl.LOCK_UN)
     except OSError:
         pass
 
     try:
-        _instance_lock_fd.close()
-    finally:
-        _instance_lock_fd = None
+        lock_fd.close()
+    except OSError:
+        pass

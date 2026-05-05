@@ -29,7 +29,7 @@ PROJECT_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_DIR))
 
 from app.runtime_state import read_runtime_state
-from app.service_lock import INSTANCE_LOCK_PATH
+from app.service_lock import INSTANCE_LOCK_PATH, lock_path_for
 from config.settings import settings
 from core.clock import market_clock
 from monitoring.telegram_text import sanitize_telegram_text
@@ -320,9 +320,9 @@ def _looks_like_script_process(pid: int, script_fragment: str) -> bool:
     return script_fragment in command
 
 
-def _read_pid_from_lock_file() -> int | None:
+def _read_pid_from_lock_file(path: Path = INSTANCE_LOCK_PATH) -> int | None:
     try:
-        raw = INSTANCE_LOCK_PATH.read_text().strip()
+        raw = path.read_text().strip()
     except FileNotFoundError:
         return None
     except OSError:
@@ -380,6 +380,14 @@ def _find_active_index_reaction_pid(*, exclude_pid: int | None = None) -> int | 
         pid = int(state_pid)
         if pid != exclude_pid and _is_pid_running(pid) and _looks_like_index_reaction_process(pid):
             return pid
+
+    lock_pid = _read_pid_from_lock_file(lock_path_for("index_reaction"))
+    if (
+        lock_pid is not None
+        and lock_pid != exclude_pid
+        and _looks_like_index_reaction_process(lock_pid)
+    ):
+        return lock_pid
     return None
 
 
