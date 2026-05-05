@@ -1164,6 +1164,30 @@ class FreshnessGateConfig(BaseModel):
     call_continuation_rv_bypass_max_bars_since_event: int = Field(default=10, ge=1, le=100)
     call_continuation_rv_bypass_require_flow_or_near_trigger: bool = True
     call_continuation_rv_bypass_block_chop_without_flow: bool = True
+    # Late CALL high-RV chop override (chg-2026-05-05). Counter-factual on 30
+    # days of late_after_breakout rejections (n=17 post-2026-04-30 with
+    # rv>=20x, brk>=-3%, intraday>=0%) showed 70.6% direction-aware win rate
+    # vs 51.3% across all CALL rejections. Today's 6 high-RV missed signals
+    # (AMD 47x, LRCX 22x, etc.) all closed green and would have qualified.
+    # Lane is single-name only (index ETFs require tier-2 HMC). Sample-size
+    # disclosure: n=17 in the post-tightening window — admit lane carries a
+    # 0.5x size multiplier composed on top of existing multipliers.
+    #
+    # Phase 1 is paper trading. Shadow mode would just delay the live data we
+    # need to validate the policy without putting real money at risk. The
+    # `_enabled` flag still has to be flipped on explicitly; once enabled the
+    # lane admits live in paper. If/when the bot graduates to live capital,
+    # revisit `_shadow_mode` default before flipping `_enabled` there.
+    late_call_high_rv_chop_override_enabled: bool = False
+    late_call_high_rv_chop_override_shadow_mode: bool = False
+    late_call_high_rv_chop_override_min_rv: float = Field(default=20.0, gt=0.0, le=100.0)
+    late_call_high_rv_chop_override_min_break_distance: float = Field(
+        default=-0.03, ge=-0.10, le=0.0
+    )
+    late_call_high_rv_chop_override_min_intraday: float = Field(default=0.0, ge=0.0, le=0.05)
+    late_call_high_rv_chop_override_max_minutes_before_close: int = Field(default=60, ge=0, le=180)
+    late_call_high_rv_chop_override_size_multiplier: float = Field(default=0.5, gt=0.0, le=1.0)
+    late_call_high_rv_chop_override_telemetry_path: str = "logs/late_high_rv_chop_review.csv"
     rv_bypass_shadow_mode: bool = True
     rv_bypass_telemetry_path: str = "logs/rv_bypass_shadow.csv"
     rv_bypass_tier1_rv_threshold: float = Field(default=10.0, gt=0.0, le=100.0)

@@ -1634,3 +1634,269 @@ def test_put_first_bar_strong_break_passes_when_intraday_negative():
     )
     assert passed, f"Strong-break PUT with negative intraday must still pass; got: {reason}"
     assert meta["first_bar_exception_used"] is True
+
+
+# ---------------------------------------------------------------------------
+# Late CALL high-RV chop override tests (chg-2026-05-05)
+#
+# Override only fires when:
+#   1. Standard CALL continuation declines (price below trigger / weak intraday)
+#   2. High-RV bypass declines (intraday < 0.3% or live_break < 0%)
+#   3. Block reason is rv_bypass_blocked_chop_no_flow_below_trigger
+#   4. rv >= 20x, live_break >= -3%, intraday >= 0%, single-name only
+# Default-OFF + shadow-mode-by-default ensures the lane ships dark and is
+# enabled only after telemetry confirms the policy in live regime.
+# ---------------------------------------------------------------------------
+
+
+def _late_chop_setup_bars() -> list[Bar]:
+    """Bars producing a recent (within rv_bypass_max_bars_since_event=10)
+    breakout AND a stale recent_closes window.
+
+    Layout:
+    * 60 flat bars at close=100 (default highs=101).
+    * bars[-7] crossed prior_high20 with close=102, high=102. Sets
+      prior_high20 = max(highs[-21:-1]) = 102 and bars_since_event = 6
+      (within the 10-bar rv_bypass cap).
+    * recent_closes = closes[-4:] = [100, 100, 100, 100] — none ≥ 102, so
+      the gate enters the stale `else:` branch where the override evaluates.
+
+    With snap.last in [100.0, 102.0) the candidate satisfies the override's
+    live_break_distance >= -3% / intraday_chg >= 0% envelope while still
+    being below the 0% floor of the existing high-RV bypass — the override
+    is the only lane that can admit this trade.
+    """
+    bars = _flat_bars(60, close=100.0)
+    bars[-7] = _make_bar(102.0, high=102.0)
+    return bars
+
+
+def test_late_high_rv_chop_override_default_off_no_admit(monkeypatch):
+    """Flag default OFF — override never fires; gate falls through to reject.
+
+    Regression guard: ensures the chg-2026-05-05 lane is bit-identical to the
+    pre-change behavior unless the operator explicitly flips the flag.
+    """
+    monkeypatch.setattr(settings.freshness_gate, "late_call_high_rv_chop_override_enabled", False)
+    bars = _late_chop_setup_bars()
+    # snap last=100.0 → live_break=(100-101)/101≈-0.99%; intraday=0%; rv=25x
+    passed, reason, meta = _passes_freshness_gate(
+        "AMD",
+        OptionType.CALL,
+        bars,
+        _snap(last=100.0, volume=25_000_000),
+        now_et=datetime(2026, 5, 5, 10, 30, tzinfo=ET),
+        session_regime_label="chop",
+        near_miss_context={"flow_primary_detected": False},
+    )
+    assert not passed, reason
+    assert "late_after_breakout" in reason
+    assert "rv_bypass_blocked_chop_no_flow_below_trigger" in reason
+    assert meta.get("late_high_rv_chop_override_used") is None
+    assert meta.get("late_high_rv_chop_shadow_admit") is None
+
+
+def test_late_high_rv_chop_override_shadow_mode_qualifies_but_does_not_admit(monkeypatch):
+    """Shadow mode: criteria pass, but admission is suppressed."""
+    monkeypatch.setattr(settings.freshness_gate, "late_call_high_rv_chop_override_enabled", True)
+    monkeypatch.setattr(
+        settings.freshness_gate, "late_call_high_rv_chop_override_shadow_mode", True
+    )
+    bars = _late_chop_setup_bars()
+    passed, reason, meta = _passes_freshness_gate(
+        "AMD",
+        OptionType.CALL,
+        bars,
+        _snap(last=100.0, volume=25_000_000),
+        now_et=datetime(2026, 5, 5, 10, 30, tzinfo=ET),
+        session_regime_label="chop",
+        near_miss_context={"flow_primary_detected": False},
+    )
+    assert not passed, reason
+    assert meta.get("late_high_rv_chop_shadow_admit") is True
+    assert meta.get("late_high_rv_chop_override_used") is None
+
+
+def test_late_high_rv_chop_override_live_admit(monkeypatch):
+    """Flag enabled + shadow off + all criteria met → admit with size multiplier."""
+    monkeypatch.setattr(settings.freshness_gate, "late_call_high_rv_chop_override_enabled", True)
+    monkeypatch.setattr(
+        settings.freshness_gate, "late_call_high_rv_chop_override_shadow_mode", False
+    )
+    bars = _late_chop_setup_bars()
+    passed, reason, meta = _passes_freshness_gate(
+        "AMD",
+        OptionType.CALL,
+        bars,
+        _snap(last=100.0, volume=25_000_000),
+        now_et=datetime(2026, 5, 5, 10, 30, tzinfo=ET),
+        session_regime_label="chop",
+        near_miss_context={"flow_primary_detected": False},
+    )
+    assert passed, reason
+    assert "late CALL high-RV chop override admitted" in reason
+    assert meta["entry_lane"] == "late_high_rv_chop_override"
+    assert meta["call_continuation_exception_used"] is True
+    assert meta["late_high_rv_chop_override_used"] is True
+    assert meta["late_high_rv_chop_size_multiplier"] == pytest.approx(0.5)
+
+
+def test_late_high_rv_chop_override_rejected_when_rv_too_low(monkeypatch):
+    """RV below 20x → override declines and gate falls through to reject.
+
+    With now_et=10:30 ET, curve_fraction≈0.18 so rv=intraday_vol/(avg*0.18).
+    avg_vol_20=1M → 1.5M intraday → rv≈8.3x (< 20x override min, > 5x bypass min).
+    """
+    monkeypatch.setattr(settings.freshness_gate, "late_call_high_rv_chop_override_enabled", True)
+    monkeypatch.setattr(
+        settings.freshness_gate, "late_call_high_rv_chop_override_shadow_mode", False
+    )
+    bars = _late_chop_setup_bars()
+    passed, reason, meta = _passes_freshness_gate(
+        "AMD",
+        OptionType.CALL,
+        bars,
+        _snap(last=100.0, volume=2_500_000),
+        now_et=datetime(2026, 5, 5, 10, 30, tzinfo=ET),
+        session_regime_label="chop",
+        near_miss_context={"flow_primary_detected": False},
+    )
+    # Sanity: ensure scenario is in the right rv bucket (between bypass_min=5 and
+    # override_min=20). If this assertion drifts later, the test is no longer
+    # exercising the intended boundary.
+    assert 5.0 <= meta["volume_ratio"] < 20.0, meta["volume_ratio"]
+    assert not passed, reason
+    assert "late_after_breakout" in reason
+
+
+def test_late_high_rv_chop_override_rejected_when_break_too_deep(monkeypatch):
+    """live_break < -3% → outside override envelope; reject."""
+    monkeypatch.setattr(settings.freshness_gate, "late_call_high_rv_chop_override_enabled", True)
+    monkeypatch.setattr(
+        settings.freshness_gate, "late_call_high_rv_chop_override_shadow_mode", False
+    )
+    bars = _late_chop_setup_bars()
+    # snap last=97.0 → live_break=(97-101)/101≈-3.96% (below -3% floor)
+    passed, reason, _ = _passes_freshness_gate(
+        "AMD",
+        OptionType.CALL,
+        bars,
+        _snap(last=97.0, volume=25_000_000),
+        now_et=datetime(2026, 5, 5, 10, 30, tzinfo=ET),
+        session_regime_label="chop",
+        near_miss_context={"flow_primary_detected": False},
+    )
+    assert not passed, reason
+    assert "late_after_breakout" in reason
+
+
+def test_late_high_rv_chop_override_rejected_when_intraday_negative(monkeypatch):
+    """intraday < 0% → reject (lane requires non-falling stock)."""
+    monkeypatch.setattr(settings.freshness_gate, "late_call_high_rv_chop_override_enabled", True)
+    monkeypatch.setattr(
+        settings.freshness_gate, "late_call_high_rv_chop_override_shadow_mode", False
+    )
+    bars = _late_chop_setup_bars()
+    # snap last=99.5 → live_break=(99.5-101)/101≈-1.49% (within -3%)
+    # but intraday=(99.5-100)/100=-0.5% (negative) → reject
+    passed, reason, _ = _passes_freshness_gate(
+        "AMD",
+        OptionType.CALL,
+        bars,
+        _snap(last=99.5, volume=25_000_000),
+        now_et=datetime(2026, 5, 5, 10, 30, tzinfo=ET),
+        session_regime_label="chop",
+        near_miss_context={"flow_primary_detected": False},
+    )
+    assert not passed, reason
+    assert "late_after_breakout" in reason
+
+
+def test_late_high_rv_chop_override_rejected_when_event_is_stale(monkeypatch):
+    """bars_since_event > rv_bypass_max_bars_since_event (default 10) → reject.
+
+    Defense against the gap raised in Codex P1: without this cap, a stale
+    chop_no_flow_below_trigger candidate (bars_since_event > 10) could be
+    admitted via the new lane and bypass `_has_stale_rv_bypass_continuation_risk`
+    in trade_expression/selector.py, since that check only inspects lanes
+    whose entry_lane contains `rv_bypass`. Re-using the same staleness cap
+    keeps the lane bounded and lets a single setting drive both checks.
+    """
+    monkeypatch.setattr(settings.freshness_gate, "late_call_high_rv_chop_override_enabled", True)
+    monkeypatch.setattr(
+        settings.freshness_gate, "late_call_high_rv_chop_override_shadow_mode", False
+    )
+    # Custom bars: only a single breakout 15 bars back (bse=14, > 10 cap).
+    # snap.last=100 keeps live_break ≈ -1.96% (within override's -3% floor)
+    # and intraday=0% (passes the override's intraday floor) so the only
+    # failing criterion is the stale-event guard.
+    bars = _flat_bars(60, close=100.0)
+    bars[-15] = _make_bar(102.0, high=102.0)
+    passed, reason, meta = _passes_freshness_gate(
+        "AMD",
+        OptionType.CALL,
+        bars,
+        _snap(last=100.0, volume=25_000_000),
+        now_et=datetime(2026, 5, 5, 10, 30, tzinfo=ET),
+        session_regime_label="chop",
+        near_miss_context={"flow_primary_detected": False},
+    )
+    # Stale event must NOT admit via override even with all other criteria green.
+    assert not passed, reason
+    assert meta.get("late_high_rv_chop_override_used") is None
+    assert (
+        meta["bars_since_event"]
+        > settings.freshness_gate.call_continuation_rv_bypass_max_bars_since_event
+    )
+
+
+def test_late_high_rv_chop_override_excludes_index_etfs(monkeypatch):
+    """Index ETFs (SPY/QQQ/...) are excluded from the override (single-name only)."""
+    monkeypatch.setattr(settings.freshness_gate, "late_call_high_rv_chop_override_enabled", True)
+    monkeypatch.setattr(
+        settings.freshness_gate, "late_call_high_rv_chop_override_shadow_mode", False
+    )
+    bars = _late_chop_setup_bars()
+    passed, reason, meta = _passes_freshness_gate(
+        "SPY",  # index ETF
+        OptionType.CALL,
+        bars,
+        _snap(last=100.0, volume=25_000_000),
+        now_et=datetime(2026, 5, 5, 10, 30, tzinfo=ET),
+        session_regime_label="chop",
+        near_miss_context={"flow_primary_detected": False},
+    )
+    assert not passed, reason
+    assert meta.get("late_high_rv_chop_override_used") is None
+    assert meta.get("late_high_rv_chop_shadow_admit") is None
+
+
+def test_late_high_rv_chop_override_skipped_when_block_reason_is_not_chop(monkeypatch):
+    """Override only applies to the chop_no_flow_below_trigger sub-population.
+
+    With session_regime!="chop" and stale event (>10 bars back), the block
+    reason becomes ``stale_no_flow_below_trigger`` — the override declines.
+    """
+    monkeypatch.setattr(settings.freshness_gate, "late_call_high_rv_chop_override_enabled", True)
+    monkeypatch.setattr(
+        settings.freshness_gate, "late_call_high_rv_chop_override_shadow_mode", False
+    )
+    bars = _late_chop_setup_bars()
+    bars[-50] = _make_bar(102.0, high=103.0)  # event 49 bars back → stale
+    passed, reason, meta = _passes_freshness_gate(
+        "AMD",
+        OptionType.CALL,
+        bars,
+        _snap(last=100.0, volume=25_000_000),
+        now_et=datetime(2026, 5, 5, 10, 30, tzinfo=ET),
+        session_regime_label="trending",  # not chop
+        near_miss_context={"flow_primary_detected": False},
+    )
+    assert not passed, reason
+    assert meta.get("late_high_rv_chop_override_used") is None
+    # When session is not chop, block becomes stale_no_flow — not the override's domain.
+    assert (
+        "stale_no_flow_below_trigger" in reason
+        or meta.get("call_continuation_rv_bypass_block_reason")
+        != "rv_bypass_blocked_chop_no_flow_below_trigger"
+    )

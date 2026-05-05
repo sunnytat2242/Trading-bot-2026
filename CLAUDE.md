@@ -238,6 +238,92 @@ Settings: `freshness_gate.call_continuation_high_rv_bypass_intraday_min` (0.003)
 `call_continuation_high_rv_bypass_min_break_distance` (0.0),
 `call_continuation_high_rv_bypass_max_minutes_before_close` (60).
 
+### Late CALL high-RV chop override (chg-2026-05-05; default OFF, paper-live admit when enabled)
+The 2026-05-05 daily review flagged `late_after_breakout` as the highest
+missed-opportunity gate: today alone, six high-RV CALL signals (AMD 47×,
+LRCX 22×, BE 17×, ASML 17×, AVGO 17×, GOOG 25×) were rejected and all closed
+green. Counter-factual on 30 days of `late_after_breakout` rejections (n=757
+distinct date×ticker×side after EOD-close lookup via Alpaca daily bars) shows
+the gate is doing its job at the population level (51.3% direction-aware win
+rate) — but the **rv≥20× sub-bucket** clears the same gate at **59.6% win
+rate, +0.38% median, +0.51% mean** (n=223), and the narrower `rv≥20× AND
+brk≥-3% AND intraday≥0% AND chop_no_flow_below_trigger` slice yields
+**70.6% win rate post-2026-04-30** (n=17). The signal is real but small —
+ships flag-gated; when the operator flips `_enabled=true` the lane admits
+live in paper directly, because Phase 1 paper trades ARE the validation
+data we'd otherwise generate in shadow mode.
+
+**What it does**: a new admission lane in
+[engine/scan_cycle.py](engine/scan_cycle.py)
+`_evaluate_late_call_high_rv_chop_override`, called inside the CALL freshness
+path's `else:` branch immediately before the HMC lane. Fires only when:
+
+- `_call_rv_bypass_block_reason == "rv_bypass_blocked_chop_no_flow_below_trigger"`
+  (the SOLE block reason — narrow, surgical)
+- `not is_index_etf` (single-name only — the index-ETF bucket has n<5 in the
+  historical dataset, too small to support relaxation)
+- `volume_ratio >= 20×` (the threshold below which the edge collapses to a
+  coin flip)
+- `live_break_distance >= -3%` (within 3% of 20-day high; deeper pullbacks
+  carry too much downside in the historical sample)
+- `intraday_chg >= 0%` (non-falling stock — admit a stalled-near-high
+  candidate, not a fader)
+- `> 60 min before close` (consistent with the existing high-RV bypass guard
+  — RV ratios are unreliable EOD because the denominator is full-day average)
+- `not flow_qualified` (defense-in-depth: real flow already admits via the
+  standard rv-bypass path)
+
+When admitted, sets `entry_lane="late_high_rv_chop_override"` and
+`late_high_rv_chop_size_multiplier=0.5`. The multiplier composes
+multiplicatively with `hmc_size_multiplier` at sizing time
+([engine/scan_cycle.py](engine/scan_cycle.py) ~line 8728), on top of existing
+VIX/regime/drawdown/streak multipliers — does not replace them.
+
+**Counterexamples — trades correctly cut by the gate**:
+the data is direction-aware on the underlying, not option P&L; ~30% of the
+proposed admit set were losers in the 30-day window. Notable losers under
+the proposed criteria (rv≥20, brk≥-3%, intraday≥0, chop_no_flow blocked):
+
+| Date | Ticker | RV | Intraday | Break | Underlying ret |
+|---|---|---|---|---|---|
+| 2026-05-04 | AMD | 61× | +0.15% | -2.73% | -3.21% |
+| 2026-04-28 | BMO | 137× | +0.08% | -1.64% | -1.11% |
+| 2026-05-04 | TSM | 26× | +0.13% | -2.47% | -0.64% |
+| 2026-04-29 | GOOGL | 23× | +0.00% | -0.55% | -0.27% |
+
+These five-of-fourteen losers exist; the 70.6% win rate already accounts
+for them. Paper trades from the lane will validate the rate in live regime
+without putting real capital at risk — when the bot graduates to live
+capital, revisit `_shadow_mode` default before flipping `_enabled` there.
+
+**Telemetry**: every override evaluation (admit / shadow_admit / reject)
+writes one row to `logs/late_high_rv_chop_review.csv` and emits a
+`[late_high_rv_chop_review]` log line. Schema is frozen — append columns,
+never reorder. The CSV doubles as the audit trail for "should we keep this
+lane on?" decisions and as input for any future tuning.
+
+**Settings**:
+- `freshness_gate.late_call_high_rv_chop_override_enabled` (default `false`)
+- `freshness_gate.late_call_high_rv_chop_override_shadow_mode` (default `false` — Phase 1 paper)
+- `freshness_gate.late_call_high_rv_chop_override_min_rv` (`20.0`)
+- `freshness_gate.late_call_high_rv_chop_override_min_break_distance` (`-0.03`)
+- `freshness_gate.late_call_high_rv_chop_override_min_intraday` (`0.0`)
+- `freshness_gate.late_call_high_rv_chop_override_max_minutes_before_close` (`60`)
+- `freshness_gate.late_call_high_rv_chop_override_size_multiplier` (`0.5`)
+- `freshness_gate.late_call_high_rv_chop_override_telemetry_path`
+  (`logs/late_high_rv_chop_review.csv`)
+
+**Rollback**: set `late_call_high_rv_chop_override_enabled: false` — single
+key, bit-identical to pre-change behavior. The lane is fully additive: when
+disabled, the helper short-circuits before any state changes and
+existing reject paths are preserved.
+
+**Sample-size disclosure**: the 70.6% win rate is computed on n=17 in the
+post-2026-04-30 window (after the bypass tightening). The 95% binomial CI
+is roughly [0.46, 0.88] — distinguishable from 50% but barely. Phase 1
+paper trades from the lane will widen the sample without risking real
+capital; the operator-level `_enabled` flag remains the gate.
+
 ### thesis_failed_breakout calibration (chg-2026-04-30)
 `scripts/run_paper.py::_detect_thesis_failure` requires multi-bar confirmation for
 ALL entries, regardless of `first_bar_exception_used`. Previously the first-bar

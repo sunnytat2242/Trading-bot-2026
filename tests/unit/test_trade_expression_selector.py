@@ -294,6 +294,35 @@ def test_annotate_signal_rejects_stale_rv_bypass_rejected_flow_chop():
     assert "stale_rv_bypass_no_flow_chop" in sig.fingerprint["expression_reason_codes"]
 
 
+def test_annotate_signal_rejects_stale_late_high_rv_chop_override(monkeypatch):
+    """chg-2026-05-05 defense-in-depth: the new `late_high_rv_chop_override`
+    entry_lane is also subject to `_has_stale_rv_bypass_continuation_risk`.
+
+    The freshness gate's own bars_since_event cap is the primary defense, but
+    extending the selector's regex preserves the stale-chop continuation
+    safety net for any future drift (e.g., if the cap is loosened or skipped).
+    """
+    sig = _signal(
+        fingerprint={
+            "setup_type": "continuation",
+            "entry_lane": "late_high_rv_chop_override",
+            "bars_since_event": 49,  # stale relative to default cap of 10
+            "entry_intraday_chg": 0.0,
+            "entry_volume_ratio": 25.0,
+            "break_distance_pct": -0.025,
+            "flow_detected": False,
+            "flow_qualified": False,
+            "core_intraday_structure_confirmed": False,
+            "intraday_session_regime": "chop",
+        }
+    )
+    with _temporary_trade_expression_settings(enabled=True, shadow_mode=False):
+        annotate_signal_with_trade_expression(sig)
+
+    assert sig.fingerprint["expression_type"] == "reject"
+    assert "stale_rv_bypass_no_flow_chop" in sig.fingerprint["expression_reason_codes"]
+
+
 def test_annotate_signal_allows_stale_rv_bypass_qualified_flow_chop():
     # Qualified flow is genuine institutional backing — stale chop continuation should pass.
     sig = _signal(
