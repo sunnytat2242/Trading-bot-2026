@@ -822,10 +822,19 @@ def _plan_profit_ladder_action(
             and (peak_pnl_pct - position_view.unrealized_pnl_pct) >= giveback_exit_pct
         ):
             ticker = str(_row_value(trade_row, "ticker", "") or "").strip().upper()
+            # Low-DTE positions already use a tighter giveback threshold
+            # (low_dte_post_trim_giveback_exit_pct ≈ 6% on aggressive) precisely
+            # because theta + mean-reversion risk dominates inside the cliff.
+            # Promoting them to the wider runner trail (≈ 25%) would materially
+            # loosen risk control at exactly the wrong time. Match the existing
+            # low-DTE cutoff used by _runner_giveback_threshold.
+            low_dte_cutoff = max(int(policy.min_remaining_dte_exit or 0) + 1, 7)
+            is_low_dte = int(position_view.dte) <= low_dte_cutoff
             should_split = (
                 bool(policy.runner_giveback_split_enabled)
                 and not is_runner  # already on runner — full exit on next breach
                 and remaining_contracts >= 2  # need at least 2 to split
+                and not is_low_dte  # near-expiry: keep tighter full-exit giveback
                 and not (
                     bool(policy.runner_giveback_index_etfs_full_exit)
                     and ticker in INDEX_ETF_TICKERS

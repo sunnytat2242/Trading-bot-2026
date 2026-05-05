@@ -1596,6 +1596,38 @@ def test_ladder_reversal_trade_unaffected_by_split_runner():
     assert action is None
 
 
+def test_ladder_split_runner_blocked_for_low_dte_positions():
+    """Low-DTE trades already use a tighter giveback (6% on aggressive) because
+    theta + mean-reversion risk dominates near expiry. The split-runner path
+    must NOT promote those onto the wider 25% trail — Codex P1 review on PR
+    #50 caught this. Keep full-exit on the existing tighter threshold.
+
+    Aggressive policy: min_remaining_dte_exit=5 → low-DTE cutoff is max(6, 7)=7.
+    A 6-DTE trade is below the cutoff → split is blocked.
+    """
+    import scripts.run_paper as rp
+
+    _reset_monitor_state(rp)
+    rp._profit_targets_hit[107] = {"trim1"}
+    try:
+        action = rp._plan_profit_ladder_action(
+            trade_id=107,
+            trade_row=_make_trade_row(ticker="MU", original=4, remaining=3),
+            remaining_contracts=3,
+            position_view=_make_position_view(dte=6, unrealized_pnl_pct=0.40),
+            policy=_policy_with(split_enabled=True),
+            peak_pnl_pct=0.50,  # 10pp giveback, well over 6% low-DTE threshold
+        )
+    finally:
+        _reset_monitor_state(rp)
+
+    assert action is not None
+    contracts_to_exit, reason, is_partial, _ = action
+    assert reason == "post_trim_giveback"
+    assert is_partial is False
+    assert contracts_to_exit == 3
+
+
 def test_ladder_split_runner_skipped_when_only_one_contract_remains():
     """Splitting needs at least 2 contracts. With 1 left, fall back to full
     exit — otherwise the partial would be 0 contracts (no-op) and the trade
