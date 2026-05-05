@@ -386,6 +386,12 @@ class IndexReactionRuntime:
         self._corridor_stop_handoff_by_symbol: dict[str, dict[str, Any]] = {}
         self._corridor_stopped_out_symbols: set[str] = set()
         self._corridor_stop_lockout_file = _PROJECT_ROOT / "logs" / "corridor_stop_lockout.json"
+        # In-memory running peak profit_capture per open trade. The persisted
+        # current_pnl on zero_dte_positions only reflects the latest tick, so
+        # the +50% trailing tier compares against the previous tick (1-tick
+        # high). The early-runner tier needs a true session-high to trigger
+        # reliably on multi-tick reversals — so we cache it here.
+        self._corridor_peak_capture_by_trade_id: dict[str, float] = {}
 
     def _build_timing_engine(self) -> ZeroDTETimingEngine:
         """Build a per-instance timing engine from config-driven boundaries.
@@ -1411,6 +1417,25 @@ class IndexReactionRuntime:
             fallback=time(14, 15),
         )
 
+    def _corridor_early_runner_activation_pct(self) -> float:
+        return float(getattr(self.config, "corridor_early_runner_activation_pct", 0.10))
+
+    def _corridor_early_runner_giveback_pct(self) -> float:
+        return float(getattr(self.config, "corridor_early_runner_giveback_pct", 0.05))
+
+    def _record_corridor_peak_capture(self, *, trade_id: str, profit_capture: float) -> float:
+        if not trade_id:
+            return profit_capture
+        prior_peak = self._corridor_peak_capture_by_trade_id.get(trade_id)
+        if prior_peak is None or profit_capture > prior_peak:
+            self._corridor_peak_capture_by_trade_id[trade_id] = profit_capture
+            return profit_capture
+        return prior_peak
+
+    def _release_corridor_peak_capture(self, trade_id: str) -> None:
+        if trade_id:
+            self._corridor_peak_capture_by_trade_id.pop(trade_id, None)
+
     def _corridor_previous_profit_capture(
         self,
         *,
@@ -2057,6 +2082,7 @@ class IndexReactionRuntime:
                 exit_reason=exit_decision.action.value,
                 closed_at=now_utc,
             )
+            self._release_corridor_peak_capture(str(position_row.get("trade_id") or ""))
             self._register_corridor_stop_lockout(
                 position_row=position_row,
                 candidate_data=candidate_data,
@@ -2313,6 +2339,7 @@ class IndexReactionRuntime:
             exit_reason=exit_decision.action.value,
             closed_at=now_utc,
         )
+        self._release_corridor_peak_capture(str(position_row.get("trade_id") or ""))
         await self._maybe_register_corridor_stop_handoff(
             position_row=position_row,
             candidate_data=candidate_data,
@@ -2407,6 +2434,7 @@ class IndexReactionRuntime:
                     exit_reason="expired_no_broker_position",
                     closed_at=now_utc,
                 )
+                self._release_corridor_peak_capture(str(position_row.get("trade_id") or ""))
                 return True
 
         range_failure_exit = await self._corridor_range_failure_exit_decision(
@@ -2528,6 +2556,10 @@ class IndexReactionRuntime:
             profit_capture,
             previous_capture if previous_capture is not None else profit_capture,
         )
+        trade_id = str(position_row.get("trade_id") or "")
+        peak_capture = self._record_corridor_peak_capture(
+            trade_id=trade_id, profit_capture=profit_capture
+        )
 
         if (
             runner_enabled
@@ -2547,6 +2579,32 @@ class IndexReactionRuntime:
                 now_utc=now_utc,
                 estimated_debit_to_close=debit_to_close,
             )
+
+        early_runner_enabled = bool(getattr(self.config, "corridor_early_runner_enabled", False))
+        if early_runner_enabled:
+            early_activation_pct = self._corridor_early_runner_activation_pct()
+            early_giveback_pct = self._corridor_early_runner_giveback_pct()
+            # Early tier governs only trades whose peak never reached the +50%
+            # runner activation. Once a trade trips the +50% tier, that tier
+            # owns the exit (with its trailing floor and hold-distance check).
+            if (
+                peak_capture >= early_activation_pct
+                and peak_capture < runner_activation_pct
+                and profit_capture <= peak_capture - early_giveback_pct
+            ):
+                return await self._close_open_corridor_position(
+                    position_row=position_row,
+                    candidate_data=candidate_data,
+                    exit_decision=ExitDecision(
+                        action=ExitAction.TAKE_PROFIT,
+                        reason_codes=[
+                            f"early_runner_giveback_{profit_capture:.0%}",
+                            f"peak_capture_{peak_capture:.0%}",
+                        ],
+                    ),
+                    now_utc=now_utc,
+                    estimated_debit_to_close=debit_to_close,
+                )
 
         if profit_capture >= target_pct:
             return await self._close_open_corridor_position(
