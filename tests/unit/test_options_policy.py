@@ -53,7 +53,7 @@ def test_default_aggressive_policy_matches_current_options_defaults():
     assert policy.first_profit_trim_fraction == 0.25
     assert policy.second_profit_trim_gain_pct == 0.60
     assert policy.second_profit_trim_fraction == 0.25
-    assert policy.final_profit_exit_gain_pct == 1.00
+    assert policy.final_profit_exit_gain_pct == 2.50
     assert policy.post_trim_giveback_exit_pct == 0.12
     assert policy.low_dte_post_trim_giveback_exit_pct == 0.06
     # Time stop + DTE-tiered decay stop (optimised)
@@ -105,7 +105,7 @@ def test_stable_policy_is_defined_but_not_defaulted():
     assert policy.first_profit_trim_fraction == 0.25
     assert policy.second_profit_trim_gain_pct == 0.50
     assert policy.second_profit_trim_fraction == 0.50
-    assert policy.final_profit_exit_gain_pct == 1.00
+    assert policy.final_profit_exit_gain_pct == 2.50
     assert policy.post_trim_giveback_exit_pct == 0.12
     assert policy.low_dte_post_trim_giveback_exit_pct == 0.08
     assert policy.time_stop_days == 14

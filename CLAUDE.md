@@ -301,6 +301,54 @@ filter is bypassed entirely. Fix: require `min_volume * 5` (500) instead of `min
 (100) when OI data is unavailable from the feed.
 Lesson from 2026-03-25 SPY PUT: OI=0 contract passed because `has_open_interest_data=False`.
 
+### Profit-ladder: split-runner giveback + raised hard cap (chg-2026-05-05)
+The `post_trim_giveback` rule was systematically cutting winners on volatile names.
+Counter-factual analysis on 40 days of paper exits (2026-03 → 2026-05) showed 73%
+of post_trim_giveback exits would have been worth more 5 trading days later —
+median realized +24%, median +5d counterfactual +43%, **median delta +14pp left
+on the table.** Today's MU 600C is the canonical example: exited at +51%
+realized, currently at +97% (would have been +$4,524 more if held).
+
+Two changes in this PR:
+
+**1. Split-runner giveback** — controlled by `runner_giveback_split_enabled`
+(default `False`). When `post_trim_giveback` would fire on a non-index single
+name with ≥2 contracts remaining, exit half and put the other half on a wider
+trail (default 25% from new peak instead of 12% from old peak). Reason code:
+`post_trim_giveback_partial`. Index ETFs (`INDEX_ETF_TICKERS`) keep full-exit
+behavior because they mean-revert too fast — IWM in the dataset was the one
+trade where standard giveback correctly cut a position before it deteriorated
+further. Reversal trades short-circuit the ladder entirely (existing behavior).
+
+State management: `_runner_armed_trade_ids: set[int]` tracks trades that have
+already taken the partial. In-memory only — lost on restart, which is the
+conservative fallback (legacy 12% giveback resumes on the runner). Cleared
+by `_clear_trade_monitor_state` on trade close and by `_prune_monitor_state`
+when a trade no longer appears in open positions. Wired in
+[scripts/run_paper.py](scripts/run_paper.py) `_plan_profit_ladder_action` and
+the matching call site that runs the ladder action.
+
+The split-runner flag ships off by default. Flip it on after the
+`[ladder_review]` log line confirms the giveback-binding pattern persists in
+the live regime — see telemetry below.
+
+**2. Raised `final_profit_exit_gain_pct` 1.00 → 2.50.** The +100% hard cap
+fired exactly once in 40 days (SOXL #16 — capped a contract that ran to
++703% by expiry). The cap is a sanity stop, not a target; 2.50 lets genuine
+fat tails run while still bounding pathological cases.
+
+**Telemetry**: every ladder decision now emits a `[ladder_review]` log line
+with `peak_pnl_pct`, `current_pnl_pct`, `runner_armed`, `split_enabled`. Two
+weeks of these lines validates (or refutes) the policy change before the
+flag flips on. Grep:
+```
+grep "\[ladder_review\]" logs/run_paper.log | awk ...
+```
+
+**Rollback**: set `runner_giveback_split_enabled: false` (default). One-line
+revert. Lower `final_profit_exit_gain_pct` back to 1.00 in
+[strategy/options_policy.py](strategy/options_policy.py) for the cap revert.
+
 ### Index reaction corridor: minimum spot-to-short buffer + gamma=trend neutral block (chg-2026-05-05)
 Two narrow gates added after the 2026-05-04 SPY corridor (-$1,425 stop-out, $1.50 buffer
 on each side, gamma=trend with neutral bias).

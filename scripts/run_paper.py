@@ -97,6 +97,14 @@ _BROKER_NAME: str = settings.broker or ("alpaca" if settings.alpaca.enabled else
 _profit_targets_hit: dict[int, set] = {}
 _premium_quote_miss_counts: dict[int, int] = {}
 _runner_peak_pnl_pct: dict[int, float] = {}
+# Trade IDs that have already taken a partial post_trim_giveback exit and are
+# now in "runner mode" — the remaining contracts are evaluated against the
+# wider runner_giveback_trail_pct trail instead of the standard 12% giveback.
+# In-memory only: lost on restart. Worst-case fallback after a restart is
+# that the runner gets re-evaluated under the standard 12% giveback (i.e.
+# legacy behavior), which is conservative — no risk of looser exits than
+# pre-refactor. Cleared by _clear_trade_monitor_state when a trade closes.
+_runner_armed_trade_ids: set[int] = set()
 _MONITOR_PROFIT_STATE_KEY = "monitor_profit_state"
 
 # Earnings proximity cache — ticker → (nearest_earnings_date | None, fetched_at)
@@ -658,6 +666,7 @@ def _clear_trade_monitor_state(trade_id: int) -> None:
     _profit_targets_hit.pop(trade_id, None)
     _premium_quote_miss_counts.pop(trade_id, None)
     _runner_peak_pnl_pct.pop(trade_id, None)
+    _runner_armed_trade_ids.discard(trade_id)
 
 
 def _prune_monitor_state(open_trade_ids: set[int]) -> None:
@@ -665,6 +674,8 @@ def _prune_monitor_state(open_trade_ids: set[int]) -> None:
         stale_trade_ids = set(cache) - open_trade_ids
         for trade_id in stale_trade_ids:
             cache.pop(trade_id, None)
+    for stale in _runner_armed_trade_ids - open_trade_ids:
+        _runner_armed_trade_ids.discard(stale)
 
 
 def _row_value(row, key: str, default=None):
@@ -800,11 +811,32 @@ def _plan_profit_ladder_action(
         return remaining_contracts, "profit_protect_trend_reversal", False, set()
 
     if "trim1" in state:
-        giveback_exit_pct = _runner_giveback_threshold(position_view.dte, policy)
+        is_runner = trade_id in _runner_armed_trade_ids
+        if is_runner:
+            # Already on the runner trail — wider giveback before exit.
+            giveback_exit_pct = float(policy.runner_giveback_trail_pct or 0.0)
+        else:
+            giveback_exit_pct = _runner_giveback_threshold(position_view.dte, policy)
         if (
             peak_pnl_pct > position_view.unrealized_pnl_pct
             and (peak_pnl_pct - position_view.unrealized_pnl_pct) >= giveback_exit_pct
         ):
+            ticker = str(_row_value(trade_row, "ticker", "") or "").strip().upper()
+            should_split = (
+                bool(policy.runner_giveback_split_enabled)
+                and not is_runner  # already on runner — full exit on next breach
+                and remaining_contracts >= 2  # need at least 2 to split
+                and not (
+                    bool(policy.runner_giveback_index_etfs_full_exit)
+                    and ticker in INDEX_ETF_TICKERS
+                )
+            )
+            if should_split:
+                runner_fraction = max(0.0, min(1.0, float(policy.runner_giveback_runner_fraction)))
+                contracts_to_keep = max(1, int(round(remaining_contracts * runner_fraction)))
+                contracts_to_exit = remaining_contracts - contracts_to_keep
+                if contracts_to_exit >= 1:
+                    return contracts_to_exit, "post_trim_giveback_partial", True, set()
             return remaining_contracts, "post_trim_giveback", False, set()
 
     if early_profit_armed and "trim1" not in state:
@@ -1445,6 +1477,26 @@ async def _monitor_open_option_positions() -> None:
                         position_view.unrealized_pnl_pct * 100,
                         position_view.dte,
                     )
+                    # Structured single-line review record. Captures peak vs.
+                    # current pnl so offline analysis can compute "money left
+                    # on the table" without correlating multiple log entries.
+                    # Used to validate the runner_giveback_split flag before
+                    # flipping it from default-off to default-on.
+                    logger.info(
+                        "[ladder_review] trade_id=%s ticker=%s reason=%s exit_qty=%s "
+                        "remaining_qty=%s current_pnl_pct=%.4f peak_pnl_pct=%.4f "
+                        "dte=%s runner_armed=%s split_enabled=%s",
+                        trade_id,
+                        ticker,
+                        reason,
+                        contracts_to_exit,
+                        max(0, remaining_contracts - contracts_to_exit),
+                        position_view.unrealized_pnl_pct,
+                        peak_pnl_pct,
+                        position_view.dte,
+                        trade_id in _runner_armed_trade_ids,
+                        bool(_active_policy.runner_giveback_split_enabled),
+                    )
                     success = await _exit_trade(
                         trade_id,
                         contracts_to_exit,
@@ -1452,6 +1504,14 @@ async def _monitor_open_option_positions() -> None:
                         is_partial=is_partial,
                     )
                     if success:
+                        if reason == "post_trim_giveback_partial":
+                            # Trade is now on the runner trail — subsequent
+                            # giveback checks use runner_giveback_trail_pct
+                            # instead of the standard 12%. The peak re-anchor
+                            # below (in the is_partial branch) measures the
+                            # wider trail from now-current pnl, not the
+                            # pre-giveback high that triggered this exit.
+                            _runner_armed_trade_ids.add(trade_id)
                         if is_partial:
                             _profit_targets_hit.setdefault(trade_id, set()).update(milestones)
                             _runner_peak_pnl_pct[trade_id] = position_view.unrealized_pnl_pct
