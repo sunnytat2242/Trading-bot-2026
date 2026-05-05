@@ -41,12 +41,39 @@ class KillSwitch:
     - Reacts in under 1 second to fast market moves
     """
 
-    def __init__(self):
+    def __init__(
+        self,
+        *,
+        broker=None,
+        persist: bool = True,
+        name: str = "primary",
+    ):
+        # Optional broker dependency. None → use the global execution_broker
+        # singleton (preserves existing behavior for run_paper). When set,
+        # all P&L and account queries route through this broker instead —
+        # used by run_index_reaction to monitor a separate Alpaca account.
+        self._broker = broker
+        # When False, skip DB persistence of the triggered flag. The index
+        # account runs broker-driven: every check re-queries the broker, so
+        # there's no need to remember "we tripped" across restarts. Setting
+        # persist=False also avoids cross-account collisions on the single
+        # daily_state row, which is keyed only on state_date.
+        self._persist = persist
+        # Name used in log lines so multi-instance setups stay debuggable.
+        self._name = name
         self.daily_realized_pnl: float = 0.0
         self.daily_unrealized_pnl: float = 0.0
         self.triggered: bool = False
         self._fallback_task = None
         self._running: bool = False
+
+    def _get_broker(self):
+        """Resolve the active broker — injected dependency or global singleton."""
+        if self._broker is not None:
+            return self._broker
+        from data.execution import execution_broker
+
+        return execution_broker
 
     @property
     def kill_switch_pnl(self) -> float:
@@ -100,16 +127,15 @@ class KillSwitch:
     async def _refresh_pnl_from_account(self) -> None:
         """Query the active broker for daily P&L values."""
         try:
-            from data.execution import execution_broker
-
-            if not execution_broker.is_connected:
+            broker = self._get_broker()
+            if not broker.is_connected:
                 return
 
-            pnl = await execution_broker.get_pnl()
+            pnl = await broker.get_pnl()
             self.daily_realized_pnl = pnl.daily_realized_pnl
             self.daily_unrealized_pnl = pnl.daily_unrealized_pnl
         except Exception as e:
-            logger.debug(f"Could not refresh P&L from account: {e}")
+            logger.debug(f"[{self._name}] Could not refresh P&L from account: {e}")
 
     async def _check_and_fire(self) -> None:
         """Core check — runs on every event."""
@@ -117,16 +143,16 @@ class KillSwitch:
             return  # already fired today
 
         # Get current account value via active broker
-        from data.execution import execution_broker
-
-        acct = await execution_broker.get_account()
+        broker = self._get_broker()
+        acct = await broker.get_account()
         account_value = acct.equity
 
         if self.is_breached(account_value):
             if settings.is_paper and getattr(settings, "paper_test_ignore_kill_switch", False):
                 cap = account_value * settings.risk.daily_loss_cap_pct
                 logger.warning(
-                    f"Kill switch override active in paper mode: P&L={self.kill_switch_pnl:.2f} "
+                    f"[{self._name}] Kill switch override active in paper mode: "
+                    f"P&L={self.kill_switch_pnl:.2f} "
                     f"breached cap=-${cap:.2f}, continuing for test session"
                 )
                 return
@@ -135,7 +161,7 @@ class KillSwitch:
             cap = account_value * settings.risk.daily_loss_cap_pct
 
             logger.critical(
-                f"KILL SWITCH TRIGGERED: P&L={self.kill_switch_pnl:.2f} "
+                f"KILL SWITCH TRIGGERED [{self._name}]: P&L={self.kill_switch_pnl:.2f} "
                 f"breached cap=-${cap:.2f}"
             )
 
@@ -149,6 +175,7 @@ class KillSwitch:
                     "cap": -cap,
                     "account_value": account_value,
                     "reason": f"daily loss cap (${cap:.0f})",
+                    "name": self._name,
                 },
             )
 
@@ -157,7 +184,14 @@ class KillSwitch:
     # ================================================================
 
     async def load_state(self) -> None:
-        """Restore triggered state from today's daily_state row on startup."""
+        """Restore triggered state from today's daily_state row on startup.
+
+        Skipped when ``persist=False`` — instances bound to non-primary brokers
+        (e.g. the dedicated index account) re-evaluate from broker P&L on every
+        check, so DB persistence would add noise without value.
+        """
+        if not self._persist:
+            return
         try:
             today = market_clock.today_et()
             row = await db.fetchrow(
@@ -167,26 +201,29 @@ class KillSwitch:
             if row and row["kill_switch_triggered"]:
                 self.triggered = True
                 logger.warning(
-                    "Kill switch restored as TRIGGERED from daily_state "
-                    "(was active before restart)"
+                    "[%s] Kill switch restored as TRIGGERED from daily_state "
+                    "(was active before restart)",
+                    self._name,
                 )
         except Exception as e:
-            logger.warning("Could not load kill switch state from DB: %s", e)
+            logger.warning("[%s] Could not load kill switch state from DB: %s", self._name, e)
 
     async def restore_pnl_on_startup(self, *, timeout_sec: float = 10.0) -> None:
         """Restore today's P&L from the broker after connect.
 
-        Must be called after execution_broker.connect() succeeds.  If the
-        broker does not respond within timeout_sec, we fail closed — the kill
-        switch is treated as triggered so no new trades run on stale zero P&L.
+        Must be called after the configured broker's connect() succeeds.  If
+        the broker does not respond within timeout_sec, we fail closed — the
+        kill switch is treated as triggered so no new trades run on stale
+        zero P&L.
         """
         if self.triggered:
             return  # already blocked, nothing to restore
         try:
             await asyncio.wait_for(self._refresh_pnl_from_account(), timeout=timeout_sec)
             logger.info(
-                "Kill switch P&L restored from broker on startup: "
+                "[%s] Kill switch P&L restored from broker on startup: "
                 "realized=%.2f unrealized=%.2f (kill_switch_pnl=%.2f)",
+                self._name,
                 self.daily_realized_pnl,
                 self.daily_unrealized_pnl,
                 self.kill_switch_pnl,
@@ -194,20 +231,24 @@ class KillSwitch:
         except TimeoutError:
             self.triggered = True
             logger.critical(
-                "Kill switch: broker did not respond within %.0fs on startup — "
+                "[%s] Kill switch: broker did not respond within %.0fs on startup — "
                 "failing closed (triggered=True) to prevent trading on zero P&L",
+                self._name,
                 timeout_sec,
             )
         except Exception as e:
             self.triggered = True
             logger.critical(
-                "Kill switch: P&L restore failed on startup (%s) — "
+                "[%s] Kill switch: P&L restore failed on startup (%s) — "
                 "failing closed (triggered=True)",
+                self._name,
                 e,
             )
 
     async def _persist_triggered(self) -> None:
         """Write triggered=True to daily_state for crash/restart recovery."""
+        if not self._persist:
+            return
         try:
             today = market_clock.today_et()
             await db.execute(
@@ -220,7 +261,7 @@ class KillSwitch:
                 today,
             )
         except Exception as e:
-            logger.error("Failed to persist kill switch triggered state: %s", e)
+            logger.error("[%s] Failed to persist kill switch triggered state: %s", self._name, e)
 
     # ================================================================
     # Fallback polling (30-second heartbeat)
@@ -260,12 +301,24 @@ class KillSwitch:
     # Daily reset
     # ================================================================
 
-    async def daily_reset(self) -> None:
-        """Reset at midnight ET."""
+    def reset_state(self) -> None:
+        """Sync in-memory reset — clear P&L counters and the triggered flag.
+
+        Called on trading-day rollover from synchronous code paths (e.g.
+        ``IndexReactionRuntime._reset_daily_state_if_needed``). The full
+        ``daily_reset`` coroutine wraps this and additionally clears the
+        DB flag for the persisted (primary) instance.
+        """
         self.daily_realized_pnl = 0.0
         self.daily_unrealized_pnl = 0.0
         self.triggered = False
-        logger.info("Kill switch reset for new trading day")
+        logger.info("[%s] Kill switch reset for new trading day", self._name)
+
+    async def daily_reset(self) -> None:
+        """Reset at midnight ET — in-memory state plus persisted DB flag."""
+        self.reset_state()
+        if not self._persist:
+            return
         # Clear the DB flag so a same-day restart check sees the new day
         try:
             from core.clock import market_clock
@@ -276,13 +329,28 @@ class KillSwitch:
                 today,
             )
         except Exception as e:
-            logger.warning("Could not clear kill switch triggered flag in DB: %s", e)
+            logger.warning(
+                "[%s] Could not clear kill switch triggered flag in DB: %s", self._name, e
+            )
 
     async def update_pnl(self, realized: float, unrealized: float) -> None:
         """Update P&L values — called by position tracker."""
         self.daily_realized_pnl = realized
         self.daily_unrealized_pnl = unrealized
         await self._check_and_fire()
+
+    async def evaluate(self) -> bool:
+        """Refresh broker P&L and check the cap. Returns True iff triggered.
+
+        Public entry point for callers that drive the kill switch without
+        going through the event bus (e.g. the index reaction engine, which
+        polls each cycle instead of subscribing to fill events). Errors
+        during refresh are swallowed and logged at debug — the existing
+        ``triggered`` state is preserved on transient broker failures.
+        """
+        await self._refresh_pnl_from_account()
+        await self._check_and_fire()
+        return self.triggered
 
 
 # ---- Singleton ----

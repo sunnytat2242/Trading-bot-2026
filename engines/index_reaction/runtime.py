@@ -73,6 +73,7 @@ from engines.zero_dte.timing import (
 from execution.models import ExecutionIntent
 from execution.reconciliation import broker_identity
 from execution.service import execution_service
+from risk.kill_switch import KillSwitch
 from risk.position_sizer import calculate_position_size, max_premium_check
 from services.unusual_whales_client import unusual_whales
 from services.uw_alert_artifact import (
@@ -392,6 +393,17 @@ class IndexReactionRuntime:
         # high). The early-runner tier needs a true session-high to trigger
         # reliably on multi-tick reversals — so we cache it here.
         self._corridor_peak_capture_by_trade_id: dict[str, float] = {}
+        # Per-account kill switch — broker-driven, no DB persistence. The
+        # index account is a separate Alpaca login from the equity-options
+        # account managed by run_paper, so it needs its own daily-loss-cap
+        # check. Re-querying the broker on every entry evaluation is cheap
+        # (~1 HTTP call) and keeps the source of truth in the broker rather
+        # than memoising state across processes via the database.
+        self._kill_switch: KillSwitch = KillSwitch(
+            broker=self._broker,
+            persist=False,
+            name="index_account",
+        )
 
     def _build_timing_engine(self) -> ZeroDTETimingEngine:
         """Build a per-instance timing engine from config-driven boundaries.
@@ -2718,6 +2730,39 @@ class IndexReactionRuntime:
         if policy is None:
             return
 
+        # Hard gate: the index account has its own daily loss cap. Refresh
+        # P&L from the broker each cycle (~1 HTTP call) and fire the kill
+        # switch if breached. The check is in-process only — no DB writes —
+        # so this account stays isolated from the equity-options kill switch
+        # in run_paper.
+        #
+        # Fail-closed semantics: if the broker query raises, we cannot trust
+        # the cap and must block this cycle's entry. Setting the local
+        # ``triggered`` to True (rather than mutating the kill switch's
+        # in-memory flag) keeps the next cycle eligible to retry once the
+        # broker is healthy again — short transient blips don't lock the
+        # account out for the rest of the day.
+        kill_switch_skip_reason: str | None = None
+        try:
+            if await self._kill_switch.evaluate():
+                kill_switch_skip_reason = "kill_switch_active"
+        except Exception as exc:
+            logger.warning(
+                "[index_reaction] Kill switch evaluate failed for %s — failing closed: %s",
+                symbol,
+                exc,
+            )
+            kill_switch_skip_reason = "kill_switch_evaluate_error"
+        if kill_switch_skip_reason is not None:
+            logger.info(
+                "[index_reaction] Iron corridor skipped %s reasons=['%s']",
+                symbol,
+                kill_switch_skip_reason,
+            )
+            self._last_corridor_plan_by_symbol.pop(symbol, None)
+            self._last_corridor_candidate_by_symbol.pop(symbol, None)
+            return
+
         plan, reasons = build_index_iron_corridor_plan(
             symbol=symbol,
             price=price,
@@ -2826,6 +2871,12 @@ class IndexReactionRuntime:
         self._last_corridor_plan_by_symbol.clear()
         self._last_corridor_candidate_by_symbol.clear()
         self._directional_reentry_cooldown_until.clear()
+        # Clear the per-account kill switch's in-memory state on day rollover —
+        # the daily loss cap is by definition a per-day measure, so a breach
+        # yesterday must not lock out entries today. The next evaluate() call
+        # will pull fresh broker P&L (which the broker resets at session open
+        # for portfolio_history period=1D) and recompute against the cap.
+        self._kill_switch.reset_state()
 
     async def _hydrate_entered_trade_count_if_needed(self, trading_day: date) -> None:
         """Sync _entered_trade_count from DB once per trading day.
