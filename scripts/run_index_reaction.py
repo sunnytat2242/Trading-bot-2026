@@ -12,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from app.process_bootstrap import configure_process_logging, install_process_guards
 from app.runtime_state import append_bootstrap_log, clear_runtime_state, write_runtime_state
+from app.service_lock import acquire_instance_lock, release_instance_lock
 from config.settings import settings
 from core.clock import market_clock
 from data.execution import execution_broker
@@ -177,6 +178,19 @@ def _build_index_broker():
 
 
 async def _run(args: argparse.Namespace) -> int:
+    # Refuse to start if another run_index_reaction.py instance already
+    # holds the kernel flock on logs/index_reaction.lock. The dedicated
+    # index Alpaca account does not tolerate two engines placing concurrent
+    # corridor orders against the same source symbol.
+    lock_acquired, lock_pid = acquire_instance_lock(SERVICE_NAME)
+    if not lock_acquired:
+        logger.critical(
+            "Another run_index_reaction.py instance is already active "
+            "(lock pid=%s). Refusing duplicate startup.",
+            lock_pid,
+        )
+        return 2
+
     dry_run = _effective_dry_run(args)
     runtime_dry_run_arg = True if args.dry_run else None
     startup_details = {
@@ -389,6 +403,7 @@ async def _run(args: argparse.Namespace) -> int:
             await db.close()
         if clear_state_on_exit:
             clear_runtime_state(service_name=SERVICE_NAME)
+        release_instance_lock(SERVICE_NAME)
 
 
 def main() -> int:
