@@ -2735,19 +2735,29 @@ class IndexReactionRuntime:
         # switch if breached. The check is in-process only — no DB writes —
         # so this account stays isolated from the equity-options kill switch
         # in run_paper.
+        #
+        # Fail-closed semantics: if the broker query raises, we cannot trust
+        # the cap and must block this cycle's entry. Setting the local
+        # ``triggered`` to True (rather than mutating the kill switch's
+        # in-memory flag) keeps the next cycle eligible to retry once the
+        # broker is healthy again — short transient blips don't lock the
+        # account out for the rest of the day.
+        kill_switch_skip_reason: str | None = None
         try:
-            triggered = await self._kill_switch.evaluate()
+            if await self._kill_switch.evaluate():
+                kill_switch_skip_reason = "kill_switch_active"
         except Exception as exc:
             logger.warning(
-                "[index_reaction] Kill switch evaluate failed for %s: %s",
+                "[index_reaction] Kill switch evaluate failed for %s — failing closed: %s",
                 symbol,
                 exc,
             )
-            triggered = self._kill_switch.triggered
-        if triggered:
+            kill_switch_skip_reason = "kill_switch_evaluate_error"
+        if kill_switch_skip_reason is not None:
             logger.info(
-                "[index_reaction] Iron corridor skipped %s reasons=['kill_switch_active']",
+                "[index_reaction] Iron corridor skipped %s reasons=['%s']",
                 symbol,
+                kill_switch_skip_reason,
             )
             self._last_corridor_plan_by_symbol.pop(symbol, None)
             self._last_corridor_candidate_by_symbol.pop(symbol, None)
@@ -2861,6 +2871,12 @@ class IndexReactionRuntime:
         self._last_corridor_plan_by_symbol.clear()
         self._last_corridor_candidate_by_symbol.clear()
         self._directional_reentry_cooldown_until.clear()
+        # Clear the per-account kill switch's in-memory state on day rollover —
+        # the daily loss cap is by definition a per-day measure, so a breach
+        # yesterday must not lock out entries today. The next evaluate() call
+        # will pull fresh broker P&L (which the broker resets at session open
+        # for portfolio_history period=1D) and recompute against the cap.
+        self._kill_switch.reset_state()
 
     async def _hydrate_entered_trade_count_if_needed(self, trading_day: date) -> None:
         """Sync _entered_trade_count from DB once per trading day.

@@ -170,3 +170,22 @@ async def test_evaluate_returns_false_when_within_cap():
     assert result is False
     assert ks.triggered is False
     assert ks.kill_switch_pnl == pytest.approx(-1200.0)
+
+
+def test_reset_state_clears_triggered_flag_and_pnl():
+    """
+    Day-rollover reset path: the in-memory state must clear so a breach on
+    one trading day doesn't lock out entries on the next. The synchronous
+    reset_state() is the hook callers use from non-async paths.
+    """
+    ks = KillSwitch(broker=_FakeBroker(0.0, 0.0, 80000.0), persist=False)
+    ks.daily_realized_pnl = -2500.0
+    ks.daily_unrealized_pnl = -500.0
+    ks.triggered = True
+
+    ks.reset_state()
+
+    assert ks.triggered is False
+    assert ks.daily_realized_pnl == 0.0
+    assert ks.daily_unrealized_pnl == 0.0
+    assert ks.kill_switch_pnl == 0.0

@@ -57,6 +57,23 @@ class _ClosableProvider:
         self.closed = True
 
 
+def _stub_kill_switch_safe(broker: AsyncMock, *, equity: float = 100_000.0) -> AsyncMock:
+    """Add the get_pnl/get_account stubs the index_reaction kill switch needs.
+
+    Tests that build a runtime with ``broker=AsyncMock()`` get a mock whose
+    method-call defaults are not valid PnLResult/Account objects, so the
+    kill switch's ``evaluate()`` fails — and now (post Codex review) that
+    fails closed and short-circuits the rest of the corridor pipeline. Tests
+    asserting on downstream gates (confidence, fallback compression, bias)
+    must therefore install benign stubs here so the kill switch passes.
+    """
+    broker.get_pnl = AsyncMock(
+        return_value=SimpleNamespace(daily_realized_pnl=0.0, daily_unrealized_pnl=0.0)
+    )
+    broker.get_account = AsyncMock(return_value=SimpleNamespace(equity=equity))
+    return broker
+
+
 def _make_snapshot() -> SessionPositioningSnapshot:
     return SessionPositioningSnapshot(
         symbol="SPY",
@@ -1512,6 +1529,7 @@ async def test_runtime_logs_spx_iron_corridor_candidate_preview(
         candidate_selector=AsyncMock(return_value=_make_candidate()),
         shared_flow_hydrator=AsyncMock(return_value=0),
     )
+    _stub_kill_switch_safe(runtime._broker)
     monkeypatch.setattr(
         runtime_module.zero_dte_persistence,
         "save_candidate",
@@ -1696,6 +1714,7 @@ async def test_runtime_skips_corridor_when_plan_confidence_below_threshold(
         candidate_selector=AsyncMock(return_value=_make_candidate()),
         shared_flow_hydrator=AsyncMock(return_value=0),
     )
+    _stub_kill_switch_safe(runtime._broker)
     monkeypatch.setattr(runtime._broker, "get_option_chain", AsyncMock(return_value=[]))
 
     low_conf_snapshot = replace(
@@ -1766,6 +1785,7 @@ async def test_runtime_skips_fallback_compression_corridor_without_actionable_fl
         candidate_selector=AsyncMock(return_value=_make_candidate()),
         shared_flow_hydrator=AsyncMock(return_value=0),
     )
+    _stub_kill_switch_safe(runtime._broker)
     monkeypatch.setattr(runtime._broker, "get_option_chain", AsyncMock(return_value=[]))
 
     fallback_snapshot = replace(
@@ -1837,6 +1857,7 @@ async def test_runtime_blocks_neutral_corridor_when_gamma_regime_is_trend(
         candidate_selector=AsyncMock(return_value=_make_candidate()),
         shared_flow_hydrator=AsyncMock(return_value=0),
     )
+    _stub_kill_switch_safe(runtime._broker)
     monkeypatch.setattr(runtime._broker, "get_option_chain", AsyncMock(return_value=[]))
 
     neutral_snapshot = replace(
@@ -1928,6 +1949,99 @@ async def test_runtime_blocks_corridor_when_index_kill_switch_breached(
     # try to size a position once the cap is breached.
     broker.get_option_chain.assert_not_awaited()
     assert runtime._kill_switch.triggered is True
+
+
+@pytest.mark.asyncio
+async def test_runtime_kill_switch_fails_closed_on_broker_error(tmp_path: Path, caplog):
+    """
+    If the broker query raises (auth expired, rate limit, network), the gate
+    must fail closed. Codex review on PR #49 flagged the original code for
+    falling open: it caught the exception, fell back to ``triggered=False``
+    in memory, and let entries proceed without a valid P&L check — exactly
+    when the cap can't be trusted.
+    """
+    cfg = IndexReactionConfig(
+        symbols=("SPY",),
+        snapshot_directory=str(tmp_path),
+        allow_trading_without_gamma=True,
+        gamma_provider="none",
+        dry_run=True,
+        corridor_min_confidence=0.30,
+        corridor_block_fallback_compression=False,
+        corridor_block_gamma_trend_neutral=False,
+        entry_start_time="09:30",
+        entry_end_time="15:30",
+        intraday_snapshot_times=(),
+    )
+    broker = AsyncMock()
+    broker.is_connected = True
+    broker.get_pnl = AsyncMock(side_effect=RuntimeError("alpaca timeout"))
+    broker.get_account = AsyncMock(side_effect=RuntimeError("alpaca timeout"))
+    broker.get_option_chain = AsyncMock(return_value=[])
+
+    runtime = IndexReactionRuntime(
+        config=cfg,
+        broker=broker,
+        uw_client=AsyncMock(),
+        gamma_provider=_StaticGammaProvider(None),
+        candidate_selector=AsyncMock(return_value=_make_candidate()),
+        shared_flow_hydrator=AsyncMock(return_value=0),
+    )
+
+    snapshot = _make_snapshot()
+    with caplog.at_level("INFO"):
+        await runtime._preview_iron_corridor_candidate(
+            symbol="SPY",
+            price=510.0,
+            positioning=snapshot,
+            gamma=None,
+            now_utc=datetime(2026, 5, 4, 14, 0, tzinfo=UTC),
+        )
+
+    # Cycle is blocked even though triggered stays False — fail-closed at
+    # the call site, not by mutating the kill switch's persistent state.
+    # The next cycle gets a fresh shot once the broker is healthy.
+    assert "kill_switch_evaluate_error" in caplog.text
+    assert runtime._kill_switch.triggered is False
+    broker.get_option_chain.assert_not_awaited()
+
+
+def test_runtime_resets_index_kill_switch_on_trading_day_rollover(tmp_path: Path):
+    """
+    A breach on one trading day must not lock out entries on the next.
+    _reset_daily_state_if_needed runs on every cycle and clears in-memory
+    state when the date advances.
+    """
+    cfg = IndexReactionConfig(
+        symbols=("SPY",),
+        snapshot_directory=str(tmp_path),
+        allow_trading_without_gamma=True,
+        gamma_provider="none",
+        dry_run=True,
+        entry_start_time="09:30",
+        entry_end_time="15:30",
+        intraday_snapshot_times=(),
+    )
+    runtime = IndexReactionRuntime(
+        config=cfg,
+        broker=AsyncMock(),
+        uw_client=AsyncMock(),
+        gamma_provider=_StaticGammaProvider(None),
+        candidate_selector=AsyncMock(return_value=_make_candidate()),
+        shared_flow_hydrator=AsyncMock(return_value=0),
+    )
+
+    # Simulate a breach on day 1.
+    runtime._kill_switch.triggered = True
+    runtime._kill_switch.daily_realized_pnl = -5000.0
+    runtime._state_trading_day = date(2026, 5, 4)
+
+    # Roll the clock forward to day 2 — the reset path runs synchronously.
+    runtime._reset_daily_state_if_needed(datetime(2026, 5, 5, 14, 0, tzinfo=UTC))
+
+    assert runtime._state_trading_day == date(2026, 5, 5)
+    assert runtime._kill_switch.triggered is False
+    assert runtime._kill_switch.daily_realized_pnl == 0.0
 
 
 @pytest.mark.asyncio
@@ -2024,6 +2138,7 @@ async def test_runtime_allows_neutral_corridor_when_gamma_block_disabled(
         candidate_selector=AsyncMock(return_value=_make_candidate()),
         shared_flow_hydrator=AsyncMock(return_value=0),
     )
+    _stub_kill_switch_safe(runtime._broker)
     monkeypatch.setattr(runtime._broker, "get_option_chain", AsyncMock(return_value=[]))
 
     neutral_snapshot = replace(
@@ -2276,6 +2391,7 @@ async def test_runtime_executes_spxw_corridor_entry_for_spy(tmp_path: Path, monk
         candidate_selector=AsyncMock(return_value=_make_candidate()),
         shared_flow_hydrator=AsyncMock(return_value=0),
     )
+    _stub_kill_switch_safe(runtime._broker)
     save_candidate = AsyncMock()
     save_risk_decision = AsyncMock()
     save_position_open = AsyncMock()

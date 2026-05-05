@@ -301,12 +301,22 @@ class KillSwitch:
     # Daily reset
     # ================================================================
 
-    async def daily_reset(self) -> None:
-        """Reset at midnight ET."""
+    def reset_state(self) -> None:
+        """Sync in-memory reset — clear P&L counters and the triggered flag.
+
+        Called on trading-day rollover from synchronous code paths (e.g.
+        ``IndexReactionRuntime._reset_daily_state_if_needed``). The full
+        ``daily_reset`` coroutine wraps this and additionally clears the
+        DB flag for the persisted (primary) instance.
+        """
         self.daily_realized_pnl = 0.0
         self.daily_unrealized_pnl = 0.0
         self.triggered = False
         logger.info("[%s] Kill switch reset for new trading day", self._name)
+
+    async def daily_reset(self) -> None:
+        """Reset at midnight ET — in-memory state plus persisted DB flag."""
+        self.reset_state()
         if not self._persist:
             return
         # Clear the DB flag so a same-day restart check sees the new day
