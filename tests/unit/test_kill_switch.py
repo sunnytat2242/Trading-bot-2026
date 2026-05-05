@@ -100,3 +100,73 @@ async def test_breach_uses_broker_pnl_only():
             f"False breach with broker-truth pnl={ks.kill_switch_pnl} "
             f"vs cap=-${broker._equity * 0.05:.2f} — pre-fix would have tripped here"
         )
+
+
+@pytest.mark.asyncio
+async def test_injected_broker_isolates_from_global_singleton():
+    """
+    KillSwitch(broker=...) routes all queries to the injected broker, ignoring
+    the global execution_broker. Required for the dedicated index account
+    instance in IndexReactionRuntime.
+    """
+    injected = _FakeBroker(realized=-3000.0, unrealized=-500.0, equity=80000.0)
+    global_broker = _FakeBroker(realized=0.0, unrealized=0.0, equity=80000.0)
+    ks = KillSwitch(broker=injected, persist=False, name="test_account")
+
+    # Even when the global broker reports flat P&L, the injected broker's
+    # losses must dominate.
+    with patch("data.execution.execution_broker", global_broker):
+        await ks._refresh_pnl_from_account()
+
+    assert ks.daily_realized_pnl == -3000.0
+    assert ks.daily_unrealized_pnl == -500.0
+    assert ks.kill_switch_pnl == pytest.approx(-3500.0)
+
+
+@pytest.mark.asyncio
+async def test_persist_false_skips_db_writes():
+    """
+    persist=False instances must not write to daily_state. The DB row is
+    keyed only on state_date, so a non-persisting instance prevents
+    cross-account flag collisions.
+    """
+    ks = KillSwitch(broker=_FakeBroker(0.0, 0.0, 80000.0), persist=False)
+    fail_db = MagicMock(side_effect=AssertionError("DB must not be touched"))
+    with patch("risk.kill_switch.db", new=SimpleNamespace(execute=fail_db, fetchrow=fail_db)):
+        # All persistence methods must return without touching the DB.
+        await ks.load_state()
+        await ks._persist_triggered()
+        await ks.daily_reset()
+    assert ks.triggered is False
+
+
+@pytest.mark.asyncio
+async def test_evaluate_refreshes_and_returns_triggered_flag():
+    """evaluate() is the public entry point used by index_reaction polling."""
+    breaching = _FakeBroker(realized=-5000.0, unrealized=0.0, equity=80000.0)
+    ks = KillSwitch(broker=breaching, persist=False, name="test_account")
+
+    with patch("risk.kill_switch.settings") as mock_settings:
+        mock_settings.risk.daily_loss_cap_pct = 0.05  # cap = $4000 on $80k
+        mock_settings.is_paper = False
+        result = await ks.evaluate()
+
+    assert result is True
+    assert ks.triggered is True
+    assert ks.daily_realized_pnl == -5000.0
+
+
+@pytest.mark.asyncio
+async def test_evaluate_returns_false_when_within_cap():
+    """evaluate() must not flip the trigger when broker P&L is within cap."""
+    safe = _FakeBroker(realized=-1000.0, unrealized=-200.0, equity=80000.0)
+    ks = KillSwitch(broker=safe, persist=False, name="test_account")
+
+    with patch("risk.kill_switch.settings") as mock_settings:
+        mock_settings.risk.daily_loss_cap_pct = 0.05  # cap = $4000
+        mock_settings.is_paper = False
+        result = await ks.evaluate()
+
+    assert result is False
+    assert ks.triggered is False
+    assert ks.kill_switch_pnl == pytest.approx(-1200.0)

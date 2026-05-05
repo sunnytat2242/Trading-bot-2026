@@ -4,6 +4,7 @@ import json
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from zoneinfo import ZoneInfo
 
@@ -1862,6 +1863,124 @@ async def test_runtime_blocks_neutral_corridor_when_gamma_regime_is_trend(
     assert "SPY" not in runtime._last_corridor_plan_by_symbol
     assert "SPY" not in runtime._last_corridor_candidate_by_symbol
     runtime._broker.get_option_chain.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_runtime_blocks_corridor_when_index_kill_switch_breached(
+    tmp_path: Path, caplog, monkeypatch
+):
+    """Index account kill switch must block new corridor entries when broker
+    P&L breaches the daily loss cap. This is independent of run_paper's kill
+    switch since the index account is a separate Alpaca login.
+    """
+    cfg = IndexReactionConfig(
+        symbols=("SPY",),
+        snapshot_directory=str(tmp_path),
+        allow_trading_without_gamma=True,
+        gamma_provider="none",
+        dry_run=True,
+        corridor_min_confidence=0.30,
+        corridor_block_fallback_compression=False,
+        corridor_block_gamma_trend_neutral=False,
+        entry_start_time="09:30",
+        entry_end_time="15:30",
+        intraday_snapshot_times=(),
+    )
+    # Broker reports an underwater day P&L beyond the 5% daily cap on
+    # an $80k account → cap = $4,000, P&L = -$5,000 → breach.
+    broker = AsyncMock()
+    broker.is_connected = True
+    broker.get_pnl = AsyncMock(
+        return_value=SimpleNamespace(
+            daily_realized_pnl=-5000.0,
+            daily_unrealized_pnl=0.0,
+        )
+    )
+    broker.get_account = AsyncMock(return_value=SimpleNamespace(equity=80000.0))
+    broker.get_option_chain = AsyncMock(return_value=[])
+
+    runtime = IndexReactionRuntime(
+        config=cfg,
+        broker=broker,
+        uw_client=AsyncMock(),
+        gamma_provider=_StaticGammaProvider(None),
+        candidate_selector=AsyncMock(return_value=_make_candidate()),
+        shared_flow_hydrator=AsyncMock(return_value=0),
+    )
+
+    # Force the kill switch's daily_loss_cap_pct check to use 5%.
+    monkeypatch.setattr("risk.kill_switch.settings.risk.daily_loss_cap_pct", 0.05)
+
+    snapshot = _make_snapshot()
+    with caplog.at_level("INFO"):
+        await runtime._preview_iron_corridor_candidate(
+            symbol="SPY",
+            price=510.0,
+            positioning=snapshot,
+            gamma=None,
+            now_utc=datetime(2026, 5, 4, 14, 0, tzinfo=UTC),
+        )
+
+    assert "kill_switch_active" in caplog.text
+    assert "SPY" not in runtime._last_corridor_plan_by_symbol
+    assert "SPY" not in runtime._last_corridor_candidate_by_symbol
+    # Most importantly: chain fetch must be short-circuited so we never even
+    # try to size a position once the cap is breached.
+    broker.get_option_chain.assert_not_awaited()
+    assert runtime._kill_switch.triggered is True
+
+
+@pytest.mark.asyncio
+async def test_runtime_passes_through_when_index_kill_switch_within_cap(
+    tmp_path: Path, monkeypatch
+):
+    """When broker P&L is well within cap, the kill-switch gate is a no-op
+    and the rest of the corridor evaluation pipeline runs as before.
+    """
+    cfg = IndexReactionConfig(
+        symbols=("SPY",),
+        snapshot_directory=str(tmp_path),
+        allow_trading_without_gamma=True,
+        gamma_provider="none",
+        dry_run=True,
+        corridor_min_confidence=0.30,
+        corridor_block_fallback_compression=False,
+        corridor_block_gamma_trend_neutral=False,
+        entry_start_time="09:30",
+        entry_end_time="15:30",
+        intraday_snapshot_times=(),
+    )
+    broker = AsyncMock()
+    broker.is_connected = True
+    broker.get_pnl = AsyncMock(
+        return_value=SimpleNamespace(daily_realized_pnl=-100.0, daily_unrealized_pnl=-50.0)
+    )
+    broker.get_account = AsyncMock(return_value=SimpleNamespace(equity=80000.0))
+    broker.get_option_chain = AsyncMock(return_value=[])
+
+    runtime = IndexReactionRuntime(
+        config=cfg,
+        broker=broker,
+        uw_client=AsyncMock(),
+        gamma_provider=_StaticGammaProvider(None),
+        candidate_selector=AsyncMock(return_value=_make_candidate()),
+        shared_flow_hydrator=AsyncMock(return_value=0),
+    )
+
+    monkeypatch.setattr("risk.kill_switch.settings.risk.daily_loss_cap_pct", 0.05)
+
+    snapshot = _make_snapshot()
+    await runtime._preview_iron_corridor_candidate(
+        symbol="SPY",
+        price=510.0,
+        positioning=snapshot,
+        gamma=None,
+        now_utc=datetime(2026, 5, 4, 14, 0, tzinfo=UTC),
+    )
+
+    # Within cap → kill switch should not have tripped, chain fetch proceeds.
+    assert runtime._kill_switch.triggered is False
+    broker.get_option_chain.assert_awaited_once_with("SPY")
 
 
 @pytest.mark.asyncio
