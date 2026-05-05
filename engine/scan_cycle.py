@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import csv
 import json
 import logging
 import math
@@ -2548,6 +2549,170 @@ def _annotate_rv_bypass_candidate(
     return tier
 
 
+def _evaluate_late_call_high_rv_chop_override(
+    *,
+    ticker: str,
+    is_index_etf: bool,
+    volume_ratio: float,
+    intraday_chg: float,
+    live_break_distance: float,
+    call_rv_bypass_block_reason: str | None,
+    flow_qualified: bool,
+    session_regime_label: str | None,
+    now_et: datetime | None,
+) -> tuple[bool, str | None, str | None]:
+    """Decide whether the late-CALL high-RV chop override should admit.
+
+    Background — chg-2026-05-05. See CLAUDE.md "Late CALL high-RV chop
+    override" entry for the full counter-factual analysis. The current
+    `_call_rv_bypass_block_reason` returns ``rv_bypass_blocked_chop_no_flow_below_trigger``
+    when (chop session + below-trigger + no flow). 30 days of paper rejections
+    show the rv>=20x sub-bucket has a 70.6% direction-aware win rate — the
+    block is over-cutting at the high-RV tail.
+
+    Returns ``(should_admit, decision_kind, reject_reason)`` where:
+    * ``should_admit`` — True iff the lane is enabled and not in shadow mode.
+    * ``decision_kind`` — one of ``"admit"``, ``"shadow_admit"``, ``"reject"``,
+      or ``None`` when the lane does not apply (no telemetry emitted).
+    * ``reject_reason`` — non-None only when ``decision_kind == "reject"``;
+      a short label for the failing criterion (telemetry-only).
+
+    The lane only fires when the SOLE blocker is ``chop_no_flow_below_trigger``
+    — if any of the existing standard / high-RV-bypass / HMC paths admit on
+    their own, the override never runs (it lives inside the else-branch
+    after those paths). Index ETFs are excluded because the counter-factual
+    bucket for index ETFs at high RV is too small (n<5) to support the
+    relaxation.
+    """
+
+    cfg = settings.freshness_gate
+
+    if not cfg.late_call_high_rv_chop_override_enabled:
+        return False, None, None
+    if is_index_etf:
+        return False, None, None
+    # Apply ONLY to the chop_no_flow blocked subset — that is the population
+    # the counter-factual measured. Other block reasons (stale, no_flow) have
+    # smaller n in the dataset and different population-level edge.
+    if call_rv_bypass_block_reason != "rv_bypass_blocked_chop_no_flow_below_trigger":
+        return False, None, None
+    # Defense in depth: if real flow is qualified, the standard rv-bypass
+    # path should already admit — never reroute through the override.
+    if flow_qualified:
+        return False, None, None
+
+    fail_reason: str | None = None
+    if volume_ratio < cfg.late_call_high_rv_chop_override_min_rv:
+        fail_reason = (
+            f"rv_below_threshold:{volume_ratio:.1f}x<"
+            f"{cfg.late_call_high_rv_chop_override_min_rv:.1f}x"
+        )
+    elif live_break_distance < cfg.late_call_high_rv_chop_override_min_break_distance:
+        fail_reason = (
+            f"break_below_floor:{live_break_distance:.2%}<"
+            f"{cfg.late_call_high_rv_chop_override_min_break_distance:.1%}"
+        )
+    elif intraday_chg < cfg.late_call_high_rv_chop_override_min_intraday:
+        fail_reason = (
+            f"intraday_below_floor:{intraday_chg:.2%}<"
+            f"{cfg.late_call_high_rv_chop_override_min_intraday:.2%}"
+        )
+    elif not _bypass_time_window_ok(
+        cfg.late_call_high_rv_chop_override_max_minutes_before_close,
+        now_et,
+    ):
+        fail_reason = "late_session_window"
+
+    decision_kind: str
+    should_admit: bool
+    if fail_reason is not None:
+        decision_kind = "reject"
+        should_admit = False
+    elif cfg.late_call_high_rv_chop_override_shadow_mode:
+        decision_kind = "shadow_admit"
+        should_admit = False
+    else:
+        decision_kind = "admit"
+        should_admit = True
+
+    try:
+        _write_late_high_rv_chop_telemetry(
+            ticker=ticker,
+            decision_kind=decision_kind,
+            volume_ratio=volume_ratio,
+            intraday_chg=intraday_chg,
+            live_break_distance=live_break_distance,
+            session_regime_label=session_regime_label,
+            now_et=now_et,
+            fail_reason=fail_reason,
+        )
+    except Exception as exc:  # noqa: BLE001 — telemetry must never break the trade path
+        logger.warning("late_high_rv_chop_override telemetry write failed: %s", exc, exc_info=True)
+
+    logger.info(
+        "[late_high_rv_chop_review] ticker=%s decision=%s rv=%.1fx intraday=%.2f%% "
+        "brk=%.2f%% session_regime=%s reason=%s",
+        ticker,
+        decision_kind,
+        volume_ratio,
+        intraday_chg * 100.0,
+        live_break_distance * 100.0,
+        session_regime_label or "n/a",
+        fail_reason or "ok",
+    )
+
+    return should_admit, decision_kind, fail_reason
+
+
+def _write_late_high_rv_chop_telemetry(
+    *,
+    ticker: str,
+    decision_kind: str,
+    volume_ratio: float,
+    intraday_chg: float,
+    live_break_distance: float,
+    session_regime_label: str | None,
+    now_et: datetime | None,
+    fail_reason: str | None,
+) -> None:
+    """Append one row per override evaluation to the telemetry CSV.
+
+    Schema is frozen — new columns must be appended, never reordered.
+    """
+    cfg = settings.freshness_gate
+    path = Path(cfg.late_call_high_rv_chop_override_telemetry_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    is_new = not path.exists()
+    ts = (now_et or market_clock.now_et()).isoformat()
+    with path.open("a", newline="") as handle:
+        writer = csv.writer(handle)
+        if is_new:
+            writer.writerow(
+                [
+                    "timestamp",
+                    "ticker",
+                    "decision_kind",
+                    "volume_ratio",
+                    "intraday_chg",
+                    "live_break_distance",
+                    "session_regime",
+                    "fail_reason",
+                ]
+            )
+        writer.writerow(
+            [
+                ts,
+                ticker,
+                decision_kind,
+                f"{volume_ratio:.4f}",
+                f"{intraday_chg:.6f}",
+                f"{live_break_distance:.6f}",
+                session_regime_label or "",
+                fail_reason or "",
+            ]
+        )
+
+
 def _call_rv_bypass_block_reason(
     *,
     bars_since_event: int,
@@ -4215,6 +4380,48 @@ def _passes_freshness_gate(
                 meta["call_continuation_rv_bypass_used"] = True
                 meta["entry_lane"] = "call_continuation_rv_bypass"
             else:
+                # Late CALL high-RV chop override (chg-2026-05-05).
+                # Runs BEFORE HMC because it is the narrower override —
+                # it only applies when the SOLE blocker is
+                # rv_bypass_blocked_chop_no_flow_below_trigger and the
+                # candidate clears the very-high-RV / near-level / non-falling
+                # criteria documented in CLAUDE.md. Lane is single-name only.
+                # Default-OFF + shadow-mode ensures bit-identical behavior
+                # when the flag is disabled.
+                (
+                    late_chop_admit,
+                    late_chop_decision,
+                    _late_chop_fail,
+                ) = _evaluate_late_call_high_rv_chop_override(
+                    ticker=ticker,
+                    is_index_etf=is_index_etf,
+                    volume_ratio=volume_ratio,
+                    intraday_chg=intraday_chg,
+                    live_break_distance=live_break_distance,
+                    call_rv_bypass_block_reason=call_rv_bypass_block_reason,
+                    flow_qualified=bool(near_miss_context.get("flow_qualified") or False),
+                    session_regime_label=session_regime_label,
+                    now_et=now_et,
+                )
+                if late_chop_decision == "shadow_admit":
+                    meta["late_high_rv_chop_shadow_admit"] = True
+                if late_chop_admit:
+                    meta["call_continuation_exception_used"] = True
+                    meta["late_high_rv_chop_override_used"] = True
+                    meta["entry_lane"] = "late_high_rv_chop_override"
+                    meta["late_high_rv_chop_size_multiplier"] = (
+                        cfg.late_call_high_rv_chop_override_size_multiplier
+                    )
+                    return (
+                        True,
+                        (
+                            f"late CALL high-RV chop override admitted "
+                            f"({etf_label}, rv={volume_ratio:.1f}x, "
+                            f"intraday={intraday_chg:.2%}, "
+                            f"live_break={live_break_distance:.2%})"
+                        ),
+                        meta,
+                    )
                 # HMC admission lane — see
                 # docs/hmc_admission_lane_implementation_rules_2026-04-28.md (I1-I12).
                 hmc_decision = _try_hmc_admission(
@@ -7206,6 +7413,16 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                 ),
                 "hmc_tier": _freshness_meta.get("hmc_tier"),
                 "hmc_shadow_admit": _freshness_meta.get("hmc_shadow_admit"),
+                # Late-CALL high-RV chop override (chg-2026-05-05). When the
+                # override admits, late_high_rv_chop_size_multiplier carries
+                # the cfg multiplier; otherwise it is 1.0 (no-op). Composed
+                # with hmc_size_multiplier at sizing time.
+                "late_high_rv_chop_size_multiplier": float(
+                    _freshness_meta.get("late_high_rv_chop_size_multiplier", 1.0) or 1.0
+                ),
+                "late_high_rv_chop_shadow_admit": bool(
+                    _freshness_meta.get("late_high_rv_chop_shadow_admit", False)
+                ),
                 # 20-day historical volatility (annualised) at signal time.
                 # Used at contract selection to reject IV-expensive options.
                 "hv_20": _sig_hv20,
@@ -8497,7 +8714,14 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
                 # HMC lane sizing reduction (I7). When the freshness gate admitted
                 # via HMC, hmc_size_multiplier is set to cfg.high_momentum_continuation_size_multiplier
                 # (default 0.5). For all other entry lanes it is 1.0 (no-op).
+                # The late-CALL high-RV chop override (chg-2026-05-05) carries its
+                # own multiplier in late_high_rv_chop_size_multiplier — composed
+                # multiplicatively here so both lanes can apply if the same trade
+                # qualifies (in practice they are mutually exclusive paths).
                 _lane_mult = float(sig.fingerprint.get("hmc_size_multiplier", 1.0) or 1.0)
+                _lane_mult *= float(
+                    sig.fingerprint.get("late_high_rv_chop_size_multiplier", 1.0) or 1.0
+                )
 
                 size_result = calculate_position_size(
                     account_value=account_value,

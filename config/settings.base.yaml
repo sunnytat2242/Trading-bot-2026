@@ -541,6 +541,17 @@ freshness_gate:
   call_continuation_rv_bypass_max_bars_since_event: 10 # stale high-RV continuation needs flow or near-trigger confirmation
   call_continuation_rv_bypass_require_flow_or_near_trigger: true # high RV alone is not institutional-flow proof
   call_continuation_rv_bypass_block_chop_without_flow: true # block no-flow RV bypasses in chop unless near trigger
+  # chg-2026-05-05: late CALL high-RV chop override. See FreshnessGateConfig
+  # docstring + late_high_rv_chop_override.md for counter-factual evidence.
+  # Ships off and shadow-only — telemetry in logs/late_high_rv_chop_review.csv
+  # validates the policy before live admission.
+  late_call_high_rv_chop_override_enabled: false
+  late_call_high_rv_chop_override_shadow_mode: true
+  late_call_high_rv_chop_override_min_rv: 20.0
+  late_call_high_rv_chop_override_min_break_distance: -0.03
+  late_call_high_rv_chop_override_min_intraday: 0.0
+  late_call_high_rv_chop_override_max_minutes_before_close: 60
+  late_call_high_rv_chop_override_size_multiplier: 0.5
   rv_bypass_shadow_mode: true                  # chg-013: observe 10x/30x institutional-flow rescue before live admission
   rv_bypass_tier1_rv_threshold: 10.0           # tier 1 requires directional intraday confirmation
   rv_bypass_tier1_intraday_min: 0.001          # CALL >= +0.10%; PUT <= -0.10%
