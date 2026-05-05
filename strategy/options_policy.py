@@ -75,6 +75,18 @@ class OptionsModePolicy:
     reversal_min_dte: int = 5
     reversal_max_dte: int = 14
     reversal_max_concurrent: int = 1
+    # Split-runner giveback: when post_trim_giveback would fire, exit half
+    # the remainder instead and trail the other half on a wider giveback.
+    # Counter-factual analysis on 40 days of paper trades (2026-03 → 2026-05)
+    # showed 73% (8 of 11) post_trim_giveback exits were worth more 5 trading
+    # days later — median +14.3pp left on the table. Index ETFs and low-DTE
+    # contracts mean-revert too fast to runner; they keep full-exit.
+    # Disabled by default; flip on after [post_exit_pnl_review] telemetry
+    # confirms the pattern persists in the current market regime.
+    runner_giveback_split_enabled: bool = False
+    runner_giveback_runner_fraction: float = 0.50  # half of remainder stays on
+    runner_giveback_trail_pct: float = 0.25  # peak−current >= 25% on the runner → exit
+    runner_giveback_index_etfs_full_exit: bool = True  # SPY/QQQ/IWM keep full-exit
 
 
 def resolve_options_policy(
@@ -131,7 +143,12 @@ def resolve_options_policy(
             first_profit_trim_fraction=0.25,
             second_profit_trim_gain_pct=0.60,  # +60% → trim another 25%
             second_profit_trim_fraction=0.25,
-            final_profit_exit_gain_pct=1.00,  # +100% → exit remainder
+            # Hard ceiling on per-trade gain. Counter-factual analysis on 40
+            # days of paper exits: this trigger fired exactly once (SOXL #16),
+            # capping a contract that ran to +703% by expiry. Raised from 1.00
+            # to 2.50 so genuine fat tails can run; the giveback rule keeps
+            # most exits well below this anyway.
+            final_profit_exit_gain_pct=2.50,
             post_trim_giveback_exit_pct=0.12,
             low_dte_post_trim_giveback_exit_pct=0.06,
             # Time stop: kill theta bleeders after 10 days if < +10%
@@ -183,7 +200,9 @@ def resolve_options_policy(
             first_profit_trim_fraction=0.25,
             second_profit_trim_gain_pct=0.50,
             second_profit_trim_fraction=0.50,
-            final_profit_exit_gain_pct=1.00,
+            # See aggressive-mode comment above. Stable mode keeps the same
+            # 2.50 ceiling — the cap is a sanity stop, not a target.
+            final_profit_exit_gain_pct=2.50,
             post_trim_giveback_exit_pct=0.12,
             low_dte_post_trim_giveback_exit_pct=0.08,
             time_stop_days=14,

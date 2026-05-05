@@ -12,6 +12,7 @@ def _reset_monitor_state(rp) -> None:
     rp._profit_targets_hit.clear()
     rp._premium_quote_miss_counts.clear()
     rp._runner_peak_pnl_pct.clear()
+    rp._runner_armed_trade_ids.clear()
 
 
 @pytest.mark.asyncio
@@ -88,8 +89,8 @@ async def test_options_monitor_exits_position_on_take_profit_signal():
                                 strike=120.0,
                                 right="C",
                             ),
-                            bid=4.0,
-                            ask=4.2,  # mid=4.1 → 105% gain vs entry 2.0 → triggers TP=100%
+                            bid=7.4,
+                            ask=7.6,  # mid=7.5 → +275% gain vs entry 2.0 → triggers TP=250%
                             volume=500,
                             open_interest=1000,
                             delta=0.4,
@@ -1358,3 +1359,298 @@ async def test_credit_spread_monitor_exits_on_thesis_failure_using_close_cost_ma
         contracts=2,
         reason="thesis_failed_breakout",
     )
+
+
+# ---------------------------------------------------------------------------
+# Split-runner giveback (PR follow-up to PR #47/#49 — agent-reviewed against
+# 40 days of paper exits, 73% of post_trim_giveback exits would have been
+# worth more 5 trading days later. Gate-flagged off-by-default; these tests
+# pin the behavior of both the new path AND the legacy path so flipping the
+# flag back to off must remain bit-identical to today's behavior.)
+# ---------------------------------------------------------------------------
+
+
+def _make_position_view(
+    *, dte: int = 17, unrealized_pnl_pct: float = 0.40, is_reversal: bool = False
+):
+    """Minimal stand-in for the production PositionView used inside the ladder."""
+    return SimpleNamespace(
+        is_reversal_trade=is_reversal,
+        trend_reversal=False,
+        unrealized_pnl_pct=unrealized_pnl_pct,
+        dte=dte,
+        quote_time=datetime(2026, 5, 5, 18, 0, tzinfo=UTC),
+    )
+
+
+def _make_trade_row(*, ticker: str, original: int, remaining: int) -> dict:
+    return {
+        "ticker": ticker,
+        "exited_contracts": original - remaining,
+        "original_contracts": original,
+        "entry_time": datetime(2026, 5, 4, 13, 30, tzinfo=UTC),  # not "fresh" today
+    }
+
+
+def _policy_with(
+    *,
+    split_enabled: bool,
+    runner_fraction: float = 0.50,
+    trail_pct: float = 0.25,
+    index_etfs_full_exit: bool = True,
+):
+    """Resolve the live aggressive policy and override the runner-giveback knobs."""
+    from dataclasses import replace as _replace
+
+    from strategy.options_policy import resolve_options_policy
+
+    base = resolve_options_policy(mode="aggressive")
+    return _replace(
+        base,
+        runner_giveback_split_enabled=split_enabled,
+        runner_giveback_runner_fraction=runner_fraction,
+        runner_giveback_trail_pct=trail_pct,
+        runner_giveback_index_etfs_full_exit=index_etfs_full_exit,
+    )
+
+
+def test_ladder_split_runner_partial_exit_when_flag_on_for_single_name():
+    """With flag on, a 4-contract MU at +40% (peak +60%, 20pp giveback over the
+    12% threshold) should partial-exit — NOT full-exit. Reproduces today's MU
+    600C scenario where the bot bailed at +51% then watched MU run to +97%.
+    """
+    import scripts.run_paper as rp
+
+    _reset_monitor_state(rp)
+    rp._profit_targets_hit[100] = {"trim1"}
+    try:
+        action = rp._plan_profit_ladder_action(
+            trade_id=100,
+            trade_row=_make_trade_row(ticker="MU", original=4, remaining=3),
+            remaining_contracts=3,
+            position_view=_make_position_view(unrealized_pnl_pct=0.40),
+            policy=_policy_with(split_enabled=True),
+            peak_pnl_pct=0.60,
+        )
+    finally:
+        _reset_monitor_state(rp)
+
+    assert action is not None
+    contracts_to_exit, reason, is_partial, _ = action
+    assert reason == "post_trim_giveback_partial"
+    assert is_partial is True
+    # 3 remaining * 0.5 fraction → 2 keep, 1 exit
+    assert contracts_to_exit == 1
+
+
+def test_ladder_legacy_full_exit_when_flag_off():
+    """With flag off, the same MU scenario must behave bit-identical to today —
+    full giveback exit, no partial. Guards against accidentally flipping the
+    default; the runtime relies on this for safe rollback.
+    """
+    import scripts.run_paper as rp
+
+    _reset_monitor_state(rp)
+    rp._profit_targets_hit[101] = {"trim1"}
+    try:
+        action = rp._plan_profit_ladder_action(
+            trade_id=101,
+            trade_row=_make_trade_row(ticker="MU", original=4, remaining=3),
+            remaining_contracts=3,
+            position_view=_make_position_view(unrealized_pnl_pct=0.40),
+            policy=_policy_with(split_enabled=False),
+            peak_pnl_pct=0.60,
+        )
+    finally:
+        _reset_monitor_state(rp)
+
+    assert action is not None
+    contracts_to_exit, reason, is_partial, _ = action
+    assert reason == "post_trim_giveback"
+    assert is_partial is False
+    assert contracts_to_exit == 3
+
+
+def test_ladder_split_runner_full_exit_for_index_etf_even_when_flag_on():
+    """SPY (and other INDEX_ETF_TICKERS) mean-revert too fast — keep full exit.
+    The reviewer's data on 11 post_trim_giveback exits showed IWM was the
+    one trade where the giveback rule correctly cut a position before it
+    deteriorated further. Don't trail those.
+    """
+    import scripts.run_paper as rp
+
+    _reset_monitor_state(rp)
+    rp._profit_targets_hit[102] = {"trim1"}
+    try:
+        action = rp._plan_profit_ladder_action(
+            trade_id=102,
+            trade_row=_make_trade_row(ticker="SPY", original=4, remaining=3),
+            remaining_contracts=3,
+            position_view=_make_position_view(unrealized_pnl_pct=0.40),
+            policy=_policy_with(split_enabled=True),
+            peak_pnl_pct=0.60,
+        )
+    finally:
+        _reset_monitor_state(rp)
+
+    assert action is not None
+    contracts_to_exit, reason, is_partial, _ = action
+    assert reason == "post_trim_giveback"
+    assert is_partial is False
+    assert contracts_to_exit == 3
+
+
+def test_ladder_split_runner_index_etf_carveout_can_be_disabled():
+    """If the index-ETF carve-out itself is turned off, SPY behaves like a
+    single name. Provides an escape hatch if future data shows SPY trends
+    enough to runner-trail too. Pin the behavior so the knob actually works.
+    """
+    import scripts.run_paper as rp
+
+    _reset_monitor_state(rp)
+    rp._profit_targets_hit[103] = {"trim1"}
+    try:
+        action = rp._plan_profit_ladder_action(
+            trade_id=103,
+            trade_row=_make_trade_row(ticker="SPY", original=4, remaining=3),
+            remaining_contracts=3,
+            position_view=_make_position_view(unrealized_pnl_pct=0.40),
+            policy=_policy_with(split_enabled=True, index_etfs_full_exit=False),
+            peak_pnl_pct=0.60,
+        )
+    finally:
+        _reset_monitor_state(rp)
+
+    assert action is not None
+    _, reason, is_partial, _ = action
+    assert reason == "post_trim_giveback_partial"
+    assert is_partial is True
+
+
+def test_ladder_runner_armed_uses_wider_trail():
+    """A trade that already took a partial giveback exit is in 'runner mode' —
+    a 12% giveback should NOT trip a second exit, only a 25% giveback should.
+    """
+    import scripts.run_paper as rp
+
+    _reset_monitor_state(rp)
+    rp._profit_targets_hit[104] = {"trim1"}
+    rp._runner_armed_trade_ids.add(104)
+    policy = _policy_with(split_enabled=True, trail_pct=0.25)
+    pos = _make_position_view(unrealized_pnl_pct=0.50)  # peak 0.65 → 15pp giveback
+    try:
+        # 15pp < 25pp wider trail → no exit
+        action_within_trail = rp._plan_profit_ladder_action(
+            trade_id=104,
+            trade_row=_make_trade_row(ticker="MU", original=4, remaining=2),
+            remaining_contracts=2,
+            position_view=pos,
+            policy=policy,
+            peak_pnl_pct=0.65,
+        )
+        assert (
+            action_within_trail is None
+        ), "runner-armed trade must not exit on a 15pp giveback (under 25pp trail)"
+
+        # 30pp >= 25pp wider trail → full exit
+        pos_breach = _make_position_view(unrealized_pnl_pct=0.35)
+        action_breach = rp._plan_profit_ladder_action(
+            trade_id=104,
+            trade_row=_make_trade_row(ticker="MU", original=4, remaining=2),
+            remaining_contracts=2,
+            position_view=pos_breach,
+            policy=policy,
+            peak_pnl_pct=0.65,
+        )
+    finally:
+        _reset_monitor_state(rp)
+
+    assert action_breach is not None
+    contracts_to_exit, reason, is_partial, _ = action_breach
+    # On second breach the trade exits in full — no second split
+    assert reason == "post_trim_giveback"
+    assert is_partial is False
+    assert contracts_to_exit == 2
+
+
+def test_ladder_reversal_trade_unaffected_by_split_runner():
+    """Reversal trades short-circuit the entire ladder. Confirm flipping the
+    split flag on doesn't break that.
+    """
+    import scripts.run_paper as rp
+
+    _reset_monitor_state(rp)
+    rp._profit_targets_hit[105] = {"trim1"}
+    try:
+        action = rp._plan_profit_ladder_action(
+            trade_id=105,
+            trade_row=_make_trade_row(ticker="MU", original=4, remaining=3),
+            remaining_contracts=3,
+            position_view=_make_position_view(unrealized_pnl_pct=0.40, is_reversal=True),
+            policy=_policy_with(split_enabled=True),
+            peak_pnl_pct=0.60,
+        )
+    finally:
+        _reset_monitor_state(rp)
+
+    assert action is None
+
+
+def test_ladder_split_runner_blocked_for_low_dte_positions():
+    """Low-DTE trades already use a tighter giveback (6% on aggressive) because
+    theta + mean-reversion risk dominates near expiry. The split-runner path
+    must NOT promote those onto the wider 25% trail — Codex P1 review on PR
+    #50 caught this. Keep full-exit on the existing tighter threshold.
+
+    Aggressive policy: min_remaining_dte_exit=5 → low-DTE cutoff is max(6, 7)=7.
+    A 6-DTE trade is below the cutoff → split is blocked.
+    """
+    import scripts.run_paper as rp
+
+    _reset_monitor_state(rp)
+    rp._profit_targets_hit[107] = {"trim1"}
+    try:
+        action = rp._plan_profit_ladder_action(
+            trade_id=107,
+            trade_row=_make_trade_row(ticker="MU", original=4, remaining=3),
+            remaining_contracts=3,
+            position_view=_make_position_view(dte=6, unrealized_pnl_pct=0.40),
+            policy=_policy_with(split_enabled=True),
+            peak_pnl_pct=0.50,  # 10pp giveback, well over 6% low-DTE threshold
+        )
+    finally:
+        _reset_monitor_state(rp)
+
+    assert action is not None
+    contracts_to_exit, reason, is_partial, _ = action
+    assert reason == "post_trim_giveback"
+    assert is_partial is False
+    assert contracts_to_exit == 3
+
+
+def test_ladder_split_runner_skipped_when_only_one_contract_remains():
+    """Splitting needs at least 2 contracts. With 1 left, fall back to full
+    exit — otherwise the partial would be 0 contracts (no-op) and the trade
+    would never exit on giveback at all.
+    """
+    import scripts.run_paper as rp
+
+    _reset_monitor_state(rp)
+    rp._profit_targets_hit[106] = {"trim1"}
+    try:
+        action = rp._plan_profit_ladder_action(
+            trade_id=106,
+            trade_row=_make_trade_row(ticker="MU", original=4, remaining=1),
+            remaining_contracts=1,
+            position_view=_make_position_view(unrealized_pnl_pct=0.40),
+            policy=_policy_with(split_enabled=True),
+            peak_pnl_pct=0.60,
+        )
+    finally:
+        _reset_monitor_state(rp)
+
+    assert action is not None
+    contracts_to_exit, reason, is_partial, _ = action
+    assert reason == "post_trim_giveback"
+    assert is_partial is False
+    assert contracts_to_exit == 1
