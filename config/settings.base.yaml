@@ -375,6 +375,13 @@ index_reaction:
   corridor_profit_runner_trailing_floor_pct: 0.40   # unchanged from prior; PR #27 8-day replay showed 0.30 over-fired on 04-23 (peaked 55% → drifted to 25% on routine noise, exited +$420 instead of +$920 actual)
   corridor_profit_runner_min_short_distance_pct: 0.0025
   corridor_profit_runner_latest_hold_time: "15:15"  # aligned with new 15:30 ET reduction_end so runner stays armed until force-flat
+  # Early-tier trailing stop — disabled by default until backtest signs off.
+  # Caps drawdowns on trades that briefly move in our favor (high_capture
+  # never reaches +50%) and then reverse. Only governs trades below the +50%
+  # activation; the existing +50% runner owns trades above it.
+  corridor_early_runner_enabled: false
+  corridor_early_runner_activation_pct: 0.15
+  corridor_early_runner_giveback_pct: 0.05
   corridor_stop_loss_multiple: 1.5         # exit when debit_to_close >= 1.5x entry credit (configurable via IndexReactionConfig)
   range_premium_enabled: false
   range_premium_paper_only: true

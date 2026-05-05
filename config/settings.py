@@ -708,6 +708,15 @@ class IndexReactionConfig(BaseModel):
     corridor_profit_runner_trailing_floor_pct: float = Field(default=0.40, gt=0.0, le=1.0)
     corridor_profit_runner_min_short_distance_pct: float = Field(default=0.0025, ge=0.0, le=0.05)
     corridor_profit_runner_latest_hold_time: str = "14:15"
+    # Early-tier trailing stop. Activates much sooner than the +50% runner so
+    # quick reversals from a modest gain (e.g. 2026-05-04 SPY: peaked +12%
+    # capture at 10:08, collapsed to -55% in 12 minutes, stopped out -$1,425)
+    # don't leak into the full stop-loss multiple. Only governs trades whose
+    # high_capture stays below corridor_profit_runner_activation_pct — once a
+    # trade trips the +50% tier, that tier owns the exit.
+    corridor_early_runner_enabled: bool = False
+    corridor_early_runner_activation_pct: float = Field(default=0.10, gt=0.0, le=1.0)
+    corridor_early_runner_giveback_pct: float = Field(default=0.05, gt=0.0, le=1.0)
     # Configurable stop-loss multiple of entry credit. Replaces the previous
     # hardcoded CORRIDOR_STOP_LOSS_MULTIPLE = 1.5 in runtime.py. Bounded
     # 1.0×–5.0× to keep the corridor's defined-risk character — a 5× multiple
