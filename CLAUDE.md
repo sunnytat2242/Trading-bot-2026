@@ -238,7 +238,7 @@ Settings: `freshness_gate.call_continuation_high_rv_bypass_intraday_min` (0.003)
 `call_continuation_high_rv_bypass_min_break_distance` (0.0),
 `call_continuation_high_rv_bypass_max_minutes_before_close` (60).
 
-### Late CALL high-RV chop override (chg-2026-05-05; default OFF, shadow-mode default ON)
+### Late CALL high-RV chop override (chg-2026-05-05; default OFF, paper-live admit when enabled)
 The 2026-05-05 daily review flagged `late_after_breakout` as the highest
 missed-opportunity gate: today alone, six high-RV CALL signals (AMD 47×,
 LRCX 22×, BE 17×, ASML 17×, AVGO 17×, GOOG 25×) were rejected and all closed
@@ -249,8 +249,9 @@ rate) — but the **rv≥20× sub-bucket** clears the same gate at **59.6% win
 rate, +0.38% median, +0.51% mean** (n=223), and the narrower `rv≥20× AND
 brk≥-3% AND intraday≥0% AND chop_no_flow_below_trigger` slice yields
 **70.6% win rate post-2026-04-30** (n=17). The signal is real but small —
-ships flag-gated and shadow-only by default until two weeks of telemetry
-confirm the policy in live regime.
+ships flag-gated; when the operator flips `_enabled=true` the lane admits
+live in paper directly, because Phase 1 paper trades ARE the validation
+data we'd otherwise generate in shadow mode.
 
 **What it does**: a new admission lane in
 [engine/scan_cycle.py](engine/scan_cycle.py)
@@ -291,19 +292,19 @@ the proposed criteria (rv≥20, brk≥-3%, intraday≥0, chop_no_flow blocked):
 | 2026-04-29 | GOOGL | 23× | +0.00% | -0.55% | -0.27% |
 
 These five-of-fourteen losers exist; the 70.6% win rate already accounts
-for them. The shadow-mode default lets us validate the rate in live regime
-before flipping admission on.
+for them. Paper trades from the lane will validate the rate in live regime
+without putting real capital at risk — when the bot graduates to live
+capital, revisit `_shadow_mode` default before flipping `_enabled` there.
 
 **Telemetry**: every override evaluation (admit / shadow_admit / reject)
 writes one row to `logs/late_high_rv_chop_review.csv` and emits a
 `[late_high_rv_chop_review]` log line. Schema is frozen — append columns,
-never reorder. Minimum bar before flipping `shadow_mode=False`: two weeks
-of telemetry showing live admit-rate and underlying-direction outcome
-consistent with the 30-day backtest.
+never reorder. The CSV doubles as the audit trail for "should we keep this
+lane on?" decisions and as input for any future tuning.
 
 **Settings**:
 - `freshness_gate.late_call_high_rv_chop_override_enabled` (default `false`)
-- `freshness_gate.late_call_high_rv_chop_override_shadow_mode` (default `true`)
+- `freshness_gate.late_call_high_rv_chop_override_shadow_mode` (default `false` — Phase 1 paper)
 - `freshness_gate.late_call_high_rv_chop_override_min_rv` (`20.0`)
 - `freshness_gate.late_call_high_rv_chop_override_min_break_distance` (`-0.03`)
 - `freshness_gate.late_call_high_rv_chop_override_min_intraday` (`0.0`)
@@ -319,9 +320,9 @@ existing reject paths are preserved.
 
 **Sample-size disclosure**: the 70.6% win rate is computed on n=17 in the
 post-2026-04-30 window (after the bypass tightening). The 95% binomial CI
-is roughly [0.46, 0.88] — distinguishable from 50% but barely. The
-shadow-mode-default ship plan is the appropriate response to small-sample
-evidence.
+is roughly [0.46, 0.88] — distinguishable from 50% but barely. Phase 1
+paper trades from the lane will widen the sample without risking real
+capital; the operator-level `_enabled` flag remains the gate.
 
 ### thesis_failed_breakout calibration (chg-2026-04-30)
 `scripts/run_paper.py::_detect_thesis_failure` requires multi-bar confirmation for

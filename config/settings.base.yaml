@@ -542,11 +542,13 @@ freshness_gate:
   call_continuation_rv_bypass_require_flow_or_near_trigger: true # high RV alone is not institutional-flow proof
   call_continuation_rv_bypass_block_chop_without_flow: true # block no-flow RV bypasses in chop unless near trigger
   # chg-2026-05-05: late CALL high-RV chop override. See FreshnessGateConfig
-  # docstring + late_high_rv_chop_override.md for counter-factual evidence.
-  # Ships off and shadow-only — telemetry in logs/late_high_rv_chop_review.csv
-  # validates the policy before live admission.
+  # docstring for counter-factual evidence. Telemetry lands in
+  # logs/late_high_rv_chop_review.csv on every admit/reject decision.
+  # Phase 1 is paper trading — shadow_mode default false because the cost of
+  # a wrong admit is a logged paper loss, which is the data we need to
+  # validate the policy. _enabled stays operator-opt-in.
   late_call_high_rv_chop_override_enabled: false
-  late_call_high_rv_chop_override_shadow_mode: true
+  late_call_high_rv_chop_override_shadow_mode: false
   late_call_high_rv_chop_override_min_rv: 20.0
   late_call_high_rv_chop_override_min_break_distance: -0.03
   late_call_high_rv_chop_override_min_intraday: 0.0

@@ -1169,13 +1169,17 @@ class FreshnessGateConfig(BaseModel):
     # rv>=20x, brk>=-3%, intraday>=0%) showed 70.6% direction-aware win rate
     # vs 51.3% across all CALL rejections. Today's 6 high-RV missed signals
     # (AMD 47x, LRCX 22x, etc.) all closed green and would have qualified.
-    # Lane is single-name only (index ETFs require tier-2 HMC); ships off and
-    # shadow-only by default until 2 weeks of [late_high_rv_chop_review]
-    # telemetry validates the policy in live regime. Sample-size disclosure:
-    # n=17 in the post-tightening window — admit lane carries a 0.5x size
-    # multiplier composed on top of existing multipliers.
+    # Lane is single-name only (index ETFs require tier-2 HMC). Sample-size
+    # disclosure: n=17 in the post-tightening window — admit lane carries a
+    # 0.5x size multiplier composed on top of existing multipliers.
+    #
+    # Phase 1 is paper trading. Shadow mode would just delay the live data we
+    # need to validate the policy without putting real money at risk. The
+    # `_enabled` flag still has to be flipped on explicitly; once enabled the
+    # lane admits live in paper. If/when the bot graduates to live capital,
+    # revisit `_shadow_mode` default before flipping `_enabled` there.
     late_call_high_rv_chop_override_enabled: bool = False
-    late_call_high_rv_chop_override_shadow_mode: bool = True
+    late_call_high_rv_chop_override_shadow_mode: bool = False
     late_call_high_rv_chop_override_min_rv: float = Field(default=20.0, gt=0.0, le=100.0)
     late_call_high_rv_chop_override_min_break_distance: float = Field(
         default=-0.03, ge=-0.10, le=0.0
