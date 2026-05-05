@@ -301,6 +301,39 @@ filter is bypassed entirely. Fix: require `min_volume * 5` (500) instead of `min
 (100) when OI data is unavailable from the feed.
 Lesson from 2026-03-25 SPY PUT: OI=0 contract passed because `has_open_interest_data=False`.
 
+### Index reaction corridor: minimum spot-to-short buffer + gamma=trend neutral block (chg-2026-05-05)
+Two narrow gates added after the 2026-05-04 SPY corridor (-$1,425 stop-out, $1.50 buffer
+on each side, gamma=trend with neutral bias).
+
+**Gate 1 — `corridor_min_short_strike_buffer_points`** (default `1.6`):
+inside [engines/index_reaction/corridor_engine.py](engines/index_reaction/corridor_engine.py)
+`build_iron_corridor_candidate`, every (short_put, short_call) pair must satisfy
+`min(spot − short_put.strike, short_call.strike − spot) >= min_buffer`. Disabled by
+setting to `0`. Wired into the SPY policy directly; SPX/SPXW policies multiply by 10
+to match the index notional.
+
+**Gate 2 — `corridor_block_gamma_trend_neutral`** (default `True`):
+inside [engines/index_reaction/runtime.py](engines/index_reaction/runtime.py)
+`_corridor_pretrade_block_reason`, reject any plan where
+`gamma_regime == "trend" AND directional_bias == "neutral"`. The trend regime
+predicts directional movement; a neutral corridor assumes mean reversion — the
+two are structurally inconsistent. Bullish/bearish-tilted corridors under
+gamma=trend are unaffected.
+
+**Why these and not others**: a 15-trade backtest (2026-04-14..2026-05-04) was
+the basis. A 50-bp buffer floor would have blocked 11 of 15 trades (including 7
+winners totaling +$5,494) — too aggressive. Confidence floor 0.60 in fallback-only
+mode: max historical confidence was 0.58, blocks every trade. Strike-distance
+balance 60%: avg historical ratio is 0.88, never fires. The two gates above are
+the only ones that catch the May 4 case without false-positives in the historical
+dataset; together they would have lifted total P&L from +$2,025 → ~+$3,790.
+
+**Threshold calibration**: `1.6` was chosen so the 2026-05-04 entry (1.50-pt
+buffer) is rejected while the next-tightest historical winner (2026-04-29,
+1.82-pt buffer) still passes. There is no IV-adaptive component yet; if the
+strategy is run on a different underlying with a different strike grid, the
+default needs revisiting.
+
 ### HMC admission lane (added 2026-04-28; default OFF)
 Controlled bypass inside `_passes_freshness_gate` for late-but-extreme-RV continuations.
 When a candidate fails the standard 4-bar freshness check AND the existing RV-bypass paths,

@@ -34,6 +34,8 @@ class IndexCorridorPolicy:
     range_width_scale: float = 0.95
     pin_width_scale: float = 0.90
     min_neutral_side_credit_share: float = 0.20
+    # Minimum points between spot and either short strike at entry. 0 disables.
+    min_short_strike_buffer_points: float = 0.0
 
 
 def _support_reference(zones: tuple[PriceZone, ...], price: float) -> PriceZone | None:
@@ -469,9 +471,14 @@ def diagnose_iron_corridor_candidate_failure(
     combos_meeting_balance_rule = 0
     no_long_put_paths = 0
     no_long_call_paths = 0
+    short_buffer_rejections = 0
     best_combo: dict[str, float] | None = None
 
+    diag_min_buffer = max(float(cfg.min_short_strike_buffer_points or 0.0), 0.0)
     for short_put in put_candidates:
+        if diag_min_buffer > 0.0 and (plan.price - short_put.strike) < diag_min_buffer:
+            short_buffer_rejections += len(call_candidates)
+            continue
         long_put = _pick_long_put(
             eligible, short_strike=short_put.strike, width_points=cfg.wing_width_points
         )
@@ -479,6 +486,9 @@ def diagnose_iron_corridor_candidate_failure(
             no_long_put_paths += len(call_candidates)
             continue
         for short_call in call_candidates:
+            if diag_min_buffer > 0.0 and (short_call.strike - plan.price) < diag_min_buffer:
+                short_buffer_rejections += 1
+                continue
             long_call = _pick_long_call(
                 eligible,
                 short_strike=short_call.strike,
@@ -512,7 +522,9 @@ def diagnose_iron_corridor_candidate_failure(
                     combos_meeting_balance_rule += 1
 
     if combos_considered == 0:
-        if no_long_put_paths > 0 and no_long_call_paths == 0:
+        if short_buffer_rejections > 0 and no_long_put_paths == 0 and no_long_call_paths == 0:
+            reason = "all short strikes within minimum spot buffer"
+        elif no_long_put_paths > 0 and no_long_call_paths == 0:
             reason = "no long put wing available at required width"
         elif no_long_call_paths > 0 and no_long_put_paths == 0:
             reason = "no long call wing available at required width"
@@ -541,6 +553,8 @@ def diagnose_iron_corridor_candidate_failure(
         "min_neutral_side_credit_share": cfg.min_neutral_side_credit_share,
         "no_long_put_paths": no_long_put_paths,
         "no_long_call_paths": no_long_call_paths,
+        "short_buffer_rejections": short_buffer_rejections,
+        "min_short_strike_buffer_points": diag_min_buffer,
     }
 
 
@@ -585,13 +599,18 @@ def build_iron_corridor_candidate(
     best_candidate: StrategyCandidate | None = None
     best_score: float | None = None
 
+    min_buffer = max(float(cfg.min_short_strike_buffer_points or 0.0), 0.0)
     for short_put in put_candidates:
+        if min_buffer > 0.0 and (plan.price - short_put.strike) < min_buffer:
+            continue
         long_put = _pick_long_put(
             eligible, short_strike=short_put.strike, width_points=cfg.wing_width_points
         )
         if long_put is None:
             continue
         for short_call in call_candidates:
+            if min_buffer > 0.0 and (short_call.strike - plan.price) < min_buffer:
+                continue
             long_call = _pick_long_call(
                 eligible,
                 short_strike=short_call.strike,

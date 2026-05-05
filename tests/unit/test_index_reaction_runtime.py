@@ -22,6 +22,7 @@ from data.brokers.base import (
 from engine.range_trend_regime import RangeTrendRegimeSnapshot
 from engines.index_reaction.gamma_regime import classify_gamma_regime
 from engines.index_reaction.models import (
+    GammaRegimeSnapshot,
     IndexEntryDecision,
     IndexIronCorridorPlan,
     PriceZone,
@@ -1789,6 +1790,146 @@ async def test_runtime_skips_fallback_compression_corridor_without_actionable_fl
     assert "SPY" not in runtime._last_corridor_plan_by_symbol
     assert "SPY" not in runtime._last_corridor_candidate_by_symbol
     runtime._broker.get_option_chain.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_runtime_blocks_neutral_corridor_when_gamma_regime_is_trend(
+    tmp_path: Path, caplog, monkeypatch
+):
+    """2026-05-04 SPY repro: gamma=trend with no clear directional bias must be skipped."""
+    cfg = IndexReactionConfig(
+        symbols=("SPY",),
+        snapshot_directory=str(tmp_path),
+        allow_trading_without_gamma=False,
+        gamma_provider="none",
+        dry_run=True,
+        corridor_min_confidence=0.30,
+        corridor_block_fallback_compression=False,
+        corridor_block_gamma_trend_neutral=True,
+        entry_start_time="09:30",
+        entry_end_time="15:30",
+        intraday_snapshot_times=(),
+    )
+    # Construct a trend-regime gamma snapshot with confidence < 0.72 so the
+    # bias_score stays inside the neutral band (|score|<0.18). The 2026-05-04
+    # SPY entry that triggered this rule had confidence=0.56.
+    trend_gamma = GammaRegimeSnapshot(
+        symbol="SPY",
+        as_of=datetime(2026, 5, 4, 12, 53, tzinfo=UTC),
+        flip_level=509.0,
+        price=510.6,
+        distance_from_flip_pct=0.003,
+        gex_sign="negative",
+        gex_magnitude=4.0,
+        nearest_wall=520.0,
+        nearest_wall_distance_pct=0.018,
+        regime="trend",
+        confidence=0.56,
+        provider="file",
+    )
+
+    runtime = IndexReactionRuntime(
+        config=cfg,
+        broker=AsyncMock(),
+        uw_client=AsyncMock(),
+        gamma_provider=_StaticGammaProvider(trend_gamma),
+        candidate_selector=AsyncMock(return_value=_make_candidate()),
+        shared_flow_hydrator=AsyncMock(return_value=0),
+    )
+    monkeypatch.setattr(runtime._broker, "get_option_chain", AsyncMock(return_value=[]))
+
+    neutral_snapshot = replace(
+        _make_snapshot(),
+        state="compression",
+        confidence=0.55,
+        pressure_score=0.0,
+        bullish_flow_score=0.0,
+        bearish_flow_score=0.0,
+        market_tide_bias="unavailable",
+        actionable_flow_count=1,
+    )
+
+    with caplog.at_level("INFO"):
+        await runtime._preview_iron_corridor_candidate(
+            symbol="SPY",
+            price=510.6,
+            positioning=neutral_snapshot,
+            gamma=trend_gamma,
+            now_utc=datetime(2026, 5, 4, 12, 53, tzinfo=UTC),
+        )
+
+    assert "gamma_trend_neutral_corridor_mismatch" in caplog.text
+    assert "SPY" not in runtime._last_corridor_plan_by_symbol
+    assert "SPY" not in runtime._last_corridor_candidate_by_symbol
+    runtime._broker.get_option_chain.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_runtime_allows_neutral_corridor_when_gamma_block_disabled(
+    tmp_path: Path, caplog, monkeypatch
+):
+    """Disabling corridor_block_gamma_trend_neutral preserves legacy behavior."""
+    cfg = IndexReactionConfig(
+        symbols=("SPY",),
+        snapshot_directory=str(tmp_path),
+        allow_trading_without_gamma=False,
+        gamma_provider="none",
+        dry_run=True,
+        corridor_min_confidence=0.30,
+        corridor_block_fallback_compression=False,
+        corridor_block_gamma_trend_neutral=False,
+        entry_start_time="09:30",
+        entry_end_time="15:30",
+        intraday_snapshot_times=(),
+    )
+    trend_gamma = GammaRegimeSnapshot(
+        symbol="SPY",
+        as_of=datetime(2026, 5, 4, 12, 53, tzinfo=UTC),
+        flip_level=509.0,
+        price=510.6,
+        distance_from_flip_pct=0.003,
+        gex_sign="negative",
+        gex_magnitude=4.0,
+        nearest_wall=520.0,
+        nearest_wall_distance_pct=0.018,
+        regime="trend",
+        confidence=0.56,
+        provider="file",
+    )
+
+    runtime = IndexReactionRuntime(
+        config=cfg,
+        broker=AsyncMock(),
+        uw_client=AsyncMock(),
+        gamma_provider=_StaticGammaProvider(trend_gamma),
+        candidate_selector=AsyncMock(return_value=_make_candidate()),
+        shared_flow_hydrator=AsyncMock(return_value=0),
+    )
+    monkeypatch.setattr(runtime._broker, "get_option_chain", AsyncMock(return_value=[]))
+
+    neutral_snapshot = replace(
+        _make_snapshot(),
+        state="compression",
+        confidence=0.55,
+        pressure_score=0.0,
+        bullish_flow_score=0.0,
+        bearish_flow_score=0.0,
+        market_tide_bias="unavailable",
+        actionable_flow_count=1,
+    )
+
+    with caplog.at_level("INFO"):
+        await runtime._preview_iron_corridor_candidate(
+            symbol="SPY",
+            price=510.6,
+            positioning=neutral_snapshot,
+            gamma=trend_gamma,
+            now_utc=datetime(2026, 5, 4, 12, 53, tzinfo=UTC),
+        )
+
+    assert "gamma_trend_neutral_corridor_mismatch" not in caplog.text
+    # Plan should still be built (gate is skipped), get_option_chain is then awaited
+    runtime._broker.get_option_chain.assert_awaited_once_with("SPY")
 
 
 @pytest.mark.asyncio

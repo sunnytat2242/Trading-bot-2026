@@ -447,6 +447,12 @@ class IndexReactionRuntime:
 
     def _corridor_policy_for_symbol(self, symbol: str) -> IndexCorridorPolicy | None:
         normalized = str(symbol or "").strip().upper()
+        # Minimum spot-to-short-strike buffer (points). Same-day-expiry corridors
+        # are vulnerable to entries where both shorts hug spot — see CLAUDE.md
+        # "Corridor minimum spot-to-short buffer" gotcha for the 2026-05-04 case.
+        # Index-multiplier symbols (SPX/SPXW) need to scale up because the
+        # underlying notional is 10x SPY.
+        min_buffer = float(self.config.corridor_min_short_strike_buffer_points or 0.0)
         if normalized == "SPY":
             if str(settings.broker or "").strip().lower() == "alpaca":
                 return IndexCorridorPolicy(
@@ -455,17 +461,20 @@ class IndexReactionRuntime:
                     same_day_only=True,
                     wing_width_points=5.0,  # wider wings → more liquid strikes, fewer unfilled legs
                     min_credit=0.25,  # raised from $0.15: enforce meaningful credit before risking 4-leg fill slippage
+                    min_short_strike_buffer_points=min_buffer,
                 )
             return IndexCorridorPolicy(
                 execution_symbol="SPXW",
                 execution_price_multiplier=10.0,
                 same_day_only=True,
+                min_short_strike_buffer_points=min_buffer * 10.0,
             )
         if normalized in {"SPX", "SPXW"}:
             return IndexCorridorPolicy(
                 execution_symbol=normalized,
                 execution_price_multiplier=1.0,
                 same_day_only=True,
+                min_short_strike_buffer_points=min_buffer * 10.0,
             )
         return None
 
@@ -486,6 +495,18 @@ class IndexReactionRuntime:
             and int(positioning.actionable_flow_count or 0) <= 0
         ):
             return "fallback_compression_without_actionable_flow"
+        # gamma=trend predicts directional movement; a neutral corridor assumes
+        # mean reversion. Backtest 2026-04-14..2026-05-04 (15 trades): blocking
+        # this combination would have netted +$1,765 vs the realised loss across
+        # 5 such entries. The check is bypassed when the engine has settled on
+        # a directional bias (bullish/bearish) — those trades use the tilted
+        # corridor logic and are unaffected.
+        if (
+            bool(self.config.corridor_block_gamma_trend_neutral)
+            and str(plan.gamma_regime or "").strip().lower() == "trend"
+            and str(plan.directional_bias or "").strip().lower() == "neutral"
+        ):
+            return "gamma_trend_neutral_corridor_mismatch"
         return None
 
     def _log_range_premium_evaluation(

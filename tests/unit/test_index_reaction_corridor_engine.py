@@ -543,3 +543,187 @@ def test_build_iron_corridor_candidate_rejects_one_sided_neutral_credit_profile(
     assert diag["reason"] == "all neutral candidate corridors too one-sided"
     assert diag["combos_above_credit_floor"] == 1
     assert diag["combos_meeting_balance_rule"] == 0
+
+
+# Reproduces the 2026-05-04 SPY corridor: spot 720.50, projected range
+# 719.05–721.47, gamma=trend, neutral bias. The pre-fix builder picked
+# short_put 719 / short_call 722 (each $1.50 from spot) and the trade
+# stopped out for -$1,425 within ~90 minutes. With min_short_strike_buffer_points=1.5
+# the builder should skip 719/722 and pick the next pair (718/723 here)
+# which sits 2.5 points from spot on each side.
+def _spy_chain_quote_0504(*, right: str, strike: float, bid: float, ask: float) -> OptionChainQuote:
+    return OptionChainQuote(
+        option_symbol=f"SPY260504{right[0]}{int(strike * 1000):08d}",
+        right=right,
+        strike=strike,
+        expiry=date(2026, 5, 4),
+        bid=bid,
+        ask=ask,
+        delta=0.20 if right == "CALL" else -0.20,
+    )
+
+
+def _spy_chain_2026_05_04() -> list[OptionChainQuote]:
+    return [
+        # short_put candidates (≤ projected lower_bound 721)
+        _spy_chain_quote_0504(right="PUT", strike=721.0, bid=0.95, ask=1.00),
+        _spy_chain_quote_0504(right="PUT", strike=720.0, bid=0.70, ask=0.74),
+        _spy_chain_quote_0504(right="PUT", strike=719.0, bid=0.55, ask=0.58),
+        _spy_chain_quote_0504(right="PUT", strike=718.0, bid=0.40, ask=0.43),
+        _spy_chain_quote_0504(right="PUT", strike=717.0, bid=0.28, ask=0.31),
+        _spy_chain_quote_0504(right="PUT", strike=715.0, bid=0.15, ask=0.18),
+        _spy_chain_quote_0504(right="PUT", strike=713.0, bid=0.07, ask=0.09),
+        # long_put wings 5 pts below each short_put
+        _spy_chain_quote_0504(right="PUT", strike=716.0, bid=0.20, ask=0.22),
+        _spy_chain_quote_0504(right="PUT", strike=714.0, bid=0.10, ask=0.12),
+        _spy_chain_quote_0504(right="PUT", strike=712.0, bid=0.05, ask=0.07),
+        # short_call candidates (≥ projected upper_bound 721 — keep 722 in range)
+        _spy_chain_quote_0504(right="CALL", strike=722.0, bid=0.44, ask=0.47),
+        _spy_chain_quote_0504(right="CALL", strike=723.0, bid=0.30, ask=0.33),
+        _spy_chain_quote_0504(right="CALL", strike=724.0, bid=0.20, ask=0.23),
+        _spy_chain_quote_0504(right="CALL", strike=725.0, bid=0.13, ask=0.15),
+        _spy_chain_quote_0504(right="CALL", strike=727.0, bid=0.05, ask=0.07),
+        _spy_chain_quote_0504(right="CALL", strike=728.0, bid=0.03, ask=0.05),
+        _spy_chain_quote_0504(right="CALL", strike=730.0, bid=0.02, ask=0.04),
+    ]
+
+
+def _spy_corridor_plan_2026_05_04(
+    *,
+    policy: IndexCorridorPolicy,
+):
+    # support/resistance both within $1 of spot — reproduces the live
+    # 2026-05-04 case where the projected range collapses to ±1.21pt around
+    # spot (the min_buffer_pct floor × trend_width_scale).
+    return build_index_iron_corridor_plan(
+        symbol="SPY",
+        price=720.50,
+        positioning=SessionPositioningSnapshot(
+            symbol="SPY",
+            created_at=datetime(2026, 5, 4, 12, 53, tzinfo=UTC),
+            valid_until=datetime(2026, 5, 4, 20, 0, tzinfo=UTC),
+            state="compression",
+            confidence=0.55,
+            pressure_score=0.0,
+            bullish_flow_score=4.0,
+            bearish_flow_score=4.0,
+            support_zones=(
+                PriceZone(
+                    level=719.85,
+                    strength=0.78,
+                    score=4.5,
+                    hit_count=2,
+                    kind="support",
+                    dominant_bias="neutral",
+                ),
+            ),
+            resistance_zones=(
+                PriceZone(
+                    level=720.65,
+                    strength=0.78,
+                    score=4.5,
+                    hit_count=2,
+                    kind="resistance",
+                    dominant_bias="neutral",
+                ),
+            ),
+        ),
+        gamma=GammaRegimeSnapshot(
+            symbol="SPY",
+            as_of=datetime(2026, 5, 4, 12, 53, tzinfo=UTC),
+            flip_level=720.0,
+            price=720.50,
+            distance_from_flip_pct=0.0007,
+            gex_sign="negative",
+            gex_magnitude=2.0,
+            nearest_wall=722.0,
+            nearest_wall_distance_pct=0.002,
+            regime="trend",
+            confidence=0.56,
+            provider="file",
+        ),
+        as_of=datetime(2026, 5, 4, 12, 53, tzinfo=UTC),
+        policy=policy,
+    )[0]
+
+
+def test_build_iron_corridor_candidate_rejects_strikes_inside_min_short_buffer():
+    """2026-05-04 SPY repro: with a 1.6-pt buffer floor, the builder must skip
+    the 719/722 pair (each $1.50 from spot) and select wider strikes."""
+    policy = IndexCorridorPolicy(
+        execution_symbol="SPY",
+        wing_width_points=5.0,
+        min_credit=0.25,
+        min_short_strike_buffer_points=1.6,
+    )
+    plan = _spy_corridor_plan_2026_05_04(policy=policy)
+    assert plan is not None
+
+    candidate = build_iron_corridor_candidate(
+        plan=plan,
+        chain=_spy_chain_2026_05_04(),
+        snapshot_time=datetime(2026, 5, 4, 12, 53, tzinfo=UTC),
+        policy=policy,
+    )
+
+    short_put = next(leg for leg in candidate.legs if leg.leg_id == "short_put")
+    short_call = next(leg for leg in candidate.legs if leg.leg_id == "short_call")
+    assert (plan.price - short_put.strike) >= 1.6
+    assert (short_call.strike - plan.price) >= 1.6
+    # The 1.5-pt-buffer 719/722 pair must be rejected; the builder selects a
+    # wider pair that scores lower but stays outside the buffer band.
+    assert short_put.strike <= 718.0 or short_call.strike >= 723.0
+
+
+def test_build_iron_corridor_candidate_buffer_zero_keeps_legacy_behavior():
+    """A zero buffer must not change strike selection vs the pre-fix builder."""
+    policy = IndexCorridorPolicy(
+        execution_symbol="SPY",
+        wing_width_points=5.0,
+        min_credit=0.25,
+        min_short_strike_buffer_points=0.0,
+    )
+    plan = _spy_corridor_plan_2026_05_04(policy=policy)
+    assert plan is not None
+
+    candidate = build_iron_corridor_candidate(
+        plan=plan,
+        chain=_spy_chain_2026_05_04(),
+        snapshot_time=datetime(2026, 5, 4, 12, 53, tzinfo=UTC),
+        policy=policy,
+    )
+
+    short_put = next(leg for leg in candidate.legs if leg.leg_id == "short_put")
+    short_call = next(leg for leg in candidate.legs if leg.leg_id == "short_call")
+    # Without the buffer, the builder selects the May-4-style 719/722 pair —
+    # i.e. each short sits exactly at the 1.5-pt boundary, the threshold a
+    # higher buffer would reject.
+    assert short_put.strike == 719.0
+    assert short_call.strike == 722.0
+    closest_buffer = min(plan.price - short_put.strike, short_call.strike - plan.price)
+    assert closest_buffer == pytest.approx(1.5)
+
+
+def test_diagnose_iron_corridor_candidate_failure_reports_short_buffer_rejections():
+    """Diagnostic must explain that the buffer gate rejected every combo."""
+    # Tighter buffer that no chain candidate satisfies.
+    policy = IndexCorridorPolicy(
+        execution_symbol="SPY",
+        wing_width_points=5.0,
+        min_credit=0.25,
+        min_short_strike_buffer_points=15.0,
+    )
+    plan = _spy_corridor_plan_2026_05_04(policy=policy)
+    assert plan is not None
+
+    diag = diagnose_iron_corridor_candidate_failure(
+        plan=plan,
+        chain=_spy_chain_2026_05_04(),
+        snapshot_time=datetime(2026, 5, 4, 12, 53, tzinfo=UTC),
+        policy=policy,
+    )
+
+    assert diag["short_buffer_rejections"] > 0
+    assert diag["combos_considered"] == 0
+    assert diag["min_short_strike_buffer_points"] == pytest.approx(15.0)
+    assert diag["reason"] == "all short strikes within minimum spot buffer"

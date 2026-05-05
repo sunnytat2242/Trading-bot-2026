@@ -689,6 +689,19 @@ class IndexReactionConfig(BaseModel):
     )
     corridor_stop_out_locks_symbol_for_day: bool = True
     corridor_min_entry_net_credit: float = Field(default=0.0, ge=0.0)
+    # Block neutral-bias corridors when the gamma regime is "trend". A trend
+    # regime predicts directional movement, which structurally contradicts
+    # the mean-reversion thesis of a neutral iron corridor. Backtest across
+    # 15 historical corridors (2026-04-14..2026-05-04) showed gamma=trend +
+    # bias=neutral entries netted -$1,765 over 5 trades; range and pin
+    # regimes were unaffected.
+    corridor_block_gamma_trend_neutral: bool = True
+    # Minimum distance (in price points) from spot to either short strike at
+    # entry. Default 1.6 catches the 2026-05-04 SPY entry (1.50-pt buffer,
+    # -$1,425 stop-out) without rejecting any winner in the historical
+    # dataset (next-tightest winner had a 1.82-pt buffer). Set to 0 to
+    # disable.
+    corridor_min_short_strike_buffer_points: float = Field(default=1.6, ge=0.0, le=50.0)
     corridor_profit_target_pct: float = Field(default=0.50, gt=0.0, le=1.0)
     corridor_profit_runner_enabled: bool = False
     corridor_profit_runner_activation_pct: float = Field(default=0.50, gt=0.0, le=1.0)
