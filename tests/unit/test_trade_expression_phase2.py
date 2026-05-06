@@ -93,12 +93,21 @@ def test_trade_expression_yaml_defaults_enforce_rejects_in_production():
 
     from config.settings import _CONFIG_DIR
 
+    # Both files MUST keep the trade_expression block. Codex P2 review on
+    # PR #52 caught the original "if not te: continue" — if the section were
+    # silently removed from both YAMLs, runtime would fall back to model
+    # defaults (shadow_mode=True, enabled=False) and the enforcement this
+    # commit is shipping would quietly disappear. An explicit assertion that
+    # the section exists in each targeted file makes the guard effective.
     for name in ("settings.base.yaml", "settings.paper.yaml"):
         with open(_CONFIG_DIR / name) as f:
             cfg = yaml.safe_load(f) or {}
-        te = cfg.get("trade_expression") or {}
-        if not te:
-            continue  # only base + paper override the trade_expression block
+        te = cfg.get("trade_expression")
+        assert isinstance(te, dict), (
+            f"{name}: trade_expression section is missing — without it, runtime "
+            "falls back to model defaults (shadow_mode=True) and the REJECT "
+            "enforcement this PR ships is silently disabled."
+        )
         # REJECT enforcement is live.
         assert te.get("shadow_mode") is False, (
             f"{name}: trade_expression.shadow_mode must be False — flipping it back "
