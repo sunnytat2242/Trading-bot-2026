@@ -125,3 +125,76 @@ async def test_scan_cycle_early_sector_shadow_blocks_leveraged_etf_options(monke
     assert candidate.admitted is False
     assert "leveraged_etf_options_blocked" in candidate.reason_codes
     assert writer.call_count == 0
+
+
+def test_emit_sector_evaluator_summary_silent_on_empty_cycle(caplog):
+    """No log line when the early_sector lane didn't see anything actionable.
+
+    Avoids logspam on cycles with no hot sector — the bot scans every minute
+    and most cycles will have no hot basket / no eligible ticker mapped.
+    """
+    with caplog.at_level("INFO", logger="engine.scan_cycle"):
+        sc._emit_sector_evaluator_summary({})
+    assert "[sector_evaluator]" not in caplog.text
+
+
+def test_emit_sector_evaluator_summary_logs_when_hot_sectors_present(caplog):
+    """Hot sectors detected but no tickers evaluated — still log so we can
+    see whether basket mapping is reaching this cycle. The engine being
+    "alive but rejecting at sector_heat_below_threshold or similar" is a
+    real failure mode we want surfaced before the operator notices.
+    """
+    summary = {
+        "early_sector_hot_sectors": ["semiconductors"],
+        "early_sector_shadow_evaluated_count": 0,
+        "early_sector_shadow_admitted_count": 0,
+    }
+    with caplog.at_level("INFO", logger="engine.scan_cycle"):
+        sc._emit_sector_evaluator_summary(summary)
+    assert "[sector_evaluator]" in caplog.text
+    assert "semiconductors" in caplog.text
+    assert "evaluated=0" in caplog.text
+    assert "admitted=0" in caplog.text
+
+
+def test_emit_sector_evaluator_summary_includes_top_reject_reasons(caplog):
+    """Per-cycle reject-reason counts surface so an operator can see which
+    gate is dominant. Format is intentionally grep-friendly (single line).
+    """
+    summary = {
+        "early_sector_hot_sectors": ["semiconductors"],
+        "early_sector_shadow_evaluated_count": 12,
+        "early_sector_shadow_admitted_count": 1,
+        "early_sector_shadow_reject_reasons": {
+            "below_vwap": 5,
+            "rvol_below_threshold": 4,
+            "early_momentum_score_below_threshold": 2,
+        },
+    }
+    with caplog.at_level("INFO", logger="engine.scan_cycle"):
+        sc._emit_sector_evaluator_summary(summary)
+    msg = caplog.text
+    assert "[sector_evaluator]" in msg
+    assert "evaluated=12" in msg
+    assert "admitted=1" in msg
+    assert "below_vwap" in msg
+    assert "rvol_below_threshold" in msg
+
+
+def test_emit_sector_evaluator_summary_handles_malformed_reject_reasons(caplog):
+    """Defense: don't crash if the reject_reasons key holds a non-dict value.
+    The summary is built incrementally and a future code path could write a
+    list there; the helper must be robust to that.
+    """
+    summary = {
+        "early_sector_shadow_evaluated_count": 3,
+        "early_sector_shadow_admitted_count": 0,
+        "early_sector_shadow_reject_reasons": ["unexpected_list"],
+        "early_sector_hot_sectors": ["semiconductors"],
+    }
+    with caplog.at_level("INFO", logger="engine.scan_cycle"):
+        # Should not raise.
+        sc._emit_sector_evaluator_summary(summary)
+    assert "[sector_evaluator]" in caplog.text
+    # Malformed reject_reasons collapses to an empty dict — no crash.
+    assert "reject_reasons={}" in caplog.text

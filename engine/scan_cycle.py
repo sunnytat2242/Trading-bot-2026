@@ -3628,6 +3628,38 @@ def _rank_early_sector_heat_from_snapshots(
     )[: int(settings.early_sector_momentum.max_hot_sectors)]
 
 
+def _emit_sector_evaluator_summary(scan_summary: dict) -> None:
+    """Emit a per-cycle ``[sector_evaluator]`` log line with the early_sector
+    shadow counters.
+
+    The early_sector_momentum engine is wired in and configured on (with
+    ``shadow_mode=True`` keeping it write-only), but no
+    ``logs/early_sector_shadow.csv`` rows have appeared in production. Either
+    the gates are too tight or the evaluator is being skipped before its
+    counters increment. This line surfaces the per-cycle counters plus top
+    reject reasons without changing any behavior, so 2 weeks of these lines
+    tell us whether to relax thresholds, fix wiring, or accept that the
+    engine is narrowly scoped by design.
+
+    Silent when the cycle didn't evaluate any candidates (avoids logspam on
+    cycles with no hot sector). The hot_sectors entry alone is informative
+    when present even if no ticker mapped to a basket.
+    """
+    evaluated = int(scan_summary.get("early_sector_shadow_evaluated_count", 0) or 0)
+    admitted = int(scan_summary.get("early_sector_shadow_admitted_count", 0) or 0)
+    hot_sectors = scan_summary.get("early_sector_hot_sectors", []) or []
+    if evaluated == 0 and admitted == 0 and not hot_sectors:
+        return
+    reject_reasons = scan_summary.get("early_sector_shadow_reject_reasons", {}) or {}
+    logger.info(
+        "[sector_evaluator] evaluated=%d admitted=%d hot_sectors=%s reject_reasons=%s",
+        evaluated,
+        admitted,
+        list(hot_sectors),
+        dict(reject_reasons) if isinstance(reject_reasons, dict) else {},
+    )
+
+
 async def _evaluate_early_sector_shadow_candidate(
     *,
     ticker: str,
@@ -5364,6 +5396,14 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
     )
 
     async def finalize_cycle(skipped_reason: str | None = None) -> None:
+        # Codex P1 review on PR #53: the sector_evaluator log line was
+        # originally only emitted on the happy-path exit at the bottom of
+        # this function, creating a blind spot on reject-heavy cycles
+        # (those that return early at "no candidates" / "no signals passed
+        # gate" / etc.). Hooking the emit into finalize_cycle — which
+        # every cycle exit path calls right before returning — guarantees
+        # the line fires regardless of how the cycle terminates.
+        _emit_sector_evaluator_summary(scan_summary)
         _sync_scan_summary_stage_counts(scan_summary)
         scan_summary["scan_duration_ms"] = int((time.perf_counter() - cycle_started_at) * 1000)
         uw_usage_after = unusual_whales.get_usage_snapshot(now_et=market_clock.now_et())
