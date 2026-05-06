@@ -5396,6 +5396,14 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
     )
 
     async def finalize_cycle(skipped_reason: str | None = None) -> None:
+        # Codex P1 review on PR #53: the sector_evaluator log line was
+        # originally only emitted on the happy-path exit at the bottom of
+        # this function, creating a blind spot on reject-heavy cycles
+        # (those that return early at "no candidates" / "no signals passed
+        # gate" / etc.). Hooking the emit into finalize_cycle — which
+        # every cycle exit path calls right before returning — guarantees
+        # the line fires regardless of how the cycle terminates.
+        _emit_sector_evaluator_summary(scan_summary)
         _sync_scan_summary_stage_counts(scan_summary)
         scan_summary["scan_duration_ms"] = int((time.perf_counter() - cycle_started_at) * 1000)
         uw_usage_after = unusual_whales.get_usage_snapshot(now_et=market_clock.now_et())
@@ -9101,7 +9109,5 @@ async def _run_full_scan_cycle_impl(deps: ScanCycleDependencies) -> None:
 
     await finalize_cycle(None if allocations else "No trades were allocated for execution.")
     await send_scan_summary(None if allocations else "No trades were allocated for execution.")
-
-    _emit_sector_evaluator_summary(scan_summary)
 
     logger.info("=== Scan cycle complete ===")
