@@ -238,6 +238,53 @@ Settings: `freshness_gate.call_continuation_high_rv_bypass_intraday_min` (0.003)
 `call_continuation_high_rv_bypass_min_break_distance` (0.0),
 `call_continuation_high_rv_bypass_max_minutes_before_close` (60).
 
+### Trade Expression: REJECT enforcement (chg-2026-05-05)
+The trade_expression layer (`engine/trade_expression/selector.py`) was running
+in shadow mode since deployment — every signal got classified as one of
+`{long_call, long_put, bull_put_spread, ..., reject}` but the classification
+was logged-only; `_trade_expression_block_reason` short-circuited on
+`cfg.shadow_mode=True`.
+
+Counter-factual on 14 days of closed trades (n=23, fingerprint joined on DB):
+
+| Setup state | Expression | n | Total P&L | Win rate |
+|---|---|---|---|---|
+| `extended_continuation` → `long_call` | (legacy passes) | 9 | +$9,592 | 56% |
+| `early_breakout` → `long_call` | (legacy passes) | 6 | -$8,573 | 17% |
+| `early_breakout` → **REJECT** | would block | 3 | -$2,624 | 33% |
+| `invalid` → **REJECT** | would block | 3 | -$1,795 | 0% |
+| `early_breakout` → `bull_put_spread` | structure (n=2 only) | 2 | -$4,240 | 0% |
+
+If REJECT had been enforced over the window: 6 trades blocked (5 losers, 1
+winner). Net **+$4,419 avoided loss** — period total -$7,640 → -$3,221
+(58% reduction).
+
+What changed:
+- `trade_expression.shadow_mode: false` in [config/settings.base.yaml](config/settings.base.yaml)
+  and [config/settings.paper.yaml](config/settings.paper.yaml)
+- Structure conversion stays off — `enable_credit_spreads`, `enable_debit_spreads`,
+  `enable_iron_condors` all `false`. Only n=2 historical `bull_put_spread`
+  candidates exist (both losers), insufficient to ship that path live. Re-enable
+  after a separate backtest of the structure-conversion pipeline.
+
+What's now live:
+- `_trade_expression_block_reason` returns a non-None reason whenever the
+  selector classifies as `reject` (states: `INVALID`, `REVERSAL_RISK`, plus
+  `early_breakout` with `breakout_regime_conflict` or `stale_rv_bypass_no_flow_chop`).
+- Reason-coded log line: `BLOCK: <ticker> — trade_expression_reject: <reasons>`.
+- The `bars_since_event_invalid` block (which was already firing live in late
+  April) continues unchanged.
+
+Test: `test_trade_expression_yaml_defaults_enforce_rejects_in_production` in
+[tests/unit/test_trade_expression_phase2.py](tests/unit/test_trade_expression_phase2.py).
+Reads YAML on disk (not the `settings` object — a conftest fixture forces
+shadow_mode=True at runtime so unrelated tests don't see hard blocks). Pins
+all four invariants: `shadow_mode=false`, `enable_credit_spreads=false`,
+`enable_debit_spreads=false`, `enable_iron_condors=false`.
+
+Rollback: flip `shadow_mode: true` in both YAML files. Bit-identical to
+pre-PR behavior.
+
 ### Late CALL high-RV chop override (chg-2026-05-05; default OFF, paper-live admit when enabled)
 The 2026-05-05 daily review flagged `late_after_breakout` as the highest
 missed-opportunity gate: today alone, six high-RV CALL signals (AMD 47×,

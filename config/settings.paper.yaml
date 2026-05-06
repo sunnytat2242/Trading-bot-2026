@@ -13,9 +13,13 @@ uw:
 
 trade_expression:
   enabled: true
-  shadow_mode: true
+  # Flipped 2026-05-05: REJECT enforcement is live (set in base.yaml). Structure
+  # conversion (credit spreads) stays off until validated separately — only
+  # n=2 historical bull_put_spread candidates, both losers. Re-enable after
+  # a dedicated backtest of the structure-conversion path.
+  shadow_mode: false
   fail_closed_on_missing_inputs: true
   enable_debit_spreads: false
-  enable_credit_spreads: true
+  enable_credit_spreads: false
   enable_iron_condors: false
   allow_legacy_directional_fallback: true

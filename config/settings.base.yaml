@@ -106,7 +106,11 @@ options:
 
 trade_expression:
   enabled: true
-  shadow_mode: true
+  # Flipped 2026-05-05: 14-day DB study (n=23 closed trades) showed REJECT
+  # decisions block 5 losers vs 1 winner (-$4,419 of avoided loss). Structure
+  # conversion (debit/credit spreads, iron condors) stays off — n=2 sample
+  # size is insufficient to enable those paths.
+  shadow_mode: false
   fail_closed_on_missing_inputs: true
   enable_debit_spreads: false
   enable_credit_spreads: false

@@ -71,3 +71,45 @@ def test_trade_expression_block_reason_returns_reason_for_active_reject():
     with _temporary_trade_expression_settings(enabled=True, shadow_mode=False):
         reason = _trade_expression_block_reason(sig)
     assert reason == "trade_expression_reject: reversal_risk_reject, late_but_stable"
+
+
+def test_trade_expression_yaml_defaults_enforce_rejects_in_production():
+    """Pin the post-2026-05-05 production defaults at the YAML layer so a
+    future config edit can't silently re-enter shadow mode without showing
+    up as a test diff.
+
+    Why YAML-layer rather than runtime settings: the conftest auto-fixture
+    `_reset_trade_expression_settings_for_tests` forces shadow_mode=True for
+    every test (so the expression layer doesn't hard-block legacy off-hours
+    scan tests). That means asserting on `settings.trade_expression.shadow_mode`
+    can't see the real default — only the YAML on disk can.
+
+    Reasoning lives in CLAUDE.md "Trade Expression: REJECT enforcement
+    (chg-2026-05-05)" section. Headline data: 14-day DB study (n=23 closed
+    trades) showed REJECT decisions block 5 losers vs 1 winner — net
+    +$4,419 of avoided loss.
+    """
+    import yaml
+
+    from config.settings import _CONFIG_DIR
+
+    for name in ("settings.base.yaml", "settings.paper.yaml"):
+        with open(_CONFIG_DIR / name) as f:
+            cfg = yaml.safe_load(f) or {}
+        te = cfg.get("trade_expression") or {}
+        if not te:
+            continue  # only base + paper override the trade_expression block
+        # REJECT enforcement is live.
+        assert te.get("shadow_mode") is False, (
+            f"{name}: trade_expression.shadow_mode must be False — flipping it back "
+            "to True silently disables the REJECT enforcement that ships in this PR."
+        )
+        # Structure conversion stays off until separately validated. Only
+        # n=2 historical bull_put_spread candidates exist, both losers —
+        # that is not a basis for shipping live structure conversion.
+        assert te.get("enable_credit_spreads") is False, (
+            f"{name}: enable_credit_spreads must remain False until structure "
+            "conversion has its own data-driven validation."
+        )
+        assert te.get("enable_debit_spreads") is False
+        assert te.get("enable_iron_condors") is False
