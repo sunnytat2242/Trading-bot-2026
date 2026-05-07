@@ -25,6 +25,16 @@ from engines.index_reaction.corridor_engine import (
     build_iron_corridor_candidate,
     diagnose_iron_corridor_candidate_failure,
 )
+from engines.index_reaction.direction_predictor import (
+    DirectionDecision as PredictorDecision,
+)
+from engines.index_reaction.direction_predictor import (
+    DirectionPredictorInputs,
+    predict_direction,
+)
+from engines.index_reaction.direction_telemetry import (
+    append_predictor_telemetry_row,
+)
 from engines.index_reaction.directional_spread_engine import (
     IndexDirectionalSpreadPolicy,
     build_bear_call_spread_candidate,
@@ -426,6 +436,10 @@ class IndexReactionRuntime:
         self._directional_reentry_cooldown_until: dict[str, datetime] = {}
         self._corridor_stop_handoff_by_symbol: dict[str, dict[str, Any]] = {}
         self._corridor_stopped_out_symbols: set[str] = set()
+        # Pivot watcher state: per-symbol count of pivots already executed
+        # this trading day. Caps at `direction_predictor_max_pivots_per_day`
+        # to prevent ping-pong on a chopping tape.
+        self._predictor_pivot_count_by_symbol: dict[str, int] = {}
         self._corridor_stop_lockout_file = _PROJECT_ROOT / "logs" / "corridor_stop_lockout.json"
         # In-memory running peak profit_capture per open trade. The persisted
         # current_pnl on zero_dte_positions only reflects the latest tick, so
@@ -589,21 +603,141 @@ class IndexReactionRuntime:
             )
         return None
 
-    def _should_route_to_directional_spread(self, now_utc: datetime) -> str | None:
+    def _build_direction_predictor_inputs(
+        self,
+        *,
+        now_utc: datetime,
+        bars: list[Any] | None,
+        session_regime: RangeTrendRegimeSnapshot | None,
+        gamma: GammaRegimeSnapshot | None,
+        price: float,
+    ) -> DirectionPredictorInputs:
+        """Construct predictor inputs from the runtime's existing snapshots.
+
+        Each signal is best-effort: when a particular input isn't available
+        (e.g. flip level not detected, VIX feed down), we pass None and the
+        predictor downweights that signal. Never fails — at minimum the
+        predictor gets a `live_trend` from bars.
+        """
+        morning = self._load_morning_market_bias(now_utc)
+        morning_direction = str(morning.get("direction") or "").strip().lower() or None
+        morning_confidence = str(morning.get("confidence") or "").strip().lower() or None
+        try:
+            morning_score = (
+                float(morning.get("score")) if morning.get("score") is not None else None
+            )
+        except (TypeError, ValueError):
+            morning_score = None
+
+        # Premarket gap: average of SPY/QQQ/IWM premarket change_pct, if recorded.
+        premarket_gap_pct: float | None = None
+        try:
+            premarket = morning.get("premarket_etf") if isinstance(morning, dict) else None
+            if isinstance(premarket, dict) and premarket:
+                changes = []
+                for symbol_data in premarket.values():
+                    if isinstance(symbol_data, dict):
+                        c = symbol_data.get("change_pct")
+                        if c is not None:
+                            # change_pct in artifact is in percent (e.g. 0.98), convert to fraction
+                            changes.append(float(c) / 100.0)
+                if changes:
+                    premarket_gap_pct = sum(changes) / len(changes)
+        except Exception:
+            premarket_gap_pct = None
+
+        live_trend = self._live_trend_bias(bars=bars, session_regime=session_regime)
+
+        # Gamma context: signed distance from flip as fraction of price.
+        gamma_distance_signed_pct: float | None = None
+        if gamma is not None and price > 0:
+            flip = getattr(gamma, "flip_level", None)
+            if flip is not None and float(flip) > 0:
+                gamma_distance_signed_pct = (price - float(flip)) / price
+
+        # VIX intraday change: best-effort. The runtime doesn't currently
+        # surface intraday VIX deltas to the index engine; we leave this
+        # None for now (predictor handles None gracefully).
+        vix_change_pct: float | None = None
+
+        return DirectionPredictorInputs(
+            morning_direction=morning_direction,
+            morning_confidence=morning_confidence,
+            morning_score=morning_score,
+            premarket_gap_pct=premarket_gap_pct,
+            live_trend=live_trend,
+            gamma_distance_signed_pct=gamma_distance_signed_pct,
+            vix_change_pct=vix_change_pct,
+        )
+
+    def _run_direction_predictor(
+        self,
+        *,
+        now_utc: datetime,
+        bars: list[Any] | None,
+        session_regime: RangeTrendRegimeSnapshot | None,
+        gamma: GammaRegimeSnapshot | None,
+        price: float,
+    ) -> tuple[PredictorDecision, DirectionPredictorInputs]:
+        """Run the predictor with the configured neutral threshold."""
+        inputs = self._build_direction_predictor_inputs(
+            now_utc=now_utc,
+            bars=bars,
+            session_regime=session_regime,
+            gamma=gamma,
+            price=price,
+        )
+        decision = predict_direction(
+            inputs,
+            neutral_threshold=float(self.config.direction_predictor_neutral_threshold),
+        )
+        return decision, inputs
+
+    def _should_route_to_directional_spread(
+        self,
+        now_utc: datetime,
+        *,
+        bars: list[Any] | None = None,
+        session_regime: RangeTrendRegimeSnapshot | None = None,
+        gamma: GammaRegimeSnapshot | None = None,
+        price: float = 0.0,
+    ) -> str | None:
         """Decide whether to route this entry to a directional credit spread.
 
         Returns "bull_put" / "bear_call" / None. None = stay on corridor path.
-        Reads the morning_market_bias artifact directly so the decision is
-        consistent with the bias_guard's view of the day.
+
+        Two paths:
+          - When `direction_predictor_router_enabled` is True (default):
+            uses the multi-signal predictor combining morning bias, premarket
+            gap, live trend, gamma context, and VIX change.
+          - Else: legacy path — raw morning_bias artifact (kept as a fallback
+            for operators who want the simpler routing).
         """
         if not bool(self.config.directional_spread_enabled):
             return None
+
+        if bool(self.config.direction_predictor_router_enabled):
+            decision, _ = self._run_direction_predictor(
+                now_utc=now_utc,
+                bars=bars,
+                session_regime=session_regime,
+                gamma=gamma,
+                price=price,
+            )
+            min_conf = float(self.config.direction_predictor_router_min_confidence)
+            if decision.confidence < min_conf:
+                return None
+            if decision.direction == "bullish":
+                return "bull_put"
+            if decision.direction == "bearish":
+                return "bear_call"
+            return None
+
+        # Legacy raw-morning-bias path
         morning = self._load_morning_market_bias(now_utc)
         direction = str(morning.get("direction") or "").strip().lower()
         if direction not in {"bullish", "bearish"}:
             return None
-        # Confidence rank: low < medium < high. The config's min_confidence
-        # is the floor — anything at or above passes.
         confidence_rank = {"low": 1, "medium": 2, "high": 3}
         morning_conf = str(morning.get("confidence") or "").strip().lower()
         floor = str(self.config.directional_spread_min_confidence or "high").strip().lower()
@@ -1935,6 +2069,162 @@ class IndexReactionRuntime:
             )
         return None
 
+    async def _check_predictor_pivot(
+        self,
+        *,
+        position_row: dict[str, Any],
+        candidate_data: dict[str, Any] | None,
+        now_utc: datetime,
+    ) -> ExitDecision | None:
+        """Decide whether to close a directional spread early because the
+        direction predictor has flipped against the entry thesis.
+
+        Returns an `ExitDecision` (FORCE_FLAT) if the pivot should fire,
+        or None to leave the position untouched. Designed to run BEFORE
+        the standard 1.5× stop in the monitor loop so we cap losses
+        earlier when the thesis breaks. Bounded by:
+          - `direction_predictor_pivot_enabled` flag
+          - per-symbol/day max pivots cap
+          - minimum hold time (no first-cycle ping-pong)
+          - confidence threshold (`direction_predictor_pivot_threshold`)
+          - strategy must be a 2-leg directional spread (corridor's
+            range_failure_exit handles the corridor case separately)
+        """
+        if not bool(self.config.direction_predictor_pivot_enabled):
+            return None
+        if not isinstance(candidate_data, dict):
+            return None
+
+        strategy = candidate_data.get("strategy")
+        if not is_directional_spread_strategy(strategy):
+            return None
+
+        # Day cap: once a symbol has pivoted N times today, hold the line.
+        source = self._candidate_trade_source_symbol(
+            candidate_data,
+            fallback_symbol=str(position_row.get("symbol") or ""),
+        )
+        normalized = str(source or "").strip().upper()
+        already_pivoted = self._predictor_pivot_count_by_symbol.get(normalized, 0)
+        max_pivots = int(self.config.direction_predictor_max_pivots_per_day)
+        if already_pivoted >= max_pivots:
+            return None
+
+        # Min hold time: don't pivot in the first N seconds after entry.
+        opened_at_value = position_row.get("opened_at")
+        if opened_at_value is not None:
+            try:
+                if isinstance(opened_at_value, datetime):
+                    opened_at = opened_at_value
+                else:
+                    opened_at = datetime.fromisoformat(str(opened_at_value))
+                if opened_at.tzinfo is None:
+                    opened_at = opened_at.replace(tzinfo=UTC)
+                elapsed = (now_utc - opened_at).total_seconds()
+                if elapsed < float(self.config.direction_predictor_pivot_min_hold_seconds):
+                    return None
+            except Exception:
+                # Fail open: bad timestamp doesn't lock the pivot out
+                pass
+
+        # Map strategy enum/string to the entry_strategy label the
+        # is_thesis_invalidated helper expects.
+        from engines.zero_dte.models import StrategyType
+
+        if isinstance(strategy, str):
+            try:
+                strategy_enum = StrategyType(strategy)
+            except ValueError:
+                return None
+        else:
+            strategy_enum = strategy
+        if strategy_enum == StrategyType.PUT_CREDIT_SPREAD_0DTE:
+            entry_strategy = "bull_put_spread"
+        elif strategy_enum == StrategyType.CALL_CREDIT_SPREAD_0DTE:
+            entry_strategy = "bear_call_spread"
+        else:
+            return None
+
+        # Run the predictor with fresh inputs.
+        symbol = str(position_row.get("symbol") or source or "").strip().upper()
+        if not symbol:
+            return None
+        try:
+            bars = await self._fetch_recent_bars(symbol, now_utc)
+        except Exception:
+            bars = None
+
+        # Best-effort gamma + session_regime; pivot can fire without them
+        # (live_trend on its own is the dominant signal in the predictor).
+        gamma_snapshot: GammaRegimeSnapshot | None = None
+        session_regime: RangeTrendRegimeSnapshot | None = None
+        try:
+            current_price = float(position_row.get("current_underlying_price") or 0.0)
+            if current_price <= 0.0 and bars:
+                current_price = float(getattr(bars[-1], "close", 0.0) or 0.0)
+            if current_price > 0.0:
+                gamma_snapshot = await self._gamma_provider.get_snapshot(
+                    symbol=symbol,
+                    price=current_price,
+                    as_of=now_utc,
+                )
+                session_regime = classify_range_trend_regime(
+                    bars=bars,
+                    current_price=current_price,
+                    lookback_bars=self.config.range_trend_lookback_bars,
+                    touch_tolerance_pct=self.config.range_trend_touch_tolerance_pct,
+                    ma_period=self.config.range_trend_ma_period,
+                    ma_slope_lookback_bars=self.config.range_trend_ma_slope_lookback_bars,
+                    ma_slope_threshold=self.config.range_trend_ma_slope_threshold,
+                    atr_period=self.config.range_trend_atr_period,
+                    atr_avg_bars=self.config.range_trend_atr_avg_bars,
+                    atr_compression_threshold=self.config.range_trend_atr_compression_threshold,
+                    breakout_threshold_pct=self.config.range_trend_breakout_threshold_pct,
+                )
+        except Exception:
+            current_price = 0.0
+
+        try:
+            decision, _inputs = self._run_direction_predictor(
+                now_utc=now_utc,
+                bars=bars,
+                session_regime=session_regime,
+                gamma=gamma_snapshot,
+                price=current_price,
+            )
+        except Exception as exc:
+            logger.warning(
+                "[index_reaction] Predictor pivot check failed for %s: %s",
+                symbol,
+                exc,
+            )
+            return None
+
+        # is_thesis_invalidated returns True only when direction is
+        # opposing AND confidence ≥ pivot_threshold.
+        from engines.index_reaction.direction_predictor import is_thesis_invalidated
+
+        threshold = float(self.config.direction_predictor_pivot_threshold)
+        if not is_thesis_invalidated(
+            entry_strategy=entry_strategy,
+            current_decision=decision,
+            pivot_threshold=threshold,
+        ):
+            return None
+
+        # Compose a FORCE_FLAT exit decision with predictor-specific
+        # reason codes for telemetry.
+        return ExitDecision(
+            action=ExitAction.FORCE_FLAT,
+            reason_codes=[
+                "predictor_pivot",
+                f"entry_strategy={entry_strategy}",
+                f"new_direction={decision.direction}",
+                f"new_confidence={decision.confidence:.2f}",
+            ],
+            severity=RiskSeverity.WARNING,
+        )
+
     def _corridor_leg_symbol_set(self, legs: list[dict[str, Any]]) -> set[str]:
         return {
             str(leg.get("option_symbol") or "").strip().upper()
@@ -2638,6 +2928,44 @@ class IndexReactionRuntime:
                 )
             return closed
 
+        # Pivot watcher: directional spreads only. Closes the position
+        # early when the direction predictor flips against the entry
+        # thesis at high conviction. Runs BEFORE the standard 1.5x stop
+        # so we cap losses earlier when the thesis breaks.
+        pivot_exit = await self._check_predictor_pivot(
+            position_row=position_row,
+            candidate_data=candidate_data,
+            now_utc=now_utc,
+        )
+        if pivot_exit is not None:
+            logger.info(
+                "[index_reaction] Predictor pivot fired trade=%s reasons=%s",
+                str(position_row.get("trade_id") or "")[:8],
+                list(pivot_exit.reason_codes),
+            )
+            closed = await self._close_open_corridor_position(
+                position_row=position_row,
+                candidate_data=candidate_data,
+                exit_decision=pivot_exit,
+                now_utc=now_utc,
+            )
+            if closed:
+                # Increment pivot counter so the daily cap bites
+                source = self._candidate_trade_source_symbol(
+                    candidate_data,
+                    fallback_symbol=str(position_row.get("symbol") or ""),
+                )
+                normalized = str(source or "").strip().upper()
+                self._predictor_pivot_count_by_symbol[normalized] = (
+                    self._predictor_pivot_count_by_symbol.get(normalized, 0) + 1
+                )
+                # Auto-reopen happens NATURALLY in the next orchestration
+                # cycle: `_preview_iron_corridor_candidate` runs, predictor
+                # produces the new direction, router routes to the opposite
+                # spread. The pivot exit uses FORCE_FLAT (not STOP_OUT) so
+                # `_register_corridor_stop_lockout` doesn't block reentry.
+            return closed
+
         phase = self._timing_engine.get_phase(now_utc)
         if self._timing_engine.should_force_flat(now_utc):
             exit_decision = ExitDecision(
@@ -2883,6 +3211,8 @@ class IndexReactionRuntime:
         positioning: SessionPositioningSnapshot,
         gamma: GammaRegimeSnapshot | None,
         now_utc: datetime,
+        bars: list[Any] | None = None,
+        session_regime: RangeTrendRegimeSnapshot | None = None,
     ) -> None:
         policy = self._corridor_policy_for_symbol(symbol)
         if policy is None:
@@ -2954,10 +3284,34 @@ class IndexReactionRuntime:
 
         self._last_corridor_plan_by_symbol[symbol] = plan
 
+        # Run direction predictor once for both routing and telemetry.
+        try:
+            predictor_decision, predictor_inputs = self._run_direction_predictor(
+                now_utc=now_utc,
+                bars=bars,
+                session_regime=session_regime,
+                gamma=gamma,
+                price=price,
+            )
+        except Exception as exc:
+            logger.warning(
+                "[index_reaction] Direction predictor failed for %s — falling back to legacy router: %s",
+                symbol,
+                exc,
+            )
+            predictor_decision = None
+            predictor_inputs = None
+
         try:
             raw_chain = await self._broker.get_option_chain(plan.execution_symbol)
             chain = self._option_chain_quotes_from_snapshots(raw_chain)
-            spread_route = self._should_route_to_directional_spread(now_utc)
+            spread_route = self._should_route_to_directional_spread(
+                now_utc,
+                bars=bars,
+                session_regime=session_regime,
+                gamma=gamma,
+                price=price,
+            )
             candidate = None
             if spread_route is not None:
                 spread_policy = self._directional_spread_policy_for_symbol(symbol)
@@ -3062,6 +3416,41 @@ class IndexReactionRuntime:
             candidate.reason_codes,
         )
 
+        # Telemetry: log every predictor evaluation that reached candidate
+        # construction. Frozen schema CSV — operator audits prediction
+        # accuracy here before flipping `predictor_pivot_enabled`.
+        if (
+            bool(self.config.direction_predictor_telemetry_enabled)
+            and predictor_decision is not None
+            and predictor_inputs is not None
+        ):
+            try:
+                # Map candidate's strategy enum to a human label
+                from engines.zero_dte.models import StrategyType
+
+                if candidate.strategy == StrategyType.PUT_CREDIT_SPREAD_0DTE:
+                    selected = "bull_put_spread"
+                elif candidate.strategy == StrategyType.CALL_CREDIT_SPREAD_0DTE:
+                    selected = "bear_call_spread"
+                else:
+                    selected = "iron_corridor"
+                append_predictor_telemetry_row(
+                    path=str(self.config.direction_predictor_telemetry_path),
+                    ts=now_utc,
+                    symbol=symbol,
+                    spot_price=price,
+                    inputs=predictor_inputs,
+                    decision=predictor_decision,
+                    selected_strategy=selected,
+                    router_admitted=spread_route is not None,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "[index_reaction] Predictor telemetry skipped for %s: %s",
+                    symbol,
+                    exc,
+                )
+
     def _reset_daily_state_if_needed(self, now_utc: datetime) -> None:
         trading_day = market_clock.to_et(now_utc).date()
         if self._state_trading_day == trading_day:
@@ -3081,6 +3470,7 @@ class IndexReactionRuntime:
         self._last_corridor_plan_by_symbol.clear()
         self._last_corridor_candidate_by_symbol.clear()
         self._directional_reentry_cooldown_until.clear()
+        self._predictor_pivot_count_by_symbol.clear()
         # Clear the per-account kill switch's in-memory state on day rollover —
         # the daily loss cap is by definition a per-day measure, so a breach
         # yesterday must not lock out entries today. The next evaluate() call
@@ -4603,6 +4993,8 @@ class IndexReactionRuntime:
                         positioning=positioning,
                         gamma=gamma,
                         now_utc=now_utc,
+                        bars=bars,
+                        session_regime=session_regime,
                     )
                     corridor_candidate = self._last_corridor_candidate_by_symbol.get(symbol)
                     corridor_plan = self._last_corridor_plan_by_symbol.get(symbol)

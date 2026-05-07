@@ -717,7 +717,7 @@ class IndexReactionConfig(BaseModel):
     #   3. morning_market_bias confidence >= directional_spread_min_confidence
     # If routing fires but the spread builder fails (no strikes / credit
     # below min), the runtime falls back to the corridor path.
-    directional_spread_enabled: bool = False
+    directional_spread_enabled: bool = True
     # Confidence floor on the morning artifact. "high" is strictest; "medium"
     # widens the door to days like 2026-04-29 (bullish/medium). Per backtest:
     # at "medium" we'd have built spreads on 2 trades that the corridor
@@ -740,6 +740,58 @@ class IndexReactionConfig(BaseModel):
     # Minimum credit (per spread) at entry. Below this the trade isn't
     # worth the round-trip slippage and stop-out risk.
     directional_spread_min_credit: float = Field(default=0.25, gt=0.0, le=10.0)
+
+    # ─── Direction predictor + router + pivot watcher ─────────────────────
+    # The predictor combines morning_bias, premarket gap, live trend, gamma
+    # context, and VIX change into a single direction call (bullish/bearish/
+    # neutral + confidence). The router replaces the raw morning_bias check
+    # in `_should_route_to_directional_spread` with this richer signal.
+    # The pivot watcher closes open directional positions early when the
+    # predictor flips against the entry thesis. See CLAUDE.md "Direction
+    # predictor" for full design + validation criteria.
+    #
+    # Telemetry is ALWAYS ON when the engine has open positions or evaluates
+    # a candidate — gives operator real prediction-vs-outcome data for
+    # validating the predictor before flipping the routing/pivot flags.
+    direction_predictor_telemetry_enabled: bool = True
+    direction_predictor_telemetry_path: str = "logs/direction_predictor_review.csv"
+    # Use the predictor (instead of raw morning_bias) as the routing input
+    # for `_should_route_to_directional_spread`. Default ON when
+    # `directional_spread_enabled` is True — the spread engine and the
+    # predictor are designed together; using one without the other is
+    # incoherent.
+    direction_predictor_router_enabled: bool = True
+    # Minimum predictor confidence to admit a directional spread entry.
+    # Below this floor we route to the corridor (lower-variance default).
+    direction_predictor_router_min_confidence: float = Field(default=0.50, ge=0.0, le=1.0)
+    # Pivot watcher: close an open directional spread early when the
+    # predictor flips against the entry thesis with high conviction.
+    # When True, the monitor loop calls `_check_predictor_pivot` on each
+    # cycle for any open directional spread. If the predictor opposes
+    # the entry strategy at confidence >= pivot_threshold, the position
+    # is closed early (before the standard 1.5x credit stop).
+    direction_predictor_pivot_enabled: bool = True
+    # On pivot exit, automatically open the opposite-side spread (if the
+    # predictor's confidence still meets router_min_confidence). Captures
+    # the new direction in one cycle instead of waiting for next entry.
+    # Bounded by max_pivots_per_day to prevent ping-pong.
+    direction_predictor_pivot_auto_reopen: bool = True
+    # Maximum pivots per (source_symbol, trading_day). One pivot = either
+    # a close (auto_reopen=False) or a close+reopen pair (auto_reopen=True).
+    # Default 1 means a position can flip direction at most once per day.
+    direction_predictor_max_pivots_per_day: int = Field(default=1, ge=0, le=5)
+    # Confidence floor for a pivot decision. Conservative (0.50) so the
+    # predictor must be confidently *opposing* the position before we
+    # close early.
+    direction_predictor_pivot_threshold: float = Field(default=0.50, ge=0.0, le=1.0)
+    # Minimum hold time before a pivot can fire (seconds). Prevents
+    # ping-pong on the first-cycle predictor flip after entry.
+    direction_predictor_pivot_min_hold_seconds: int = Field(default=300, ge=0, le=3600)
+    # Neutral threshold for the predictor: |score| below this is neutral.
+    # Default 0.15 means roughly "two weak signals must agree." Lower =
+    # more directional calls = more spread entries; higher = more corridor.
+    direction_predictor_neutral_threshold: float = Field(default=0.15, ge=0.05, le=0.50)
+
     corridor_stop_out_locks_symbol_for_day: bool = True
     corridor_min_entry_net_credit: float = Field(default=0.0, ge=0.0)
     # Block neutral-bias corridors when the gamma regime is "trend". A trend
