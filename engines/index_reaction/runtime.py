@@ -343,6 +343,40 @@ def _build_fallback_zone(
     )
 
 
+def _high_conviction_alignment_block_reason(
+    *,
+    enabled: bool,
+    morning_direction: str,
+    morning_confidence: str,
+    live_bias: str,
+    put_share: float,
+    call_share: float,
+    aligned_share_floor: float,
+) -> str | None:
+    """Block balanced corridors on high-conviction directional mornings.
+
+    A 50/50 corridor on a strongly directional morning ignores the thesis.
+    Symmetric to the existing call/put heavy opposed checks — reuses the same
+    `aligned_share_floor` (typically 0.55, from
+    `corridor_directional_max_opposing_side_credit_share`) as an aligned-side
+    floor. Only fires when the morning artifact reports confidence=high; the
+    live trend must not be actively opposing (e.g. bullish morning with a
+    bearish live trend bypasses — the existing call/put-heavy checks already
+    cover the bearish case there).
+    """
+    if not enabled:
+        return None
+    if morning_confidence != "high":
+        return None
+    if morning_direction == "bullish" and live_bias != "bearish":
+        if put_share < aligned_share_floor:
+            return "unaligned_corridor_against_high_conviction_bullish_bias"
+    if morning_direction == "bearish" and live_bias != "bullish":
+        if call_share < aligned_share_floor:
+            return "unaligned_corridor_against_high_conviction_bearish_bias"
+    return None
+
+
 class IndexReactionRuntime:
     def __init__(
         self,
@@ -772,15 +806,27 @@ class IndexReactionRuntime:
         call_share = float(profile["call_share"])
         put_share = float(profile["put_share"])
         max_opposing = float(self.config.corridor_directional_max_opposing_side_credit_share)
+        morning_direction = str(morning_bias.get("direction") or "neutral").strip().lower()
+        morning_confidence = str(morning_bias.get("confidence") or "").strip().lower()
         active_biases = {
-            bias
-            for bias in {str(morning_bias.get("direction") or "neutral"), live_bias}
-            if bias in {"bullish", "bearish"}
+            bias for bias in {morning_direction, live_bias} if bias in {"bullish", "bearish"}
         }
         if "bullish" in active_biases and call_share > max_opposing:
             return "call_heavy_corridor_against_bullish_bias", metadata
         if "bearish" in active_biases and put_share > max_opposing:
             return "put_heavy_corridor_against_bearish_bias", metadata
+
+        high_conv_reason = _high_conviction_alignment_block_reason(
+            enabled=bool(self.config.corridor_block_unaligned_high_conviction_directional),
+            morning_direction=morning_direction,
+            morning_confidence=morning_confidence,
+            live_bias=live_bias,
+            put_share=put_share,
+            call_share=call_share,
+            aligned_share_floor=max_opposing,
+        )
+        if high_conv_reason is not None:
+            return high_conv_reason, metadata
 
         min_share = (
             float(self.config.corridor_neutral_min_side_credit_share)
