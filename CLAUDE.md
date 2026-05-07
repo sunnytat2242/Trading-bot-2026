@@ -633,6 +633,82 @@ SPX/SPXW scale `wing_width_points` by 10 in `_directional_spread_policy_for_symb
 **Rollback**: set `directional_spread_enabled: false`. Routing short-circuits
 before any spread builder is called. Bit-identical to pre-PR corridor behavior.
 
+### Direction predictor + router (chg-2026-05-07; telemetry default ON)
+The morning_market_bias artifact alone proved unreliable for directional
+calls — 2026-05-07 was bullish/low at briefing time but tape went bearish,
+costing -$660 on a corridor whose put strike was breached. The naive router
+in PR #55 used raw morning_bias + confidence label only; that's noise.
+
+Engine added in [engines/index_reaction/direction_predictor.py](engines/index_reaction/direction_predictor.py)
+combines five signals into a single direction call:
+
+| Signal | Weight | Source |
+|---|---:|---|
+| Morning bias direction × confidence label | 0.25 | morning_market_bias.json |
+| Premarket gap (avg of SPY/QQQ/IWM change_pct) | 0.20 | morning_market_bias.premarket_etf |
+| Live trend bias (recent intraday bars) | 0.30 | `_live_trend_bias()` |
+| Gamma context (signed distance from flip) | 0.15 | gamma snapshot |
+| VIX intraday change (inverse — falling=bullish) | 0.10 | currently None (not wired) |
+
+Output: `DirectionDecision(direction, confidence, score, drivers)` where
+`score ∈ [-1, +1]` and `confidence = |score|`. `direction` resolves to
+neutral when `|score| < neutral_threshold` (default 0.15). The drivers
+tuple records each signal's weighted contribution for telemetry/audit.
+
+**Routing**: `_should_route_to_directional_spread` now takes the predictor
+output. When `directional_spread_enabled=True` (still default OFF — same
+PR #55 flag), the predictor's direction + confidence ≥ `router_min_confidence`
+(default 0.50) routes to bull_put_spread / bear_call_spread. Otherwise
+falls back to corridor.
+
+**Telemetry — always on** (`direction_predictor_telemetry_enabled: true`).
+Writes one row per candidate evaluation to
+`logs/direction_predictor_review.csv` with frozen schema (22 columns). The
+CSV is the audit trail for "should we flip pivot_enabled?" decisions —
+operator can join against realized P&L to evaluate prediction accuracy
+before activating any predictor-driven trade behavior.
+
+**Pivot watcher: DEFERRED to follow-up PR.** The pivot logic (close
+directional positions early when predictor flips against entry thesis)
+exists as a pure helper `is_thesis_invalidated()` with full unit-test
+coverage, but is NOT wired into the monitor loop. Reason: enabling pivots
+without an audited predictor accuracy ≥55% is the exact "build pivot
+without predictive edge" failure mode flagged in the strategy review.
+
+**Validation criteria for activating the pivot watcher** (operator-driven,
+not in code):
+1. Collect ≥30 days of `direction_predictor_review.csv` rows
+2. Join predictor output (predicted_direction at entry) against actual
+   EOD direction of SPY (close vs open)
+3. If predictor accuracy ≥ 55% on directional calls → safe to enable pivot
+4. If accuracy ≤ 50% → predictor is wrong; revisit weights or kill it
+
+Until those criteria are met, the predictor only INFORMS the router
+(when directional spreads are enabled) and writes telemetry. It does not
+affect any open position.
+
+**Counterfactual on the 2026-05-07 case**:
+- Inputs: morning_direction=bullish, confidence=low (vote = +0.075),
+  live_trend=bearish (vote = −0.30), premarket_gap negligible, gamma
+  uncertain, VIX flat.
+- Predicted score = +0.075 - 0.30 ≈ -0.225 → **bearish** at confidence ≈0.23
+- With router_min_confidence=0.50, predictor would NOT have routed to
+  bear_call_spread (confidence too low) — but it would also have NOT
+  routed to bull_put_spread (raw morning_bias would have done that
+  if `directional_spread_enabled=True` were set today).
+- Net: with predictor + corridor still building (default flow), the
+  outcome is the same. The structural improvement is that the
+  PREDICTOR'S signal would have flagged the bearish drift, even though
+  the morning briefing said bullish.
+
+**Rollback**:
+- `direction_predictor_telemetry_enabled: false` to silence CSV
+- `direction_predictor_router_enabled: false` to fall back to legacy
+  raw-morning-bias routing (PR #55 behavior)
+- Both default ON, both safe — telemetry has zero trade-behavior effect;
+  router only matters when `directional_spread_enabled=True` which is
+  default OFF.
+
 ### HMC admission lane (added 2026-04-28; default OFF)
 Controlled bypass inside `_passes_freshness_gate` for late-but-extreme-RV continuations.
 When a candidate fails the standard 4-bar freshness check AND the existing RV-bypass paths,
