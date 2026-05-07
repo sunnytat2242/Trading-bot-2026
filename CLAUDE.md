@@ -515,6 +515,55 @@ buffer) is rejected while the next-tightest historical winner (2026-04-29,
 strategy is run on a different underlying with a different strike grid, the
 default needs revisiting.
 
+### Corridor bias guard: high-conviction directional alignment (chg-2026-05-06)
+The 2026-05-06 SPY corridor (-$713) exposed a structural hole in
+`_corridor_bias_guard_reason`: when the morning artifact reports a high-conviction
+directional thesis (`direction in {bullish, bearish}` AND `confidence == "high"`),
+the guard previously only blocked *opposed* corridors (call-heavy on bullish
+days). A perfectly balanced 50/50 corridor on the same morning passed through —
+even though that construction ignores the thesis entirely.
+
+**The fix** (`corridor_block_unaligned_high_conviction_directional`, default `True`):
+when morning is high-conviction directional AND `live_trend_bias` is not actively
+opposing, require the corridor's aligned-side credit share to clear the same
+0.55 floor used for the opposed-side ceiling. No new threshold — symmetric reuse
+of `corridor_directional_max_opposing_side_credit_share`. Block reasons:
+- `unaligned_corridor_against_high_conviction_bullish_bias`
+- `unaligned_corridor_against_high_conviction_bearish_bias`
+
+**Counterfactual on the auditable window (2026-04-27..2026-05-06, n=11; pre-4/27
+morning_bias artifacts are not preserved)**:
+
+| Window | Trades | Status quo P&L | With fix P&L | Δ |
+|---|---|---:|---:|---|
+| 4/27..5/6 | 11 | +$1,846 | +$2,559 | +$713 |
+
+**Sample-size disclosure (load-bearing)**: of the 11 audited trades, the new
+rule activated on exactly 2:
+- 2026-05-05 09:03 (bullish/high, score=2.44, put_share=0.638): aligned tilt,
+  PASSES, +$572 winner correctly retained
+- 2026-05-06 09:00 (bullish/high, score=3.10, put_share=0.500): balanced,
+  BLOCKS, -$713 loser correctly avoided
+
+n=2 activations is too thin to make a statistical claim. The argument for
+shipping is **structural** (parity with PR #47's `gamma_trend_neutral`
+block — same shape: "thesis ↔ trade construction must agree"), not
+empirical. Pre-4/27 trades (4/14, 4/15, 4/16, 4/22, 4/23, 4/24×2) cannot be
+audited; their behavior under the new rule is unknown.
+
+**Why not lower confidence to medium**: at `medium`, the rule would have
+blocked the 2026-04-29 08:45 trade (bullish/medium, put_share=0.502), which
+was a +$714 winner. The `confidence == "high"` floor preserves it.
+
+**Why bypass when `live_bias` opposes morning**: the existing
+`call_heavy_corridor_against_bullish_bias` / `put_heavy_corridor_against_bearish_bias`
+checks already cover the case where the live tape contradicts the morning. The
+new rule should not double-fire and reject corridors that legitimately tilt
+toward the live trend.
+
+**Rollback**: set `corridor_block_unaligned_high_conviction_directional: false`.
+Bit-identical to pre-PR behavior.
+
 ### HMC admission lane (added 2026-04-28; default OFF)
 Controlled bypass inside `_passes_freshness_gate` for late-but-extreme-RV continuations.
 When a candidate fails the standard 4-bar freshness check AND the existing RV-bypass paths,

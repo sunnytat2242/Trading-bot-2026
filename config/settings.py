@@ -687,6 +687,20 @@ class IndexReactionConfig(BaseModel):
     corridor_directional_max_opposing_side_credit_share: float = Field(
         default=0.55, ge=0.50, le=1.0
     )
+    # When the morning_market_bias artifact reports a high-conviction directional
+    # call (bullish/bearish + confidence=high) and `live_trend_bias` is not
+    # opposing, require the corridor to actually tilt that way at construction —
+    # mere "not opposed" is not enough. Reuses the existing 0.55 threshold via
+    # corridor_directional_max_opposing_side_credit_share, applied symmetrically
+    # as an *aligned-side floor*. Backstop for the structural hole exposed by
+    # the 2026-05-06 SPY corridor: morning was bullish/high (score=3.1), corridor
+    # was 50/50 balanced, SPY rallied 1%+, lost -$713. Block reason emitted:
+    # `unaligned_corridor_against_high_conviction_bullish_bias` /
+    # `..._bearish_bias`. Backtest evidence: n=2 activations across the audited
+    # 2026-04-27..2026-05-06 window (1 winner correctly retained, 1 loser
+    # correctly blocked) — empirical sample is thin; structural justification
+    # (parity with corridor_block_gamma_trend_neutral) is the primary argument.
+    corridor_block_unaligned_high_conviction_directional: bool = True
     corridor_stop_out_locks_symbol_for_day: bool = True
     corridor_min_entry_net_credit: float = Field(default=0.0, ge=0.0)
     # Block neutral-bias corridors when the gamma regime is "trend". A trend
