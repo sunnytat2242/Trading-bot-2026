@@ -25,6 +25,12 @@ from engines.index_reaction.corridor_engine import (
     build_iron_corridor_candidate,
     diagnose_iron_corridor_candidate_failure,
 )
+from engines.index_reaction.directional_spread_engine import (
+    IndexDirectionalSpreadPolicy,
+    build_bear_call_spread_candidate,
+    build_bull_put_spread_candidate,
+    is_directional_spread_strategy,
+)
 from engines.index_reaction.gamma_regime import (
     GammaProvider,
     build_gamma_provider,
@@ -530,6 +536,81 @@ class IndexReactionRuntime:
             )
         return None
 
+    def _directional_spread_policy_for_symbol(
+        self, symbol: str
+    ) -> IndexDirectionalSpreadPolicy | None:
+        """Build the per-symbol directional credit-spread policy.
+
+        Returns None for symbols the index_reaction engine doesn't trade.
+        SPX/SPXW scale the wing-width by the index multiplier (10x SPY).
+        """
+        normalized = str(symbol or "").strip().upper()
+        if normalized == "SPY":
+            if str(settings.broker or "").strip().lower() == "alpaca":
+                return IndexDirectionalSpreadPolicy(
+                    execution_symbol="SPY",
+                    execution_price_multiplier=1.0,
+                    same_day_only=True,
+                    wing_width_points=float(self.config.directional_spread_wing_width_points),
+                    min_credit=float(self.config.directional_spread_min_credit),
+                    short_strike_buffer_pct=float(
+                        self.config.directional_spread_short_strike_buffer_pct
+                    ),
+                    short_strike_max_distance_pct=float(
+                        self.config.directional_spread_short_strike_max_distance_pct
+                    ),
+                )
+            return IndexDirectionalSpreadPolicy(
+                execution_symbol="SPXW",
+                execution_price_multiplier=10.0,
+                same_day_only=True,
+                wing_width_points=float(self.config.directional_spread_wing_width_points) * 10.0,
+                min_credit=float(self.config.directional_spread_min_credit),
+                short_strike_buffer_pct=float(
+                    self.config.directional_spread_short_strike_buffer_pct
+                ),
+                short_strike_max_distance_pct=float(
+                    self.config.directional_spread_short_strike_max_distance_pct
+                ),
+            )
+        if normalized in {"SPX", "SPXW"}:
+            return IndexDirectionalSpreadPolicy(
+                execution_symbol=normalized,
+                execution_price_multiplier=1.0,
+                same_day_only=True,
+                wing_width_points=float(self.config.directional_spread_wing_width_points) * 10.0,
+                min_credit=float(self.config.directional_spread_min_credit),
+                short_strike_buffer_pct=float(
+                    self.config.directional_spread_short_strike_buffer_pct
+                ),
+                short_strike_max_distance_pct=float(
+                    self.config.directional_spread_short_strike_max_distance_pct
+                ),
+            )
+        return None
+
+    def _should_route_to_directional_spread(self, now_utc: datetime) -> str | None:
+        """Decide whether to route this entry to a directional credit spread.
+
+        Returns "bull_put" / "bear_call" / None. None = stay on corridor path.
+        Reads the morning_market_bias artifact directly so the decision is
+        consistent with the bias_guard's view of the day.
+        """
+        if not bool(self.config.directional_spread_enabled):
+            return None
+        morning = self._load_morning_market_bias(now_utc)
+        direction = str(morning.get("direction") or "").strip().lower()
+        if direction not in {"bullish", "bearish"}:
+            return None
+        # Confidence rank: low < medium < high. The config's min_confidence
+        # is the floor — anything at or above passes.
+        confidence_rank = {"low": 1, "medium": 2, "high": 3}
+        morning_conf = str(morning.get("confidence") or "").strip().lower()
+        floor = str(self.config.directional_spread_min_confidence or "high").strip().lower()
+        if confidence_rank.get(morning_conf, 0) < confidence_rank.get(floor, 3):
+            return None
+        return "bull_put" if direction == "bullish" else "bear_call"
+
     def _corridor_pretrade_block_reason(
         self,
         *,
@@ -665,6 +746,12 @@ class IndexReactionRuntime:
         return round(float(raw_price), 2)
 
     def _corridor_side_credit_profile(self, candidate: StrategyCandidate) -> dict[str, Any]:
+        # Directional credit spreads are 2-leg by construction; the bias_guard
+        # caller short-circuits before this function for those, but if a
+        # caller does pass one through, we surface it cleanly rather than
+        # report "missing_corridor_legs".
+        if is_directional_spread_strategy(getattr(candidate, "strategy", None)):
+            return {"valid": False, "reason": "directional_spread_no_corridor_profile"}
         legs_by_id = {str(leg.leg_id or ""): leg for leg in candidate.legs}
 
         def spread_credit(short_id: str, long_id: str) -> float | None:
@@ -781,6 +868,19 @@ class IndexReactionRuntime:
         session_regime: RangeTrendRegimeSnapshot | None,
         now_utc: datetime,
     ) -> tuple[str | None, dict[str, Any]]:
+        # Directional credit spreads are by construction aligned with the
+        # morning thesis (we routed to them BECAUSE morning was high-conviction
+        # directional). The corridor bias_guard logic — which evaluates
+        # put_share/call_share balance — is structurally inapplicable to a
+        # 2-leg single-side spread. Skip the gate entirely.
+        if is_directional_spread_strategy(getattr(candidate, "strategy", None)):
+            return None, {
+                "engine": "index_reaction",
+                "source_symbol": source_symbol,
+                "execution_symbol": candidate.symbol,
+                "skipped": "directional_spread_bypass_bias_guard",
+                "morning_bias": self._load_morning_market_bias(now_utc),
+            }
         profile = self._corridor_side_credit_profile(candidate)
         morning_bias = self._load_morning_market_bias(now_utc)
         live_bias = self._live_trend_bias(bars=bars, session_regime=session_regime)
@@ -1764,6 +1864,18 @@ class IndexReactionRuntime:
         candidate_data: dict[str, Any],
         now_utc: datetime,
     ) -> ExitDecision | None:
+        # Range-failure exit is corridor-only: it expects a 4-leg structure
+        # with a projected mean-reversion range. Directional credit spreads
+        # are 2-leg single-side; the range concept doesn't apply.
+        if isinstance(candidate_data, dict):
+            strategy = candidate_data.get("strategy")
+            if is_directional_spread_strategy(strategy):
+                return None
+            legs = candidate_data.get("legs")
+            if isinstance(legs, list) and len(legs) < 4:
+                # Defensive: even without an explicit strategy field, a
+                # 2-leg structure cannot be a corridor.
+                return None
         projected_range = self._candidate_projected_range(candidate_data)
         if projected_range is None:
             return None
@@ -2845,13 +2957,65 @@ class IndexReactionRuntime:
         try:
             raw_chain = await self._broker.get_option_chain(plan.execution_symbol)
             chain = self._option_chain_quotes_from_snapshots(raw_chain)
-            candidate = build_iron_corridor_candidate(
-                plan=plan,
-                chain=chain,
-                snapshot_time=now_utc,
-                policy=policy,
-                reason_codes=[f"source_symbol={symbol}"],
-            )
+            spread_route = self._should_route_to_directional_spread(now_utc)
+            candidate = None
+            if spread_route is not None:
+                spread_policy = self._directional_spread_policy_for_symbol(symbol)
+                if spread_policy is not None:
+                    try:
+                        if spread_route == "bull_put":
+                            candidate = build_bull_put_spread_candidate(
+                                symbol=spread_policy.execution_symbol,
+                                spot_price=price,
+                                chain=chain,
+                                snapshot_time=now_utc,
+                                policy=spread_policy,
+                                reason_codes=[
+                                    f"source_symbol={symbol}",
+                                    "morning_high_conviction_bullish",
+                                ],
+                            )
+                        else:  # bear_call
+                            candidate = build_bear_call_spread_candidate(
+                                symbol=spread_policy.execution_symbol,
+                                spot_price=price,
+                                chain=chain,
+                                snapshot_time=now_utc,
+                                policy=spread_policy,
+                                reason_codes=[
+                                    f"source_symbol={symbol}",
+                                    "morning_high_conviction_bearish",
+                                ],
+                            )
+                        logger.info(
+                            "[index_reaction] Routed to directional spread %s "
+                            "exec=%s side=%s spot=%.2f credit=%.2f width=%.2f reasons=%s",
+                            symbol,
+                            candidate.symbol,
+                            spread_route,
+                            price,
+                            float(candidate.entry_net_credit),
+                            float(candidate.width_points),
+                            list(candidate.reason_codes),
+                        )
+                    except ValueError as exc:
+                        # Spread builder failed (no eligible strikes / credit
+                        # below floor / etc). Fall back to corridor path.
+                        logger.info(
+                            "[index_reaction] Directional spread build failed for %s "
+                            "(%s) — falling back to corridor",
+                            symbol,
+                            exc,
+                        )
+                        candidate = None
+            if candidate is None:
+                candidate = build_iron_corridor_candidate(
+                    plan=plan,
+                    chain=chain,
+                    snapshot_time=now_utc,
+                    policy=policy,
+                    reason_codes=[f"source_symbol={symbol}"],
+                )
         except Exception as exc:
             diagnostics = diagnose_iron_corridor_candidate_failure(
                 plan=plan,

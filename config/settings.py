@@ -701,6 +701,45 @@ class IndexReactionConfig(BaseModel):
     # correctly blocked) — empirical sample is thin; structural justification
     # (parity with corridor_block_gamma_trend_neutral) is the primary argument.
     corridor_block_unaligned_high_conviction_directional: bool = True
+    # Directional credit-spread engine: route high-conviction directional
+    # mornings to a 2-leg bull_put_spread / bear_call_spread INSTEAD of a
+    # 4-leg iron corridor. The corridor's call/put wings dilute a strongly
+    # directional thesis — a single-side credit spread captures the same
+    # directional decay without the opposing-wing drag. Engine is in
+    # `engines.index_reaction.directional_spread_engine`. Default OFF;
+    # operator enables manually after initial paper validation. Backtest
+    # evidence is thin (n=2 high-conviction-bullish trades), so the
+    # all-bullish counterfactual was actually a small loss vs corridor —
+    # see CLAUDE.md "Directional credit spreads" for the data-driven
+    # caveats. Routing only fires when:
+    #   1. directional_spread_enabled is True
+    #   2. morning_market_bias direction in {bullish, bearish}
+    #   3. morning_market_bias confidence >= directional_spread_min_confidence
+    # If routing fires but the spread builder fails (no strikes / credit
+    # below min), the runtime falls back to the corridor path.
+    directional_spread_enabled: bool = False
+    # Confidence floor on the morning artifact. "high" is strictest; "medium"
+    # widens the door to days like 2026-04-29 (bullish/medium). Per backtest:
+    # at "medium" we'd have built spreads on 2 trades that the corridor
+    # already TP'd healthily — no clear win.
+    directional_spread_min_confidence: str = "high"
+    # Width of the credit spread (points between short and long strike).
+    # Matches the corridor wing default for SPY (5.0). SPX/SPXW would scale
+    # by the multiplier — kept symbol-agnostic at the policy layer; the
+    # runtime applies the multiplier when building the policy.
+    directional_spread_wing_width_points: float = Field(default=5.0, gt=0.0, le=50.0)
+    # Distance (as fraction of spot) from spot to the short strike. 0.005 =
+    # 50bp OTM. Tighter strikes collect more premium but raise probability
+    # of breach; looser strikes are safer but the credit floor may exclude
+    # them. The corridor uses absolute points; the spread engine uses
+    # percentage so the same default works for SPY (~720) and SPX (~7,200).
+    directional_spread_short_strike_buffer_pct: float = Field(default=0.005, gt=0.0, le=0.05)
+    # Maximum distance from spot to short strike. Beyond this the credit
+    # is too small to be worth the directional exposure.
+    directional_spread_short_strike_max_distance_pct: float = Field(default=0.025, gt=0.0, le=0.10)
+    # Minimum credit (per spread) at entry. Below this the trade isn't
+    # worth the round-trip slippage and stop-out risk.
+    directional_spread_min_credit: float = Field(default=0.25, gt=0.0, le=10.0)
     corridor_stop_out_locks_symbol_for_day: bool = True
     corridor_min_entry_net_credit: float = Field(default=0.0, ge=0.0)
     # Block neutral-bias corridors when the gamma regime is "trend". A trend
