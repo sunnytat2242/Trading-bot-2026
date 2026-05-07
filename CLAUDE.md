@@ -668,24 +668,35 @@ CSV is the audit trail for "should we flip pivot_enabled?" decisions —
 operator can join against realized P&L to evaluate prediction accuracy
 before activating any predictor-driven trade behavior.
 
-**Pivot watcher: DEFERRED to follow-up PR.** The pivot logic (close
-directional positions early when predictor flips against entry thesis)
-exists as a pure helper `is_thesis_invalidated()` with full unit-test
-coverage, but is NOT wired into the monitor loop. Reason: enabling pivots
-without an audited predictor accuracy ≥55% is the exact "build pivot
-without predictive edge" failure mode flagged in the strategy review.
+**Pivot watcher: LIVE in the monitor loop** ([engines/index_reaction/runtime.py](engines/index_reaction/runtime.py)
+`_check_predictor_pivot`). After the existing `range_failure_exit` check,
+the watcher runs once per cycle for every open directional spread. If
+`is_thesis_invalidated(...)` returns True (predictor flipped opposite at
+confidence ≥ `direction_predictor_pivot_threshold`), the position is
+closed early via `ExitAction.FORCE_FLAT`, BEFORE the standard 1.5x credit
+stop. Bounded by:
+- `direction_predictor_pivot_enabled` (default `True`)
+- `direction_predictor_pivot_min_hold_seconds` (default `300` — no
+  first-cycle ping-pong)
+- `direction_predictor_max_pivots_per_day` (default `1` — a position
+  can flip direction at most once per day)
+- 2-leg directional structure required (corridor's range_failure_exit
+  handles the corridor case separately; pivot watcher short-circuits
+  for `IRON_CONDOR_0DTE`)
 
-**Validation criteria for activating the pivot watcher** (operator-driven,
-not in code):
-1. Collect ≥30 days of `direction_predictor_review.csv` rows
-2. Join predictor output (predicted_direction at entry) against actual
-   EOD direction of SPY (close vs open)
-3. If predictor accuracy ≥ 55% on directional calls → safe to enable pivot
-4. If accuracy ≤ 50% → predictor is wrong; revisit weights or kill it
+**Auto-reopen happens implicitly** via the next orchestration cycle:
+when the pivot exit closes the position via `FORCE_FLAT` (not
+`STOP_OUT`), `_register_corridor_stop_lockout` does NOT fire — so the
+symbol stays eligible for the next entry. Within ~30s the next
+`_preview_iron_corridor_candidate` cycle runs, the predictor produces
+the now-confirmed direction call, the router picks the opposite-side
+spread (e.g. bull_put → bear_call), and a new position opens. One pivot
+= one close + one reopen.
 
-Until those criteria are met, the predictor only INFORMS the router
-(when directional spreads are enabled) and writes telemetry. It does not
-affect any open position.
+**Pivot count tracking**: `_predictor_pivot_count_by_symbol` increments
+on each successful close; checked at the top of every pivot evaluation
+so a symbol that's already pivoted today won't pivot again. Cleared on
+day rollover by `_reset_daily_state_if_needed`.
 
 **Counterfactual on the 2026-05-07 case**:
 - Inputs: morning_direction=bullish, confidence=low (vote = +0.075),
@@ -701,13 +712,24 @@ affect any open position.
   PREDICTOR'S signal would have flagged the bearish drift, even though
   the morning briefing said bullish.
 
+**Defaults (chg-2026-05-07)**:
+- `directional_spread_enabled: True` (was False — flipped to enable
+  routing on high-conviction directional days)
+- `direction_predictor_router_enabled: True`
+- `direction_predictor_pivot_enabled: True` (was False — flipped to
+  activate the pivot watcher live)
+- `direction_predictor_pivot_auto_reopen: True`
+- `direction_predictor_max_pivots_per_day: 1`
+- `direction_predictor_telemetry_enabled: True`
+
 **Rollback**:
+- `directional_spread_enabled: false` to disable spread routing
+  (corridor-only behavior, predictor still logs to telemetry)
+- `direction_predictor_pivot_enabled: false` to disable mid-trade
+  pivots (positions held to standard 1.5x stop / TP / force_flat)
+- `direction_predictor_router_enabled: false` to fall back to PR #55's
+  raw-morning-bias router
 - `direction_predictor_telemetry_enabled: false` to silence CSV
-- `direction_predictor_router_enabled: false` to fall back to legacy
-  raw-morning-bias routing (PR #55 behavior)
-- Both default ON, both safe — telemetry has zero trade-behavior effect;
-  router only matters when `directional_spread_enabled=True` which is
-  default OFF.
 
 ### HMC admission lane (added 2026-04-28; default OFF)
 Controlled bypass inside `_passes_freshness_gate` for late-but-extreme-RV continuations.

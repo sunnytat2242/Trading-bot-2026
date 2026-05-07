@@ -717,7 +717,7 @@ class IndexReactionConfig(BaseModel):
     #   3. morning_market_bias confidence >= directional_spread_min_confidence
     # If routing fires but the spread builder fails (no strikes / credit
     # below min), the runtime falls back to the corridor path.
-    directional_spread_enabled: bool = False
+    directional_spread_enabled: bool = True
     # Confidence floor on the morning artifact. "high" is strictest; "medium"
     # widens the door to days like 2026-04-29 (bullish/medium). Per backtest:
     # at "medium" we'd have built spreads on 2 trades that the corridor
@@ -766,9 +766,20 @@ class IndexReactionConfig(BaseModel):
     direction_predictor_router_min_confidence: float = Field(default=0.50, ge=0.0, le=1.0)
     # Pivot watcher: close an open directional spread early when the
     # predictor flips against the entry thesis with high conviction.
-    # DEFAULT OFF. Enabling this without an audited predictor accuracy ≥55%
-    # over 30+ paper trades is a recipe for ping-pong losses.
-    direction_predictor_pivot_enabled: bool = False
+    # When True, the monitor loop calls `_check_predictor_pivot` on each
+    # cycle for any open directional spread. If the predictor opposes
+    # the entry strategy at confidence >= pivot_threshold, the position
+    # is closed early (before the standard 1.5x credit stop).
+    direction_predictor_pivot_enabled: bool = True
+    # On pivot exit, automatically open the opposite-side spread (if the
+    # predictor's confidence still meets router_min_confidence). Captures
+    # the new direction in one cycle instead of waiting for next entry.
+    # Bounded by max_pivots_per_day to prevent ping-pong.
+    direction_predictor_pivot_auto_reopen: bool = True
+    # Maximum pivots per (source_symbol, trading_day). One pivot = either
+    # a close (auto_reopen=False) or a close+reopen pair (auto_reopen=True).
+    # Default 1 means a position can flip direction at most once per day.
+    direction_predictor_max_pivots_per_day: int = Field(default=1, ge=0, le=5)
     # Confidence floor for a pivot decision. Conservative (0.50) so the
     # predictor must be confidently *opposing* the position before we
     # close early.

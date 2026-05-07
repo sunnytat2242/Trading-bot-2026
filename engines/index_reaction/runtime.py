@@ -436,6 +436,10 @@ class IndexReactionRuntime:
         self._directional_reentry_cooldown_until: dict[str, datetime] = {}
         self._corridor_stop_handoff_by_symbol: dict[str, dict[str, Any]] = {}
         self._corridor_stopped_out_symbols: set[str] = set()
+        # Pivot watcher state: per-symbol count of pivots already executed
+        # this trading day. Caps at `direction_predictor_max_pivots_per_day`
+        # to prevent ping-pong on a chopping tape.
+        self._predictor_pivot_count_by_symbol: dict[str, int] = {}
         self._corridor_stop_lockout_file = _PROJECT_ROOT / "logs" / "corridor_stop_lockout.json"
         # In-memory running peak profit_capture per open trade. The persisted
         # current_pnl on zero_dte_positions only reflects the latest tick, so
@@ -2065,6 +2069,162 @@ class IndexReactionRuntime:
             )
         return None
 
+    async def _check_predictor_pivot(
+        self,
+        *,
+        position_row: dict[str, Any],
+        candidate_data: dict[str, Any] | None,
+        now_utc: datetime,
+    ) -> ExitDecision | None:
+        """Decide whether to close a directional spread early because the
+        direction predictor has flipped against the entry thesis.
+
+        Returns an `ExitDecision` (FORCE_FLAT) if the pivot should fire,
+        or None to leave the position untouched. Designed to run BEFORE
+        the standard 1.5× stop in the monitor loop so we cap losses
+        earlier when the thesis breaks. Bounded by:
+          - `direction_predictor_pivot_enabled` flag
+          - per-symbol/day max pivots cap
+          - minimum hold time (no first-cycle ping-pong)
+          - confidence threshold (`direction_predictor_pivot_threshold`)
+          - strategy must be a 2-leg directional spread (corridor's
+            range_failure_exit handles the corridor case separately)
+        """
+        if not bool(self.config.direction_predictor_pivot_enabled):
+            return None
+        if not isinstance(candidate_data, dict):
+            return None
+
+        strategy = candidate_data.get("strategy")
+        if not is_directional_spread_strategy(strategy):
+            return None
+
+        # Day cap: once a symbol has pivoted N times today, hold the line.
+        source = self._candidate_trade_source_symbol(
+            candidate_data,
+            fallback_symbol=str(position_row.get("symbol") or ""),
+        )
+        normalized = str(source or "").strip().upper()
+        already_pivoted = self._predictor_pivot_count_by_symbol.get(normalized, 0)
+        max_pivots = int(self.config.direction_predictor_max_pivots_per_day)
+        if already_pivoted >= max_pivots:
+            return None
+
+        # Min hold time: don't pivot in the first N seconds after entry.
+        opened_at_value = position_row.get("opened_at")
+        if opened_at_value is not None:
+            try:
+                if isinstance(opened_at_value, datetime):
+                    opened_at = opened_at_value
+                else:
+                    opened_at = datetime.fromisoformat(str(opened_at_value))
+                if opened_at.tzinfo is None:
+                    opened_at = opened_at.replace(tzinfo=UTC)
+                elapsed = (now_utc - opened_at).total_seconds()
+                if elapsed < float(self.config.direction_predictor_pivot_min_hold_seconds):
+                    return None
+            except Exception:
+                # Fail open: bad timestamp doesn't lock the pivot out
+                pass
+
+        # Map strategy enum/string to the entry_strategy label the
+        # is_thesis_invalidated helper expects.
+        from engines.zero_dte.models import StrategyType
+
+        if isinstance(strategy, str):
+            try:
+                strategy_enum = StrategyType(strategy)
+            except ValueError:
+                return None
+        else:
+            strategy_enum = strategy
+        if strategy_enum == StrategyType.PUT_CREDIT_SPREAD_0DTE:
+            entry_strategy = "bull_put_spread"
+        elif strategy_enum == StrategyType.CALL_CREDIT_SPREAD_0DTE:
+            entry_strategy = "bear_call_spread"
+        else:
+            return None
+
+        # Run the predictor with fresh inputs.
+        symbol = str(position_row.get("symbol") or source or "").strip().upper()
+        if not symbol:
+            return None
+        try:
+            bars = await self._fetch_recent_bars(symbol, now_utc)
+        except Exception:
+            bars = None
+
+        # Best-effort gamma + session_regime; pivot can fire without them
+        # (live_trend on its own is the dominant signal in the predictor).
+        gamma_snapshot: GammaRegimeSnapshot | None = None
+        session_regime: RangeTrendRegimeSnapshot | None = None
+        try:
+            current_price = float(position_row.get("current_underlying_price") or 0.0)
+            if current_price <= 0.0 and bars:
+                current_price = float(getattr(bars[-1], "close", 0.0) or 0.0)
+            if current_price > 0.0:
+                gamma_snapshot = await self._gamma_provider.get_snapshot(
+                    symbol=symbol,
+                    price=current_price,
+                    as_of=now_utc,
+                )
+                session_regime = classify_range_trend_regime(
+                    bars=bars,
+                    current_price=current_price,
+                    lookback_bars=self.config.range_trend_lookback_bars,
+                    touch_tolerance_pct=self.config.range_trend_touch_tolerance_pct,
+                    ma_period=self.config.range_trend_ma_period,
+                    ma_slope_lookback_bars=self.config.range_trend_ma_slope_lookback_bars,
+                    ma_slope_threshold=self.config.range_trend_ma_slope_threshold,
+                    atr_period=self.config.range_trend_atr_period,
+                    atr_avg_bars=self.config.range_trend_atr_avg_bars,
+                    atr_compression_threshold=self.config.range_trend_atr_compression_threshold,
+                    breakout_threshold_pct=self.config.range_trend_breakout_threshold_pct,
+                )
+        except Exception:
+            current_price = 0.0
+
+        try:
+            decision, _inputs = self._run_direction_predictor(
+                now_utc=now_utc,
+                bars=bars,
+                session_regime=session_regime,
+                gamma=gamma_snapshot,
+                price=current_price,
+            )
+        except Exception as exc:
+            logger.warning(
+                "[index_reaction] Predictor pivot check failed for %s: %s",
+                symbol,
+                exc,
+            )
+            return None
+
+        # is_thesis_invalidated returns True only when direction is
+        # opposing AND confidence ≥ pivot_threshold.
+        from engines.index_reaction.direction_predictor import is_thesis_invalidated
+
+        threshold = float(self.config.direction_predictor_pivot_threshold)
+        if not is_thesis_invalidated(
+            entry_strategy=entry_strategy,
+            current_decision=decision,
+            pivot_threshold=threshold,
+        ):
+            return None
+
+        # Compose a FORCE_FLAT exit decision with predictor-specific
+        # reason codes for telemetry.
+        return ExitDecision(
+            action=ExitAction.FORCE_FLAT,
+            reason_codes=[
+                "predictor_pivot",
+                f"entry_strategy={entry_strategy}",
+                f"new_direction={decision.direction}",
+                f"new_confidence={decision.confidence:.2f}",
+            ],
+            severity=RiskSeverity.WARNING,
+        )
+
     def _corridor_leg_symbol_set(self, legs: list[dict[str, Any]]) -> set[str]:
         return {
             str(leg.get("option_symbol") or "").strip().upper()
@@ -2768,6 +2928,44 @@ class IndexReactionRuntime:
                 )
             return closed
 
+        # Pivot watcher: directional spreads only. Closes the position
+        # early when the direction predictor flips against the entry
+        # thesis at high conviction. Runs BEFORE the standard 1.5x stop
+        # so we cap losses earlier when the thesis breaks.
+        pivot_exit = await self._check_predictor_pivot(
+            position_row=position_row,
+            candidate_data=candidate_data,
+            now_utc=now_utc,
+        )
+        if pivot_exit is not None:
+            logger.info(
+                "[index_reaction] Predictor pivot fired trade=%s reasons=%s",
+                str(position_row.get("trade_id") or "")[:8],
+                list(pivot_exit.reason_codes),
+            )
+            closed = await self._close_open_corridor_position(
+                position_row=position_row,
+                candidate_data=candidate_data,
+                exit_decision=pivot_exit,
+                now_utc=now_utc,
+            )
+            if closed:
+                # Increment pivot counter so the daily cap bites
+                source = self._candidate_trade_source_symbol(
+                    candidate_data,
+                    fallback_symbol=str(position_row.get("symbol") or ""),
+                )
+                normalized = str(source or "").strip().upper()
+                self._predictor_pivot_count_by_symbol[normalized] = (
+                    self._predictor_pivot_count_by_symbol.get(normalized, 0) + 1
+                )
+                # Auto-reopen happens NATURALLY in the next orchestration
+                # cycle: `_preview_iron_corridor_candidate` runs, predictor
+                # produces the new direction, router routes to the opposite
+                # spread. The pivot exit uses FORCE_FLAT (not STOP_OUT) so
+                # `_register_corridor_stop_lockout` doesn't block reentry.
+            return closed
+
         phase = self._timing_engine.get_phase(now_utc)
         if self._timing_engine.should_force_flat(now_utc):
             exit_decision = ExitDecision(
@@ -3272,6 +3470,7 @@ class IndexReactionRuntime:
         self._last_corridor_plan_by_symbol.clear()
         self._last_corridor_candidate_by_symbol.clear()
         self._directional_reentry_cooldown_until.clear()
+        self._predictor_pivot_count_by_symbol.clear()
         # Clear the per-account kill switch's in-memory state on day rollover —
         # the daily loss cap is by definition a per-day measure, so a breach
         # yesterday must not lock out entries today. The next evaluate() call
