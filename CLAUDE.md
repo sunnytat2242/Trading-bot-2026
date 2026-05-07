@@ -564,6 +564,75 @@ toward the live trend.
 **Rollback**: set `corridor_block_unaligned_high_conviction_directional: false`.
 Bit-identical to pre-PR behavior.
 
+### Directional credit spreads in index_reaction (chg-2026-05-07; default OFF)
+On a high-conviction directional morning (e.g. 2026-05-06 SPY: bullish/high,
+score=3.1) an iron corridor is structurally compromised — the call wing drags
+on the bullish thesis, the put wing has no edge. PR #54 closed the worst case
+(50/50 corridor on bullish/high) but the *right* trade is a single-side
+credit spread. Engine added in
+[engines/index_reaction/directional_spread_engine.py](engines/index_reaction/directional_spread_engine.py)
+exposes `build_bull_put_spread_candidate` (PUT_CREDIT_SPREAD_0DTE) and
+`build_bear_call_spread_candidate` (CALL_CREDIT_SPREAD_0DTE).
+
+**Routing** (`_should_route_to_directional_spread` in `runtime.py`):
+- `directional_spread_enabled == True`, AND
+- `morning_market_bias.direction in {bullish, bearish}`, AND
+- `morning_market_bias.confidence >= directional_spread_min_confidence` (default `"high"`)
+
+If routing fires but the spread builder rejects (no eligible strikes / credit
+below floor / etc), the runtime falls back to the corridor path bit-identically.
+
+**2-leg integration with corridor pipeline**: the spread reuses the same
+`StrategyCandidate` shape (just 2 legs instead of 4) and the leg-id naming
+(`short_put`/`long_put` for bull put; `short_call`/`long_call` for bear call).
+Strategy-type guards short-circuit corridor-specific post-construction checks:
+- `_corridor_bias_guard_reason`: skipped — directional spreads are aligned
+  with the morning thesis by construction
+- `_corridor_range_failure_exit_decision`: skipped — the projected-range
+  mean-reversion thesis doesn't apply to single-side spreads
+- `_corridor_side_credit_profile`: returns
+  `{valid: False, reason: "directional_spread_no_corridor_profile"}` for
+  defensive callers
+
+The generic exit logic (50% take-profit, 1.5x credit stop-loss, force-flat
+at session end) operates on `entry_net_credit` and total leg debit-to-close
+— works for any defined-risk credit structure, no changes needed.
+
+**Strike selection**: short strike sits in the band
+`spot * [1 ± buffer_pct, 1 ± max_distance_pct]` (default 50bp–250bp from spot).
+Long strike is `wing_width_points` away (default 5pts, matching SPY corridor).
+The builder picks the credit-per-width best score, which on a typical SPY
+chain is the closest-to-spot strike (highest premium).
+
+**Backtest evidence is thin** (n=2 high-conviction-bullish trades in the
+audited 2026-04-27..2026-05-06 window). Counterfactual:
+
+| Subset | n | Corridor | Bull put (sim) | Δ |
+|---|---|---:|---:|---|
+| All audited | 11 | +$1,376 | +$2,128 | +$752 |
+| **High-conviction-bullish** | 2 | -$141 | +$1,550 | **+$1,691** |
+| All-bullish (low/med/high) | 8 | +$1,518 | +$1,392 | -$126 |
+
+The headline +$752 is concentrated in the n=2 high-conviction subset; on
+all-bullish (n=8) the corridor actually wins by $126. The bull-put-spread
+simulation has documented flaws (the put-side stop-out heuristic fires on
+brief intraday touches that wouldn't trigger a real stop). The case for
+shipping is **structural** (a single-side spread captures a directional
+thesis without the opposing-wing drag), not statistical.
+
+**Defaults are conservative**:
+- `directional_spread_enabled: false` — operator must opt in
+- `directional_spread_min_confidence: "high"` — narrow door
+- `directional_spread_short_strike_buffer_pct: 0.005` (50bp OTM)
+- `directional_spread_short_strike_max_distance_pct: 0.025` (250bp max)
+- `directional_spread_wing_width_points: 5.0` (matches SPY corridor wing)
+- `directional_spread_min_credit: 0.25`
+
+SPX/SPXW scale `wing_width_points` by 10 in `_directional_spread_policy_for_symbol`.
+
+**Rollback**: set `directional_spread_enabled: false`. Routing short-circuits
+before any spread builder is called. Bit-identical to pre-PR corridor behavior.
+
 ### HMC admission lane (added 2026-04-28; default OFF)
 Controlled bypass inside `_passes_freshness_gate` for late-but-extreme-RV continuations.
 When a candidate fails the standard 4-bar freshness check AND the existing RV-bypass paths,
