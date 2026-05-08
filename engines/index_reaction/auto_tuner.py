@@ -142,16 +142,21 @@ def filter_recent_rows(
 
 
 def first_row_per_day(rows: Iterable[TelemetryRow]) -> list[TelemetryRow]:
-    """Pick the earliest telemetry row per trading day. The morning's
-    prediction is the most-actionable signal; later in-day rows reflect
-    intraday drift, which is correlated with SPY's actual move and would
-    contaminate the accuracy measurement."""
-    by_day: dict[date, TelemetryRow] = {}
+    """Pick the earliest telemetry row per (trading_day, symbol). The
+    morning's prediction is the most-actionable signal; later in-day rows
+    reflect intraday drift, which is correlated with the underlying's
+    actual move and would contaminate accuracy.
+
+    Keyed by (date, symbol) so multi-symbol runs (SPY + QQQ) keep one
+    row per symbol per day. Keying by day alone would silently drop
+    whichever symbol logged second.
+    """
+    by_day_symbol: dict[tuple[date, str], TelemetryRow] = {}
     for r in rows:
-        d = r.ts.date()
-        if d not in by_day or r.ts < by_day[d].ts:
-            by_day[d] = r
-    return list(by_day.values())
+        key = (r.ts.date(), str(r.symbol or "").strip().upper())
+        if key not in by_day_symbol or r.ts < by_day_symbol[key].ts:
+            by_day_symbol[key] = r
+    return list(by_day_symbol.values())
 
 
 # -------------------------------------------------------------------------- #
@@ -235,11 +240,25 @@ def two_proportion_z_p_value(
 
 
 def consecutive_losses(outcomes: list[TradeOutcome]) -> int:
-    """Count of consecutive losing trades from the most recent backward.
-    Stops at the first winner or empty list."""
+    """Count consecutive losing trading **days** from the most recent
+    backward. A day is a "losing day" iff its net P&L (sum across all
+    closed trades that day) is negative.
+
+    Counting days, not trades, matches the documented halt semantics —
+    "3 consecutive losing days" must not trip after 3 losses on the
+    same day from a multi-symbol run (SPY + QQQ both losing).
+    """
+    if not outcomes:
+        return 0
+    daily_pnl: dict[date, float] = {}
+    for outcome in outcomes:
+        daily_pnl[outcome.trade_date] = (
+            daily_pnl.get(outcome.trade_date, 0.0) + outcome.realized_pnl
+        )
+    sorted_days = sorted(daily_pnl.keys())
     count = 0
-    for outcome in reversed(outcomes):
-        if outcome.is_winner:
+    for d in reversed(sorted_days):
+        if daily_pnl[d] >= 0:
             break
         count += 1
     return count

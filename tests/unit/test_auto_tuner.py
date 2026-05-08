@@ -81,6 +81,31 @@ def test_consecutive_losses_all_winners_returns_zero():
     assert consecutive_losses(outcomes) == 0
 
 
+def test_consecutive_losses_aggregates_same_day_pnl_to_one_day():
+    """Multiple trades on the same day count as ONE day. Two losing trades
+    on 5/7 (SPY + QQQ both lose) must not count as 2 days in the streak."""
+    outcomes = [
+        TradeOutcome(date(2026, 5, 5), -100, False),
+        TradeOutcome(date(2026, 5, 6), -200, False),
+        TradeOutcome(date(2026, 5, 7), -300, False),  # SPY loser
+        TradeOutcome(date(2026, 5, 7), -200, False),  # QQQ loser same day
+    ]
+    # 3 losing days, not 4 losing trades
+    assert consecutive_losses(outcomes) == 3
+
+
+def test_consecutive_losses_net_positive_day_breaks_streak():
+    """A day with a winner that overcomes a same-day loser is NOT a loss day."""
+    outcomes = [
+        TradeOutcome(date(2026, 5, 5), -100, False),
+        TradeOutcome(date(2026, 5, 6), -300, False),  # SPY loser
+        TradeOutcome(date(2026, 5, 6), +500, True),  # QQQ winner — net +200
+        TradeOutcome(date(2026, 5, 7), -100, False),
+    ]
+    # 5/6 net +200 → not a losing day → most-recent streak = just 5/7
+    assert consecutive_losses(outcomes) == 1
+
+
 def test_weekly_pnl_pct_computes_drawdown():
     now = datetime(2026, 5, 7, 16, 30, tzinfo=UTC)
     outcomes = [
@@ -170,6 +195,32 @@ def test_first_row_per_day_dedupes_to_earliest():
     # First-of-day for 5/7 was 9:30
     times_by_day = {r.ts.date(): r.ts.time() for r in out}
     assert times_by_day[date(2026, 5, 7)].hour == 9
+
+
+def test_first_row_per_day_keeps_one_row_per_symbol():
+    """Multi-symbol runs (SPY + QQQ) must keep one row per symbol per
+    day. Day-only dedup would silently drop whichever symbol logged
+    second, contaminating downstream accuracy."""
+    spy_row = TelemetryRow(
+        ts=datetime(2026, 5, 7, 9, 30, tzinfo=UTC),
+        symbol="SPY",
+        spot_price=720.0,
+        predicted_direction="bullish",
+        predicted_confidence=0.40,
+        selected_strategy="iron_corridor",
+    )
+    qqq_row = TelemetryRow(
+        ts=datetime(2026, 5, 7, 9, 35, tzinfo=UTC),
+        symbol="QQQ",
+        spot_price=700.0,
+        predicted_direction="bearish",
+        predicted_confidence=0.35,
+        selected_strategy="iron_corridor",
+    )
+    out = first_row_per_day([spy_row, qqq_row])
+    assert len(out) == 2  # both kept, not deduplicated to one
+    symbols = {r.symbol for r in out}
+    assert symbols == {"SPY", "QQQ"}
 
 
 # ---------------------------------------------------------------------------
