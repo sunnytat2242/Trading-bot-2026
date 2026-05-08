@@ -1718,7 +1718,36 @@ class Settings:
         self.whale_engine = WhaleEngineConfig(**raw.get("whale_engine", {}))
         self.unusual_whales = UnusualWhalesConfig(**raw.get("unusual_whales", {}))
         self.uw = UWFlowConfig(**raw.get("uw", {}))
-        self.index_reaction = IndexReactionConfig(**raw.get("index_reaction", {}))
+        # IndexReactionConfig — apply runtime_overrides.json on top of YAML.
+        # The auto-tuner (engines.index_reaction.auto_tuner) writes this
+        # file nightly with parameter changes. Bot picks up overrides on
+        # next restart (daemon already restarts daily). Deleting the file
+        # reverts to YAML-only behavior.
+        index_reaction_raw = dict(raw.get("index_reaction", {}))
+        try:
+            import json as _json
+
+            overrides_path = _PROJECT_ROOT / "config" / "runtime_overrides.json"
+            if overrides_path.exists():
+                overrides = _json.loads(overrides_path.read_text(encoding="utf-8"))
+                ir_overrides = (
+                    overrides.get("index_reaction", {}) if isinstance(overrides, dict) else {}
+                )
+                if isinstance(ir_overrides, dict) and ir_overrides:
+                    index_reaction_raw.update(ir_overrides)
+                    logging.getLogger(__name__).info(
+                        "[index_reaction] Applied %d runtime override(s) from %s: %s",
+                        len(ir_overrides),
+                        overrides_path,
+                        sorted(ir_overrides.keys()),
+                    )
+        except Exception as exc:
+            logging.getLogger(__name__).warning(
+                "[index_reaction] Failed to read runtime_overrides.json (%s) — "
+                "using YAML defaults",
+                exc,
+            )
+        self.index_reaction = IndexReactionConfig(**index_reaction_raw)
         self.earnings = EarningsConfig(**raw.get("earnings", {}))
         self.ai_verdict = AIVerdictConfig(**raw.get("ai_verdict", {}))
         self.alpaca = AlpacaConfig(**raw.get("alpaca", {}))

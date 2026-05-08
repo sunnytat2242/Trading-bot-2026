@@ -731,6 +731,64 @@ day rollover by `_reset_daily_state_if_needed`.
   raw-morning-bias router
 - `direction_predictor_telemetry_enabled: false` to silence CSV
 
+### Index_reaction auto-tuner (chg-2026-05-08; LIVE, no shadow)
+A nightly job that reads predictor telemetry + closed-trade outcomes,
+applies decision rules with statistical safety rails, and writes config
+overrides that the live bot picks up on next restart. Replaces the
+manual "review losses, tweak threshold, restart" loop.
+
+**Files**:
+- [engines/index_reaction/auto_tuner.py](engines/index_reaction/auto_tuner.py) — pure decision logic
+- [scripts/run_nightly_review.py](scripts/run_nightly_review.py) — cron entry point
+- `config/runtime_overrides.json` — auto-mutated overrides (deletable to revert)
+- `logs/auto_tuner_audit.csv` — frozen-schema audit trail
+
+**Override layering** (`config/settings.py` `Settings.__init__`): when
+`config/runtime_overrides.json` exists, its `index_reaction` keys are
+merged on top of the YAML-resolved `index_reaction` raw dict before
+`IndexReactionConfig(**...)` constructs the final config. So a tuner
+override of `direction_predictor_router_min_confidence: 0.45` lands
+on the next bot restart without code changes.
+
+**Safety rails (live, not shadow)**:
+- `min_sample_size = 10` per parameter bucket — no change without
+  enough observations
+- `p_value_max = 0.10` two-proportion z-test against random=0.50
+  baseline — accuracy must be statistically distinguishable
+- `max_move_per_night = 0.05` absolute — bounded drift, no spirals
+- Halt: `consecutive_loss_halt = 3` OR `weekly_drawdown_pct_halt = -5%`
+  (against $100k paper account default) → tuner returns halt decision,
+  writes nothing
+- Audit row written every night regardless (no-op, change, halt)
+
+**Currently tunable parameters** (extending = adding rules):
+- `direction_predictor_router_min_confidence` (default 0.50)
+  - Lower toward 0.30 if low-confidence band [0.30, 0.50) shows
+    accuracy ≥ 0.60 over n ≥ 10 with p < 0.10
+  - Raise toward 0.65 if high-confidence band [0.50, 1.0] shows
+    accuracy < 0.50 over n ≥ 10 with p < 0.10
+
+**Cron schedule** (recommend launchd; see plist template — separate PR):
+```
+0 30 16 * * 1-5  # 16:30 ET weekdays, after market close
+```
+Manual trigger:
+```
+python scripts/run_nightly_review.py            # apply
+python scripts/run_nightly_review.py --dry-run  # show what it would do
+python scripts/run_nightly_review.py --revert   # delete overrides
+```
+
+**First-run behavior** (validated 2026-05-08): with 3 consecutive
+losing days (5/6, 5/7, 5/8 each ≈−$660), the halt condition fires
+immediately. Audit row records halt + reason; no overrides written.
+Tuner stays frozen until either a winner breaks the streak OR the
+operator manually clears state by deleting the audit row's lookback.
+
+**Reversibility**: deleting `config/runtime_overrides.json` reverts
+the bot to YAML-only config on next restart. Audit CSV preserves the
+history for postmortem.
+
 ### HMC admission lane (added 2026-04-28; default OFF)
 Controlled bypass inside `_passes_freshness_gate` for late-but-extreme-RV continuations.
 When a candidate fails the standard 4-bar freshness check AND the existing RV-bypass paths,
