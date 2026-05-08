@@ -314,8 +314,8 @@ uw:
 
 # ---- Index Reaction Engine ----
 index_reaction:
-  enabled: false
-  runtime_enabled: false
+  enabled: true
+  runtime_enabled: true
   symbols: ["SPY", "QQQ"]
   spy_context_symbols: ["SPX", "SPXW"]
   premarket_snapshot_times: ["08:00", "09:20"]
@@ -426,7 +426,7 @@ index_reaction:
   timing_force_flat_end: "15:45"         # force-flat WINDOW ends (was 15:00 in shared default)
   timing_management_end: "13:30"         # unchanged from shared default; exposed for future tuning
   timing_secondary_entry_end: "10:30"    # unchanged from shared default; exposed for future tuning
-  dry_run: true
+  dry_run: false
 
 # ---- Earnings ----
 earnings:
