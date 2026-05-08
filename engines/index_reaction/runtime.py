@@ -701,6 +701,7 @@ class IndexReactionRuntime:
         session_regime: RangeTrendRegimeSnapshot | None = None,
         gamma: GammaRegimeSnapshot | None = None,
         price: float = 0.0,
+        precomputed_decision: PredictorDecision | None = None,
     ) -> str | None:
         """Decide whether to route this entry to a directional credit spread.
 
@@ -712,18 +713,27 @@ class IndexReactionRuntime:
             gap, live trend, gamma context, and VIX change.
           - Else: legacy path — raw morning_bias artifact (kept as a fallback
             for operators who want the simpler routing).
+
+        `precomputed_decision`: when the caller has already run the predictor
+        in the same cycle (e.g. for telemetry), pass it here so we don't
+        rerun it. Avoids the inconsistency where caller's `try/except`
+        around the predictor logs a fallback intent but the router then
+        reruns the same call and may raise again under the new path.
         """
         if not bool(self.config.directional_spread_enabled):
             return None
 
         if bool(self.config.direction_predictor_router_enabled):
-            decision, _ = self._run_direction_predictor(
-                now_utc=now_utc,
-                bars=bars,
-                session_regime=session_regime,
-                gamma=gamma,
-                price=price,
-            )
+            if precomputed_decision is not None:
+                decision = precomputed_decision
+            else:
+                decision, _ = self._run_direction_predictor(
+                    now_utc=now_utc,
+                    bars=bars,
+                    session_regime=session_regime,
+                    gamma=gamma,
+                    price=price,
+                )
             min_conf = float(self.config.direction_predictor_router_min_confidence)
             if decision.confidence < min_conf:
                 return None
@@ -3311,6 +3321,7 @@ class IndexReactionRuntime:
                 session_regime=session_regime,
                 gamma=gamma,
                 price=price,
+                precomputed_decision=predictor_decision,
             )
             candidate = None
             if spread_route is not None:

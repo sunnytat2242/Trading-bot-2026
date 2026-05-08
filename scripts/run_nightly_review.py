@@ -98,23 +98,29 @@ async def load_closed_trade_outcomes(*, days: int) -> list[TradeOutcome]:
     return out
 
 
-async def load_eod_directions(*, days: int) -> dict[date, DailyDirection]:
-    """SPY EOD direction over the last N days from the daily bars table."""
+async def load_eod_directions(
+    *, days: int, symbols: tuple[str, ...] = ("SPY", "QQQ")
+) -> dict[tuple[date, str], DailyDirection]:
+    """Per-symbol EOD direction over the last N days from the daily bars
+    table. Engines that trade multiple underlyings (default: SPY + QQQ)
+    must score each telemetry row against the matching symbol's actual
+    move; using a single proxy contaminates accuracy on divergent days."""
     if not db.is_initialized:
         await db.init()
     rows = await db.fetch(
         """
-        SELECT bar_time, open, close
+        SELECT i.ticker, bar_time, open, close
         FROM bars b
         JOIN instruments i ON b.instrument_id = i.instrument_id
-        WHERE i.ticker = 'SPY'
+        WHERE i.ticker = ANY($1::text[])
           AND timeframe = '1d'
-          AND bar_time >= NOW() - ($1::int || ' days')::interval
+          AND bar_time >= NOW() - ($2::int || ' days')::interval
         ORDER BY bar_time ASC
         """,
+        list(symbols),
         days,
     )
-    out: dict[date, DailyDirection] = {}
+    out: dict[tuple[date, str], DailyDirection] = {}
     for row in rows:
         o = float(row["open"] or 0.0)
         c = float(row["close"] or 0.0)
@@ -129,8 +135,10 @@ async def load_eod_directions(*, days: int) -> dict[date, DailyDirection]:
             direction = "neutral"
         bt = row["bar_time"]
         d = bt.date() if hasattr(bt, "date") else date.fromisoformat(str(bt)[:10])
-        out[d] = DailyDirection(
+        symbol = str(row["ticker"] or "").strip().upper()
+        out[(d, symbol)] = DailyDirection(
             trading_day=d,
+            symbol=symbol,
             eod_direction=direction,
             eod_change_pct=round(change, 5),
         )
@@ -239,7 +247,7 @@ async def run(*, dry_run: bool, account_size: float) -> int:
 
     decision = run_tuner(
         telemetry=telemetry,
-        eod_direction_by_day=eod,
+        eod_direction_by_day_and_symbol=eod,
         outcomes=outcomes,
         current_config=current_config,
         paper_account_size=account_size,

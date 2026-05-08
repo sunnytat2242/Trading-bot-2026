@@ -67,10 +67,15 @@ class TradeOutcome:
 
 @dataclass(frozen=True, slots=True)
 class DailyDirection:
-    """SPY EOD directional move for a date — used as the ground-truth
-    label against which predictor accuracy is computed."""
+    """Per-symbol EOD directional move for a date — used as the
+    ground-truth label against which predictor accuracy is computed.
+
+    Keyed by (trading_day, symbol) at the call site so engines trading
+    multiple symbols (SPY + QQQ) get accurate per-symbol attribution.
+    """
 
     trading_day: date
+    symbol: str  # "SPY" / "QQQ" / etc
     eod_direction: str  # "bullish" / "bearish" / "neutral"
     eod_change_pct: float
 
@@ -156,12 +161,17 @@ def first_row_per_day(rows: Iterable[TelemetryRow]) -> list[TelemetryRow]:
 
 def predictor_accuracy_by_band(
     telemetry: list[TelemetryRow],
-    eod_direction_by_day: dict[date, DailyDirection],
+    eod_direction_by_day_and_symbol: dict[tuple[date, str], DailyDirection],
     *,
     bands: list[tuple[float, float]],
 ) -> dict[tuple[float, float], dict[str, Any]]:
     """For each confidence band, compute predictor accuracy on directional
     calls (skips neutral predictions — they have no direction to verify).
+
+    Look-up keys are (trading_date, symbol) so engines that trade multiple
+    symbols (default: SPY + QQQ) score each row against the matching
+    underlying's EOD move, not against a single proxy. Rows whose symbol
+    has no matching EOD entry are skipped (n stays small but uncontaminated).
 
     Returns dict band → {n, correct, accuracy}.
     """
@@ -174,7 +184,8 @@ def predictor_accuracy_by_band(
                 continue
             if not (low <= row.predicted_confidence < high):
                 continue
-            actual = eod_direction_by_day.get(row.ts.date())
+            normalized_symbol = str(row.symbol or "").strip().upper()
+            actual = eod_direction_by_day_and_symbol.get((row.ts.date(), normalized_symbol))
             if actual is None:
                 continue
             if actual.eod_direction not in {"bullish", "bearish"}:
@@ -357,7 +368,7 @@ def recommend_router_min_confidence(
 def run_tuner(
     *,
     telemetry: list[TelemetryRow],
-    eod_direction_by_day: dict[date, DailyDirection],
+    eod_direction_by_day_and_symbol: dict[tuple[date, str], DailyDirection],
     outcomes: list[TradeOutcome],
     current_config: dict[str, float],
     paper_account_size: float,
@@ -396,7 +407,7 @@ def run_tuner(
     bands = [(0.30, 0.50), (0.50, 1.0)]
     accuracy = predictor_accuracy_by_band(
         daily_telemetry,
-        eod_direction_by_day,
+        eod_direction_by_day_and_symbol,
         bands=bands,
     )
 
