@@ -189,9 +189,9 @@ def test_predictor_accuracy_by_band_computes_correctly():
         _row(datetime(2026, 5, 4, 9, tzinfo=UTC), direction="neutral", confidence=0.10),
     ]
     eod = {
-        date(2026, 5, 1): DailyDirection(date(2026, 5, 1), "bullish", 0.005),
-        date(2026, 5, 2): DailyDirection(date(2026, 5, 2), "bullish", 0.003),
-        date(2026, 5, 3): DailyDirection(date(2026, 5, 3), "bullish", 0.008),
+        (date(2026, 5, 1), "SPY"): DailyDirection(date(2026, 5, 1), "SPY", "bullish", 0.005),
+        (date(2026, 5, 2), "SPY"): DailyDirection(date(2026, 5, 2), "SPY", "bullish", 0.003),
+        (date(2026, 5, 3), "SPY"): DailyDirection(date(2026, 5, 3), "SPY", "bullish", 0.008),
     }
     accuracy = predictor_accuracy_by_band(rows, eod, bands=[(0.30, 0.50), (0.50, 1.0)])
     assert accuracy[(0.30, 0.50)]["n"] == 2
@@ -206,6 +206,31 @@ def test_predictor_accuracy_skips_days_without_eod_data():
     accuracy = predictor_accuracy_by_band(rows, {}, bands=[(0.30, 0.50)])
     assert accuracy[(0.30, 0.50)]["n"] == 0
     assert accuracy[(0.30, 0.50)]["accuracy"] is None
+
+
+def test_predictor_accuracy_scores_per_symbol_not_proxy():
+    """QQQ telemetry must be scored against QQQ's EOD direction, not SPY's.
+    Without symbol-keyed lookup, multi-symbol engines mis-score every QQQ
+    row whenever SPY and QQQ diverge that day."""
+    rows = [
+        TelemetryRow(
+            ts=datetime(2026, 5, 1, 9, tzinfo=UTC),
+            symbol="QQQ",
+            spot_price=720.0,
+            predicted_direction="bullish",
+            predicted_confidence=0.40,
+            selected_strategy="iron_corridor",
+        ),
+    ]
+    # SPY went bearish, QQQ went bullish. With symbol-blind scoring this
+    # would be marked wrong; with symbol-keyed it's correct.
+    eod = {
+        (date(2026, 5, 1), "SPY"): DailyDirection(date(2026, 5, 1), "SPY", "bearish", -0.004),
+        (date(2026, 5, 1), "QQQ"): DailyDirection(date(2026, 5, 1), "QQQ", "bullish", +0.006),
+    }
+    accuracy = predictor_accuracy_by_band(rows, eod, bands=[(0.30, 0.50)])
+    assert accuracy[(0.30, 0.50)]["n"] == 1
+    assert accuracy[(0.30, 0.50)]["correct"] == 1  # bullish prediction matched QQQ's actual
 
 
 # ---------------------------------------------------------------------------
@@ -284,7 +309,7 @@ def test_run_tuner_halts_on_consecutive_losses_no_changes_written():
     ]
     decision = run_tuner(
         telemetry=[],
-        eod_direction_by_day={},
+        eod_direction_by_day_and_symbol={},
         outcomes=outcomes,
         current_config={"direction_predictor_router_min_confidence": 0.50},
         paper_account_size=100_000,
@@ -298,7 +323,7 @@ def test_run_tuner_halts_on_consecutive_losses_no_changes_written():
 def test_run_tuner_no_halt_no_data_returns_no_change():
     decision = run_tuner(
         telemetry=[],
-        eod_direction_by_day={},
+        eod_direction_by_day_and_symbol={},
         outcomes=[],
         current_config={"direction_predictor_router_min_confidence": 0.50},
         paper_account_size=100_000,
@@ -337,15 +362,16 @@ def test_run_tuner_applies_change_with_strong_evidence():
                 selected_strategy="iron_corridor",
             )
         )
-        eod[d] = DailyDirection(
+        eod[(d, "SPY")] = DailyDirection(
             d,
+            "SPY",
             actual_direction,
             eod_change_pct=0.005 if actual_direction == "bullish" else -0.005,
         )
 
     decision = run_tuner(
         telemetry=telemetry,
-        eod_direction_by_day=eod,
+        eod_direction_by_day_and_symbol=eod,
         outcomes=[TradeOutcome(date(2026, 5, 6), +100, True)],  # one winner — no halt
         current_config={"direction_predictor_router_min_confidence": 0.50},
         paper_account_size=100_000,
