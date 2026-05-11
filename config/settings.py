@@ -733,13 +733,13 @@ class IndexReactionConfig(BaseModel):
     # of breach; looser strikes are safer but the credit floor may exclude
     # them. The corridor uses absolute points; the spread engine uses
     # percentage so the same default works for SPY (~720) and SPX (~7,200).
-    directional_spread_short_strike_buffer_pct: float = Field(default=0.005, gt=0.0, le=0.05)
+    directional_spread_short_strike_buffer_pct: float = Field(default=0.002, gt=0.0, le=0.05)
     # Maximum distance from spot to short strike. Beyond this the credit
     # is too small to be worth the directional exposure.
     directional_spread_short_strike_max_distance_pct: float = Field(default=0.025, gt=0.0, le=0.10)
     # Minimum credit (per spread) at entry. Below this the trade isn't
     # worth the round-trip slippage and stop-out risk.
-    directional_spread_min_credit: float = Field(default=0.25, gt=0.0, le=10.0)
+    directional_spread_min_credit: float = Field(default=0.10, gt=0.0, le=10.0)
 
     # ─── Direction predictor + router + pivot watcher ─────────────────────
     # The predictor combines morning_bias, premarket gap, live trend, gamma
