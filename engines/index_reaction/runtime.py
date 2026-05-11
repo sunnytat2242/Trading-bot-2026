@@ -1347,15 +1347,20 @@ class IndexReactionRuntime:
                 sorted(already_entered),
             )
             return True
-        min_credit = self.config.corridor_min_entry_net_credit
-        if min_credit > 0.0 and candidate.entry_net_credit < min_credit:
-            logger.info(
-                "[index_reaction] Corridor blocked %s thin_net_credit=%.4f min=%.4f",
-                source_symbol,
-                candidate.entry_net_credit,
-                min_credit,
-            )
-            return True
+        # Corridor-specific net-credit floor. Directional spreads have their
+        # own min_credit enforced by the spread builder — skip this gate for
+        # them so the corridor's $0.40 floor doesn't reject a valid $0.10-$0.20
+        # directional spread.
+        if not is_directional_spread_strategy(getattr(candidate, "strategy", None)):
+            min_credit = self.config.corridor_min_entry_net_credit
+            if min_credit > 0.0 and candidate.entry_net_credit < min_credit:
+                logger.info(
+                    "[index_reaction] Corridor blocked %s thin_net_credit=%.4f min=%.4f",
+                    source_symbol,
+                    candidate.entry_net_credit,
+                    min_credit,
+                )
+                return True
         broker_open_symbols = await self._open_position_underlyings()
         open_owner_symbols = owner_symbols & broker_open_symbols
         if open_owner_symbols:
