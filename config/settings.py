@@ -739,7 +739,7 @@ class IndexReactionConfig(BaseModel):
     directional_spread_short_strike_max_distance_pct: float = Field(default=0.025, gt=0.0, le=0.10)
     # Minimum credit (per spread) at entry. Below this the trade isn't
     # worth the round-trip slippage and stop-out risk.
-    directional_spread_min_credit: float = Field(default=0.10, gt=0.0, le=10.0)
+    directional_spread_min_credit: float = Field(default=0.25, gt=0.0, le=10.0)
 
     # ─── Direction predictor + router + pivot watcher ─────────────────────
     # The predictor combines morning_bias, premarket gap, live trend, gamma
