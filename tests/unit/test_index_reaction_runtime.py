@@ -4645,3 +4645,154 @@ async def test_corridor_min_entry_net_credit_zero_disables_gate(
     )
 
     save_candidate.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_corridor_fallback_to_directional_spread_on_candidate_failure(
+    tmp_path: Path, caplog, monkeypatch
+):
+    """When corridor candidate builder fails (e.g. no call strikes) and
+    the plan has a directional bias, fall back to a directional spread
+    using the plan's bias rather than returning empty-handed."""
+    bias_path = tmp_path / "morning_market_bias.json"
+    cfg = IndexReactionConfig(
+        symbols=("SPY",),
+        snapshot_directory=str(tmp_path),
+        allow_trading_without_gamma=False,
+        gamma_provider="none",
+        dry_run=True,
+        entry_start_time="09:30",
+        entry_end_time="15:30",
+        intraday_snapshot_times=(),
+        directional_spread_enabled=True,
+        direction_predictor_router_enabled=True,
+        direction_predictor_telemetry_enabled=False,
+        corridor_morning_bias_path=str(bias_path),
+    )
+    runtime = IndexReactionRuntime(
+        config=cfg,
+        broker=AsyncMock(),
+        uw_client=AsyncMock(),
+        gamma_provider=_StaticGammaProvider(
+            classify_gamma_regime(
+                symbol="SPY",
+                price=740.0,
+                flip_level=735.0,
+                gex_sign="positive",
+                gex_magnitude=3.0,
+                nearest_wall=745.0,
+                as_of=datetime(2026, 5, 11, 14, 0, tzinfo=UTC),
+                config=cfg,
+            )
+        ),
+        candidate_selector=AsyncMock(return_value=_make_candidate()),
+        shared_flow_hydrator=AsyncMock(return_value=0),
+    )
+    _stub_kill_switch_safe(runtime._broker)
+
+    bullish_plan = IndexIronCorridorPlan(
+        underlying_symbol="SPY",
+        execution_symbol="SPY",
+        as_of=datetime(2026, 5, 11, 14, 0, tzinfo=UTC),
+        expiry=date(2026, 5, 11),
+        price=740.0,
+        lower_bound=736.0,
+        upper_bound=828.0,
+        midpoint=782.0,
+        directional_bias="bullish",
+        confidence=0.78,
+        wing_width_points=5.0,
+        target_credit_floor=0.25,
+        support_reference=736.0,
+        resistance_reference=828.0,
+        gamma_regime="compression",
+        reasons=("bullish_pressure",),
+    )
+
+    monkeypatch.setattr(
+        runtime_module,
+        "build_index_iron_corridor_plan",
+        lambda **kw: (bullish_plan, ["bullish_pressure"]),
+    )
+
+    def _corridor_fails(**kw):
+        raise ValueError("no short strikes available outside projected corridor bounds")
+
+    monkeypatch.setattr(runtime_module, "build_iron_corridor_candidate", _corridor_fails)
+
+    monkeypatch.setattr(
+        runtime_module,
+        "diagnose_iron_corridor_candidate_failure",
+        lambda **kw: {"put_candidates": 32, "call_candidates": 0},
+    )
+
+    # spot=740, buffer=0.5% → upper_short=736.3, max_distance=2.5% → lower_short=721.5
+    # short_put at 735 is within [721.5, 736.3]; long_put at 730 gives width=5
+    chain = [
+        _make_chain_snapshot(
+            underlying="SPY",
+            expiry=date(2026, 5, 11),
+            strike=735.0,
+            right="P",
+            bid=1.10,
+            ask=1.25,
+            delta=-0.30,
+        ),
+        _make_chain_snapshot(
+            underlying="SPY",
+            expiry=date(2026, 5, 11),
+            strike=730.0,
+            right="P",
+            bid=0.30,
+            ask=0.40,
+            delta=-0.10,
+        ),
+    ]
+    runtime._broker.get_option_chain = AsyncMock(return_value=chain)
+
+    _write_morning_bias(
+        bias_path,
+        trading_day=date(2026, 5, 11),
+        direction="bullish",
+        confidence="high",
+    )
+
+    gamma = classify_gamma_regime(
+        symbol="SPY",
+        price=740.0,
+        flip_level=735.0,
+        gex_sign="positive",
+        gex_magnitude=3.0,
+        nearest_wall=745.0,
+        as_of=datetime(2026, 5, 11, 14, 0, tzinfo=UTC),
+        config=cfg,
+    )
+    positioning = _make_snapshot()
+    bars = [
+        _make_bar_at(datetime(2026, 5, 11, 14, 0, tzinfo=UTC), 739.5, 900, 3),
+        _make_bar_at(datetime(2026, 5, 11, 14, 0, tzinfo=UTC), 739.8, 950, 2),
+        _make_bar_at(datetime(2026, 5, 11, 14, 0, tzinfo=UTC), 740.0, 920, 1),
+        _make_bar_at(datetime(2026, 5, 11, 14, 0, tzinfo=UTC), 740.2, 910, 0),
+    ]
+    session_regime = _make_range_trend_regime("trend")
+
+    import logging
+
+    with caplog.at_level(logging.INFO):
+        await runtime._preview_iron_corridor_candidate(
+            symbol="SPY",
+            price=740.0,
+            positioning=positioning,
+            gamma=gamma,
+            now_utc=datetime(2026, 5, 11, 14, 0, tzinfo=UTC),
+            bars=bars,
+            session_regime=session_regime,
+        )
+
+    stored = runtime._last_corridor_candidate_by_symbol.get("SPY")
+    assert (
+        stored is not None
+    ), "Expected directional spread fallback to store a candidate when corridor fails"
+    assert stored.strategy == StrategyType.PUT_CREDIT_SPREAD_0DTE
+    assert any("corridor_fallback_directional" in rc for rc in stored.reason_codes)
+    assert "Corridor failed" in caplog.text

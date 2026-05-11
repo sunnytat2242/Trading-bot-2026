@@ -3404,6 +3404,95 @@ class IndexReactionRuntime:
                 exc,
                 diagnostics,
             )
+            # Fallback: when corridor construction fails due to missing
+            # strikes on one side, attempt a directional spread using
+            # the plan's bias (which already passed pretrade checks).
+            if bool(self.config.directional_spread_enabled) and plan.directional_bias in {
+                "bullish",
+                "bearish",
+            }:
+                fallback_side = "bull_put" if plan.directional_bias == "bullish" else "bear_call"
+                spread_policy = self._directional_spread_policy_for_symbol(symbol)
+                if spread_policy is not None:
+                    try:
+                        if fallback_side == "bull_put":
+                            candidate = build_bull_put_spread_candidate(
+                                symbol=spread_policy.execution_symbol,
+                                spot_price=price,
+                                chain=chain,
+                                snapshot_time=now_utc,
+                                policy=spread_policy,
+                                reason_codes=[
+                                    f"source_symbol={symbol}",
+                                    "corridor_fallback_directional",
+                                    f"corridor_failure={exc}",
+                                ],
+                            )
+                        else:
+                            candidate = build_bear_call_spread_candidate(
+                                symbol=spread_policy.execution_symbol,
+                                spot_price=price,
+                                chain=chain,
+                                snapshot_time=now_utc,
+                                policy=spread_policy,
+                                reason_codes=[
+                                    f"source_symbol={symbol}",
+                                    "corridor_fallback_directional",
+                                    f"corridor_failure={exc}",
+                                ],
+                            )
+                        logger.info(
+                            "[index_reaction] Corridor failed → directional spread fallback %s "
+                            "exec=%s side=%s spot=%.2f credit=%.2f width=%.2f plan_bias=%s "
+                            "plan_confidence=%.2f reasons=%s",
+                            symbol,
+                            candidate.symbol,
+                            fallback_side,
+                            price,
+                            float(candidate.entry_net_credit),
+                            float(candidate.width_points),
+                            plan.directional_bias,
+                            plan.confidence,
+                            list(candidate.reason_codes),
+                        )
+                        self._last_corridor_candidate_by_symbol[symbol] = candidate
+                        # Write predictor telemetry for the fallback path
+                        if (
+                            bool(self.config.direction_predictor_telemetry_enabled)
+                            and predictor_decision is not None
+                            and predictor_inputs is not None
+                        ):
+                            try:
+                                from engines.zero_dte.models import StrategyType
+
+                                if candidate.strategy == StrategyType.PUT_CREDIT_SPREAD_0DTE:
+                                    selected = "bull_put_spread"
+                                elif candidate.strategy == StrategyType.CALL_CREDIT_SPREAD_0DTE:
+                                    selected = "bear_call_spread"
+                                else:
+                                    selected = "corridor_fallback"
+                                append_predictor_telemetry_row(
+                                    path=str(self.config.direction_predictor_telemetry_path),
+                                    ts=now_utc,
+                                    symbol=symbol,
+                                    spot_price=price,
+                                    inputs=predictor_inputs,
+                                    decision=predictor_decision,
+                                    selected_strategy=selected,
+                                    router_admitted=True,
+                                )
+                            except Exception:
+                                pass
+                        return  # candidate stored; downstream execution picks it up
+                    except Exception as spread_exc:
+                        logger.info(
+                            "[index_reaction] Corridor fallback spread also failed %s "
+                            "side=%s plan_bias=%s: %s",
+                            symbol,
+                            fallback_side,
+                            plan.directional_bias,
+                            spread_exc,
+                        )
             self._last_corridor_candidate_by_symbol.pop(symbol, None)
             return
 
