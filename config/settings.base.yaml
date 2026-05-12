@@ -216,6 +216,9 @@ stops:
   gamma_adjusted_atr_threshold: 0.05
   breakout_failure_buffer_pct: 0.006   # chg-2026-04-30: was hardcoded 0.003 (30bp). Routine noise sits in 30-50bp band; 60bp requires real failure.
   breakout_failure_confirm_bars: 2     # chg-2026-04-30: 2-bar confirmation now required for ALL trades (was single-bar for first_bar_exception_used)
+  eod_profit_sweep_enabled: true       # chg-2026-05-12: close profitable positions before market close to avoid overnight gap risk
+  eod_profit_sweep_minutes_before_close: 15
+  eod_profit_sweep_min_gain_pct: 0.0   # any profit — set higher to only sweep above a threshold
 
 # ---- Profit Taking ----
 profit_taking:

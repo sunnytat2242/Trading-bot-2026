@@ -482,6 +482,27 @@ grep "\[ladder_review\]" logs/run_paper.log | awk ...
 revert. Lower `final_profit_exit_gain_pct` back to 1.00 in
 [strategy/options_policy.py](strategy/options_policy.py) for the cap revert.
 
+### EOD profit sweep: close profitable positions before market close (chg-2026-05-12)
+The monitor loop had no concept of "lock in gains before overnight risk." Positions
+that never hit the first profit ladder rung (+15% fresh / +20% standard) were held
+overnight unconditionally. Lesson from 2026-05-11 → 2026-05-12: MU #73, TXN #75,
+EWY #76 were held overnight with unrealized gains; the May 12 selloff wiped all
+three out at -28% to -29%.
+
+**What it does**: 15 minutes before market close (`eod_profit_sweep_minutes_before_close`),
+the monitor checks every open position. If `unrealized_pnl_pct >= eod_profit_sweep_min_gain_pct`
+(default 0% — any profit), the position is exited with reason `eod_profit_sweep`.
+
+**Settings** (`stops.*` in YAML):
+- `eod_profit_sweep_enabled` (default `true`)
+- `eod_profit_sweep_minutes_before_close` (default `15`)
+- `eod_profit_sweep_min_gain_pct` (default `0.0` — any profit)
+
+**State**: `_eod_sweep_exited_trade_ids` (in-memory set) prevents re-triggering on the
+same trade. Cleared on daily reset and by `_clear_trade_monitor_state` / `_prune_monitor_state`.
+
+**Rollback**: set `eod_profit_sweep_enabled: false`. Bit-identical to pre-change behavior.
+
 ### Index reaction corridor: minimum spot-to-short buffer + gamma=trend neutral block (chg-2026-05-05)
 Two narrow gates added after the 2026-05-04 SPY corridor (-$1,425 stop-out, $1.50 buffer
 on each side, gamma=trend with neutral bias).
