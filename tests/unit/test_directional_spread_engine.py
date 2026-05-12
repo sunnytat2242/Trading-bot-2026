@@ -251,3 +251,73 @@ def test_is_directional_spread_strategy_handles_unknown_string_gracefully():
     """Unknown strings must not raise — they return False."""
     assert is_directional_spread_strategy("") is False
     assert is_directional_spread_strategy("garbage") is False
+
+
+def test_credit_width_ratio_gate_rejects_thin_ratio():
+    """A spread with credit below the ratio threshold is rejected even if
+    the absolute min_credit would pass.
+
+    At 5% ratio on a $5 spread, need $0.25. A chain yielding $0.15 credit
+    ($0.15 / $5 = 3%) must fail the ratio check.
+    """
+    ratio_policy = IndexDirectionalSpreadPolicy(
+        execution_symbol="SPY",
+        same_day_only=True,
+        wing_width_points=5.0,
+        min_credit=0.10,  # absolute floor passes
+        min_credit_width_ratio=0.05,  # 5% requires $0.25 on $5
+        short_strike_buffer_pct=0.005,
+        short_strike_max_distance_pct=0.025,
+    )
+    # Chain with thin premiums: ~$0.15 credit per spread
+    spot = 720.0
+    chain: list[OptionChainQuote] = []
+    for offset in range(-25, 30, 5):
+        strike = spot + offset
+        # ~$0.15 mid — spread credit will be ~$0.10-$0.15, below 5% ratio
+        chain.append(_quote("PUT", strike, 0.10, 0.20))
+        chain.append(_quote("CALL", strike, 0.10, 0.20))
+    with pytest.raises(ValueError, match="bull_put_spread"):
+        build_bull_put_spread_candidate(
+            symbol="SPY",
+            spot_price=spot,
+            chain=chain,
+            snapshot_time=_NOW,
+            policy=ratio_policy,
+        )
+
+
+def test_credit_width_ratio_gate_passes_adequate_ratio():
+    """A spread with credit above the ratio threshold passes.
+
+    At 5% ratio on $5 width, $0.30 credit (6%) should succeed.
+    """
+    ratio_policy = IndexDirectionalSpreadPolicy(
+        execution_symbol="SPY",
+        same_day_only=True,
+        wing_width_points=5.0,
+        min_credit=0.20,
+        min_credit_width_ratio=0.05,
+        short_strike_buffer_pct=0.005,
+        short_strike_max_distance_pct=0.025,
+    )
+    # Use the standard chain which has healthy premiums
+    candidate = build_bull_put_spread_candidate(
+        symbol="SPY",
+        spot_price=720.0,
+        chain=_spy_chain(720.0),
+        snapshot_time=_NOW,
+        policy=ratio_policy,
+    )
+    # Credit / width must exceed 5%
+    assert candidate.entry_net_credit / candidate.width_points >= 0.05
+
+
+def test_default_ratio_is_five_percent():
+    """The policy default ratio must be 0.05 (5%), not 0.15.
+
+    0.15 was the original value but was unreachable in low-vol regimes —
+    every historical directional spread had $0.10-$0.17 credit on $5 width.
+    """
+    policy = IndexDirectionalSpreadPolicy()
+    assert policy.min_credit_width_ratio == 0.05

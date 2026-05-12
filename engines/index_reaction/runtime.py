@@ -1352,11 +1352,23 @@ class IndexReactionRuntime:
                 sorted(already_entered),
             )
             return True
-        # Corridor-specific net-credit floor. Directional spreads have their
-        # own min_credit enforced by the spread builder — skip this gate for
-        # them so the corridor's $0.40 floor doesn't reject a valid $0.10-$0.20
-        # directional spread.
-        if not is_directional_spread_strategy(getattr(candidate, "strategy", None)):
+        # Credit floor gate.
+        # Corridors use corridor_min_entry_net_credit ($0.40 default).
+        # Directional spreads use directional_spread_min_credit ($0.25 default)
+        # enforced by the spread builder, PLUS a defensive backstop here so a
+        # future loosening of the builder's threshold can't sneak sub-$0.20
+        # trades through the pipeline.
+        _DIRECTIONAL_SPREAD_DEFENSIVE_FLOOR = 0.20
+        if is_directional_spread_strategy(getattr(candidate, "strategy", None)):
+            if candidate.entry_net_credit < _DIRECTIONAL_SPREAD_DEFENSIVE_FLOOR:
+                logger.info(
+                    "[index_reaction] Directional spread blocked %s credit=%.4f below defensive floor=%.2f",
+                    source_symbol,
+                    candidate.entry_net_credit,
+                    _DIRECTIONAL_SPREAD_DEFENSIVE_FLOOR,
+                )
+                return True
+        else:
             min_credit = self.config.corridor_min_entry_net_credit
             if min_credit > 0.0 and candidate.entry_net_credit < min_credit:
                 logger.info(
