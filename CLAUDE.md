@@ -627,8 +627,17 @@ thesis without the opposing-wing drag), not statistical.
 - `directional_spread_short_strike_max_distance_pct: 0.025` (250bp max)
 - `directional_spread_wing_width_points: 5.0` (matches SPY corridor wing)
 - `directional_spread_min_credit: 0.25`
+- `directional_spread_min_credit_width_ratio: 0.05` (5% = $0.25 on $5 width;
+  scales with width so SPX 50-pt spreads need $2.50 minimum)
 
 SPX/SPXW scale `wing_width_points` by 10 in `_directional_spread_policy_for_symbol`.
+
+**Defensive floor in runtime** (`_DIRECTIONAL_SPREAD_DEFENSIVE_FLOOR = 0.20`):
+the corridor pipeline's `_should_skip_candidate` adds a $0.20 backstop for
+directional spreads. Even if `min_credit` is loosened in a future config change,
+sub-$0.20 trades can't reach execution. Lesson from 2026-05-12: restarting the
+engine with `min_credit=0.10` allowed a $0.11 credit trade that lost $60 after
+slippage ate 36% of the gross credit.
 
 **Rollback**: set `directional_spread_enabled: false`. Routing short-circuits
 before any spread builder is called. Bit-identical to pre-PR corridor behavior.

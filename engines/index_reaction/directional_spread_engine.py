@@ -44,9 +44,12 @@ class IndexDirectionalSpreadPolicy:
     wing_width_points: float = 5.0
     min_credit: float = 0.25
     # Minimum credit-to-width ratio. Ensures the premium justifies the
-    # max-loss exposure. 0.15 = need $0.75 on a $5-wide spread. Below this
-    # the risk/reward is structurally bad regardless of position size.
-    min_credit_width_ratio: float = 0.15
+    # max-loss exposure. 0.05 = need $0.25 on a $5-wide spread, aligning
+    # with min_credit. At VIX ~17, 50bp OTM 0-DTE SPY puts yield $0.10-$0.20;
+    # the ratio scales with width so SPX 50-pt spreads need $2.50 minimum.
+    # Previous 0.15 (=$0.75 on $5) was unreachable in low-vol regimes —
+    # every historical directional spread had $0.10-$0.17 credit.
+    min_credit_width_ratio: float = 0.05
     # Distance from spot to the short strike, as a fraction of spot price.
     # 0.005 = 50bp OTM. The corridor builder uses absolute points; this uses
     # a percentage so the same default works on SPY (~720) and SPX (~7,200).
