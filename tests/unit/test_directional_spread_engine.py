@@ -66,6 +66,7 @@ _DEFAULT_POLICY = IndexDirectionalSpreadPolicy(
     same_day_only=True,
     wing_width_points=5.0,
     min_credit=0.20,
+    min_credit_width_ratio=0.0,  # disabled — these tests check strike selection, not ratio gate
     short_strike_buffer_pct=0.005,
     short_strike_max_distance_pct=0.025,
 )

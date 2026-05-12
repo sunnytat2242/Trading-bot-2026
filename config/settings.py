@@ -740,6 +740,11 @@ class IndexReactionConfig(BaseModel):
     # Minimum credit (per spread) at entry. Below this the trade isn't
     # worth the round-trip slippage and stop-out risk.
     directional_spread_min_credit: float = Field(default=0.25, gt=0.0, le=10.0)
+    # Minimum credit-to-width ratio. Ensures the premium justifies the
+    # max-loss exposure. 0.15 = need at least $0.75 on a $5-wide spread.
+    # Below this threshold the risk/reward is structurally bad — better to
+    # skip the day than deploy full risk capital for thin premium.
+    directional_spread_min_credit_width_ratio: float = Field(default=0.15, ge=0.0, le=1.0)
 
     # ─── Direction predictor + router + pivot watcher ─────────────────────
     # The predictor combines morning_bias, premarket gap, live trend, gamma
