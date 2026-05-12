@@ -43,6 +43,10 @@ class IndexDirectionalSpreadPolicy:
     same_day_only: bool = True
     wing_width_points: float = 5.0
     min_credit: float = 0.25
+    # Minimum credit-to-width ratio. Ensures the premium justifies the
+    # max-loss exposure. 0.15 = need $0.75 on a $5-wide spread. Below this
+    # the risk/reward is structurally bad regardless of position size.
+    min_credit_width_ratio: float = 0.15
     # Distance from spot to the short strike, as a fraction of spot price.
     # 0.005 = 50bp OTM. The corridor builder uses absolute points; this uses
     # a percentage so the same default works on SPY (~720) and SPX (~7,200).
@@ -179,6 +183,13 @@ def build_bull_put_spread_candidate(
         if credit < float(policy.min_credit):
             continue
 
+        # Credit-to-width ratio gate: reject structurally bad risk/reward.
+        # E.g. $0.11 on a $5 spread = 2.2% — risking $489 for $11. At 15%
+        # floor, need at least $0.75 on $5 width.
+        credit_width_ratio = credit / max(actual_width, 0.01)
+        if credit_width_ratio < float(policy.min_credit_width_ratio):
+            continue
+
         max_loss = round((actual_width * 100.0) - (credit * 100.0), 2)
         if max_loss <= 0:
             continue
@@ -284,6 +295,10 @@ def build_bear_call_spread_candidate(
 
         credit = _spread_credit(short_call, long_call)
         if credit < float(policy.min_credit):
+            continue
+
+        credit_width_ratio = credit / max(actual_width, 0.01)
+        if credit_width_ratio < float(policy.min_credit_width_ratio):
             continue
 
         max_loss = round((actual_width * 100.0) - (credit * 100.0), 2)
