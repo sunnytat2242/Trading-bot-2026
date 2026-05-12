@@ -567,6 +567,9 @@ class IndexReactionRuntime:
                     same_day_only=True,
                     wing_width_points=float(self.config.directional_spread_wing_width_points),
                     min_credit=float(self.config.directional_spread_min_credit),
+                    min_credit_width_ratio=float(
+                        self.config.directional_spread_min_credit_width_ratio
+                    ),
                     short_strike_buffer_pct=float(
                         self.config.directional_spread_short_strike_buffer_pct
                     ),
@@ -580,6 +583,7 @@ class IndexReactionRuntime:
                 same_day_only=True,
                 wing_width_points=float(self.config.directional_spread_wing_width_points) * 10.0,
                 min_credit=float(self.config.directional_spread_min_credit),
+                min_credit_width_ratio=float(self.config.directional_spread_min_credit_width_ratio),
                 short_strike_buffer_pct=float(
                     self.config.directional_spread_short_strike_buffer_pct
                 ),
@@ -594,6 +598,7 @@ class IndexReactionRuntime:
                 same_day_only=True,
                 wing_width_points=float(self.config.directional_spread_wing_width_points) * 10.0,
                 min_credit=float(self.config.directional_spread_min_credit),
+                min_credit_width_ratio=float(self.config.directional_spread_min_credit_width_ratio),
                 short_strike_buffer_pct=float(
                     self.config.directional_spread_short_strike_buffer_pct
                 ),
