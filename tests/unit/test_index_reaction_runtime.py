@@ -4796,3 +4796,318 @@ async def test_corridor_fallback_to_directional_spread_on_candidate_failure(
     assert stored.strategy == StrategyType.PUT_CREDIT_SPREAD_0DTE
     assert any("corridor_fallback_directional" in rc for rc in stored.reason_codes)
     assert "Corridor failed" in caplog.text
+
+
+# ---------------------------------------------------------------------------
+# Fix 3 & 4: Trend gate + ATR floor in pretrade checks
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_pretrade_blocks_neutral_corridor_when_live_trend_is_directional(
+    tmp_path: Path,
+    caplog,
+    monkeypatch,
+):
+    """Neutral corridor on a trending tape (Fix 3) — the pretrade gate must block."""
+    cfg = IndexReactionConfig(
+        symbols=("SPY",),
+        snapshot_directory=str(tmp_path),
+        allow_trading_without_gamma=True,
+        gamma_provider="none",
+        dry_run=True,
+        corridor_min_confidence=0.10,
+        corridor_block_fallback_compression=False,
+        corridor_block_gamma_trend_neutral=False,
+        corridor_block_neutral_when_trending=True,
+        corridor_live_trend_guard_enabled=True,
+        entry_start_time="09:30",
+        entry_end_time="15:30",
+        intraday_snapshot_times=(),
+    )
+    runtime = IndexReactionRuntime(
+        config=cfg,
+        broker=AsyncMock(),
+        uw_client=AsyncMock(),
+        gamma_provider=_StaticGammaProvider(None),
+        candidate_selector=AsyncMock(return_value=_make_candidate()),
+        shared_flow_hydrator=AsyncMock(return_value=0),
+    )
+    _stub_kill_switch_safe(runtime._broker)
+    monkeypatch.setattr(runtime._broker, "get_option_chain", AsyncMock(return_value=[]))
+
+    neutral_pos = replace(
+        _make_snapshot(),
+        state="compression",
+        confidence=0.55,
+        pressure_score=0.0,
+        bullish_flow_score=0.0,
+        bearish_flow_score=0.0,
+        market_tide_bias="unavailable",
+        actionable_flow_count=0,
+    )
+    bullish_bars = [
+        _make_bar(509.0, 1000, 30),
+        _make_bar(510.0, 1000, 20),
+        _make_bar(512.0, 1000, 10),
+    ]
+
+    with caplog.at_level("INFO"):
+        await runtime._preview_iron_corridor_candidate(
+            symbol="SPY",
+            price=512.0,
+            positioning=neutral_pos,
+            gamma=None,
+            now_utc=datetime(2026, 5, 14, 14, 0, tzinfo=UTC),
+            bars=bullish_bars,
+        )
+
+    assert "neutral_corridor_blocked_live_trend_bullish" in caplog.text
+    assert "SPY" not in runtime._last_corridor_plan_by_symbol
+
+
+@pytest.mark.asyncio
+async def test_pretrade_allows_neutral_corridor_when_live_trend_is_neutral(
+    tmp_path: Path,
+    caplog,
+    monkeypatch,
+):
+    """Flat tape + neutral corridor should pass the trend gate (Fix 3 negative case)."""
+    cfg = IndexReactionConfig(
+        symbols=("SPY",),
+        snapshot_directory=str(tmp_path),
+        allow_trading_without_gamma=True,
+        gamma_provider="none",
+        dry_run=True,
+        corridor_min_confidence=0.10,
+        corridor_block_fallback_compression=False,
+        corridor_block_gamma_trend_neutral=False,
+        corridor_block_neutral_when_trending=True,
+        corridor_live_trend_guard_enabled=True,
+        entry_start_time="09:30",
+        entry_end_time="15:30",
+        intraday_snapshot_times=(),
+    )
+    runtime = IndexReactionRuntime(
+        config=cfg,
+        broker=AsyncMock(),
+        uw_client=AsyncMock(),
+        gamma_provider=_StaticGammaProvider(None),
+        candidate_selector=AsyncMock(return_value=_make_candidate()),
+        shared_flow_hydrator=AsyncMock(return_value=0),
+    )
+    _stub_kill_switch_safe(runtime._broker)
+    monkeypatch.setattr(runtime._broker, "get_option_chain", AsyncMock(return_value=[]))
+
+    neutral_pos = replace(
+        _make_snapshot(),
+        state="compression",
+        confidence=0.55,
+        pressure_score=0.0,
+        bullish_flow_score=0.0,
+        bearish_flow_score=0.0,
+        market_tide_bias="unavailable",
+        actionable_flow_count=0,
+    )
+    flat_bars = [
+        _make_bar(510.0, 1000, 30),
+        _make_bar(510.05, 1000, 20),
+        _make_bar(510.02, 1000, 10),
+    ]
+
+    with caplog.at_level("INFO"):
+        await runtime._preview_iron_corridor_candidate(
+            symbol="SPY",
+            price=510.02,
+            positioning=neutral_pos,
+            gamma=None,
+            now_utc=datetime(2026, 5, 14, 14, 0, tzinfo=UTC),
+            bars=flat_bars,
+        )
+
+    assert "neutral_corridor_blocked_live_trend" not in caplog.text
+
+
+def test_compute_atr_from_bars_basic():
+    """ATR helper (Fix 4) must return a plausible value from synthetic bars."""
+    bars = [
+        SimpleNamespace(high=512.0, low=508.0, close=510.0),
+        SimpleNamespace(high=513.0, low=509.0, close=511.0),
+        SimpleNamespace(high=514.0, low=507.0, close=509.0),
+        SimpleNamespace(high=515.0, low=510.0, close=513.0),
+        SimpleNamespace(high=514.0, low=509.0, close=510.0),
+    ]
+    atr = IndexReactionRuntime._compute_atr_from_bars(bars, period=4)
+    assert atr > 0, "ATR must be positive with valid bars"
+    assert 3.0 < atr < 8.0, f"Expected ATR near 5.0 for these bars, got {atr:.2f}"
+
+
+def test_compute_atr_from_bars_empty():
+    """ATR helper should return 0.0 for insufficient data."""
+    assert IndexReactionRuntime._compute_atr_from_bars([], period=14) == 0.0
+    assert (
+        IndexReactionRuntime._compute_atr_from_bars(
+            [SimpleNamespace(high=1, low=0, close=0.5)], period=14
+        )
+        == 0.0
+    )
+
+
+# ---------------------------------------------------------------------------
+# Fix 5: VIX proxy (VIXY) wiring
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_refresh_vix_change_populates_predictor_input(tmp_path: Path):
+    """_refresh_vix_change must populate _vix_change_cache from VIXY bars (Fix 5)."""
+    cfg = IndexReactionConfig(
+        symbols=("SPY",),
+        snapshot_directory=str(tmp_path),
+        allow_trading_without_gamma=True,
+        gamma_provider="none",
+        dry_run=True,
+        intraday_snapshot_times=(),
+    )
+    runtime = IndexReactionRuntime(
+        config=cfg,
+        broker=AsyncMock(),
+        uw_client=AsyncMock(),
+        gamma_provider=_StaticGammaProvider(None),
+        candidate_selector=AsyncMock(return_value=_make_candidate()),
+        shared_flow_hydrator=AsyncMock(return_value=0),
+    )
+    vixy_bars = [
+        SimpleNamespace(close=20.0),
+        SimpleNamespace(close=19.0),
+    ]
+    runtime._broker.get_bars = AsyncMock(return_value=vixy_bars)
+    now = datetime(2026, 5, 14, 14, 0, tzinfo=UTC)
+    await runtime._refresh_vix_change(now)
+    assert runtime._vix_change_cache is not None
+    assert abs(runtime._vix_change_cache - (-0.05)) < 1e-9
+    assert runtime._vix_change_cache_at == now
+
+
+@pytest.mark.asyncio
+async def test_refresh_vix_change_handles_broker_failure(tmp_path: Path):
+    """Broker failure in VIX fetch must not crash the runtime (Fix 5)."""
+    cfg = IndexReactionConfig(
+        symbols=("SPY",),
+        snapshot_directory=str(tmp_path),
+        allow_trading_without_gamma=True,
+        gamma_provider="none",
+        dry_run=True,
+        intraday_snapshot_times=(),
+    )
+    runtime = IndexReactionRuntime(
+        config=cfg,
+        broker=AsyncMock(),
+        uw_client=AsyncMock(),
+        gamma_provider=_StaticGammaProvider(None),
+        candidate_selector=AsyncMock(return_value=_make_candidate()),
+        shared_flow_hydrator=AsyncMock(return_value=0),
+    )
+    runtime._broker.get_bars = AsyncMock(side_effect=Exception("broker down"))
+    now = datetime(2026, 5, 14, 14, 0, tzinfo=UTC)
+    await runtime._refresh_vix_change(now)
+    assert runtime._vix_change_cache is None
+
+
+# ---------------------------------------------------------------------------
+# Fix 6: premarket_etf forwarding + premarket_gap computation
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_load_morning_market_bias_forwards_premarket_etf(tmp_path: Path):
+    """Morning bias artifact with premarket_etf must forward it (Fix 6)."""
+    from core.clock import market_clock
+
+    now_utc = datetime(2026, 5, 14, 14, 0, tzinfo=UTC)
+    trading_day = market_clock.to_et(now_utc).date().isoformat()
+    artifact = {
+        "date": trading_day,
+        "direction": "bullish",
+        "confidence": "high",
+        "score": 2.5,
+        "premarket_etf": {
+            "SPY": {"change_pct": 0.98},
+            "QQQ": {"change_pct": 1.20},
+            "IWM": {"change_pct": 0.50},
+        },
+    }
+    bias_path = tmp_path / "morning_market_bias.json"
+    bias_path.write_text(json.dumps(artifact))
+
+    cfg = IndexReactionConfig(
+        symbols=("SPY",),
+        snapshot_directory=str(tmp_path),
+        corridor_morning_bias_path=str(bias_path),
+        allow_trading_without_gamma=True,
+        gamma_provider="none",
+        dry_run=True,
+        intraday_snapshot_times=(),
+    )
+    runtime = IndexReactionRuntime(
+        config=cfg,
+        broker=AsyncMock(),
+        uw_client=AsyncMock(),
+        gamma_provider=_StaticGammaProvider(None),
+        candidate_selector=AsyncMock(return_value=_make_candidate()),
+        shared_flow_hydrator=AsyncMock(return_value=0),
+    )
+    bias = runtime._load_morning_market_bias(now_utc)
+    assert bias["premarket_etf"] is not None
+    assert "SPY" in bias["premarket_etf"]
+    assert bias["premarket_etf"]["SPY"]["change_pct"] == 0.98
+
+
+@pytest.mark.asyncio
+async def test_build_direction_predictor_inputs_computes_premarket_gap(tmp_path: Path):
+    """Predictor inputs should compute premarket_gap_pct from forwarded premarket_etf (Fix 6)."""
+    from core.clock import market_clock
+
+    now_utc = datetime(2026, 5, 14, 14, 0, tzinfo=UTC)
+    trading_day = market_clock.to_et(now_utc).date().isoformat()
+    artifact = {
+        "date": trading_day,
+        "direction": "bullish",
+        "confidence": "high",
+        "score": 2.5,
+        "premarket_etf": {
+            "SPY": {"change_pct": 1.0},
+            "QQQ": {"change_pct": 2.0},
+            "IWM": {"change_pct": 0.0},
+        },
+    }
+    bias_path = tmp_path / "morning_market_bias.json"
+    bias_path.write_text(json.dumps(artifact))
+
+    cfg = IndexReactionConfig(
+        symbols=("SPY",),
+        snapshot_directory=str(tmp_path),
+        corridor_morning_bias_path=str(bias_path),
+        allow_trading_without_gamma=True,
+        gamma_provider="none",
+        dry_run=True,
+        intraday_snapshot_times=(),
+    )
+    runtime = IndexReactionRuntime(
+        config=cfg,
+        broker=AsyncMock(),
+        uw_client=AsyncMock(),
+        gamma_provider=_StaticGammaProvider(None),
+        candidate_selector=AsyncMock(return_value=_make_candidate()),
+        shared_flow_hydrator=AsyncMock(return_value=0),
+    )
+    inputs = runtime._build_direction_predictor_inputs(
+        now_utc=now_utc,
+        bars=None,
+        session_regime=None,
+        gamma=None,
+        price=510.0,
+    )
+    assert inputs.premarket_gap_pct is not None
+    expected_gap = (1.0 / 100.0 + 2.0 / 100.0 + 0.0 / 100.0) / 3.0
+    assert abs(inputs.premarket_gap_pct - expected_gap) < 1e-9

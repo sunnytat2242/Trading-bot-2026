@@ -373,7 +373,7 @@ index_reaction:
   corridor_min_entry_net_credit: 0.40
   corridor_block_gamma_trend_neutral: true   # gamma=trend + bias=neutral was net -$1,765 across 5 historical trades; the regime contradicts the corridor thesis
   corridor_min_short_strike_buffer_points: 1.6  # blocks the 2026-05-04 SPY entry (1.50-pt buffer, -$1,425); next-tightest historical winner was 1.82
-  corridor_profit_target_pct: 0.75
+  corridor_profit_target_pct: 0.50
   corridor_profit_runner_enabled: true
   corridor_profit_runner_activation_pct: 0.50
   corridor_profit_runner_trailing_floor_pct: 0.40   # unchanged from prior; PR #27 8-day replay showed 0.30 over-fired on 04-23 (peaked 55% → drifted to 25% on routine noise, exited +$420 instead of +$920 actual)
@@ -383,7 +383,7 @@ index_reaction:
   # Caps drawdowns on trades that briefly move in our favor (high_capture
   # never reaches +50%) and then reverse. Only governs trades below the +50%
   # activation; the existing +50% runner owns trades above it.
-  corridor_early_runner_enabled: false
+  corridor_early_runner_enabled: true
   corridor_early_runner_activation_pct: 0.15
   corridor_early_runner_giveback_pct: 0.05
   corridor_stop_loss_multiple: 1.5         # exit when debit_to_close >= 1.5x entry credit (configurable via IndexReactionConfig)

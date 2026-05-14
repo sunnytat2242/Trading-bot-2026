@@ -458,6 +458,8 @@ class IndexReactionRuntime:
             persist=False,
             name="index_account",
         )
+        self._vix_change_cache: float | None = None
+        self._vix_change_cache_at: datetime | None = None
 
     def _build_timing_engine(self) -> ZeroDTETimingEngine:
         """Build a per-instance timing engine from config-driven boundaries.
@@ -660,10 +662,7 @@ class IndexReactionRuntime:
             if flip is not None and float(flip) > 0:
                 gamma_distance_signed_pct = (price - float(flip)) / price
 
-        # VIX intraday change: best-effort. The runtime doesn't currently
-        # surface intraday VIX deltas to the index engine; we leave this
-        # None for now (predictor handles None gracefully).
-        vix_change_pct: float | None = None
+        vix_change_pct: float | None = self._vix_change_cache
 
         return DirectionPredictorInputs(
             morning_direction=morning_direction,
@@ -765,6 +764,8 @@ class IndexReactionRuntime:
         *,
         positioning: SessionPositioningSnapshot,
         plan: IndexIronCorridorPlan,
+        bars: list[Any] | None = None,
+        session_regime: RangeTrendRegimeSnapshot | None = None,
     ) -> str | None:
         if plan.confidence < float(self.config.corridor_min_confidence):
             return (
@@ -777,19 +778,44 @@ class IndexReactionRuntime:
             and int(positioning.actionable_flow_count or 0) <= 0
         ):
             return "fallback_compression_without_actionable_flow"
-        # gamma=trend predicts directional movement; a neutral corridor assumes
-        # mean reversion. Backtest 2026-04-14..2026-05-04 (15 trades): blocking
-        # this combination would have netted +$1,765 vs the realised loss across
-        # 5 such entries. The check is bypassed when the engine has settled on
-        # a directional bias (bullish/bearish) — those trades use the tilted
-        # corridor logic and are unaffected.
         if (
             bool(self.config.corridor_block_gamma_trend_neutral)
             and str(plan.gamma_regime or "").strip().lower() == "trend"
             and str(plan.directional_bias or "").strip().lower() == "neutral"
         ):
             return "gamma_trend_neutral_corridor_mismatch"
+        bias = str(plan.directional_bias or "").strip().lower()
+        if bias == "neutral" and bool(
+            getattr(self.config, "corridor_block_neutral_when_trending", True)
+        ):
+            live_trend = self._live_trend_bias(bars=bars, session_regime=session_regime)
+            if live_trend in ("bullish", "bearish"):
+                return f"neutral_corridor_blocked_live_trend_{live_trend}"
+        atr_floor_mult = float(getattr(self.config, "corridor_min_range_atr_multiplier", 0.6))
+        if atr_floor_mult > 0 and bars and len(bars) >= 5:
+            atr = self._compute_atr_from_bars(bars, period=min(14, len(bars)))
+            if atr > 0:
+                min_range = atr * atr_floor_mult
+                plan_range = plan.upper_bound - plan.lower_bound
+                if plan_range < min_range:
+                    return f"projected_range_below_atr_floor=" f"{plan_range:.2f}<{min_range:.2f}"
         return None
+
+    @staticmethod
+    def _compute_atr_from_bars(bars: list[Any], period: int = 14) -> float:
+        if not bars or len(bars) < 2:
+            return 0.0
+        trs: list[float] = []
+        for i in range(1, len(bars)):
+            hi = float(getattr(bars[i], "high", 0) or 0)
+            lo = float(getattr(bars[i], "low", 0) or 0)
+            prev_c = float(getattr(bars[i - 1], "close", 0) or 0)
+            tr = max(hi - lo, abs(hi - prev_c), abs(lo - prev_c))
+            trs.append(tr)
+        if not trs:
+            return 0.0
+        use = trs[-period:] if len(trs) >= period else trs
+        return sum(use) / len(use)
 
     def _log_range_premium_evaluation(
         self,
@@ -972,6 +998,9 @@ class IndexReactionRuntime:
             score = float(payload.get("score") or 0.0)
         except (TypeError, ValueError):
             score = 0.0
+        premarket_etf = payload.get("premarket_etf")
+        if not isinstance(premarket_etf, dict):
+            premarket_etf = None
         return {
             "direction": direction,
             "confidence": str(payload.get("confidence") or "low").strip().lower(),
@@ -979,6 +1008,7 @@ class IndexReactionRuntime:
             "uw_actionable": bool(payload.get("uw_actionable", False)),
             "source": "artifact",
             "generated_at": payload.get("generated_at"),
+            "premarket_etf": premarket_etf,
         }
 
     def _live_trend_bias(
@@ -1006,6 +1036,35 @@ class IndexReactionRuntime:
         if move_pct <= -threshold:
             return "bearish"
         return "neutral"
+
+    _VIX_PROXY_SYMBOL = "VIXY"
+    _VIX_CACHE_TTL_SEC = 120
+
+    async def _refresh_vix_change(self, now_utc: datetime) -> None:
+        if (
+            self._vix_change_cache_at is not None
+            and (now_utc - self._vix_change_cache_at).total_seconds() < self._VIX_CACHE_TTL_SEC
+        ):
+            return
+        try:
+            et = market_clock.to_et(now_utc)
+            today_open = et.replace(hour=9, minute=30, second=0, microsecond=0)
+            start_utc = today_open.astimezone(UTC)
+            bars = await self._broker.get_bars(
+                self._VIX_PROXY_SYMBOL,
+                "5Min",
+                start_utc,
+                now_utc,
+                limit=100,
+            )
+            if bars and len(bars) >= 2:
+                open_close = float(bars[0].close)
+                latest_close = float(bars[-1].close)
+                if open_close > 0:
+                    self._vix_change_cache = (latest_close - open_close) / open_close
+                    self._vix_change_cache_at = now_utc
+        except Exception as exc:
+            logger.debug("[index_reaction] VIX proxy fetch failed: %s", exc)
 
     def _corridor_bias_guard_reason(
         self,
@@ -2216,6 +2275,8 @@ class IndexReactionRuntime:
         except Exception:
             current_price = 0.0
 
+        await self._refresh_vix_change(now_utc)
+
         try:
             decision, _inputs = self._run_direction_predictor(
                 now_utc=now_utc,
@@ -3302,7 +3363,12 @@ class IndexReactionRuntime:
             self._last_corridor_candidate_by_symbol.pop(symbol, None)
             return
 
-        block_reason = self._corridor_pretrade_block_reason(positioning=positioning, plan=plan)
+        block_reason = self._corridor_pretrade_block_reason(
+            positioning=positioning,
+            plan=plan,
+            bars=bars,
+            session_regime=session_regime,
+        )
         if block_reason:
             logger.info(
                 "[index_reaction] Iron corridor skipped %s exec=%s reasons=%s",
@@ -3315,6 +3381,9 @@ class IndexReactionRuntime:
             return
 
         self._last_corridor_plan_by_symbol[symbol] = plan
+
+        # Refresh VIX proxy before predictor evaluation.
+        await self._refresh_vix_change(now_utc)
 
         # Run direction predictor once for both routing and telemetry.
         try:
