@@ -72,7 +72,7 @@ overrides:
     volume_confirm_multiple: 1.2
     crash_regime_drop_pct: 0.015
     crash_volume_confirm_multiple: 0.85
-    corridor_block_fallback_compression: false
+    corridor_block_fallback_compression: true
   unusual_whales:
     enabled: true
   whale_engine:

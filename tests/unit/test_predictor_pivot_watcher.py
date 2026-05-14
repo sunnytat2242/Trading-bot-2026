@@ -50,6 +50,10 @@ def _make_runtime(
     runtime._fetch_recent_bars = AsyncMock(return_value=[])
     runtime._gamma_provider = MagicMock()
     runtime._gamma_provider.get_snapshot = AsyncMock(return_value=None)
+    runtime._broker = AsyncMock()
+    runtime._broker.get_bars = AsyncMock(return_value=[])
+    runtime._vix_change_cache = None
+    runtime._vix_change_cache_at = None
     return runtime
 
 

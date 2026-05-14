@@ -806,6 +806,8 @@ class IndexReactionConfig(BaseModel):
     # bias=neutral entries netted -$1,765 over 5 trades; range and pin
     # regimes were unaffected.
     corridor_block_gamma_trend_neutral: bool = True
+    corridor_block_neutral_when_trending: bool = True
+    corridor_min_range_atr_multiplier: float = Field(default=0.6, ge=0.0, le=5.0)
     # Minimum distance (in price points) from spot to either short strike at
     # entry. Default 1.6 catches the 2026-05-04 SPY entry (1.50-pt buffer,
     # -$1,425 stop-out) without rejecting any winner in the historical
