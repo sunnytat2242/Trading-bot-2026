@@ -243,11 +243,17 @@ def _resolve_flow_structure(bullish_premium: float, bearish_premium: float) -> s
 class UnusualWhalesClient:
     """Thin async client for the subset of endpoints needed by whale filtering."""
 
+    _AUTH_FAIL_CIRCUIT_BREAKER_THRESHOLD: int = 3
+    _AUTH_FAIL_COOLDOWN_SECONDS: float = 300.0
+
     def __init__(self):
         self._session: aiohttp.ClientSession | None = None
         self._last_call_time: float = 0.0
         self._min_interval: float = 60.0 / max(settings.unusual_whales.rate_limit_per_min, 1)
         self._rate_lock: asyncio.Lock = asyncio.Lock()
+        self._consecutive_auth_failures: int = 0
+        self._auth_circuit_open_until: float = 0.0
+        self._auth_circuit_logged: bool = False
         self._usage_day_key: str = self._current_usage_day_key()
         self._usage_total_calls: int = 0
         self._usage_successful_calls: int = 0
@@ -318,6 +324,9 @@ class UnusualWhalesClient:
         if not settings.unusual_whales.enabled or not settings.unusual_whales.api_key:
             return {}
 
+        if time.time() < self._auth_circuit_open_until:
+            return {}
+
         # Serialize rate-limit check+update so concurrent gather() calls don't
         # all read the same _last_call_time before any coroutine updates it.
         async with self._rate_lock:
@@ -340,6 +349,8 @@ class UnusualWhalesClient:
             async with session.get(url, params=params or {}, headers=headers) as resp:
                 if resp.status == 200:
                     self._record_usage_result(endpoint, succeeded=True)
+                    self._consecutive_auth_failures = 0
+                    self._auth_circuit_logged = False
                     logger.info("Unusual Whales request ok: %s", endpoint)
                     return await resp.json()
                 if resp.status == 429:
@@ -354,6 +365,24 @@ class UnusualWhalesClient:
                     return await self._rate_limited_get(endpoint, params, _retry=_retry + 1)
 
                 self._record_usage_result(endpoint, succeeded=False)
+                if resp.status == 401:
+                    self._consecutive_auth_failures += 1
+                    if self._consecutive_auth_failures >= self._AUTH_FAIL_CIRCUIT_BREAKER_THRESHOLD:
+                        self._auth_circuit_open_until = (
+                            time.time() + self._AUTH_FAIL_COOLDOWN_SECONDS
+                        )
+                        if not self._auth_circuit_logged:
+                            logger.warning(
+                                "Unusual Whales auth failed %d times — circuit breaker open for %ds. "
+                                "UW is optional; trading continues without flow data.",
+                                self._consecutive_auth_failures,
+                                int(self._AUTH_FAIL_COOLDOWN_SECONDS),
+                            )
+                            self._auth_circuit_logged = True
+                    else:
+                        logger.warning("Unusual Whales auth error (401) on %s", endpoint)
+                    return {}
+
                 logger.error(
                     "Unusual Whales API error %s on %s: %s",
                     resp.status,

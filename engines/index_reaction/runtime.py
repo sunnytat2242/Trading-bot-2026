@@ -4645,43 +4645,39 @@ class IndexReactionRuntime:
         await self._refresh_gamma_snapshot_if_needed(now_utc)
         snapshots = await self._broker.get_snapshots(list(self.symbols))
 
-        # Prefer live flow when available, but keep the artifact path as a
-        # resilience fallback so snapshot builds do not go blind during UW API gaps.
+        # UW flow is optional enrichment — skip API calls entirely when disabled.
         allowed_symbols = index_flow_artifact_symbols(self.config)
         live_rows: list[dict] = []
-        try:
-            raw = await self._uw_client.get_flow_alerts(
-                None,
-                limit=max(50, len(allowed_symbols) * 25),
-                min_premium=float(self.config.min_flow_premium),
-            )
-            if isinstance(raw, list):
-                live_rows = [r for r in raw if extract_ticker(r) in allowed_symbols]
-        except Exception as exc:
-            logger.warning("[index_reaction] Live flow fetch failed: %s", exc)
-
-        # Also persist to artifact for archival / shared use.
-        if live_rows:
+        _uw_available = bool(settings.unusual_whales.enabled and settings.unusual_whales.api_key)
+        if _uw_available:
             try:
-                from services.uw_alert_artifact import (
-                    build_index_flow_record,
-                    persist_index_flow_records,
+                raw = await self._uw_client.get_flow_alerts(
+                    None,
+                    limit=max(50, len(allowed_symbols) * 25),
+                    min_premium=float(self.config.min_flow_premium),
                 )
-
-                records = [build_index_flow_record(r) for r in live_rows]
-                persist_index_flow_records(records, config=self.config, now=now_utc)
+                if isinstance(raw, list):
+                    live_rows = [r for r in raw if extract_ticker(r) in allowed_symbols]
             except Exception as exc:
-                logger.debug("[index_reaction] Artifact persist failed: %s", exc)
+                logger.warning("[index_reaction] Live flow fetch failed: %s", exc)
+
+            if live_rows:
+                try:
+                    from services.uw_alert_artifact import (
+                        build_index_flow_record,
+                        persist_index_flow_records,
+                    )
+
+                    records = [build_index_flow_record(r) for r in live_rows]
+                    persist_index_flow_records(records, config=self.config, now=now_utc)
+                except Exception as exc:
+                    logger.debug("[index_reaction] Artifact persist failed: %s", exc)
 
         flow_rows = live_rows
-        flow_source = "live"
-        # Resilience fallback: if live flow returned nothing (API gap, empty
-        # response, or fetch error above), read the shared artifact. If the
-        # artifact is also empty, invoke the configured hydrator exactly once
-        # to backfill from the upstream source, then re-read.
+        flow_source = "live" if live_rows else "none"
         if not flow_rows:
             artifact_rows = self._load_artifact_rows(now_utc)
-            if not artifact_rows:
+            if not artifact_rows and _uw_available:
                 try:
                     await self._shared_flow_hydrator()
                 except Exception as exc:
@@ -4692,8 +4688,10 @@ class IndexReactionRuntime:
                 flow_rows = artifact_rows
                 flow_source = "artifact"
         grouped, grouped_summary = self._build_grouped_flow_rows(flow_rows=flow_rows)
-        market_tide_raw = await self._uw_client.get_market_tide(interval_5m=True)
-        market_tide_rows = market_tide_raw if isinstance(market_tide_raw, list) else []
+        market_tide_rows: list[dict] = []
+        if _uw_available:
+            market_tide_raw = await self._uw_client.get_market_tide(interval_5m=True)
+            market_tide_rows = market_tide_raw if isinstance(market_tide_raw, list) else []
         logger.info(
             "[index_reaction] UW flow source=%s rows=%s per_symbol=%s",
             flow_source,

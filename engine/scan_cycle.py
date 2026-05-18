@@ -1255,6 +1255,10 @@ async def _resolve_dealer_gamma_context(
         "dealer_gamma_confidence": 0.0,
         "dealer_gamma_supportive": False,
     }
+    if not settings.unusual_whales.enabled or not settings.unusual_whales.api_key:
+        meta["dealer_gamma_reason"] = "uw_disabled"
+        cache[ticker] = dict(meta)
+        return dict(meta)
     try:
         greek_rows, strike_rows = await asyncio.gather(
             unusual_whales.get_greek_exposure(ticker, timeframe="2M"),
