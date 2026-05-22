@@ -1143,6 +1143,15 @@ class StopsConfig(BaseModel):
     # ge=2: single-bar confirmation is the hair-trigger we explicitly removed.
     breakout_failure_confirm_bars: int = Field(default=2, ge=2, le=10)
 
+    # EOD profit sweep: close profitable positions before market close to avoid
+    # overnight gap risk. Triggered when minutes_until_close <= sweep window AND
+    # unrealized_pnl_pct >= min threshold. Lesson from 2026-05-11: MU/TXN/EWY
+    # held overnight with unrealized gains, gapped down on 5/12 selloff, exited
+    # at -28% to -29%.
+    eod_profit_sweep_enabled: bool = True
+    eod_profit_sweep_minutes_before_close: int = Field(default=15, ge=5, le=60)
+    eod_profit_sweep_min_gain_pct: float = Field(default=0.0, ge=0.0, le=1.0)
+
     model_config = {"frozen": False}
 
 

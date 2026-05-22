@@ -667,6 +667,7 @@ def _clear_trade_monitor_state(trade_id: int) -> None:
     _premium_quote_miss_counts.pop(trade_id, None)
     _runner_peak_pnl_pct.pop(trade_id, None)
     _runner_armed_trade_ids.discard(trade_id)
+    _eod_sweep_exited_trade_ids.discard(trade_id)
 
 
 def _prune_monitor_state(open_trade_ids: set[int]) -> None:
@@ -676,6 +677,8 @@ def _prune_monitor_state(open_trade_ids: set[int]) -> None:
             cache.pop(trade_id, None)
     for stale in _runner_armed_trade_ids - open_trade_ids:
         _runner_armed_trade_ids.discard(stale)
+    for stale in _eod_sweep_exited_trade_ids - open_trade_ids:
+        _eod_sweep_exited_trade_ids.discard(stale)
 
 
 def _row_value(row, key: str, default=None):
@@ -781,6 +784,31 @@ def _update_runner_peak_with_change(trade_id: int, pnl_pct: float) -> tuple[floa
     peak = _update_runner_peak(trade_id, pnl_pct)
     changed = prior_peak is None or round(peak, 6) > round(prior_peak, 6)
     return peak, changed
+
+
+_eod_sweep_exited_trade_ids: set[int] = set()
+
+
+def _should_eod_profit_sweep(
+    *,
+    trade_id: int,
+    unrealized_pnl_pct: float,
+) -> bool:
+    """Return True if the position should be closed by the EOD profit sweep.
+
+    Fires when: sweep is enabled, we are within the configured minutes-before-close
+    window, and the position is at or above the minimum gain threshold.
+    """
+    if not settings.stops.eod_profit_sweep_enabled:
+        return False
+    if trade_id in _eod_sweep_exited_trade_ids:
+        return False
+    minutes_left = market_clock.minutes_until_close()
+    if minutes_left < 0:
+        return False
+    if minutes_left > settings.stops.eod_profit_sweep_minutes_before_close:
+        return False
+    return unrealized_pnl_pct >= settings.stops.eod_profit_sweep_min_gain_pct
 
 
 def _plan_profit_ladder_action(
@@ -1446,6 +1474,30 @@ async def _monitor_open_option_positions() -> None:
                             trade_id,
                             exc,
                         )
+                if _should_eod_profit_sweep(
+                    trade_id=trade_id,
+                    unrealized_pnl_pct=position_view.unrealized_pnl_pct,
+                ):
+                    logger.warning(
+                        "[monitor] EOD_PROFIT_SWEEP: trade_id=%s %s pnl=%.1f%% dte=%s "
+                        "minutes_to_close=%s",
+                        trade_id,
+                        ticker,
+                        position_view.unrealized_pnl_pct * 100,
+                        position_view.dte,
+                        market_clock.minutes_until_close(),
+                    )
+                    success = await _exit_trade(
+                        trade_id,
+                        remaining_contracts,
+                        "eod_profit_sweep",
+                        is_partial=False,
+                    )
+                    if success:
+                        _eod_sweep_exited_trade_ids.add(trade_id)
+                        _clear_trade_monitor_state(trade_id)
+                    continue
+
                 exit_decision = _exit_strategy.decide(position_view)
                 if exit_decision.action == "exit" and exit_decision.reason != "trend_reversal":
                     logger.warning(
@@ -2436,6 +2488,7 @@ async def _daily_reset_loop():
             await kill_switch.daily_reset()
             await pdt_counter.daily_reset()
             await fill_tracker.daily_reset()
+            _eod_sweep_exited_trade_ids.clear()
             await event_bus.publish(
                 EventType.DAILY_RESET,
                 {
